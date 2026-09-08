@@ -20,10 +20,12 @@ import pandas as pd
 import pymc as pm
 import xarray
 from pymc.util import RandomState
+from pymc_extras.prior import Prior
 from scipy.special import hyp2f1
 
 from pymc_marketing.clv.distributions import ModifiedBetaGeoNBD
 from pymc_marketing.clv.models import BetaGeoModel
+from pymc_marketing.model_config import ModelConfig
 from pymc_marketing.names.clv import NEW_CUSTOMER_VARS, Col, Dim, NewCustomerVar, Var
 
 
@@ -142,6 +144,20 @@ class ModifiedBetaGeoModel(BetaGeoModel):
 
     _model_type = "MBG/NBD"
 
+    @property
+    def default_model_config(self) -> ModelConfig:
+        """Default model configuration.
+
+        The MBG/NBD build path still reads the covariate coefficient priors
+        from ``model_config``; the keys are deprecated in favor of term
+        recipes as part of the BG/NBD terms port (issue #2962).
+        """
+        return {
+            **super().default_model_config,
+            Var.PURCHASE_COEFFICIENT: Prior("Normal", mu=0, sigma=1),
+            Var.DROPOUT_COEFFICIENT: Prior("Normal", mu=0, sigma=1),
+        }
+
     def build_model(self, data: pd.DataFrame) -> None:  # type: ignore[override]
         """Build the model.
 
@@ -167,9 +183,11 @@ class ModifiedBetaGeoModel(BetaGeoModel):
                     self.data[self.purchase_covariate_cols],
                     dims=[Dim.CUSTOMER_ID, Dim.PURCHASE_COVARIATE],
                 )
-                self.model_config["purchase_coefficient"].dims = Dim.PURCHASE_COVARIATE
+                self.model_config[
+                    Var.PURCHASE_COEFFICIENT
+                ].dims = Dim.PURCHASE_COVARIATE
                 purchase_coefficient_alpha = self.model_config[
-                    "purchase_coefficient"
+                    Var.PURCHASE_COEFFICIENT
                 ].create_variable(Var.PURCHASE_COEFFICIENT_ALPHA)
 
                 alpha_scale = self.model_config["alpha"].create_variable(
@@ -198,13 +216,13 @@ class ModifiedBetaGeoModel(BetaGeoModel):
                     )
 
                     self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].dims = Dim.DROPOUT_COVARIATE
                     dropout_coefficient_a = self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].create_variable(Var.DROPOUT_COEFFICIENT_A)
                     dropout_coefficient_b = self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].create_variable(Var.DROPOUT_COEFFICIENT_B)
 
                     a_scale = self.model_config["a"].create_variable(Var.A_SCALE)
@@ -234,13 +252,13 @@ class ModifiedBetaGeoModel(BetaGeoModel):
                     )
 
                     self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].dims = Dim.DROPOUT_COVARIATE
                     dropout_coefficient_a = self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].create_variable(Var.DROPOUT_COEFFICIENT_A)
                     dropout_coefficient_b = self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].create_variable(Var.DROPOUT_COEFFICIENT_B)
 
                     phi_dropout = self.model_config["phi_dropout"].create_variable(
