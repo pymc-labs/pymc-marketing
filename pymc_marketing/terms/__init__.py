@@ -589,6 +589,19 @@ class ModelTerm(_TermOps):
             The PyMC model to update.
         """
 
+    @property
+    def sample_vars(self) -> list[str]:
+        """Names of unobserved variables re-sampled in predictive mode.
+
+        Members of the sixth lifecycle step. When the registered data are
+        swapped for out-of-sample prediction, variables listed here are
+        re-sampled rather than frozen from the trace, so the term's
+        out-of-sample contribution stays conditioned on the new data. The
+        default of ``[]`` (nothing re-sampled) is correct for terms that
+        depend only on free parameters.
+        """
+        return []
+
 
 @serialization.register
 @dataclass
@@ -1344,8 +1357,10 @@ def collect_terms(params: list[Any]) -> list[ModelTerm]:
     """
     result: list[ModelTerm] = []
     for p in params:
-        if isinstance(p, ModelTerm):
+        if isinstance(p, ModelTerm) and not isinstance(p, Transform):
             result.append(p)
+        elif isinstance(p, Transform):
+            result.extend(collect_terms([p.inner]))
         elif isinstance(p, Sum):
             result.extend(collect_terms(p.terms))
         elif isinstance(p, Product):
