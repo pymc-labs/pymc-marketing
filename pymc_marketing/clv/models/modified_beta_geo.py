@@ -27,6 +27,9 @@ from pymc_marketing.clv.distributions import ModifiedBetaGeoNBD
 from pymc_marketing.clv.models import BetaGeoModel
 from pymc_marketing.model_config import ModelConfig
 from pymc_marketing.names.clv import NEW_CUSTOMER_VARS, Col, Dim, NewCustomerVar, Var
+from pymc_marketing.terms import ModelTerm
+
+_TERMS_RECIPE_KEYS = ("alpha", "a", "b")
 
 
 class ModifiedBetaGeoModel(BetaGeoModel):
@@ -143,6 +146,45 @@ class ModifiedBetaGeoModel(BetaGeoModel):
     """  # noqa: E501
 
     _model_type = "MBG/NBD"
+
+    def __init__(
+        self,
+        *,
+        model_config: dict | None = None,
+        sampler_config: dict | None = None,
+    ):
+        """Create the model, rejecting term recipes the build path cannot honor.
+
+        Raises
+        ------
+        NotImplementedError
+            If a term recipe is passed for ``alpha``, ``a``, or ``b``. MBG/NBD
+            keeps its legacy ``build_model``, which reads the covariate columns
+            and coefficient priors from ``model_config``; it cannot yet consume
+            composed recipes. Without this guard such a config resolves
+            successfully and then fails at build time with a ``TypeError`` from
+            the term's ``create_variable``, naming nothing useful. The terms
+            port for MBG/NBD is tracked in #2962.
+        """
+        supplied = model_config or {}
+        recipe_keys = [
+            key
+            for key in _TERMS_RECIPE_KEYS
+            if isinstance(supplied.get(key), ModelTerm)
+        ]
+        if recipe_keys:
+            raise NotImplementedError(
+                f"ModifiedBetaGeoModel does not support term recipes for "
+                f"{recipe_keys}. Its build path still reads the covariate "
+                f"configuration keys (purchase_coefficient / "
+                f"dropout_coefficient, purchase_covariate_cols / "
+                f"dropout_covariate_cols); use those instead. Porting MBG/NBD to "
+                f"terms recipes is tracked in #2962."
+            )
+        super().__init__(
+            model_config=model_config,
+            sampler_config=sampler_config,
+        )
 
     @property
     def default_model_config(self) -> ModelConfig:

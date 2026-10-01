@@ -581,6 +581,12 @@ class BetaGeoModel(CLVModel):
         model_config: dict | None = None,
         sampler_config: dict | None = None,
     ):
+        # Capture the keys the caller actually passed, before ModelBuilder merges
+        # them into the defaults. The deprecation warning must key off the user's
+        # input: a subclass that keeps a deprecated key in its own
+        # default_model_config (as MBG/NBD does, until #2962) would otherwise
+        # warn about its own defaults on every instantiation.
+        self._user_model_config_keys = frozenset(model_config or {})
         super().__init__(
             model_config=model_config,
             sampler_config=sampler_config,
@@ -610,9 +616,17 @@ class BetaGeoModel(CLVModel):
     }
 
     def _warn_deprecated_covariate_config(self) -> None:
-        """Warn when deprecated covariate configuration keys are used."""
+        """Warn when deprecated covariate configuration keys are passed by the user.
+
+        Only keys in ``self._user_model_config_keys`` count. A key that is
+        merely present in the merged ``model_config`` --- because a subclass
+        supplies it as a default, as MBG/NBD does for
+        ``purchase_coefficient`` / ``dropout_coefficient`` until #2962 --- is
+        not the user asking for deprecated behavior, and warning about it
+        would give advice the subclass cannot act on.
+        """
         for key, guidance in self._DEPRECATED_CONFIG_KEYS.items():
-            if self.model_config.get(key) or key in self.model_config:
+            if key in self._user_model_config_keys:
                 warnings.warn(
                     f"{key!r} in model_config is deprecated and will be removed "
                     f"in a future release. {guidance}",

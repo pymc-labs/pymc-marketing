@@ -1248,6 +1248,19 @@ class TestParameterRecipes:
         ):
             assert any(key in message for message in messages)
 
+    def test_defaults_do_not_warn(self):
+        """A bare BG/NBD must not warn about keys it does not set itself.
+
+        Regression test: the deprecation check used to test key presence in the
+        *merged* config, so any subclass keeping a deprecated key in its own
+        defaults warned on every instantiation (see
+        ``TestModifiedBetaGeoTermsBoundary``).
+        """
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            BetaGeoModel()
+        assert [w for w in record if issubclass(w.category, DeprecationWarning)] == []
+
     def test_recipe_predictions(self, covariate_data):
         model = BetaGeoModel(model_config=_recipe_config())
         model.build_model(data=covariate_data)
