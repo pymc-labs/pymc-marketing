@@ -353,11 +353,11 @@ class ShiftedBetaGeoModel(CLVModel):
         Aggregation is used when ``model_config["aggregate"]`` is set or when ``data``
         carries a ``weight`` column (already aggregated input).
         """
-        key_cols = ("cohort", "recency", "T", *self.dropout_covariate_cols)
+        key_cols = (Col.COHORT, Col.RECENCY, Col.T, *self.dropout_covariate_cols)
         weight_col = "weight" if "weight" in data.columns else None
         if self.model_config["aggregate"] or weight_col is not None:
             return aggregate_observations(data, key_cols, weight_col), UNIQUE_DIM
-        return identity_aggregation(data, key_cols), "customer_id"
+        return identity_aggregation(data, key_cols), Dim.CUSTOMER_ID
 
     def build_model(self, data: pd.DataFrame) -> None:  # type: ignore[override]
         """Build the model.
@@ -374,9 +374,11 @@ class ShiftedBetaGeoModel(CLVModel):
         self._obs_dim = obs_dim
         aggregated = obs_dim == UNIQUE_DIM
         unique = self._aggregation.unique
-        obs_cohort_idx = pd.Categorical(unique[Col.COHORT], categories=self.cohorts).codes
+        obs_cohort_idx = pd.Categorical(
+            unique[Col.COHORT], categories=self.cohorts
+        ).codes
 
-        coords = {
+        coords: dict = {
             Dim.COHORT: self.cohorts,
             Dim.DROPOUT_COVARIATE: self.dropout_covariate_cols,
         }
@@ -487,7 +489,7 @@ class ShiftedBetaGeoModel(CLVModel):
 
     @property
     def _is_aggregated(self) -> bool:
-        return getattr(self, "_obs_dim", "customer_id") == UNIQUE_DIM
+        return getattr(self, "_obs_dim", Dim.CUSTOMER_ID) == UNIQUE_DIM
 
     def compute_log_likelihood(self, **kwargs) -> xarray.Dataset:
         """Compute the per-row log-likelihood and store it in ``idata.log_likelihood``.

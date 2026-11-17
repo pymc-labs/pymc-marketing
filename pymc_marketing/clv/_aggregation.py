@@ -40,6 +40,8 @@ import pandas as pd
 import xarray as xr
 from arviz_stats.utils import ELPDData
 
+from pymc_marketing.names.clv import Col, Dim
+
 try:  # arviz-stats >= 1.3 has one result class per kind
     from arviz_stats.utils import ELPDDataLOO
 except ImportError:  # arviz-stats 1.2 takes the kind as an argument
@@ -174,14 +176,14 @@ def aggregate_observations(
     eager = isinstance(frame, nw.DataFrame)
     schema = frame.collect_schema()
     _check_columns(
-        schema, ["customer_id", *key_cols, *([weight_col] if weight_col else [])]
+        schema, [Col.CUSTOMER_ID, *key_cols, *([weight_col] if weight_col else [])]
     )
     keys = list(key_cols)
 
     if eager:
         rows = frame.with_row_index(_ROW).lazy()
     else:
-        rows = frame.lazy().with_row_index(_ROW, order_by="customer_id")
+        rows = frame.lazy().with_row_index(_ROW, order_by=Col.CUSTOMER_ID)
 
     weight = nw.col(weight_col).sum() if weight_col else nw.len()
     unique_lf = (
@@ -210,10 +212,10 @@ def aggregate_observations(
             )
 
     mapped = (
-        rows.select(_ROW, "customer_id", *keys)
+        rows.select(_ROW, Col.CUSTOMER_ID, *keys)
         .join(unique_lf.select(*keys, _UNIQUE_IDX), on=keys, how="left")
         .sort(_ROW)
-        .select("customer_id", _UNIQUE_IDX)
+        .select(Col.CUSTOMER_ID, _UNIQUE_IDX)
         .collect()
         .to_pandas()
     )
@@ -225,7 +227,7 @@ def aggregate_observations(
     agg = AggregatedObservations(
         unique=unique.drop(columns=_UNIQUE_IDX),
         inverse=mapped[_UNIQUE_IDX].to_numpy(dtype="int64"),
-        customer_id=mapped["customer_id"].to_numpy(),
+        customer_id=mapped[Col.CUSTOMER_ID].to_numpy(),
         key_cols=key_cols,
     )
     if warn_ratio is not None and agg.compression_ratio > warn_ratio:
@@ -254,7 +256,7 @@ def identity_aggregation(
     return AggregatedObservations(
         unique=unique,
         inverse=np.arange(len(data), dtype="int64"),
-        customer_id=data["customer_id"].to_numpy(),
+        customer_id=data[Col.CUSTOMER_ID].to_numpy(),
         key_cols=key_cols,
     )
 
@@ -296,7 +298,7 @@ def expand_to_customers(
             f"above max_bytes={max_bytes}. Reduce the array first (e.g. average over draws)."
         )
     idx = xr.DataArray(
-        agg.inverse, dims="customer_id", coords={"customer_id": agg.customer_id}
+        agg.inverse, dims=Dim.CUSTOMER_ID, coords={Dim.CUSTOMER_ID: agg.customer_id}
     )
     out = da.isel({dim: idx})
     return out.drop_vars(dim, errors="ignore")
@@ -304,7 +306,7 @@ def expand_to_customers(
 
 def survival_counts_to_sbg_data(
     df: Any,
-    cohort_col: str = "cohort",
+    cohort_col: str = Col.COHORT,
     period_col: str = "period",
     alive_col: str = "n_alive",
 ) -> pd.DataFrame:
@@ -367,13 +369,13 @@ def survival_counts_to_sbg_data(
         weight = np.concatenate([churned, [alive[-1]]])
         out.append(
             pd.DataFrame(
-                {"cohort": cohort, "recency": recency, "T": T, "weight": weight}
+                {Col.COHORT: cohort, Col.RECENCY: recency, Col.T: T, "weight": weight}
             )
         )
 
     result = pd.concat(out, ignore_index=True)
     result = result[result["weight"] > 0].reset_index(drop=True)
-    result.insert(0, "customer_id", np.arange(1, len(result) + 1))
+    result.insert(0, Col.CUSTOMER_ID, np.arange(1, len(result) + 1))
     return result
 
 
