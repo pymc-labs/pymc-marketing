@@ -15,7 +15,7 @@
 
 import json
 from collections.abc import Mapping
-from typing import Any, Self
+from typing import Any, Final, Self
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -39,6 +39,64 @@ from pymc_marketing.names import Group
 from pymc_marketing.names.customer_choice import Attr, Dim, Var
 from pymc_marketing.version import __version__
 
+INSTRUMENT_ARRAY_DIMS: Final = {
+    Var.X_INSTRUMENTS: (Dim.X_INSTRUMENTS_ROWS, Dim.X_INSTRUMENTS_COLS),
+    Var.Y_PRICE: (Dim.Y_PRICE_ROWS, Dim.Y_PRICE_COLS),
+}
+INSTRUMENT_DATA_NAMES: Final = (
+    *INSTRUMENT_ARRAY_DIMS,
+    *(dim for dims in INSTRUMENT_ARRAY_DIMS.values() for dim in dims),
+)
+
+
+def _copy_instrumental_vars(
+    instrumental_vars: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Copy the arrays and normalize the default diagonal setting."""
+    if instrumental_vars is None:
+        return None
+    return {
+        Var.X_INSTRUMENTS: np.array(instrumental_vars[Var.X_INSTRUMENTS], copy=True),
+        Var.Y_PRICE: np.array(instrumental_vars[Var.Y_PRICE], copy=True),
+        "diagonal": bool(instrumental_vars.get("diagonal", True)),
+    }
+
+
+def _stored_instrument_arrays(fit_data: xr.Dataset) -> list[str]:
+    """Return the instrument arrays ``fit_data`` holds on their own dims.
+
+    The dims are checked because a choice-data column may carry the same name.
+    """
+    return [
+        name
+        for name, dims in INSTRUMENT_ARRAY_DIMS.items()
+        if name in fit_data.data_vars and fit_data[name].dims == dims
+    ]
+
+
+def _missing_instrument_data_names(fit_data: xr.Dataset) -> list[str]:
+    """Return stored instrument arrays or settings that are absent or malformed."""
+    stored = _stored_instrument_arrays(fit_data)
+    missing: list[str] = [name for name in INSTRUMENT_ARRAY_DIMS if name not in stored]
+    if "diagonal" not in fit_data.attrs:
+        missing.append("diagonal")
+    return missing
+
+
+def _instrumental_vars_from_idata(idata: xr.DataTree) -> dict[str, Any]:
+    """Restore instrument arrays, rejecting incomplete stored instrument data."""
+    fit_data = idata[Group.FIT_DATA].dataset
+    if missing := _missing_instrument_data_names(fit_data):
+        raise ValueError(
+            "Cannot load MixedLogit with instrumental_vars because fit_data is "
+            f"missing required instrument data: {', '.join(missing)}."
+        )
+    return {
+        Var.X_INSTRUMENTS: np.array(fit_data[Var.X_INSTRUMENTS].values, copy=True),
+        Var.Y_PRICE: np.array(fit_data[Var.Y_PRICE].values, copy=True),
+        "diagonal": json.loads(fit_data.attrs["diagonal"]),
+    }
+
 
 def _drop_legacy_alt_encoded(choice_df: pd.DataFrame) -> pd.DataFrame:
     """Remove MixedLogit's derived outcome column without mutating the caller."""
@@ -46,8 +104,10 @@ def _drop_legacy_alt_encoded(choice_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _choice_df_from_idata(idata: xr.DataTree) -> pd.DataFrame:
-    """Decode fit_data and remove MixedLogit's derived outcome column."""
-    return _drop_legacy_alt_encoded(dataset_to_choice_df(idata[Group.FIT_DATA].dataset))
+    """Decode choice data without exposing MixedLogit's instrument arrays."""
+    fit_data = idata[Group.FIT_DATA].dataset
+    choice_data = fit_data.drop_vars(_stored_instrument_arrays(fit_data))
+    return _drop_legacy_alt_encoded(dataset_to_choice_df(choice_data))
 
 
 class MixedLogit(ModelBuilder):
@@ -91,7 +151,11 @@ class MixedLogit(ModelBuilder):
     instrumental_vars : dict, optional
         Dictionary specifying instrumental variables for endogenous price:
         {'X_instruments': np.ndarray, 'y_price': np.ndarray, 'diagonal': bool}
-        If None, no control function is used.
+        ``diagonal`` defaults to ``True`` when omitted.
+        If ``None``, no control function is used.
+        With instruments, choice-data columns named ``X_instruments`` or ``y_price`` are rejected.
+        Columns named ``x_instruments_rows`` or ``x_instruments_cols`` are also rejected.
+        Columns named ``y_price_rows`` or ``y_price_cols`` are also rejected.
 
     non_centered : bool, optional
         Whether to use non-centered parameterization for random coefficients.
@@ -230,6 +294,11 @@ class MixedLogit(ModelBuilder):
         return Var.Y
 
     @property
+    def _build_instrumental_vars(self) -> dict[str, Any] | None:
+        """Return the instrument settings captured when the model was built."""
+        return getattr(self, "_training_instrumental_vars", self.instrumental_vars)
+
+    @property
     def _serializable_model_config(self) -> dict[str, int | float | dict]:
         result: dict[str, int | float | dict] = {
             "alphas_": self.model_config["alphas_"].to_dict(),
@@ -243,7 +312,8 @@ class MixedLogit(ModelBuilder):
             "likelihood": self.model_config["likelihood"].to_dict(),
         }
 
-        if self.instrumental_vars is not None:
+        instrumental_vars = self._build_instrumental_vars
+        if instrumental_vars is not None:
             result["gamma"] = self.model_config["gamma"].to_dict()
             result["lambda_cf"] = self.model_config["lambda_cf"].to_dict()
             result["sigma_eta"] = self.model_config["sigma_eta"].to_dict()
@@ -512,7 +582,7 @@ class MixedLogit(ModelBuilder):
         }
 
         if self.instrumental_vars is not None:
-            instruments = self.instrumental_vars["X_instruments"].shape[1]
+            instruments = self.instrumental_vars[Var.X_INSTRUMENTS].shape[1]
             n_inst_per_alt = instruments // len(alternatives)
             coords["instruments"] = [f"inst_{i}" for i in range(n_inst_per_alt)]
 
@@ -588,15 +658,30 @@ class MixedLogit(ModelBuilder):
 
         This is the abstract method from ModelBuilder. For discrete choice,
         we don't pass data as arguments - we use the stored data from __init__.
+
+        Raises
+        ------
+        ValueError
+            If a choice-data column uses a reserved instrument storage name.
         """
         training_choice_df = self.choice_df.copy()
         training_utility_equations = list(self.utility_equations)
+        training_instrumental_vars = _copy_instrumental_vars(self.instrumental_vars)
+        reserved_columns = [
+            name for name in INSTRUMENT_DATA_NAMES if name in training_choice_df.columns
+        ]
+        if training_instrumental_vars is not None and reserved_columns:
+            raise ValueError(
+                "Choice data columns are reserved when instrumental_vars is used: "
+                f"{', '.join(reserved_columns)}. Rename these columns before fitting."
+            )
         X, F, y = self.preprocess_model_data(
             training_choice_df, training_utility_equations
         )
         self.model = self.make_model(X, F, y)
         self._training_choice_df = training_choice_df
         self._training_utility_equations = training_utility_equations
+        self._training_instrumental_vars = training_instrumental_vars
 
     def make_intercepts(self) -> TensorVariable:
         """Create alternative-specific intercepts with reference alternative set to zero.
@@ -839,12 +924,12 @@ class MixedLogit(ModelBuilder):
         if self.instrumental_vars is None:
             return pt.zeros((n_obs, n_alts))
 
-        X_instruments = self.instrumental_vars["X_instruments"]
-        y_price = self.instrumental_vars["y_price"]
+        X_instruments = self.instrumental_vars[Var.X_INSTRUMENTS]
+        y_price = self.instrumental_vars[Var.Y_PRICE]
         diagonal = self.instrumental_vars.get("diagonal", True)
 
-        X_inst_data = pm.Data("X_instruments", X_instruments)
-        y_price_data = pm.Data("y_price", y_price)
+        X_inst_data = pm.Data(Var.X_INSTRUMENTS, X_instruments)
+        y_price_data = pm.Data(Var.Y_PRICE, y_price)
         n_inst_per_alt = X_instruments.shape[1] // n_alts  # 8 / 4 = 2
 
         sigma_eta = self.model_config["sigma_eta"].create_variable("sigma_eta")
@@ -1025,8 +1110,11 @@ class MixedLogit(ModelBuilder):
         attrs["choice_df"] = json.dumps(None)
         attrs[Attr.UTILITY_EQUATIONS] = json.dumps(utility_equations)
         attrs["group_id"] = json.dumps(self.group_id)
+        instrumental_vars = self._build_instrumental_vars
         attrs["instrumental_vars"] = json.dumps(
-            "Placeholder for instrumental_vars" if self.instrumental_vars else None
+            "Placeholder for instrumental_vars"
+            if instrumental_vars is not None
+            else None
         )
         attrs["non_centered"] = json.dumps(self.non_centered)
 
@@ -1045,18 +1133,7 @@ class MixedLogit(ModelBuilder):
         -------
         dict[str, Any]
             Constructor keyword arguments restored from the attributes.
-
-        Raises
-        ------
-        ValueError
-            If instrumental-variable data cannot be restored from the file.
         """
-        if json.loads(attrs["instrumental_vars"]) is not None:
-            raise ValueError(
-                "Cannot load MixedLogit with instrumental_vars because fit_data "
-                "does not contain the required X_instruments and y_price arrays "
-                "or the diagonal setting."
-            )
         return {
             "utility_equations": json.loads(attrs[Attr.UTILITY_EQUATIONS]),
             "depvar": json.loads(attrs[Attr.DEPVAR]),
@@ -1086,14 +1163,19 @@ class MixedLogit(ModelBuilder):
         Raises
         ------
         ValueError
-            If ``fit_data`` is missing or the file requires instrumental arrays.
+            If ``fit_data`` is missing or stored instrument data is incomplete.
         """
         if Group.FIT_DATA not in idata:
             raise ValueError(
                 "Cannot load MixedLogit because the fit_data group is missing. "
                 "Save the model with its fit_data group before loading it."
             )
+        instrumental_vars = None
+        if json.loads(idata.attrs["instrumental_vars"]) is not None:
+            instrumental_vars = _instrumental_vars_from_idata(idata)
         init_kwargs = cls.attrs_to_init_kwargs(idata.attrs)
+        if instrumental_vars is not None:
+            init_kwargs["instrumental_vars"] = instrumental_vars
         init_kwargs["choice_df"] = _choice_df_from_idata(idata)
         return init_kwargs
 
@@ -1154,10 +1236,24 @@ class MixedLogit(ModelBuilder):
         Returns
         -------
         xr.Dataset
-            Choice data as an xarray Dataset with an ``obs`` dimension.
+            Choice data with an ``obs`` dimension and, when used, the instrument
+            arrays on separate dimensions plus the diagonal setting.
         """
         choice_df = getattr(self, "_training_choice_df", self.choice_df)
-        return choice_df_to_dataset(_drop_legacy_alt_encoded(choice_df))
+        fit_data = choice_df_to_dataset(_drop_legacy_alt_encoded(choice_df))
+        instrumental_vars = self._build_instrumental_vars
+        if instrumental_vars is None:
+            return fit_data
+        fit_data[Var.X_INSTRUMENTS] = xr.DataArray(
+            instrumental_vars[Var.X_INSTRUMENTS],
+            dims=(Dim.X_INSTRUMENTS_ROWS, Dim.X_INSTRUMENTS_COLS),
+        )
+        fit_data[Var.Y_PRICE] = xr.DataArray(
+            instrumental_vars[Var.Y_PRICE],
+            dims=(Dim.Y_PRICE_ROWS, Dim.Y_PRICE_COLS),
+        )
+        fit_data.attrs["diagonal"] = json.dumps(instrumental_vars.get("diagonal", True))
+        return fit_data
 
     def fit(  # type: ignore[override]
         self,

@@ -41,6 +41,10 @@ class Dim:
     FIXED_COVARIATES: Final = "fixed_covariates"
     COVARIATES: Final = "covariates"
     INDIVIDUALS: Final = "individuals"
+    X_INSTRUMENTS_ROWS: Final = "x_instruments_rows"
+    X_INSTRUMENTS_COLS: Final = "x_instruments_cols"
+    Y_PRICE_ROWS: Final = "y_price_rows"
+    Y_PRICE_COLS: Final = "y_price_cols"
 
 
 class Var:
@@ -61,6 +65,8 @@ class Var:
     ALPHAS: Final = "alphas"
     BETAS_FIXED: Final = "betas_fixed"
     GRP_IDX: Final = "grp_idx"
+    X_INSTRUMENTS: Final = "X_instruments"
+    Y_PRICE: Final = "y_price"
 
 
 class Attr(names.Attr):
