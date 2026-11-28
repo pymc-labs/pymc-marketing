@@ -190,6 +190,9 @@ EXPECTED = {
         "X_INSTRUMENTS_COLS": "x_instruments_cols",
         "Y_PRICE_ROWS": "y_price_rows",
         "Y_PRICE_COLS": "y_price_cols",
+        "Z_TILDE_ROWS": "z_tilde_rows",
+        "Z_TILDE_ALTS": "z_tilde_alts",
+        "Z_TILDE_INSTRUMENTS": "z_tilde_instruments",
     },
     (customer_choice, "Var"): {
         "P": "p",
@@ -204,6 +207,7 @@ EXPECTED = {
         "GRP_IDX": "grp_idx",
         "X_INSTRUMENTS": "X_instruments",
         "Y_PRICE": "y_price",
+        "Z_TILDE": "Z_tilde",
     },
     (customer_choice, "Attr"): {
         **SHARED_ATTR,

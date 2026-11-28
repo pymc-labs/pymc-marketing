@@ -88,7 +88,7 @@ def _instrumental_vars_from_idata(idata: xr.DataTree) -> dict[str, Any]:
     fit_data = idata[Group.FIT_DATA].dataset
     if missing := _missing_instrument_data_names(fit_data):
         raise ValueError(
-            "Cannot load MixedLogit with instrumental_vars because fit_data is "
+            "Cannot load the model with instrumental_vars because fit_data is "
             f"missing required instrument data: {', '.join(missing)}."
         )
     return {
@@ -104,9 +104,18 @@ def _drop_legacy_alt_encoded(choice_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _choice_df_from_idata(idata: xr.DataTree) -> pd.DataFrame:
-    """Decode choice data without exposing MixedLogit's instrument arrays."""
+    """Decode choice data without the model arrays also stored in ``fit_data``.
+
+    Choice columns have only the ``obs`` dim. Model arrays have their own dims,
+    including those of a subclass file loaded as ``MixedLogit``.
+    """
     fit_data = idata[Group.FIT_DATA].dataset
-    choice_data = fit_data.drop_vars(_stored_instrument_arrays(fit_data))
+    model_arrays = [
+        name
+        for name, variable in fit_data.data_vars.items()
+        if variable.dims != (Dim.OBS,)
+    ]
+    choice_data = fit_data.drop_vars(model_arrays)
     return _drop_legacy_alt_encoded(dataset_to_choice_df(choice_data))
 
 
@@ -154,8 +163,8 @@ class MixedLogit(ModelBuilder):
         ``diagonal`` defaults to ``True`` when omitted.
         If ``None``, no control function is used.
         With instruments, choice-data columns named ``X_instruments`` or ``y_price`` are rejected.
-        Columns named ``x_instruments_rows`` or ``x_instruments_cols`` are also rejected.
-        Columns named ``y_price_rows`` or ``y_price_cols`` are also rejected.
+        With instruments, columns named ``x_instruments_rows`` or ``x_instruments_cols`` are also rejected.
+        With instruments, columns named ``y_price_rows`` or ``y_price_cols`` are also rejected.
 
     non_centered : bool, optional
         Whether to use non-centered parameterization for random coefficients.
@@ -662,7 +671,7 @@ class MixedLogit(ModelBuilder):
         Raises
         ------
         ValueError
-            If a choice-data column uses a reserved instrument storage name.
+            If ``instrumental_vars`` is used and a choice-data column has a reserved instrument storage name.
         """
         training_choice_df = self.choice_df.copy()
         training_utility_equations = list(self.utility_equations)
@@ -1167,7 +1176,7 @@ class MixedLogit(ModelBuilder):
         """
         if Group.FIT_DATA not in idata:
             raise ValueError(
-                "Cannot load MixedLogit because the fit_data group is missing. "
+                f"Cannot load {cls.__name__} because the fit_data group is missing. "
                 "Save the model with its fit_data group before loading it."
             )
         instrumental_vars = None
