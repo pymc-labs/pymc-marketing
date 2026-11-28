@@ -1130,12 +1130,12 @@ class MixedLogit(ModelBuilder):
         return attrs
 
     @classmethod
-    def attrs_to_init_kwargs(cls, attrs: Mapping[str, Any]) -> dict[str, Any]:
+    def attrs_to_init_kwargs(cls, attrs: Mapping[Any, Any]) -> dict[str, Any]:
         """Rehydrate constructor settings from serialized attributes.
 
         Parameters
         ----------
-        attrs : Mapping[str, Any]
+        attrs : Mapping[Any, Any]
             Serialized DataTree attributes.
 
         Returns
