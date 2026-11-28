@@ -13,6 +13,8 @@
 #   limitations under the License.
 
 
+import json
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -1098,3 +1100,210 @@ class TestModelConfig:
         assert "depvar" in attrs
         assert "utility_equations" in attrs
         assert "group_id" in attrs
+
+
+def _assert_loaded_model_matches(model, loaded):
+    assert loaded.id == model.id
+    assert loaded.model_config == model.model_config
+    assert loaded.utility_equations == model.utility_equations
+    assert loaded.depvar == model.depvar
+    assert loaded.covariates == model.covariates
+    assert loaded.group_id == model.group_id
+    assert loaded.non_centered == model.non_centered
+    assert json.loads(model.idata.attrs["choice_df"]) is None
+    pd.testing.assert_frame_equal(
+        loaded.choice_df,
+        model.choice_df,
+        check_dtype=False,
+        check_index_type=False,
+        check_names=False,
+    )
+    xr.testing.assert_equal(loaded.idata["posterior"], model.idata["posterior"])
+
+
+@pytest.mark.parametrize(
+    ("variant", "storage"),
+    [
+        pytest.param("basic", "nc", id="basic-nc"),
+        pytest.param("panel_centered", "nc", id="panel-centered-nc"),
+        pytest.param("categorical", "nc", id="categorical-nc"),
+        pytest.param("named_index", "nc", id="named-index-nc"),
+        pytest.param("basic", "zarr", id="basic-zarr"),
+        pytest.param("basic", "idata", id="basic-in-memory"),
+    ],
+)
+def test_save_load_roundtrip(
+    variant,
+    storage,
+    sample_df,
+    sample_df_panel,
+    utility_eqs_basic,
+    covariates_list,
+    tmp_path,
+    mock_pymc_sample,
+):
+    choice_df = sample_df.copy()
+    constructor_kwargs = {}
+    if variant == "panel_centered":
+        choice_df = sample_df_panel.copy()
+        constructor_kwargs = {"group_id": "individual_id", "non_centered": False}
+    elif variant == "categorical":
+        choice_df["choice"] = pd.Categorical(
+            choice_df["choice"],
+            categories=["unused", "train", "car", "bus"],
+        )
+    elif variant == "named_index":
+        choice_df.index = pd.Index(range(100, 100 + len(choice_df)), name="scenario")
+
+    model = MixedLogit(
+        choice_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        **constructor_kwargs,
+    )
+    model.fit(random_seed=42)
+
+    if storage == "idata":
+        loaded = MixedLogit.load_from_idata(model.idata.copy(deep=True))
+    else:
+        path = tmp_path / f"model.{storage}"
+        model.save(str(path))
+        loaded = MixedLogit.load(str(path))
+
+    _assert_loaded_model_matches(model, loaded)
+    prediction = loaded.sample_posterior_predictive(extend_idata=False)
+    assert prediction["posterior_predictive"]["p"].sizes["obs"] == len(choice_df)
+
+
+def test_loaded_model_can_refit_save_and_load_again(
+    mxl, sample_df, tmp_path, mock_pymc_sample
+):
+    mxl.fit(sample_df, random_seed=42)
+    first_path = tmp_path / "first.nc"
+    mxl.save(str(first_path))
+    loaded = MixedLogit.load(str(first_path))
+
+    loaded.fit(random_seed=43)
+    second_path = tmp_path / "second.nc"
+    loaded.save(str(second_path))
+    reloaded = MixedLogit.load(str(second_path))
+
+    _assert_loaded_model_matches(loaded, reloaded)
+
+
+def test_fit_does_not_write_alt_encoded_to_input_or_fit_data(
+    mxl, sample_df, mock_pymc_sample
+):
+    original_df = sample_df.copy(deep=True)
+
+    mxl.fit(sample_df, random_seed=42)
+
+    pd.testing.assert_frame_equal(sample_df, original_df)
+    assert "alt_encoded" not in mxl.idata["fit_data"].dataset
+
+
+def test_existing_alt_encoded_column_is_dropped_from_roundtrip(
+    mxl, sample_df, tmp_path, mock_pymc_sample
+):
+    choice_df = sample_df.assign(alt_encoded=np.arange(len(sample_df)))
+    original_df = choice_df.copy(deep=True)
+    mxl.fit(choice_df, random_seed=42)
+
+    pd.testing.assert_frame_equal(choice_df, original_df)
+    path = tmp_path / "model.nc"
+    mxl.save(str(path))
+    loaded = MixedLogit.load(str(path))
+
+    assert "alt_encoded" not in mxl.idata["fit_data"].dataset
+    assert "alt_encoded" not in loaded.choice_df
+    pd.testing.assert_frame_equal(loaded.choice_df, sample_df, check_dtype=False)
+
+
+def test_saved_fit_data_uses_immutable_build_snapshot(
+    sample_df, utility_eqs_basic, covariates_list, tmp_path, mock_pymc_sample
+):
+    training_df = sample_df.copy(deep=True)
+    training_equations = list(utility_eqs_basic)
+    model = MixedLogit(training_df, training_equations, "choice", covariates_list)
+    model.fit(random_seed=42)
+
+    training_df.loc[0, "bus_price"] = -999
+    training_equations[0] = "bus ~ bus_time | income | bus_price"
+    other_df = sample_df.copy(deep=True)
+    other_df["bus_price"] += 100
+    model.fit(
+        other_df,
+        utility_equations=list(reversed(utility_eqs_basic)),
+        random_seed=42,
+    )
+
+    path = tmp_path / "snapshot.nc"
+    model.save(str(path))
+    with xr.open_datatree(path) as saved:
+        pd.testing.assert_frame_equal(
+            saved["fit_data"].dataset.to_dataframe(),
+            sample_df.rename_axis("obs"),
+            check_dtype=False,
+        )
+        assert json.loads(saved.attrs["utility_equations"]) == utility_eqs_basic
+
+
+def test_legacy_alt_encoded_column_is_dropped_on_load(
+    mxl, sample_df, tmp_path, mock_pymc_sample
+):
+    mxl.fit(sample_df, random_seed=42)
+    path = tmp_path / "model.nc"
+    legacy_path = tmp_path / "legacy.nc"
+    mxl.save(str(path))
+
+    with xr.open_datatree(path) as idata:
+        fit_data = idata["fit_data"].dataset.copy(deep=True)
+        fit_data["alt_encoded"] = ("obs", np.arange(len(sample_df)))
+        fit_data.attrs.pop("choice_data_columns", None)
+        idata = idata.drop_nodes("fit_data")
+        idata["/fit_data"] = fit_data
+        idata.attrs["choice_df"] = json.dumps("Placeholder for DF")
+        idata.to_netcdf(str(legacy_path))
+
+    loaded = MixedLogit.load(str(legacy_path))
+
+    assert "alt_encoded" not in loaded.choice_df
+    pd.testing.assert_frame_equal(loaded.choice_df, mxl.choice_df)
+
+
+def test_load_without_fit_data_reports_missing_group(
+    mxl, sample_df, tmp_path, mock_pymc_sample
+):
+    mxl.fit(sample_df, random_seed=42)
+    path = tmp_path / "posterior-only.nc"
+    mxl.save(str(path), groups=["posterior"])
+
+    with pytest.raises(ValueError, match="fit_data"):
+        MixedLogit.load(str(path))
+
+
+def test_instrumented_file_reports_missing_arrays_before_id_check(
+    sample_df, utility_eqs_basic, covariates_list, tmp_path, mock_pymc_sample
+):
+    n_obs = len(sample_df)
+    n_alts = len(utility_eqs_basic)
+    model = MixedLogit(
+        sample_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        instrumental_vars={
+            "X_instruments": np.arange(n_obs * n_alts, dtype=float).reshape(
+                n_obs, n_alts
+            ),
+            "y_price": np.arange(n_obs * n_alts, dtype=float).reshape(n_obs, n_alts),
+            "diagonal": True,
+        },
+    )
+    model.fit(random_seed=42)
+    path = tmp_path / "instrumented.nc"
+    model.save(str(path))
+
+    with pytest.raises(ValueError, match=r"X_instruments.*y_price.*diagonal"):
+        MixedLogit.load(str(path))

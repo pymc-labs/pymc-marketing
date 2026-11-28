@@ -14,6 +14,7 @@
 """Mixed Logit for Product Preference Analysis with Random Coefficients."""
 
 import json
+from collections.abc import Mapping
 from typing import Any, Self
 
 import matplotlib.pyplot as plt
@@ -27,12 +28,26 @@ from pymc.util import RandomState
 from pymc_extras.prior import Prior
 from pytensor.tensor.variable import TensorVariable
 
+from pymc_marketing.customer_choice._choice_data_mixin import (
+    choice_df_to_dataset,
+    dataset_to_choice_df,
+)
 from pymc_marketing.customer_choice._choice_helpers import stable_softmax
 from pymc_marketing.model_builder import ModelBuilder, SamplingMethod
 from pymc_marketing.model_config import parse_model_config
 from pymc_marketing.names import Group
 from pymc_marketing.names.customer_choice import Attr, Dim, Var
 from pymc_marketing.version import __version__
+
+
+def _drop_legacy_alt_encoded(choice_df: pd.DataFrame) -> pd.DataFrame:
+    """Remove MixedLogit's derived outcome column without mutating the caller."""
+    return choice_df.drop(columns="alt_encoded", errors="ignore")
+
+
+def _choice_df_from_idata(idata: xr.DataTree) -> pd.DataFrame:
+    """Decode fit_data and remove MixedLogit's derived outcome column."""
+    return _drop_legacy_alt_encoded(dataset_to_choice_df(idata[Group.FIT_DATA].dataset))
 
 
 class MixedLogit(ModelBuilder):
@@ -410,8 +425,7 @@ class MixedLogit(ModelBuilder):
         utility formulas.
         """
         alt_mapping = dict(zip(alternatives, range(len(alternatives)), strict=False))
-        df["alt_encoded"] = df[depvar].map(alt_mapping)
-        y = np.asarray(df["alt_encoded"].values)
+        y = np.asarray(df[depvar].map(alt_mapping).values)
         return y, alt_mapping
 
     def _prepare_group_index(
@@ -575,8 +589,14 @@ class MixedLogit(ModelBuilder):
         This is the abstract method from ModelBuilder. For discrete choice,
         we don't pass data as arguments - we use the stored data from __init__.
         """
-        X, F, y = self.preprocess_model_data(self.choice_df, self.utility_equations)
+        training_choice_df = self.choice_df.copy()
+        training_utility_equations = list(self.utility_equations)
+        X, F, y = self.preprocess_model_data(
+            training_choice_df, training_utility_equations
+        )
         self.model = self.make_model(X, F, y)
+        self._training_choice_df = training_choice_df
+        self._training_utility_equations = training_utility_equations
 
     def make_intercepts(self) -> TensorVariable:
         """Create alternative-specific intercepts with reference alternative set to zero.
@@ -996,11 +1016,14 @@ class MixedLogit(ModelBuilder):
             The attributes for the DataTree.
         """
         attrs = super().create_idata_attrs()
+        utility_equations = getattr(
+            self, "_training_utility_equations", self.utility_equations
+        )
         attrs[Attr.COVARIATES] = json.dumps(self.covariates)
         attrs["random_covariates"] = json.dumps(self.random_covar_names)
         attrs[Attr.DEPVAR] = json.dumps(self.depvar)
-        attrs["choice_df"] = json.dumps("Placeholder for DF")
-        attrs[Attr.UTILITY_EQUATIONS] = json.dumps(self.utility_equations)
+        attrs["choice_df"] = json.dumps(None)
+        attrs[Attr.UTILITY_EQUATIONS] = json.dumps(utility_equations)
         attrs["group_id"] = json.dumps(self.group_id)
         attrs["instrumental_vars"] = json.dumps(
             "Placeholder for instrumental_vars" if self.instrumental_vars else None
@@ -1008,6 +1031,71 @@ class MixedLogit(ModelBuilder):
         attrs["non_centered"] = json.dumps(self.non_centered)
 
         return attrs
+
+    @classmethod
+    def attrs_to_init_kwargs(cls, attrs: Mapping[str, Any]) -> dict[str, Any]:
+        """Rehydrate constructor settings from serialized attributes.
+
+        Parameters
+        ----------
+        attrs : Mapping[str, Any]
+            Serialized DataTree attributes.
+
+        Returns
+        -------
+        dict[str, Any]
+            Constructor keyword arguments restored from the attributes.
+
+        Raises
+        ------
+        ValueError
+            If instrumental-variable data cannot be restored from the file.
+        """
+        if json.loads(attrs["instrumental_vars"]) is not None:
+            raise ValueError(
+                "Cannot load MixedLogit with instrumental_vars because fit_data "
+                "does not contain the required X_instruments and y_price arrays "
+                "or the diagonal setting."
+            )
+        return {
+            "utility_equations": json.loads(attrs[Attr.UTILITY_EQUATIONS]),
+            "depvar": json.loads(attrs[Attr.DEPVAR]),
+            "covariates": json.loads(attrs[Attr.COVARIATES]),
+            "model_config": cls._model_config_formatting(
+                json.loads(attrs[Attr.MODEL_CONFIG])
+            ),
+            "sampler_config": json.loads(attrs[Attr.SAMPLER_CONFIG]),
+            "group_id": json.loads(attrs["group_id"]),
+            "non_centered": json.loads(attrs["non_centered"]),
+        }
+
+    @classmethod
+    def idata_to_init_kwargs(cls, idata: xr.DataTree) -> dict[str, Any]:
+        """Restore constructor arguments, including the required choice data.
+
+        Parameters
+        ----------
+        idata : xr.DataTree
+            Inference data containing serialized attributes and ``fit_data``.
+
+        Returns
+        -------
+        dict[str, Any]
+            Constructor keyword arguments, including decoded choice data.
+
+        Raises
+        ------
+        ValueError
+            If ``fit_data`` is missing or the file requires instrumental arrays.
+        """
+        if Group.FIT_DATA not in idata:
+            raise ValueError(
+                "Cannot load MixedLogit because the fit_data group is missing. "
+                "Save the model with its fit_data group before loading it."
+            )
+        init_kwargs = cls.attrs_to_init_kwargs(idata.attrs)
+        init_kwargs["choice_df"] = _choice_df_from_idata(idata)
+        return init_kwargs
 
     def sample_prior_predictive(  # type: ignore[override]
         self,
@@ -1061,19 +1149,15 @@ class MixedLogit(ModelBuilder):
         return prior_pred
 
     def create_fit_data_group(self) -> xr.Dataset:
-        """
-        Create xarray Dataset for storing choice_df in DataTree.
-
-        This allows the model to be reconstructed when loading from file.
+        """Create the ``fit_data`` group from the data used to build the model.
 
         Returns
         -------
         xr.Dataset
-            Choice data as xarray Dataset with 'obs' dimension
+            Choice data as an xarray Dataset with an ``obs`` dimension.
         """
-        df_xr = self.choice_df.to_xarray()
-        df_xr = df_xr.rename({"index": Dim.OBS})
-        return df_xr
+        choice_df = getattr(self, "_training_choice_df", self.choice_df)
+        return choice_df_to_dataset(_drop_legacy_alt_encoded(choice_df))
 
     def fit(  # type: ignore[override]
         self,
@@ -1137,7 +1221,7 @@ class MixedLogit(ModelBuilder):
         idata : xr.DataTree
             Loaded inference data
         """
-        self.choice_df = idata[Group.FIT_DATA].dataset.to_dataframe()
+        self.choice_df = _choice_df_from_idata(idata)
         if not hasattr(self, "model"):
             self.build_model()
 
@@ -1221,9 +1305,7 @@ class MixedLogit(ModelBuilder):
         sample_posterior_predictive_kwargs = sample_posterior_predictive_kwargs or {}
 
         if not hasattr(self, "model"):
-            X, F, y = self.preprocess_model_data(self.choice_df, self.utility_equations)
-            model = self.make_model(X, F, y)
-            self.model = model
+            self.build_model()
 
         self.sample_prior_predictive(
             extend_idata=True, **sample_prior_predictive_kwargs

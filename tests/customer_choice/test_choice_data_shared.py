@@ -373,6 +373,20 @@ def test_save_load_roundtrip(model_case, sample_df, tmp_path, mock_pymc_sample):
         assert ("alphas_nests" in loaded.model.named_vars) == expected_alphas_nests
 
 
+def test_user_alt_encoded_column_survives_save_load(
+    model_case, sample_df, tmp_path, mock_pymc_sample
+):
+    choice_df = sample_df.assign(alt_encoded=np.arange(len(sample_df)))
+    model = model_case.build()
+    model.fit(choice_df, random_seed=42)
+
+    path = tmp_path / "model.nc"
+    model.save(str(path))
+    loaded = model_case.cls.load(str(path))
+
+    pd.testing.assert_frame_equal(loaded.choice_df, choice_df, check_index_type=False)
+
+
 @pytest.fixture(params=["appearance-order", "reordered-with-unused"])
 def categorical_df(request, sample_df):
     if request.param == "appearance-order":

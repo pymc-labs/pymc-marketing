@@ -17,7 +17,7 @@ import json
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 import numpy as np
 import pandas as pd
@@ -26,6 +26,77 @@ import xarray as xr
 
 from pymc_marketing.names import Group
 from pymc_marketing.names.customer_choice import Attr, Dim, Var
+
+CHOICE_DATA_COLUMNS: Final = "choice_data_columns"
+
+
+def choice_df_to_dataset(choice_df: pd.DataFrame) -> xr.Dataset:
+    """Encode choice data for storage in an InferenceData group.
+
+    Categorical columns are stored as their integer codes.
+    The categories and ``ordered`` flag are kept as variable metadata.
+    The original column order is stored as metadata for backends that reorder variables.
+    NetCDF cannot represent a pandas ``CategoricalDtype`` directly.
+    Storing the labels as strings would turn non-string categories into ``NaN``.
+
+    Parameters
+    ----------
+    choice_df : pd.DataFrame
+        Choice data to encode.
+
+    Returns
+    -------
+    xr.Dataset
+        Choice data with an ``obs`` dimension.
+    """
+    categorical_dtypes = {
+        name: dtype
+        for name, dtype in choice_df.dtypes.items()
+        if isinstance(dtype, pd.CategoricalDtype)
+    }
+    if categorical_dtypes:
+        encoded_df = choice_df.copy()
+        for name in categorical_dtypes:
+            encoded_df[name] = choice_df[name].cat.codes
+    else:
+        encoded_df = choice_df
+
+    dataset = encoded_df.rename_axis(Dim.OBS).to_xarray()
+    dataset.attrs[CHOICE_DATA_COLUMNS] = json.dumps(list(choice_df.columns))
+    for name, dtype in categorical_dtypes.items():
+        dataset[name].attrs = {
+            "categories": json.dumps(dtype.categories.tolist()),
+            "ordered": int(bool(dtype.ordered)),
+        }
+    return dataset
+
+
+def dataset_to_choice_df(dataset: xr.Dataset) -> pd.DataFrame:
+    """Decode choice data stored by :func:`choice_df_to_dataset`.
+
+    Parameters
+    ----------
+    dataset : xr.Dataset
+        Encoded choice data.
+
+    Returns
+    -------
+    pd.DataFrame
+        Choice data with categorical columns restored.
+    """
+    choice_df = dataset.to_dataframe().rename_axis(None)
+    for name, variable in dataset.data_vars.items():
+        categories = variable.attrs.get("categories")
+        if categories is None:
+            continue
+        choice_df[name] = pd.Categorical.from_codes(
+            choice_df[name].to_numpy(),
+            categories=json.loads(categories),
+            ordered=bool(variable.attrs["ordered"]),
+        )
+    if columns := dataset.attrs.get(CHOICE_DATA_COLUMNS):
+        choice_df = choice_df.loc[:, json.loads(columns)]
+    return choice_df
 
 
 class ChoiceDataMixin:
@@ -340,26 +411,7 @@ class ChoiceDataMixin:
         xr.Dataset
             Choice data as an xarray Dataset with an ``obs`` dimension.
         """
-        choice_df = self._require_choice_df()
-        categorical_dtypes = {
-            name: dtype
-            for name, dtype in choice_df.dtypes.items()
-            if isinstance(dtype, pd.CategoricalDtype)
-        }
-        if not categorical_dtypes:
-            return choice_df.rename_axis(Dim.OBS).to_xarray()
-
-        encoded_df = choice_df.copy()
-        for name in categorical_dtypes:
-            encoded_df[name] = choice_df[name].cat.codes
-
-        dataset = encoded_df.rename_axis(Dim.OBS).to_xarray()
-        for name, dtype in categorical_dtypes.items():
-            dataset[name].attrs = {
-                "categories": json.dumps(dtype.categories.tolist()),
-                "ordered": int(bool(dtype.ordered)),
-            }
-        return dataset
+        return choice_df_to_dataset(self._require_choice_df())
 
     def build_from_idata(self, idata: xr.DataTree) -> None:
         """Build the model from a loaded DataTree.
@@ -372,17 +424,6 @@ class ChoiceDataMixin:
         idata : xr.DataTree
             Loaded inference data.
         """
-        dataset = idata[Group.FIT_DATA].dataset
-        choice_df = dataset.to_dataframe().rename_axis(None)
-        for name, variable in dataset.data_vars.items():
-            categories = variable.attrs.get("categories")
-            if categories is None:
-                continue
-            choice_df[name] = pd.Categorical.from_codes(
-                choice_df[name].to_numpy(),
-                categories=json.loads(categories),
-                ordered=bool(variable.attrs["ordered"]),
-            )
-        self.choice_df = choice_df
+        self.choice_df = dataset_to_choice_df(idata[Group.FIT_DATA].dataset)
         if not hasattr(self, "model"):
             self.build_model()
