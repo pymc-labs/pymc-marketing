@@ -565,7 +565,6 @@ class _KalmanLikelihood:
             sigma = ptx.as_xtensor(np.asarray(obs.sigma, dtype="float64"), dims=())
         else:
             sigma = context.build(obs.sigma, name=f"{name}_sigma")
-        _check_scalar_sigma(sigma.dims, name)
         return sigma
 
 
@@ -665,7 +664,6 @@ def _observed_value(equation: Equation, context: BuildContext) -> Any:
     equation never depends on them.
     """
     binding = context.register_equation(equation)
-    _check_date_only(binding)
     return context._observations(binding)
 
 
@@ -699,44 +697,53 @@ class Marginalization:
     Fitting integrates every latent out: the equations observing it build to their
     observations, and its joint likelihood is built after the rest of the model.
     Prior predictive sampling instead draws the latents forward when the equations
-    reach them, so only the checks apply. The checks run on construction, in both
-    cases, and ``check`` runs the ones that need the built model, so a prior
-    predictive check refuses what fitting would refuse.
+    reach them, so only the checks apply. The checks run on construction, in every
+    build, so a prior predictive check refuses what fitting would refuse.
 
     Parameters
     ----------
     roots : sequence of Equation
         The SCM's equations.
+    context : BuildContext
+        The build, whose data index the equations and whose terms give a sigma.
+    marginalize : bool
+        Whether the build integrates the latents out, as fitting does.
     """
 
-    def __init__(self, roots: Sequence[Equation]) -> None:
+    def __init__(
+        self, roots: Sequence[Equation], context: BuildContext, *, marginalize: bool
+    ) -> None:
         nodes = list(walk(roots))
         self._likelihoods = _plan(
             [node for node in nodes if isinstance(node, Equation)],
             [node for node in nodes if isinstance(node, LatentStateSpace)],
         )
-
-    def attach(self, context: BuildContext) -> None:
-        """Make the observing equations build to their observations in ``context``."""
-        context.equation_builders.update(
-            {
-                id(obs.equation): _observed_value
-                for likelihood in self._likelihoods
-                for obs in likelihood.observations
-            }
-        )
+        self._marginalize = marginalize
+        # Before the checks build any term, so a sigma reaching an observing
+        # equation builds it to its observations
+        if marginalize:
+            context.equation_builders.update(
+                {
+                    id(obs.equation): _observed_value
+                    for likelihood in self._likelihoods
+                    for obs in likelihood.observations
+                }
+            )
+        self.check(context)
 
     def build(self, context: BuildContext) -> None:
-        """Add each latent's joint likelihood; call after building the equations."""
+        """Add each latent's joint likelihood when marginalizing; call after building the equations."""
+        if not self._marginalize:
+            return
         for likelihood in self._likelihoods:
             likelihood.build(context)
 
     def check(self, context: BuildContext) -> None:
-        """Refuse what ``build`` would refuse, in a build that draws the latents forward.
+        """Refuse what fitting refuses, in every build; called on construction.
 
-        Call after building the equations, so a sigma term is already built.
-        Sigmas whose dims are known without building were checked on
-        construction.
+        When fitting, the observing equations already build to their observations,
+        so a sigma term that reaches one builds it that way. Sigmas whose dims are
+        known without building were checked when planning.
         """
         for likelihood in self._likelihoods:
             for obs in likelihood.observations:
