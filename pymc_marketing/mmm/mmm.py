@@ -3553,8 +3553,10 @@ class MMM(RegressionModelBuilder):
         this MMM's own adstock and effects. The two therefore have to describe
         the same window -- pass the model
         :meth:`create_optimization_model` returned for *start_date*, not one
-        built from different parameters, or the three blocks will not add up to
-        the axis and ``BudgetOptimizer`` will refuse them.
+        built from different parameters.  The three blocks add up to the axis
+        whatever *start_date* is, so ``BudgetOptimizer`` cannot catch a
+        mismatch; a later *start_date* is refused here when the date axis
+        reveals it (see Raises).
 
         Derived in one place so the three numbers cannot drift apart: the
         leading dates are whatever
@@ -3584,8 +3586,16 @@ class MMM(RegressionModelBuilder):
         Raises
         ------
         ValueError
-            If the model has no *date_dim* coordinate, or the window leaves no
-            room for a decision once both flanking blocks are taken out.
+            If the model has no *date_dim* coordinate, the window leaves no
+            room for a decision once both flanking blocks are taken out, or
+            *start_date* is later than the one the model was built with:
+            :meth:`create_optimization_model` puts at most
+            :meth:`effective_carryover_lags` training dates before the window,
+            so more dates before *start_date*, or one after the training data,
+            reveal it.  A later *start_date* can go unnoticed when the model's
+            carry-in is shorter than that and the window opens inside the
+            training data (clipped at its start, or started cold).  An earlier
+            *start_date* is not detected.
 
         Examples
         --------
@@ -3618,8 +3628,28 @@ class MMM(RegressionModelBuilder):
         # Leading dates hold spend that already happened, so they are neither
         # decisions nor carry-over. Counting them as either would spread the
         # budget over history.
-        carry_in = int((model_dates < pd.Timestamp(start_date)).sum())
+        start = pd.Timestamp(start_date)
+        before_start = model_dates[model_dates < start]
+        carry_in = len(before_start)
         carry_over = self.effective_carryover_lags()
+        # create_optimization_model prepends at most carry_over training dates,
+        # so a longer carry-in, or one reaching past training, holds planned
+        # dates. The blocks still add up, so BudgetOptimizer cannot tell.
+        training_end = self._training_end()
+        planned = before_start[before_start > training_end]
+        if len(planned) or carry_in > carry_over:
+            reason = (
+                f"{planned[0].date()}, a model date before it, comes after the "
+                f"training data, which ends {training_end.date()}"
+                if len(planned)
+                else f"the model has {carry_in} dates before it, but "
+                f"create_optimization_model prepends at most {carry_over}"
+            )
+            raise ValueError(
+                f"start_date {start.date()} is later than the one this model "
+                f"was built with: {reason}. Pass the start_date given to "
+                "create_optimization_model."
+            )
         decisions = len(model_dates) - carry_in - carry_over
         if decisions <= 0:
             raise ValueError(
@@ -3646,6 +3676,10 @@ class MMM(RegressionModelBuilder):
         )
         return self.window_layout(pymc_model, start_date, date_dim=date_dim)
 
+    def _training_end(self) -> pd.Timestamp:
+        """Return the last date of the training data."""
+        return pd.DatetimeIndex(self.xarray_dataset.coords[Dim.DATE].values).max()
+
     def _window_dates_after_training(
         self, window_controls: xr.DataArray
     ) -> tuple[pd.Timestamp, pd.DatetimeIndex]:
@@ -3654,9 +3688,7 @@ class MMM(RegressionModelBuilder):
         Those are the dates :func:`~pymc_marketing.mmm.utils.create_zero_dataset`
         zero-fills, because the training data has no observed value there.
         """
-        training_end = pd.DatetimeIndex(
-            self.xarray_dataset.coords[Dim.DATE].values
-        ).max()
+        training_end = self._training_end()
         window_dates = pd.DatetimeIndex(window_controls.coords[Dim.DATE].values)
         return training_end, window_dates[window_dates > training_end]
 
