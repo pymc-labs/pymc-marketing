@@ -906,6 +906,19 @@ class TestAmplitudePriorDims:
             HSGP(dims=("time", "channel"), eta=StrDimsFactory(), **HSGP_KWARGS)
 
 
+def test_eta_sign_does_not_change_the_curve() -> None:
+    # eta is an amplitude (the GP covariance is eta**2 * k), so its sign must
+    # not change the curve.
+    def sample(eta):
+        hsgp = HSGP(X=np.arange(10), dims="time", eta=eta, centered=True, **HSGP_KWARGS)
+        prior = hsgp.sample_prior(
+            draws=5, coords={"time": np.arange(10)}, random_seed=1
+        )
+        return prior["f"].values
+
+    np.testing.assert_allclose(sample(-0.5), sample(0.5))
+
+
 class TestVariableFactorySerialization:
     """Test serialization behavior with VariableFactory objects."""
 
