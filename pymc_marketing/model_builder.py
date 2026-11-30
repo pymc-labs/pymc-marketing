@@ -435,7 +435,13 @@ class ModelIO:
                         d[key] = np.array(value)
             return d
 
-        return _format(model_config.copy())
+        from pymc_marketing.serialization import _merge_shared_decompositions
+
+        # Thin refs of one coupled parent (e.g. R2D2Split + R2D2Sigma)
+        # each deserialize to their own copy of the parent; without the
+        # identity merge the loaded model is statistically different
+        # from the saved one (issue #3057).
+        return _merge_shared_decompositions(_format(model_config.copy()))
 
     @classmethod
     def attrs_to_init_kwargs(cls, attrs) -> dict[str, Any]:

@@ -1348,10 +1348,6 @@ class MMM(RegressionModelBuilder):
 
         return serializable_config
 
-    @classmethod
-    def _model_config_formatting(cls, model_config: dict) -> dict:
-        return serialization.deserialize_model_config(model_config)
-
     def create_idata_attrs(self) -> dict[str, str]:
         """Return the idata attributes for the model."""
         attrs = super().create_idata_attrs()

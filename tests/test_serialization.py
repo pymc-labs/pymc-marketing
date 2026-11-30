@@ -525,6 +525,49 @@ class TestSerializeModelConfig:
         assert isinstance(restored["gamma_control"].decomposition, R2D2)
         assert isinstance(restored["likelihood"].parameters["sigma"], R2D2Sigma)
 
+    def test_generic_model_builder_load_restores_sharing(self):
+        """Frozen-walk regression for issue #3057 through the GENERIC path.
+
+        The generic ``ModelIO._model_config_formatting`` must restore
+        parent sharing the same way ``deserialize_model_config`` does:
+        without it, each thin ref deserializes its own copy of the
+        decomposition and the loaded model is a different statistical
+        model (silent when names differ per call site, loud as a
+        duplicate-name ValueError otherwise).
+        """
+        import json
+
+        import pymc as pm
+        import pymc.dims as pmd
+        from pymc.testing import assert_equivalent_model
+        from pymc_extras.prior import Prior
+
+        from pymc_marketing.model_builder import ModelIO
+        from pymc_marketing.r2d2 import R2D2
+
+        r2d2 = R2D2(
+            r2=Prior("Beta", mu=0.8, sigma=0.2),
+            total_sigma=Prior("LogNormal", mu=0.0, sigma=1.0),
+            dims={"control": "control"},
+        )
+        config = {
+            "gamma": r2d2.split("control"),
+            "sigma": r2d2.error_sigma,
+        }
+
+        def build_model(config):
+            with pm.Model(coords={"control": ["a", "b", "c"]}) as model:
+                beta = config["gamma"].create_variable("gamma_control")
+                sigma = config["sigma"].create_variable("sigma")
+                pmd.Normal("y", mu=beta.sum(), sigma=sigma)
+            return model
+
+        formatted = ModelIO._model_config_formatting(
+            json.loads(json.dumps(serialization.serialize_model_config(config)))
+        )
+        assert_sharing(formatted)
+        assert_equivalent_model(build_model(config), build_model(formatted))
+
     def test_shared_decomposition_preserved_after_round_trip(self):
         from pymc_extras.prior import Prior
 
