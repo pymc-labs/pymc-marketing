@@ -29,6 +29,7 @@
   serialization
   serialization_migration
   special_priors
+  testing
   terms
   utils
 ```
