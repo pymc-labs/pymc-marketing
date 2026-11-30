@@ -49,7 +49,10 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import pymc as pm
 
 from pymc.testing import assert_equivalent_model
 
@@ -178,7 +181,9 @@ def split_deserialize(data: dict[str, Any]) -> dict[str, Any]:
 
 def assert_config_roundtrip(
     config: dict[str, Any],
-    build_model: Callable[[dict[str, Any]], Any],
+    build_model: Callable[[dict[str, Any]], pm.Model],
+    *,
+    json_roundtrip: bool = True,
 ) -> dict[str, Any]:
     """Assert a model config survives save/load as the SAME model.
 
@@ -187,14 +192,22 @@ def assert_config_roundtrip(
     config : dict
         Model config with live objects (Priors, coupled factory refs).
     build_model : callable
-        Takes a config dict, returns a ``pm.Model`` context entry.
-        Called once with the original config and once with the loaded
-        config; the two parent objects must be independent (they are,
-        for configs deserialized from dicts).
+        Takes a config dict, returns the ``pm.Model`` built inside a
+        model context (return it from inside the ``with`` block; the
+        graph is already built when the context exits). Called once
+        with the original config and once with the loaded config; the
+        two parent objects must be independent (they are, for configs
+        deserialized from dicts).
+    json_roundtrip : bool
+        Push the serialized config through ``json.loads(json.dumps())``
+        before deserializing, proving the config is JSON-safe (it must
+        be, since it is stored in model attrs). Default True.
 
     Returns the loaded config for further assertions.
     """
     saved = serialization.serialize_model_config(config)
+    if json_roundtrip:
+        saved = json.loads(json.dumps(saved))
     # deserialize_model_config only merges R2D2 parents (issue #3057
     # tracks routing); the generic merge covers every coupled factory.
     loaded = serialization.deserialize_model_config(saved)
