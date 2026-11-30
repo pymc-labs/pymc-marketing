@@ -462,8 +462,8 @@ class TestRefuseBlockedSpendPaths:
     refusal is therefore read off the graph, and names the variable.
 
     The four ways of writing a latent mediator are tested through the public
-    methods in ``test_incrementality.py``.  The shapes here are the other things
-    the posterior holds fixed.
+    methods in ``tests/mmm/incrementality/``.  The shapes here are the other
+    things the posterior holds fixed.
     """
 
     @pytest.mark.parametrize(
