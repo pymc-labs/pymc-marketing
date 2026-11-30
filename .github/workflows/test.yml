@@ -32,7 +32,8 @@ jobs:
             code:
               - ".github/workflows/test.yml"
               - "pyproject.toml"
-              - "tests/**/*.py"
+              - "tests/**"
+              - "data/**"
               - "pymc_marketing/**"
 
   test:
