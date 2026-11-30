@@ -1782,15 +1782,25 @@ def _labeled_y_with_shuffled_X(case):
 
 
 @pytest.mark.parametrize(
-    "case, as_series",
-    [("no_dims", False), ("panel_date_week", False), ("panel_date_week", True)],
-    ids=["no_dims", "panel_date_week", "panel_date_week_multiindex_series"],
+    "case, to_y",
+    [
+        ("no_dims", lambda y: y),
+        ("panel_date_week", lambda y: y),
+        ("panel_date_week", lambda y: y.to_series()),
+        ("panel_date_week", lambda y: y.rename("y").to_series().to_frame()),
+    ],
+    ids=[
+        "no_dims",
+        "panel_date_week",
+        "panel_date_week_multiindex_series",
+        "panel_date_week_multiindex_frame",
+    ],
 )
-def test_create_fit_data_joins_labeled_y_by_date(case, as_series):
+def test_create_fit_data_joins_labeled_y_by_date(case, to_y):
     """A ``y`` with ``date`` labels is stored by label, as ``build_model`` uses it."""
     mmm, X, y = _labeled_y_with_shuffled_X(case)
 
-    fit_data = mmm.create_fit_data(X, y.to_series() if as_series else y)
+    fit_data = mmm.create_fit_data(X, to_y(y))
 
     stored = fit_data["y"].rename({mmm.date_column: "date"})
     xr.testing.assert_equal(stored, y.rename("y").transpose(*stored.dims))
@@ -1875,9 +1885,26 @@ def test_create_fit_data_raises_when_labeled_y_has_a_dim_X_lacks():
         mmm.create_fit_data(X, y.expand_dims(extra=["e1", "e2"]))
 
 
-def test_create_fit_data_gives_unlabeled_dim_of_y_the_labels_of_X():
-    """A dim of y without labels takes the sorted labels of X, as in ``build_model``."""
+@pytest.mark.parametrize(
+    "to_y",
+    [lambda y: y.rename(date="date_week"), lambda y: y.drop_vars(["date", "geo"])],
+    ids=["labels_on_date_column", "unlabeled"],
+)
+def test_create_fit_data_raises_when_y_has_several_dims_and_no_date_labels(to_y):
+    """``build_model`` cannot pair such a ``y`` with the rows of ``X`` either."""
     mmm, X, y = _labeled_y_with_shuffled_X("panel_date_week")
+
+    with pytest.raises(ValueError, match="no 'date' labels"):
+        mmm.create_fit_data(X, to_y(y))
+
+
+@pytest.mark.parametrize("categorical_geo", [False, True], ids=["str", "categorical"])
+def test_create_fit_data_gives_unlabeled_dim_of_y_the_labels_of_X(categorical_geo):
+    """A dim of y without labels takes the labels of X in ``build_model``'s order."""
+    mmm, X, y = _labeled_y_with_shuffled_X("panel_date_week")
+    if categorical_geo:
+        # The category order differs from the sorted order of the labels.
+        X["geo"] = pd.Categorical(X["geo"], categories=["B", "A"])
     y = y.drop_vars("geo")
     mmm.build_model(X, y)
 

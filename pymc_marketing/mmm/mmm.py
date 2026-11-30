@@ -5624,14 +5624,14 @@ class MMM(RegressionModelBuilder):
             - If ``self.date_column`` is missing in ``X``.
             - If ``y`` is ``None`` and ``X`` does not carry the target.
             - If ``y`` is a ``np.ndarray`` and its length does not match ``X``.
-            - If ``y`` cannot be aligned to ``X`` by index or position.
+            - If ``y`` has ``date`` labels and dims other than ``date`` and the
+              dims of the model present in ``X``.
             - If ``y`` has ``date`` labels and a date or a dim label of ``X`` is
-              missing from ``y``. A MultiIndex ``y`` that only lacks a
-              combination of them stores NaN there, as ``build_model`` stores 0.
+              missing from ``y``.
             - If ``y`` has ``date`` labels of another type than the labels of
               ``X``, for example time-zone dates on one side only.
-        RuntimeError
-            If the target column is missing after alignment.
+            - If ``y`` has no ``date`` labels and more than one dim, or a length
+              other than that of ``X``.
 
         Notes
         -----
@@ -5644,6 +5644,10 @@ class MMM(RegressionModelBuilder):
           ``fit_data.to_dataframe()`` repeat every other variable along those
           dims. Select the variables on ``(self.date_column, *dims)`` before
           converting, as :meth:`build_from_idata` does for ``X``.
+        - A long-format ``y`` (a MultiIndex Series or a one-column DataFrame)
+          that lacks only some (date, dim) pairs does not raise: the fit data
+          stores NaN for those pairs, where :meth:`build_model` uses 0. ``load``
+          fills NaN with 0, so the rebuilt model still matches.
         """
         if isinstance(X, xr.Dataset | xr.DataArray):
             ds = to_mmm_dataset(
@@ -5722,11 +5726,11 @@ class MMM(RegressionModelBuilder):
                     f"Cannot align y with X: y has dims {list(y_da.dims)}, X has "
                     f"columns {coord_cols}"
                 )
-            # A dim of y without labels takes the sorted labels of X by
-            # position, as in build_model.
+            # A dim of y without labels takes the labels of X by position, in the
+            # order build_model uses (category order for a categorical column).
             y_da = y_da.assign_coords(
                 {
-                    d: np.sort(X_df[d].unique())
+                    d: pd.factorize(X_df[d], sort=True)[1].to_numpy()
                     for d in dims_in_X
                     if d not in y_da.indexes
                 }
@@ -5753,28 +5757,16 @@ class MMM(RegressionModelBuilder):
                     "every date (and dim label) of X"
                 )
             X_df[self.target_column] = joined[self.target_column].to_numpy()
-        elif isinstance(y_s.index, pd.MultiIndex) and set(coord_cols).issubset(
-            y_s.index.names
-        ):
-            X_mi = X_df.set_index(coord_cols)
-            aligned = y_s.reindex(X_mi.index)
-            if aligned.isna().any():
-                X_df = X_df.merge(
-                    y_s.reset_index(),
-                    on=coord_cols,
-                    how="left",
-                )
-            else:
-                X_df[self.target_column] = aligned.values
+        elif y_da is not None and y_da.ndim > 1:
+            # build_model cannot pair such a y with the rows of X either.
+            raise ValueError(
+                f"Cannot align y with X: y has dims {list(y_da.dims)} and no 'date' "
+                "labels"
+            )
         elif len(y_s) == len(X_df):
             X_df[self.target_column] = y_s.to_numpy()
         else:
             raise ValueError("Cannot align y with X; incompatible indices / lengths")
-
-        if self.target_column not in X_df.columns:
-            raise RuntimeError(
-                f"Target column {self.target_column} missing after alignment"
-            )
 
         ds = X_df.sort_values(coord_cols).set_index(coord_cols).to_xarray()
         return self._add_effect_data(ds)
