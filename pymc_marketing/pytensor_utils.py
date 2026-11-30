@@ -17,7 +17,7 @@
 import contextlib
 import warnings
 from collections import Counter, OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple, cast, overload
 
 import arviz as az
@@ -34,12 +34,13 @@ from pymc.model.fgraph import (
     model_from_fgraph,
 )
 from pymc.pytensorf import rvs_in_graph, toposort_replace
+from pytensor.compile.ops import ViewOp
 from pytensor.compile.sharedvalue import SharedVariable, shared
 from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting import rewrite_graph
-from pytensor.graph.traversal import ancestors
+from pytensor.graph.traversal import ancestors, toposort
 from pytensor.tensor.random.op import RNGConsumerOp
 from pytensor.xtensor import xtensor_constant
 from pytensor.xtensor.type import XTensorVariable, as_xtensor
@@ -52,9 +53,11 @@ __all__ = [
     "VariableLayout",
     "align_posterior_dim",
     "aligned_posterior",
+    "blocked_between",
     "check_aligned_dims",
     "check_aligned_shape",
     "extract_response_distribution",
+    "frozen_variables",
     "merge_models",
     "needed_posterior_names",
     "non_sample_dims",
@@ -521,6 +524,234 @@ def aligned_posterior(
     return posterior_da
 
 
+def frozen_variables(
+    pymc_model: Model, frozen_deterministics: Sequence[str]
+) -> dict[str, Variable]:
+    """Return the variable conditioning holds fixed for each frozen name.
+
+    A Deterministic that only renames a free random variable, directly or through
+    a chain of other renaming Deterministics, stands for that variable.  When
+    PyMC clones a model (``pm.do``, ``clone_model``), ``model_from_fgraph``
+    replaces every registered variable by the first variable under its chain of
+    model variables, so the graphs of the clone read the random variable, and the
+    Deterministic is registered again as a new view that nothing reads.  Mapping
+    the name to the random variable gives the same answer on the source model
+    and on a clone.  Any other name stands for its own variable, including a
+    Deterministic that only renames another Deterministic (pymc-devs/pymc#8608).
+
+    Parameters
+    ----------
+    pymc_model : pm.Model
+        The model the names belong to.
+    frozen_deterministics : sequence of str
+        Names held at their posterior values; a name the model does not have is
+        left out.
+
+    Returns
+    -------
+    dict of str to Variable
+        The variable each name stands for, in the order given.
+    """
+    deterministics = set(pymc_model.deterministics)
+    free_rvs = set(pymc_model.free_RVs)
+    held: dict[str, Variable] = {}
+    for name in frozen_deterministics:
+        if name not in pymc_model.named_vars:
+            continue
+        var = bottom = pymc_model[name]
+        while (
+            bottom in deterministics
+            and bottom.owner is not None
+            and isinstance(bottom.owner.op, ViewOp)
+        ):
+            bottom = bottom.owner.inputs[0]
+        held[name] = bottom if bottom in free_rvs else var
+    return held
+
+
+def _deterministic_renames(pymc_model: Model) -> dict[str, str]:
+    """Return each Deterministic that only renames another Deterministic.
+
+    When PyMC clones a model, ``model_from_fgraph`` adds a view only for a variable
+    in ``model.basic_RVs``, so a Deterministic that only renames any other model
+    variable is registered on the same variable as it, under whichever name comes
+    last (pymc-devs/pymc#8608).  The clone keeps only one of the two names: a
+    posterior sampled on a clone lacks the other, a graph of a clone can read a
+    name its source model never froze, and cloning the clone again fails on the
+    name.  Only renames of a Deterministic are returned: a rename of a data
+    variable is merged the same way but is not checked, and a chain of renames
+    that ends at a random variable, free or observed, keeps every name, since each
+    Deterministic of the chain gets its own view.  A chain that ends at a free
+    random variable is resolved by :func:`frozen_variables`.  On a model that is
+    already a clone, a rename is found as a second name of the variable it
+    renames.
+
+    Parameters
+    ----------
+    pymc_model : pm.Model
+        The model, a source model or a clone of one.
+
+    Returns
+    -------
+    dict of str to str
+        Each such rename, by name, with the name of the Deterministic it renames.
+        On a ``pm.do`` copy the two names of a pair can come the other way round.
+    """
+    deterministics = set(pymc_model.deterministics)
+    basic_rvs = set(pymc_model.basic_RVs)
+
+    def is_view(var: Variable) -> bool:
+        return var.owner is not None and isinstance(var.owner.op, ViewOp)
+
+    def chain_end(det: Variable) -> Variable:
+        while det in deterministics and is_view(det):
+            det = det.owner.inputs[0]
+        return det
+
+    # shortcut: predicts PyMC's merge from the source graph; remove with the
+    # refusals once test_pymc_merges_a_rename_of_a_deterministic_when_cloning fails.
+    renames = {
+        det.name: det.owner.inputs[0].name
+        for det in pymc_model.deterministics
+        if is_view(det)
+        and det.owner.inputs[0] in deterministics
+        and chain_end(det) not in basic_rvs
+    }
+    data_vars = set(pymc_model.data_vars)
+    for name, var in pymc_model.named_vars.items():
+        if var in deterministics and var not in data_vars and name != var.name:
+            renames[name] = var.name
+    return renames
+
+
+def _refuse_frozen_deterministic_renames(
+    pymc_model: Model, frozen_deterministics: Sequence[str]
+) -> None:
+    """Refuse a frozen name that a Deterministic rename pairs with another Deterministic.
+
+    A clone keeps only one of the two names of such a pair (see
+    ``_deterministic_renames``), so freezing either of them cannot work until
+    PyMC keeps both.
+
+    Parameters
+    ----------
+    pymc_model : pm.Model
+        The source model the names belong to.
+    frozen_deterministics : sequence of str
+        Names held at their posterior values.
+
+    Raises
+    ------
+    ValueError
+        If a frozen name is in such a pair, naming it and every other name it
+        pairs with.
+    """
+    partners: dict[str, list[str]] = {}
+    for rename, renamed in _deterministic_renames(pymc_model).items():
+        partners.setdefault(rename, []).append(renamed)
+        partners.setdefault(renamed, []).append(rename)
+    paired = {
+        name: partners[name] for name in frozen_deterministics if name in partners
+    }
+    if paired:
+        listing = ", ".join(
+            f"{name!r} (with {', '.join(map(repr, others))})"
+            for name, others in paired.items()
+        )
+        raise ValueError(
+            f"frozen_deterministics includes {listing}: one of each pair only "
+            "renames the other Deterministic.  When PyMC clones the model it keeps "
+            "only one of the two names (pymc-devs/pymc#8608), so neither can be "
+            "frozen.  Write the rename as an expression, such as "
+            "'Deterministic(name, other + 0)', or remove it from "
+            "frozen_deterministics."
+        )
+
+
+def _frozen_renames_read_elsewhere(
+    pymc_model: Model,
+    response_vars: Sequence[Variable],
+    frozen_deterministics: Sequence[str],
+) -> dict[str, str]:
+    """Return the frozen renames of a free random variable the responses also read another way.
+
+    A frozen Deterministic that only renames a free random variable stands for
+    that variable (see :func:`frozen_variables`), so freezing it holds every read
+    of the variable, not only the reads through the rename.  The graphs of a clone
+    cannot tell the two apart, so this is decided on the source model.
+
+    Parameters
+    ----------
+    pymc_model : pm.Model
+        The source model ``response_vars`` belong to.
+    response_vars : sequence of Variable
+        The response graphs to traverse.
+    frozen_deterministics : sequence of str
+        Names held at their posterior values.
+
+    Returns
+    -------
+    dict of str to str
+        For each such frozen name, the name of the random variable it renames, in
+        the order given.
+    """
+    held = frozen_variables(pymc_model, frozen_deterministics)
+    declared = {pymc_model[name] for name in held}
+    free_rvs = set(pymc_model.free_RVs)
+    shared: dict[str, str] = {}
+    for name, var in held.items():
+        # A name that stands for itself, or a variable frozen by its own name too,
+        # already holds every read of the variable: either way it is declared.
+        if var in declared:
+            continue
+        # The declared names and every other free random variable stop the walk:
+        # a read through them is a read of their posterior draws, not of ``var``.
+        blockers = declared | (free_rvs - {var})
+        if var in ancestors(response_vars, blockers=blockers):
+            shared[name] = var.name
+    return shared
+
+
+def _reached_frozen_names(
+    pymc_model: Model,
+    response_vars: Sequence[Variable],
+    frozen_deterministics: Sequence[str],
+) -> list[str]:
+    """Return the frozen names whose own variable the responses read.
+
+    The walk stops at every frozen name and at every free random variable, as
+    conditioning does: a graph reads their posterior draws, not what is behind
+    them.  A frozen name the responses do not read changes nothing in their
+    graphs, except a Deterministic that only renames a free random variable,
+    which on a clone stands for every read of the variable (see
+    :func:`frozen_variables`).  Leaving the unread names out keeps such a rename
+    from holding reads that never went through it.
+
+    Parameters
+    ----------
+    pymc_model : pm.Model
+        The source model ``response_vars`` belong to.
+    response_vars : sequence of Variable
+        The response graphs to traverse.
+    frozen_deterministics : sequence of str
+        Names held at their posterior values; a name the model does not have is
+        left out, and a repeated one is listed once.
+
+    Returns
+    -------
+    list of str
+        The frozen names the responses read, in the order given.
+    """
+    declared = [
+        name
+        for name in dict.fromkeys(frozen_deterministics)
+        if name in pymc_model.named_vars
+    ]
+    blockers = set(pymc_model.free_RVs) | {pymc_model[name] for name in declared}
+    reached = set(ancestors(response_vars, blockers=blockers))
+    return [name for name in declared if pymc_model[name] in reached]
+
+
 def needed_posterior_names(
     pymc_model: Model,
     response_vars: Sequence[Variable],
@@ -541,7 +772,8 @@ def needed_posterior_names(
         The response graphs to traverse.
     frozen_deterministics : sequence of str, default ()
         Deterministics held at their posterior values; a name the model does
-        not have is ignored.
+        not have is ignored, and one that only renames a free random variable
+        stands for it, see :func:`frozen_variables`.
 
     Returns
     -------
@@ -550,16 +782,65 @@ def needed_posterior_names(
         depend on, each once.
     """
     blockers = set(pymc_model.free_RVs)
-    blockers.update(
-        pymc_model[name]
-        for name in frozen_deterministics
-        if name in pymc_model.named_vars
-    )
+    blockers.update(frozen_variables(pymc_model, frozen_deterministics).values())
     names: list[str] = []
     for rv in ancestors(response_vars, blockers=blockers):
         if rv in blockers and rv.name is not None:
             names.append(rv.name)
     return names
+
+
+def blocked_between(
+    pymc_model: Model,
+    source: Variable,
+    targets: Sequence[Variable],
+    frozen_deterministics: Sequence[str] = (),
+) -> list[Variable]:
+    """Return the variables conditioning on a posterior holds fixed between ``source`` and ``targets``.
+
+    An evaluation conditioned on a posterior substitutes posterior draws for the
+    free random variables and for the frozen deterministics, and it cannot
+    recompute an observed random variable from its parents.  None of them
+    responds to an intervention on ``source``, so a path from ``source`` to a
+    target that passes through one of them is cut: the target is evaluated as
+    if that path were not there, when it can be evaluated at all.
+
+    Parameters
+    ----------
+    pymc_model : pm.Model
+        The model ``source`` and ``targets`` belong to.
+    source : Variable
+        The variable an intervention would move.
+    targets : sequence of Variable
+        The variables the intervention is meant to reach.
+    frozen_deterministics : sequence of str, default ()
+        Deterministics held at their posterior values; a name the model does
+        not have is ignored, and one that only renames a free random variable
+        stands for it, see :func:`frozen_variables`.
+
+    Returns
+    -------
+    list of Variable
+        The random variables, free and observed, and the frozen deterministics
+        that have ``source`` among their ancestors and are an ancestor of a
+        target, or a target themselves.  Each is listed once: the random
+        variables in the model's order, then the frozen deterministics in the
+        order given.
+    """
+    held = dict.fromkeys(
+        [
+            *pymc_model.basic_RVs,
+            *frozen_variables(pymc_model, frozen_deterministics).values(),
+        ]
+    )
+    upstream = set(ancestors(targets))
+    # One pass over the graph in topological order marks every variable that
+    # depends on the source, instead of one walk to the roots per variable held.
+    downstream = {source}
+    for node in toposort(targets):
+        if not downstream.isdisjoint(node.inputs):
+            downstream.update(node.outputs)
+    return [var for var in held if var in upstream and var in downstream]
 
 
 def reorder_to_model_coords(
@@ -754,9 +1035,10 @@ class SharedPosterior:
             name, posterior_da, self._layouts[name], sample_dims=("sample",)
         )
         var = self._variables[name]
-        # astype always allocates, so the shared variable owns the array and
-        # borrow=True cannot alias the caller's data.
-        return aligned.values.astype(var.type.dtype)
+        # A fresh C-ordered copy: the shared variable owns it, so borrow=True
+        # cannot alias the caller's data, and numba, which compiles one
+        # signature per layout, never sees the layout label realignment leaves.
+        return aligned.values.astype(var.type.dtype, order="C")
 
     def _get_or_create(self, posterior_da: xr.DataArray, *, name: str, dtype: str):
         """Return the xtensor view of ``name``'s shared variable, creating it if needed.
@@ -776,7 +1058,11 @@ class SharedPosterior:
                         f"Posterior variable {name!r} has duplicated {dim} labels: "
                         f"{index[index.duplicated()].unique().tolist()}."
                     )
-            self._variables[name] = shared(posterior_da.values.astype(dtype), name=name)
+            # A fresh C-ordered copy, the layout _aligned_values hands every
+            # rebind, so shared() can borrow it and numba compiles one signature.
+            self._variables[name] = shared(
+                posterior_da.values.astype(dtype, order="C"), name=name, borrow=True
+            )
             self._layouts[name] = layout
             dims = ("sample", *layout.dims)
         else:
@@ -945,7 +1231,9 @@ def extract_response_distribution(
     pt.TensorVariable or list of pt.TensorVariable
         The response distribution graph.  A list -- matching
         ``response_variable`` element-wise -- when a sequence was passed, a
-        single variable otherwise.
+        single variable otherwise.  A response declared with ``pymc`` rather
+        than ``pymc.dims`` comes back as a plain tensor with ``sample`` as its
+        first axis and no dim names.
 
     Examples
     --------
@@ -1017,21 +1305,70 @@ def extract_response_distribution(
             key=lambda var: order.get(var.name, len(order)),
         ):
             posterior_da = posterior[placeholder.name].astype(placeholder.dtype)
+            # A variable declared with pymc rather than pymc.dims is a plain
+            # tensor, and its replacement has to be one too.  A plain tensor is
+            # read by axis position, so the replacement is read with "sample"
+            # first and the variable's own axes in their declared order, whatever
+            # order the draws are stored in.
+            classic = not isinstance(placeholder, XTensorVariable)
+            declared = (
+                pymc_model.named_vars_to_dims.get(placeholder.name) if classic else None
+            )
+            if declared and set(posterior_da.dims) != {"sample", *declared}:
+                raise ValueError(
+                    f"The posterior draws of {placeholder.name!r} cannot be put in "
+                    f"the order its dims declare, {declared}: the posterior "
+                    f"stores them over {posterior_da.dims}."
+                )
             if shared_posterior is not None:
-                replace_dict[placeholder] = shared_posterior._get_or_create(
+                replacement = shared_posterior._get_or_create(
                     posterior_da, name=placeholder.name, dtype=placeholder.dtype
                 )
             else:
-                replace_dict[placeholder] = xtensor_constant(
+                replacement = xtensor_constant(
                     posterior_da.values,
                     name=placeholder.name,
                     dims=posterior_da.dims,
                 )
+            if declared:
+                # The stored order is the posterior's, or for a shared variable
+                # the order another extraction first bound it in.
+                replacement = replacement.transpose("sample", *declared)
+            replace_dict[placeholder] = replacement.values if classic else replacement
 
-        # Vectorize across samples
-        response_distribution = list(
-            vectorize_graph(response_vars, replace=replace_dict)
+        # Vectorize across samples.  vectorize_graph moves the new batch
+        # dimension to the front of every output and raises on one that did not
+        # get it, so a response no posterior variable reaches stays out of the
+        # call and comes back as it is, without a "sample" dimension.
+        reads_posterior = [
+            not replace_dict.keys().isdisjoint(ancestors([var]))
+            for var in response_vars
+        ]
+        # A plain tensor replacement brings "sample" in as an unnamed leading
+        # axis, which has to be named.  Naming it when no replacement is a plain
+        # tensor makes vectorize_graph fail, so only ask when one is.
+        new_tensor_dims = (
+            ("sample",)
+            if any(
+                not isinstance(new, XTensorVariable) for new in replace_dict.values()
+            )
+            else ()
         )
+        vectorized = iter(
+            vectorize_graph(
+                [
+                    var
+                    for var, reads in zip(response_vars, reads_posterior, strict=True)
+                    if reads
+                ],
+                replace=replace_dict,
+                new_tensor_dims=new_tensor_dims,
+            )
+        )
+        response_distribution = [
+            next(vectorized) if reads else var
+            for var, reads in zip(response_vars, reads_posterior, strict=True)
+        ]
 
         # Final cleanup
         response_distribution = list(
@@ -1085,6 +1422,31 @@ def _posterior_dataset(idata: xr.DataTree | xr.Dataset) -> xr.Dataset:
         "Expected the posterior as an xarray.Dataset or xarray.DataTree, "
         f"got {type(idata).__name__}."
     )
+
+
+def _raise_for_missing_posterior_variables(
+    read_names: Iterable[str], posterior: xr.Dataset
+) -> None:
+    """Raise the one ``KeyError`` for a posterior missing a variable a graph reads.
+
+    Construction and rebinding go through this, so a missing variable is named
+    the same way when a graph is extracted and when it is rebound.
+
+    Parameters
+    ----------
+    read_names : iterable of str
+        The posterior variables the graphs read.
+    posterior : xr.Dataset
+        The posterior the graphs would read them from.
+
+    Raises
+    ------
+    KeyError
+        If ``posterior`` lacks one of ``read_names``.
+    """
+    missing = sorted(set(read_names) - set(posterior.data_vars))
+    if missing:
+        raise KeyError(f"Posterior is missing variables this graph reads: {missing}")
 
 
 def _apply_intervention(
@@ -1171,6 +1533,8 @@ class ConditionedModel:
         A mapping of ``pm.do`` arguments.  ``None`` clones the model unchanged.
     frozen_deterministics : list of str, optional
         Names of Deterministic variables to freeze at their posterior values.
+        A Deterministic that only renames a free random variable is listed as
+        that variable, see :func:`frozen_variables`.
 
     Raises
     ------
@@ -1207,8 +1571,21 @@ class ConditionedModel:
         intervention: Mapping[str, Variable | np.ndarray | float] | None = None,
         frozen_deterministics: list[str] | None = None,
     ) -> None:
-        self.frozen_deterministics: tuple[str, ...] = tuple(frozen_deterministics or ())
         self._model = _apply_intervention(model, intervention)
+        # Named after the variables the clone's graphs read, so a Deterministic
+        # that only renames a free random variable is listed as that variable.
+        declared = tuple(frozen_deterministics or ())
+        held = frozen_variables(self._model, declared)
+        # A clone can register two names on one variable (pymc-devs/pymc#8608), so
+        # its ``.name`` is read only where the name moved to another variable.
+        self.frozen_deterministics: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                held[name].name
+                if name in held and held[name] is not self._model[name]
+                else name
+                for name in declared
+            )
+        )
         # Every node of the clone, so an input read from outside it can be told
         # from one of the clone's own inputs by identity.  The dim lengths are
         # walked too: a dim no variable is sized by is an ancestor of nothing.
@@ -1236,7 +1613,7 @@ class ConditionedModel:
             for name, var in self._posterior.data_vars.items()
         }
         self._shared_posterior = SharedPosterior()
-        self._cache: OrderedDict[tuple[str | Variable, ...], list[XTensorVariable]] = (
+        self._cache: OrderedDict[tuple[str | Variable, ...], list[Variable]] = (
             OrderedDict()
         )
 
@@ -1256,14 +1633,14 @@ class ConditionedModel:
         return self._shared_posterior
 
     @overload
-    def extract(self, response_vars: str | Variable) -> XTensorVariable: ...
+    def extract(self, response_vars: str | Variable) -> Variable: ...
 
     @overload
-    def extract(self, response_vars: Sequence[Variable]) -> list[XTensorVariable]: ...
+    def extract(self, response_vars: Sequence[Variable]) -> list[Variable]: ...
 
     def extract(
         self, response_vars: str | Variable | Sequence[str | Variable]
-    ) -> XTensorVariable | list[XTensorVariable]:
+    ) -> Variable | list[Variable]:
         """Return response graphs conditioned on the current posterior.
 
         Every extraction is cached by response names: a repeated call returns
@@ -1288,9 +1665,11 @@ class ConditionedModel:
 
         Returns
         -------
-        XTensorVariable or list of XTensorVariable
+        Variable or list of Variable
             A single graph when one variable was requested, a list otherwise,
-            matching ``extract_response_distribution``.
+            matching ``extract_response_distribution``: an xtensor for a
+            response declared with ``pymc.dims``, a plain tensor for one
+            declared with ``pymc``.
 
         Raises
         ------
@@ -1350,7 +1729,8 @@ class ConditionedModel:
         Raises
         ------
         KeyError
-            If the posterior lacks a variable a graph reads.
+            If the posterior lacks a variable a graph reads, named as
+            extraction names it.
         ValueError
             If a variable a graph reads differs from its construction layout in
             its non-sample dimensions, their lengths or their labels.
@@ -1363,6 +1743,9 @@ class ConditionedModel:
         posterior = reorder_to_model_coords(
             _posterior_dataset(idata), self._model.coords
         )
+        _raise_for_missing_posterior_variables(
+            self._shared_posterior.variables, posterior
+        )
         previous = self._posterior
         self._posterior = posterior
         try:
@@ -1373,7 +1756,7 @@ class ConditionedModel:
             self._posterior = previous
             raise
 
-    def _extract(self, resolved: list[Variable]) -> list[XTensorVariable]:
+    def _extract(self, resolved: list[Variable]) -> list[Variable]:
         """Extract ``resolved`` conditioned on the variables they read.
 
         The posterior is narrowed to the read names, each validated and
@@ -1383,9 +1766,9 @@ class ConditionedModel:
         read_names = needed_posterior_names(
             self._model, resolved, self.frozen_deterministics
         )
-        # Every conditioned graph is an xtensor expression, so the sequence is safely narrowed.
+        # A sequence of responses always comes back as a list.
         return cast(
-            list[XTensorVariable],
+            list[Variable],
             extract_response_distribution(
                 pymc_model=self._model,
                 idata=self._read_posterior(read_names, self._posterior),
@@ -1408,11 +1791,7 @@ class ConditionedModel:
         """
         if not read_names:
             return posterior
-        missing = sorted(set(read_names) - set(posterior.data_vars))
-        if missing:
-            raise KeyError(
-                f"Posterior is missing variables this graph reads: {missing}"
-            )
+        _raise_for_missing_posterior_variables(read_names, posterior)
         ordered = [name for name in self._layouts if name in read_names]
         ordered += [name for name in read_names if name not in self._layouts]
         selected: dict[str, xr.DataArray] = {}

@@ -22,12 +22,20 @@ import pytest
 import xarray as xr
 from pymc_extras.prior import Prior
 
-from pymc_marketing.experimental.terms import SCM, Data, Equation
+from pymc_marketing.experimental.terms import SCM
 from pymc_marketing.experimental.terms._serialize import spec_from_dict, spec_to_dict
 from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation, YearlyFourier
 from pymc_marketing.serialization import SerializationError, serialization
 from pymc_marketing.special_priors import LaplacePrior
-from pymc_marketing.terms import Dot, Intercept, Parameter, Sum, Transform
+from pymc_marketing.terms import (
+    Data,
+    Dot,
+    Equation,
+    Intercept,
+    Parameter,
+    Sum,
+    Transform,
+)
 
 SAMPLE_KWARGS = {
     "draws": 30,
@@ -279,6 +287,20 @@ def test_spec_rejects_a_registered_non_term_class():
 
     with pytest.raises(SerializationError):
         spec_from_dict(spec)
+
+
+def test_spec_round_trips_a_term_registered_under_a_string_key():
+    class StableParameter(Parameter):
+        pass
+
+    serialization.register("tests.experimental.StableParameter", StableParameter)
+    spec = spec_to_dict((Equation(observed="y", mu=StableParameter("location")),))
+    root = spec["nodes"][spec["roots"][0]]
+    mu_node = spec["nodes"][root["fields"]["parameters"]["$map"]["mu"]["$ref"]]
+
+    assert mu_node["__type__"] == "tests.experimental.StableParameter"
+    (restored,) = spec_from_dict(json.loads(json.dumps(spec)))
+    assert type(restored.mu) is StableParameter
 
 
 def test_spec_rejects_a_non_equation_root():

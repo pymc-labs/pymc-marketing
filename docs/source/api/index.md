@@ -20,6 +20,7 @@
   model_builder
   model_config
   model_graph
+  names
   paths
   pie
   plot
@@ -31,6 +32,22 @@
   terms
   terms_gp
   utils
+```
+
+## Observed equations
+
+`pymc_marketing.terms` hosts the observed-equation language: declare a likelihood
+statement whose parameters are model expressions or dataset variables, and fit
+or forecast it through `pymc_marketing.experimental.terms.SCM`.
+
+```{eval-rst}
+.. currentmodule:: pymc_marketing.terms
+.. autosummary::
+  :toctree: generated/
+
+  Data
+  Equation
+  Observed
 ```
 
 ## Experimental graph-first terms
@@ -46,8 +63,7 @@ See the [term-first optimization guide](../guide/mmm/experimental_optimizer.md) 
   :toctree: generated/
 
   SCM
-  Data
-  Equation
+  LatentStateSpace
   MediaTransform
   OptimizationResult
   Problem

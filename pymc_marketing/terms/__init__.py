@@ -291,6 +291,7 @@ from pymc_extras.prior import (
 )
 from pytensor.xtensor.type import as_xtensor
 
+from pymc_marketing.names import Key
 from pymc_marketing.serialization import (
     DeferredFactory,
     SerializationError,
@@ -298,10 +299,13 @@ from pymc_marketing.serialization import (
 )
 
 __all__ = [
+    "Data",
     "Dot",
+    "Equation",
     "Intercept",
     "ModelTerm",
     "Named",
+    "Observed",
     "Parameter",
     "Product",
     "Ref",
@@ -387,11 +391,11 @@ def _serialize_child(value: Any) -> Any:
     serialize via their own ``to_dict``.
     """
     if isinstance(value, (bool, int, float)):
-        return {"__literal__": value}
+        return {Key.LITERAL: value}
     if isinstance(value, np.bool_):
-        return {"__literal__": bool(value)}
+        return {Key.LITERAL: bool(value)}
     if isinstance(value, np.number):
-        return {"__literal__": value.item()}
+        return {Key.LITERAL: value.item()}
     if serialization.is_registered(value):
         return serialization.serialize(value)
     if isinstance(value, (VariableFactory, xr.DataArray, DeferredFactory)):
@@ -407,9 +411,9 @@ def _serialize_child(value: Any) -> Any:
 def _deserialize_child(value: Any) -> Any:
     """Deserialize a serialized term child back to a live object."""
     if isinstance(value, dict):
-        if "__literal__" in value:
-            return value["__literal__"]
-        if value.get("__deferred__") or "__type__" in value:
+        if Key.LITERAL in value:
+            return value[Key.LITERAL]
+        if value.get(Key.DEFERRED) or Key.TYPE in value:
             return serialization.deserialize(value)
         try:
             return pymc_extras_deserialize(value)
@@ -1493,3 +1497,15 @@ def collect_coords(*params: Any, ds: xr.Dataset) -> dict[str, Any]:
     for param in params:
         coords.update(get_coords(param, ds))
     return coords
+
+
+# Observed equations: the graph-level machinery for likelihood statements.
+# Imported last: the submodules resolve names from this (partially
+# initialized) module, which is why they sit below every definition above.
+# The supporting internals (Binding, BuildContext, walk, ...) stay importable
+# from their private modules, pymc_marketing.terms._graph and _data.
+from pymc_marketing.terms._graph import (  # noqa: E402
+    Data,
+    Equation,
+)
+from pymc_marketing.terms._observed import Observed  # noqa: E402
