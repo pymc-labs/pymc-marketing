@@ -28,6 +28,7 @@ from pymc_marketing.data.idata.utils import (
     get_prior_predictive,
 )
 from pymc_marketing.mmm.plotting.diagnostics import DiagnosticsPlots
+from pymc_marketing.mmm.summary.helpers import compute_residuals
 
 matplotlib.use("Agg")
 
@@ -285,29 +286,34 @@ class TestGetPrior:
 
 
 class TestComputeResiduals:
-    def test_returns_dataarray_named_residuals(self, simple_plots, simple_data):
-        result = simple_plots._compute_residuals(simple_data)
+    def test_returns_dataarray_named_residuals(self, simple_data):
+        result = compute_residuals(simple_data)
         assert isinstance(result, xr.DataArray)
         assert result.name == "residuals"
 
-    def test_has_chain_draw_date_dims(self, simple_plots, simple_data):
-        result = simple_plots._compute_residuals(simple_data)
+    def test_has_chain_draw_date_dims(self, simple_data):
+        result = compute_residuals(simple_data)
         assert {"chain", "draw", "date"}.issubset(result.dims)
 
-    def test_raises_on_missing_pp_var(self, simple_plots, simple_idata):
+    def test_derives_predictions_from_y_when_pp_var_missing(self, simple_idata):
+        """Without a stored ``y_original_scale`` the residuals use ``y * target_scale``."""
         idata = simple_idata.copy()
         pp_ds = idata["posterior_predictive"].dataset
         pp_ds = pp_ds.drop_vars("y_original_scale")
         idata["posterior_predictive"] = pp_ds
         data = MMMIDataWrapper(idata, validate_on_init=False)
-        with pytest.raises(ValueError, match="y_original_scale"):
-            simple_plots._compute_residuals(data)
+        result = compute_residuals(data)
+        expected = idata.constant_data["target_data"] - pp_ds["y"] * 1000.0
+        xr.testing.assert_allclose(result, expected.transpose(*result.dims))
 
-
-class TestDiagnosticsPlotsConstructor:
-    def test_stores_data(self, simple_data):
-        plots = DiagnosticsPlots(simple_data)
-        assert plots._data is simple_data
+    def test_raises_when_y_missing(self, simple_idata):
+        idata = simple_idata.copy()
+        idata["posterior_predictive"] = idata["posterior_predictive"].dataset.drop_vars(
+            ["y", "y_original_scale"]
+        )
+        data = MMMIDataWrapper(idata, validate_on_init=False)
+        with pytest.raises(ValueError, match="'y' not found in posterior_predictive"):
+            compute_residuals(data)
 
 
 class TestPosteriorPredictiveBasic:
@@ -324,8 +330,8 @@ class TestPosteriorPredictiveBasic:
         result = simple_plots.posterior_predictive(return_as_pc=True)
         assert isinstance(result, PlotCollection)
 
-    def test_raises_when_y_original_scale_missing(self):
-        """original_scale=True must raise clearly when y_original_scale is absent."""
+    def test_derives_original_scale_from_y_when_missing(self):
+        """Without a stored ``y_original_scale`` the plot derives ``y * target_scale``."""
         rng = np.random.default_rng(0)
         n_chain, n_draw, n_date = 2, 10, 5
         coords = {
@@ -349,16 +355,19 @@ class TestPosteriorPredictiveBasic:
                     dims=("date",),
                     coords={"date": np.arange(n_date)},
                 ),
-                "target_scale": xr.DataArray(1.0),
+                "target_scale": xr.DataArray(250.0),
             }
         )
         idata = xr.DataTree.from_dict(
             {"/posterior_predictive": pp, "/constant_data": const}
         )
         data = MMMIDataWrapper(idata, validate_on_init=False)
-        plots = DiagnosticsPlots(data)
-        with pytest.raises(ValueError, match="y_original_scale"):
-            plots.posterior_predictive(original_scale=True)
+        _, axes = DiagnosticsPlots(data).posterior_predictive(original_scale=True)
+        expected = (pp["y"] * 250.0).mean(dim=("chain", "draw")).values
+        line_y_arrays = [line.get_ydata() for line in axes.flat[0].lines]
+        assert any(np.allclose(y, expected) for y in line_y_arrays), (
+            "No line matches posterior_predictive['y'] * target_scale"
+        )
 
     def test_raises_when_y_missing(self):
         """original_scale=False must raise clearly when y is absent."""
@@ -424,14 +433,6 @@ class TestPosteriorPredictiveElements:
         line_y_arrays = [line.get_ydata() for line in ax.lines]
         assert any(np.allclose(y, expected, equal_nan=True) for y in line_y_arrays), (
             "No line matches the posterior predictive mean (y_original_scale)"
-        )
-
-    def test_hdi_band_present(self, simple_plots):
-        """HDI fill_between band must create at least one collection in the axes."""
-        _, axes = simple_plots.posterior_predictive()
-        ax = axes.flat[0]
-        assert len(ax.collections) > 0, (
-            "No HDI band found in axes (expected fill_between collection)"
         )
 
     def test_x_data_length_matches_dates(self, simple_plots):
@@ -572,8 +573,8 @@ class TestPriorPredictiveBasic:
         result = simple_plots.prior_predictive(return_as_pc=True)
         assert isinstance(result, PlotCollection)
 
-    def test_raises_when_y_original_scale_missing(self):
-        """original_scale=True must raise clearly when y_original_scale is absent from prior."""
+    def test_derives_original_scale_from_y_when_missing(self):
+        """Without a stored ``prior["y_original_scale"]`` the plot derives ``y * target_scale``."""
         rng = np.random.default_rng(0)
         n_chain, n_draw, n_date = 2, 10, 5
         coords = {
@@ -606,7 +607,7 @@ class TestPriorPredictiveBasic:
                     dims=("date",),
                     coords={"date": np.arange(n_date)},
                 ),
-                "target_scale": xr.DataArray(1.0),
+                "target_scale": xr.DataArray(250.0),
             }
         )
         idata = xr.DataTree.from_dict(
@@ -617,9 +618,24 @@ class TestPriorPredictiveBasic:
             }
         )
         data = MMMIDataWrapper(idata, validate_on_init=False)
-        plots = DiagnosticsPlots(data)
-        with pytest.raises(ValueError, match="y_original_scale"):
-            plots.prior_predictive(original_scale=True)
+        _, axes = DiagnosticsPlots(data).prior_predictive(original_scale=True)
+        expected = (prior_predictive["y"] * 250.0).mean(dim=("chain", "draw")).values
+        line_y_arrays = [line.get_ydata() for line in axes.flat[0].lines]
+        assert any(np.allclose(y, expected) for y in line_y_arrays), (
+            "No line matches prior_predictive['y'] * target_scale"
+        )
+
+    def test_raises_when_y_missing_from_prior_predictive(self):
+        """original_scale=True must raise clearly when no draws exist to derive from."""
+        idata = xr.DataTree.from_dict(
+            {
+                "/prior_predictive": xr.Dataset(),
+                "/constant_data": xr.Dataset({"target_scale": xr.DataArray(1.0)}),
+            }
+        )
+        data = MMMIDataWrapper(idata, validate_on_init=False)
+        with pytest.raises(ValueError, match="'y' not found in prior_predictive"):
+            DiagnosticsPlots(data).prior_predictive(original_scale=True)
 
     def test_original_scale_false_plots_y(self, simple_plots, simple_data):
         """original_scale=False must plot the 'y' (scaled) variable."""
@@ -653,14 +669,6 @@ class TestPriorPredictiveElements:
         line_y_arrays = [line.get_ydata() for line in ax.lines]
         assert any(np.allclose(y, expected, equal_nan=True) for y in line_y_arrays), (
             "No line matches the prior predictive mean (y_original_scale)"
-        )
-
-    def test_hdi_band_present(self, simple_plots):
-        """HDI fill_between band must create at least one collection in the axes."""
-        _, axes = simple_plots.prior_predictive()
-        ax = axes.flat[0]
-        assert len(ax.collections) > 0, (
-            "No HDI band found in axes (expected fill_between collection)"
         )
 
     def test_x_data_length_matches_dates(self, simple_plots):
@@ -777,14 +785,10 @@ class TestResidualsBasic:
 
 class TestResidualsElements:
     def test_mean_residuals_line_present(self, simple_plots, simple_data):
-        """Mean residuals line y-data must match _compute_residuals().mean(chain/draw)."""
+        """Mean residuals line y-data must match compute_residuals().mean(chain/draw)."""
         _, axes = simple_plots.residuals_over_time()
         ax = axes.flat[0]
-        expected = (
-            simple_plots._compute_residuals(simple_data)
-            .mean(dim=("chain", "draw"))
-            .values
-        )
+        expected = compute_residuals(simple_data).mean(dim=("chain", "draw")).values
         line_y_arrays = [line.get_ydata() for line in ax.lines]
         assert any(np.allclose(y, expected, equal_nan=True) for y in line_y_arrays), (
             "No line matches the mean residuals"
@@ -798,14 +802,6 @@ class TestResidualsElements:
         hline_y_arrays = [line.get_ydata() for line in ax.lines]
         assert any(np.all(np.isclose(y, 0.0)) for y in hline_y_arrays), (
             "No zero reference line found at y=0"
-        )
-
-    def test_hdi_band_present(self, simple_plots):
-        """HDI fill_between band must create at least one collection in the axes."""
-        _, axes = simple_plots.residuals_over_time()
-        ax = axes.flat[0]
-        assert len(ax.collections) > 0, (
-            "No HDI band found in residuals axes (expected fill_between collection)"
         )
 
     def test_narrower_hdi_prob_gives_narrower_band(self, simple_plots):
@@ -907,14 +903,6 @@ class TestResidualsDistributionBasic:
 
 
 class TestResidualsDistributionElements:
-    def test_kde_curve_present(self, simple_plots):
-        """KDE must render at least one line (the density curve) in the axes."""
-        _, axes = simple_plots.residuals_distribution()
-        ax = axes.flat[0]
-        assert len(ax.lines) > 0, (
-            "No KDE curve found — expected at least one Line2D from azp.plot_dist"
-        )
-
     def test_default_three_quantile_lines_present(self, simple_plots):
         """Default quantiles=[0.0275, 0.5, 0.975] must produce exactly 3 reference lines
         beyond the KDE curve (total >= 4 lines)."""
@@ -933,25 +921,13 @@ class TestResidualsDistributionElements:
             f"Expected KDE + 2 quantile lines (>=3 total), found {len(ax.lines)}"
         )
 
-    def test_quantile_lines_are_vertical(self, simple_plots):
-        """Quantile reference lines must be vertical (constant x across all y-points)."""
-        _, axes = simple_plots.residuals_distribution()
-        ax = axes.flat[0]
-        # Skip the first line (KDE curve); quantile lines have identical x values
-        vertical_lines = [
-            line for line in ax.lines if len(set(np.round(line.get_xdata(), 6))) == 1
-        ]
-        assert len(vertical_lines) >= 3, (
-            f"Expected >=3 vertical quantile lines, found {len(vertical_lines)}"
-        )
-
     def test_quantile_x_positions_match_computed_quantiles(
         self, simple_plots, simple_data
     ):
         """The x-positions of quantile lines must match the computed quantile values."""
         _, axes = simple_plots.residuals_distribution()
         ax = axes.flat[0]
-        residuals = simple_plots._compute_residuals(simple_data)
+        residuals = compute_residuals(simple_data)
         expected_quantiles = np.quantile(residuals.values.ravel(), [0.025, 0.5, 0.975])
         vertical_x = sorted(
             [

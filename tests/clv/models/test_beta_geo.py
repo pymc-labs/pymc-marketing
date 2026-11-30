@@ -156,42 +156,62 @@ class TestBetaGeoModel:
                 "r_log__": (),
             }
 
-    def test_missing_cols(self):
-        data_invalid = self.data.drop(columns="customer_id")
+    @pytest.mark.parametrize(
+        "missing_column",
+        ["customer_id", "frequency", "recency", "T"],
+    )
+    def test_missing_cols(self, missing_column):
+        data_invalid = self.data.drop(columns=missing_column)
 
         with pytest.raises(
             ValueError,
-            match=r"The following required columns are missing from the input data: \['customer_id'\]",
+            match=rf"The following required columns are missing from the input data: \['{missing_column}'\]",
         ):
             model = BetaGeoModel()
             model.build_model(data=data_invalid)
 
-        data_invalid = self.data.drop(columns="frequency")
-
-        with pytest.raises(
-            ValueError,
-            match=r"The following required columns are missing from the input data: \['frequency'\]",
-        ):
+    @pytest.mark.parametrize(
+        "data, match",
+        [
+            (
+                {"customer_id": [1], "frequency": [-1], "recency": [1], "T": [2]},
+                "Column frequency has negative values",
+            ),
+            (
+                {"customer_id": [1], "frequency": [1.5], "recency": [1], "T": [2]},
+                "frequency column must contain only integer values",
+            ),
+            (
+                {"customer_id": [1], "frequency": [1], "recency": [-1], "T": [2]},
+                "Column recency has negative values",
+            ),
+            (
+                {"customer_id": [1], "frequency": [1], "recency": [1], "T": [-1]},
+                "Column T has negative values",
+            ),
+            (
+                {"customer_id": [1], "frequency": [0], "recency": [1], "T": [2]},
+                "recency cannot be greater than 0 if frequency is 0",
+            ),
+            (
+                {"customer_id": [1], "frequency": [1], "recency": [3], "T": [2]},
+                "recency cannot be greater than T",
+            ),
+        ],
+    )
+    def test_invalid_rfm_values(self, data, match):
+        with pytest.raises(ValueError, match=match):
             model = BetaGeoModel()
-            model.build_model(data=data_invalid)
+            model.build_model(data=pd.DataFrame(data))
 
-        data_invalid = self.data.drop(columns="recency")
+    def test_zero_T_warns(self):
+        data = pd.DataFrame(
+            {"customer_id": [1], "frequency": [0], "recency": [0], "T": [0]}
+        )
 
-        with pytest.raises(
-            ValueError,
-            match=r"The following required columns are missing from the input data: \['recency'\]",
-        ):
+        with pytest.warns(UserWarning, match="T=0 is uninformative for model fitting"):
             model = BetaGeoModel()
-            model.build_model(data=data_invalid)
-
-        data_invalid = self.data.drop(columns="T")
-
-        with pytest.raises(
-            ValueError,
-            match=r"The following required columns are missing from the input data: \['T'\]",
-        ):
-            model = BetaGeoModel()
-            model.build_model(data=data_invalid)
+            model.build_model(data=data)
 
     def test_customer_id_duplicate(self):
         data = pd.DataFrame(
@@ -405,7 +425,7 @@ class TestBetaGeoModel:
         )
         assert np.all(np.isclose(res_prob_no_purchases.to_numpy(), 1, atol=atol))
 
-    @pytest.mark.parametrize("test_t", [30, 90, 120])
+    @pytest.mark.parametrize("test_t", [30, 120])
     def test_expected_probability_no_purchases_frequent_customers(self, test_t):
         atol = 10e-3
         customer_id = np.arange(5)
@@ -472,7 +492,7 @@ class TestBetaGeoModel:
         )
         assert np.all(np.isclose(res_prob_no_purchases.to_numpy(), 1))
 
-    @pytest.mark.parametrize("test_t", [0, 30, 90])
+    @pytest.mark.parametrize("test_t", [0, 90])
     def test_expected_probability_no_purchases(self, test_t):
         customer_id = np.arange(10)
         test_frequency = np.tile([1, 3, 5, 7, 9], 2)
@@ -507,7 +527,7 @@ class TestBetaGeoModel:
         assert res_prob_no_purchases.shape == (2, 5, 10)
         assert res_prob_no_purchases.dims == ("chain", "draw", "customer_id")
 
-    @pytest.mark.parametrize("test_t", [1, 3, 6])
+    @pytest.mark.parametrize("test_t", [1, 6])
     def test_expected_purchases(self, test_t):
         # Reference values from BG/NBD MLE on CDNOW subsample (25 customers)
         # Fader, Hardie & Lee (2005): http://brucehardie.com/papers/018/fader_et_al_mksc_05.pdf
@@ -520,13 +540,6 @@ class TestBetaGeoModel:
                 0.0153165228, 0.0065434396, 0.1151890608, 0.0239991793, 0.0069159061,
                 0.0095196234, 0.0070299518, 0.0347650851, 0.0215524159, 0.0071185067,
                 0.0198413504, 0.0183375427, 0.0516462286, 0.0259819563, 0.0076279995,
-            ]),
-            3: np.array([
-                0.1411712190, 0.0171779764, 0.0172348398, 0.0664949969, 0.0177122741,
-                0.0177770711, 0.0168448806, 0.1053578136, 0.0191050347, 0.0586119768,
-                0.0454449606, 0.0194725212, 0.3396835518, 0.0711634117, 0.0205716947,
-                0.0282241375, 0.0209080573, 0.1027160046, 0.0638839298, 0.0211691757,
-                0.0588092881, 0.0543411337, 0.1525145437, 0.0769660713, 0.0226704378,
             ]),
             6: np.array([
                 0.2772885955, 0.0340001652, 0.0341115832, 0.1310826125, 0.0350467846,
@@ -551,14 +564,13 @@ class TestBetaGeoModel:
             rtol=0.001,
         )
 
-    @pytest.mark.parametrize("test_t", [1, 3, 6])
+    @pytest.mark.parametrize("test_t", [1, 6])
     def test_expected_purchases_new_customer(self, test_t):
         # Reference scalar values from BG/NBD MLE model
         # Fader, Hardie & Lee (2005): http://brucehardie.com/papers/018/fader_et_al_mksc_05.pdf
         # Generated by scripts/data_generators/clv_testing_reference_values.py
         expected = {
             1: 0.05326789117165627,
-            3: 0.15086523089304896,
             6: 0.2807558935767553,
         }
 

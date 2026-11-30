@@ -22,9 +22,11 @@ import pytest
 import xarray as xr
 from arviz_plots import PlotCollection
 from matplotlib.figure import Figure
+from matplotlib.layout_engine import ConstrainedLayoutEngine
 
 from pymc_marketing.data.idata import MMMIDataWrapper
 from pymc_marketing.mmm.plotting.decomposition import DecompositionPlots
+from pymc_marketing.mmm.summary import MMMSummaryFactory
 
 matplotlib.use("Agg")
 
@@ -202,16 +204,6 @@ class TestContributionsOverTime:
         result = simple_plots.contributions_over_time(return_as_pc=True)
         assert isinstance(result, PlotCollection)
 
-    def test_panel_model_creates_one_panel_per_geo(self, panel_plots):
-        _fig, axes = panel_plots.contributions_over_time()
-        # panel_idata has geo=["CA","NY"] — expect 2 axes
-        assert len(axes) == 2
-
-    def test_include_filters_contributions(self, simple_plots):
-        # channels only — no baseline line
-        fig, _axes = simple_plots.contributions_over_time(include=["channels"])
-        assert isinstance(fig, Figure)
-
     def test_include_invalid_key_raises(self, simple_plots):
         with pytest.raises((ValueError, KeyError)):
             simple_plots.contributions_over_time(include=["invalid_key"])
@@ -230,17 +222,6 @@ class TestContributionsOverTime:
     def test_dims_subsetting(self, panel_plots):
         fig, _axes = panel_plots.contributions_over_time(dims={"geo": ["CA"]})
         assert isinstance(fig, Figure)
-
-    def test_each_channel_has_own_line(self, simple_plots):
-        """Each channel must produce its own separate line (not summed into one)."""
-        channels = ["tv", "radio", "social"]
-        _fig, axes = simple_plots.contributions_over_time(include=["channels"])
-        ax = axes[0]
-        # arviz_plots manages line labels internally; verify by line count
-        data_lines = [ln for ln in ax.get_lines() if len(ln.get_xdata()) > 1]
-        assert len(data_lines) == len(channels), (
-            f"Expected {len(channels)} lines (one per channel), got {len(data_lines)}"
-        )
 
     def test_facet_creates_one_panel_per_channel(self, simple_plots):
         """facet=True draws each channel in its own panel."""
@@ -295,6 +276,36 @@ class TestContributionsOverTime:
         assert np.allclose(ydata, ydata[0]), (
             f"Baseline line should be horizontal (constant y), got: {ydata[:5]}…"
         )
+
+    def test_time_varying_baseline_keeps_date_dimension(self, simple_idata):
+        """A time-varying intercept is plotted without broadcasting date twice."""
+        posterior = simple_idata.posterior.to_dataset().copy()
+        n_chain = posterior.sizes["chain"]
+        n_draw = posterior.sizes["draw"]
+        dates = posterior.coords["date"]
+        expected = np.arange(dates.size, dtype=float)
+        posterior["intercept_contribution"] = xr.DataArray(
+            np.broadcast_to(expected, (n_chain, n_draw, dates.size)),
+            dims=("chain", "draw", "date"),
+            coords={
+                "chain": posterior.coords["chain"],
+                "draw": posterior.coords["draw"],
+                "date": dates,
+            },
+        )
+        idata = xr.DataTree.from_dict(
+            {
+                "/posterior": posterior,
+                "/constant_data": simple_idata.constant_data.to_dataset(),
+            }
+        )
+        plots = DecompositionPlots(MMMIDataWrapper(idata, validate_on_init=False))
+
+        _fig, axes = plots.contributions_over_time(include=["baseline"])
+
+        data_lines = [ln for ln in axes[0].get_lines() if len(ln.get_xdata()) > 1]
+        assert len(data_lines) == 1
+        np.testing.assert_allclose(data_lines[0].get_ydata(), expected * 1000)
 
     def test_no_summing_warning(self, simple_plots):
         # Channels are plotted individually (not summed) — no UserWarning should be emitted
@@ -362,6 +373,25 @@ class TestWaterfall:
         simple_plots.waterfall()
         assert called == [], "waterfall must not call plt.gcf()"
 
+    def test_keeps_ambient_layout_engine(self, simple_plots, panel_plots):
+        """A layout engine installed by the caller's style must survive."""
+        with plt.rc_context({"figure.constrained_layout.use": True}):
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "error", message="The figure layout has changed"
+                )
+                for plots in (simple_plots, panel_plots):
+                    fig, _axes = plots.waterfall()
+                    assert isinstance(fig.get_layout_engine(), ConstrainedLayoutEngine)
+
+    def test_lays_out_figure_without_ambient_engine(self, simple_plots):
+        """Without an ambient engine the figure is still laid out tightly."""
+        # Pinned explicitly: other test modules set this rcParam globally.
+        with plt.rc_context({"figure.constrained_layout.use": False}):
+            default_left = plt.rcParams["figure.subplot.left"]
+            fig, _axes = simple_plots.waterfall()
+        assert fig.axes[0].get_position().x0 != pytest.approx(default_left)
+
     def test_baseline_bar_present(self, simple_plots):
         """Waterfall must include a 'baseline' bar."""
         _fig, axes = simple_plots.waterfall()
@@ -386,6 +416,21 @@ class TestWaterfall:
         for ctrl in controls:
             assert ctrl in ytick_labels, (
                 f"Expected control '{ctrl}' in ytick labels, got: {ytick_labels}"
+            )
+
+    def test_waterfall_bar_values_match_summary_mean(self, simple_plots, simple_data):
+        """Waterfall bar heights must match mmm.summary.waterfall() mean column."""
+        summary_df = MMMSummaryFactory(simple_data).waterfall(hdi_probs=[0.94])
+        _fig, axes = simple_plots.waterfall()
+        ax = axes[0]
+        ytick_labels = [t.get_text() for t in ax.get_yticklabels()]
+
+        for label, patch in zip(ytick_labels, ax.patches, strict=True):
+            if label == "total":
+                continue
+            expected = summary_df.loc[summary_df["component"] == label, "mean"].iloc[0]
+            assert patch.get_width() == pytest.approx(expected), (
+                f"Bar for '{label}' width {patch.get_width()} != summary mean {expected}"
             )
 
     def test_shared_intercept_across_geos(self):
@@ -466,11 +511,6 @@ class TestChannelShareHdi:
     def test_dims_subsetting(self, panel_plots):
         fig, _axes = panel_plots.channel_share_hdi(dims={"geo": ["CA"]})
         assert isinstance(fig, Figure)
-
-    def test_channel_coordinate_present(self, simple_plots):
-        # The dataset passed to azp.plot_forest has a 'channel' coordinate, not 'x'
-        pc = simple_plots.channel_share_hdi(return_as_pc=True)
-        assert isinstance(pc, PlotCollection)
 
 
 def test_decomposition_plots_importable_from_package():

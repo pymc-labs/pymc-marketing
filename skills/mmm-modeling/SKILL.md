@@ -110,7 +110,7 @@ mmm.idata["sample_stats"]["diverging"].sum().item()
 az.summary(data=mmm.idata, var_names=[...])["r_hat"].describe()
 
 # Trace plots
-az.plot_trace(data=mmm.fit_result, var_names=[...], compact=True)
+az.plot_trace_dist(mmm.fit_result, var_names=[...], compact=True)
 ```
 
 Use `TimeSliceCrossValidator` to assess model stability **before** the final fit:
@@ -238,8 +238,11 @@ mmm.fit(X=X, y=y, nuts_sampler="nutpie", ...)
 
 The lift test DataFrame requires columns: `channel`, `x`, `delta_x`, `delta_y`, `sigma` (plus `geo` for geo-level).
 When `time_varying_media=True`, include `date` so each lift measurement maps to the correct `media_temporal_latent_multiplier` time coordinate.
+The term is a signed `Normal` on `delta_y` by default; `likelihood=Prior("StudentT", nu=...)` or `Prior("Gamma")` are opt-in.
 
-See [references/liftest_calibration.md](references/liftest_calibration.md) for data format, calibrated vs uncalibrated comparison, geo-level patterns, and sigma estimation.
+When all you have is a ROAS or cost-per-acquisition estimate per channel, `mmm.add_cost_per_target_calibration(data=X, calibration_data=df, target_column="roas", target_per_cost=True)` calibrates the whole-period ratio instead. For a ROAS read off a lift test keep the default `Normal`: it is the experiment's sampling model. A CPA from a lift test has the same error on the ROAS scale, so invert it first (`roas = 1 / cpa`, `sigma = sigma_cpa / cpa**2`) and calibrate it the same way. Use `likelihood=Prior("LogNormal")` for a value, CPA or ROAS, reported with a relative or log-scale interval: a CPA table under the `Normal` is capped where an overstated channel goes.
+
+See [references/liftest_calibration.md](references/liftest_calibration.md) for data format, calibrated vs uncalibrated comparison, geo-level patterns, sigma estimation, the likelihood families, and cost-per-target calibration.
 
 ## Saving, Loading, and YAML Specification
 
@@ -272,17 +275,40 @@ See [references/media_deep_dive.md](references/media_deep_dive.md#incremental-an
 
 ### `mmm.summary`
 
-DataFrame generation for key metrics:
+DataFrame generation for key metrics and **frontend export** (JSON-serializable tables). Guide: `docs/source/guide/mmm/data_export.md`.
 
 ```python
+from pymc_marketing.mmm.summary import dataframe_to_json_records
+
+# Core summaries
 mmm.summary.posterior_predictive()       # mean, median, HDI, observed
 mmm.summary.contributions()              # per-channel/control/seasonality contributions
+mmm.summary.waterfall()                  # waterfall decomposition totals
+mmm.summary.channel_share_hdi()          # channel share of contribution
+mmm.summary.prior_predictive()
+mmm.summary.residuals_over_time()
+mmm.summary.residuals_distribution()
+mmm.summary.prior_vs_posterior()
 mmm.summary.roas()                       # ROAS with HDI
 mmm.summary.channel_spend()              # raw spend per channel/date
 mmm.summary.saturation_curves()          # saturation response curves
 mmm.summary.adstock_curves()             # adstock decay curves
+mmm.summary.saturation_scatterplot()
 mmm.summary.total_contribution()         # summed contributions by component type
 mmm.summary.change_over_time()           # percentage change between periods
+mmm.summary.sensitivity_analysis()
+mmm.summary.sensitivity_uplift()
+mmm.summary.sensitivity_marginal()
+
+# Frontend JSON export
+records = mmm.summary.contributions().to_dict(orient="records")
+records = dataframe_to_json_records(mmm.summary.contributions())
+
+# Budget allocation samples (via optimizer wrapper)
+df = optimizer.summary.allocation_roas(samples=samples)
+
+# Cross-validation (after cv.run())
+df = cv.summary.predictions()
 ```
 
 ### `mmm.data`

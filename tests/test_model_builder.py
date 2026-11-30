@@ -25,9 +25,10 @@ import pandas as pd
 import pymc as pm
 import pytest
 import xarray as xr
+from pymc_extras.deserialize import DeserializableError
 from rich.table import Table
 
-from pymc_marketing.data.idata.utils import idata_from_zarr
+from pymc_marketing.data.idata.io import load_idata
 from pymc_marketing.hsgp_kwargs import HSGPKwargs
 from pymc_marketing.model_builder import (
     DifferentModelError,
@@ -338,27 +339,6 @@ def test_model_config_warns_on_non_skipped_keys():
             "The model hasn't been fit yet",
             ["test"],
         ),
-        (
-            "fit_result_error",
-            RegressionModelBuilderTest,
-            "fit_result",
-            "The model hasn't been fit yet",
-            [],
-        ),
-        (
-            "graphviz_before_build",
-            RegressionModelBuilderTest,
-            "graphviz",
-            "The model hasn't been built yet",
-            [],
-        ),
-        (
-            "table_before_build",
-            RegressionModelBuilderTest,
-            "table",
-            "The model hasn't been built yet",
-            [],
-        ),
     ],
 )
 def test_error_handling(test_case, model_class, method, expected_error, args):
@@ -565,32 +545,12 @@ def test_base_model_save_load(fitted_base_model_instance):
     temp.close()
 
 
-def test_initial_build_and_fit(
-    fitted_regression_model_instance, check_idata=True
-) -> RegressionModelBuilder:
-    if check_idata:
-        assert fitted_regression_model_instance.idata is not None
-        assert "/posterior" in fitted_regression_model_instance.idata.groups
-
-
-def test_save_with_kwargs(fitted_regression_model_instance):
-    """Test that kwargs are properly passed to to_netcdf"""
-    import unittest.mock as mock
-
-    with mock.patch.object(
-        fitted_regression_model_instance.idata, "to_netcdf"
-    ) as mock_to_netcdf:
-        temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False)
-
-        # groups is handled by save() (filters DataTree before saving)
-        # and not passed through to to_netcdf
-        kwargs = {"engine": "netcdf4"}
-
-        fitted_regression_model_instance.save(temp.name, **kwargs)
-
-        # Verify to_netcdf was called with the correct arguments
-        mock_to_netcdf.assert_called_once_with(temp.name, **kwargs)
-        temp.close()
+def test_save_forwards_backend_kwargs(fitted_regression_model_instance, tmp_path):
+    """An unknown ``engine`` reaches the xarray backend."""
+    with pytest.raises(ValueError, match="engine"):
+        fitted_regression_model_instance.save(
+            tmp_path / "model.nc", engine="not-a-backend"
+        )
 
 
 @pytest.mark.parametrize("path_factory", [str, Path], ids=["str", "path"])
@@ -610,10 +570,7 @@ def test_save_with_kwargs_integration(
     assert file_path.exists()
 
     # Verify we can read the file and it contains the expected groups
-    if suffix == ".zarr":
-        loaded_idata = idata_from_zarr(path_arg)
-    else:
-        loaded_idata = xr.open_datatree(str(file_path))
+    loaded_idata = load_idata(path_arg)
 
     assert loaded_idata is not None
     assert "/posterior" in loaded_idata.groups
@@ -1049,23 +1006,45 @@ def test_unmatched_index(toy_X, toy_y) -> None:
 
 
 def test_approximate_fit_variational(toy_X, toy_y) -> None:
-    """Ensure approximate_fit runs real VI and returns proper InferenceData."""
+    """Ensure the deprecated approximate_fit still runs real VI and warns."""
     model = RegressionModelBuilderTest(sampler_config={"draws": 20, "chains": 1})
 
-    idata = model.approximate_fit(
-        toy_X,
-        toy_y,
-        progressbar=False,
-        random_seed=42,
-        fit_kwargs={"n": 200, "method": "advi"},
-        sample_kwargs={"draws": 20},
-    )
+    with pytest.warns(FutureWarning, match="approximate_fit` is deprecated"):
+        idata = model.approximate_fit(
+            toy_X,
+            toy_y,
+            progressbar=False,
+            random_seed=42,
+            fit_kwargs={"n": 200, "method": "advi"},
+            sample_kwargs={"draws": 20},
+        )
 
     assert idata is not None
     assert "/posterior" in idata.groups
     assert idata.posterior.sizes["draw"] == 20
     assert idata.posterior.sizes["chain"] == 1
     assert "fit_data" in idata
+
+
+def test_fit_method_advi(toy_X, toy_y) -> None:
+    """`fit(method="advi")` is the supported replacement for approximate_fit."""
+    model = RegressionModelBuilderTest(sampler_config={"draws": 20, "chains": 1})
+
+    idata = model.fit(
+        toy_X,
+        toy_y,
+        progressbar=False,
+        random_seed=42,
+        method="advi",
+        n=200,
+        sample_kwargs={"draws": 20},
+    )
+
+    assert "/posterior" in idata.groups
+    assert idata.posterior.sizes["draw"] == 20
+    assert idata.posterior.sizes["chain"] == 1
+    assert "fit_data" in idata
+    assert model.is_fitted_
 
 
 @pytest.fixture(scope="module")
@@ -1408,17 +1387,84 @@ class TestModelConfigFormattingTypeDetection:
         assert isinstance(result["component"], _DummyConfigType)
         assert result["component"].value == 42
 
-    def test_legacy_dict_without_type_key_unchanged(self):
-        """A dict without __type__ follows the existing list->tuple/array heuristic."""
-        model_config = {
-            "intercept": {"mu": 0, "sigma": 1, "dims": ["date"]},
-        }
-        result = ModelIO._model_config_formatting(model_config)
-        assert isinstance(result["intercept"]["dims"], tuple)
-        assert result["intercept"]["dims"] == ("date",)
-
     def test_plain_scalars_unchanged(self):
         """Non-dict values pass through unchanged."""
         model_config = {"n_obs": 100, "name": "test"}
         result = ModelIO._model_config_formatting(model_config)
         assert result == {"n_obs": 100, "name": "test"}
+
+
+class TestModelConfigFormattingClassForm:
+    """Wrapper factories serialized as ``class``/``data`` must be rebuilt.
+
+    ``Censored`` is not in the TypeRegistry, so it serializes via ``to_dict()``
+    rather than the ``__type__`` path. Without a dedicated branch it comes back
+    as a plain dict and fails later on ``.create_variable``.
+    """
+
+    def test_censored_rebuilt_from_class_form(self):
+        from pymc_extras.prior import Censored, Prior
+
+        prior = Censored(Prior("Normal", mu=0, sigma=1), lower=0)
+        model_config = json.loads(json.dumps({"likelihood": prior.to_dict()}))
+
+        result = ModelIO._model_config_formatting(model_config)
+
+        assert isinstance(result["likelihood"], Censored)
+        assert result["likelihood"] == prior
+
+    def test_non_prior_mapping_with_class_key_unchanged(self):
+        """A plain config mapping is not misrouted to the deserializer."""
+        model_config = {"settings": {"class": "premium", "tier": 2}}
+        result = ModelIO._model_config_formatting(model_config)
+        assert result["settings"] == {"class": "premium", "tier": 2}
+
+    def test_non_prior_mapping_with_class_and_data_keys_unchanged(self):
+        """An undeserializable ``class``/``data`` pair falls back to recursion.
+
+        Without the guard this raises ``DeserializableError`` and makes the
+        whole model unloadable, rather than leaving an unrelated config
+        mapping alone.
+        """
+        model_config = {"settings": {"class": "premium", "data": {"tier": 2}}}
+        result = ModelIO._model_config_formatting(model_config)
+        assert result["settings"] == {"class": "premium", "data": {"tier": 2}}
+
+    def test_matched_deserializer_failure_is_not_swallowed(self):
+        """A spec that matches a deserializer but fails to build must raise.
+
+        ``deserialize`` wraps any error from a matched deserializer in
+        ``DeserializableError``, so a blanket ``except`` would silently leave
+        the raw dict in ``model_config`` and fail later in ``build_model``
+        with an opaque ``AttributeError``.
+        """
+        model_config = {"x": {"dist": "Nrmal", "kwargs": {"mu": 0, "sigma": 1}}}
+
+        with pytest.raises(DeserializableError):
+            ModelIO._model_config_formatting(model_config)
+
+    def test_matched_class_deserializer_failure_is_not_swallowed(self):
+        """Same for the ``class``/``data`` branch: a malformed ``Censored``.
+
+        ``_is_censored_type`` matches on the exact ``class`` name, so this is
+        a real failure rather than an unrelated config mapping.
+        """
+        model_config = {"x": {"class": "Censored", "data": {"bogus": 1}}}
+
+        with pytest.raises(DeserializableError):
+            ModelIO._model_config_formatting(model_config)
+
+    def test_special_prior_rebuilt_from_dist_form(self):
+        """The ``dist`` branch picks up ``special_priors`` registrations.
+
+        ``Prior.from_dict`` raises ``KeyError`` on these; ``deserialize``
+        dispatches to the registered deserializer.
+        """
+        from pymc_marketing.special_priors import LogNormalPrior
+
+        prior = LogNormalPrior(mu=0, sigma=1)
+        model_config = json.loads(json.dumps({"x": prior.to_dict()}))
+
+        result = ModelIO._model_config_formatting(model_config)
+
+        assert isinstance(result["x"], LogNormalPrior)

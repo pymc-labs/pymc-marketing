@@ -24,6 +24,7 @@ from pymc_extras.prior import Prior
 from pymc_marketing.clv.models import CLVModel
 from pymc_marketing.clv.utils import customer_lifetime_value, to_xarray
 from pymc_marketing.model_config import ModelConfig
+from pymc_marketing.names.clv import Col, Dim, Var
 
 
 class BaseGammaGammaModel(CLVModel):
@@ -58,24 +59,24 @@ class BaseGammaGammaModel(CLVModel):
             Optional random seed to fix sampling results.
 
         """
-        x = data["frequency"]
-        z_mean = data["monetary_value"]
+        x = data[Col.FREQUENCY]
+        z_mean = data[Col.MONETARY_VALUE]
 
-        coords = {"customer_id": np.unique(data["customer_id"])}
+        coords = {Dim.CUSTOMER_ID: np.unique(data[Col.CUSTOMER_ID])}
         with pm.Model(coords=coords):
             p = pm.HalfFlat("p")
             q = pm.HalfFlat("q")
             v = pm.HalfFlat("v")
 
             # Eq 5 from [1], p.3
-            nu = pm.Gamma("nu", p * x + q, v + x * z_mean, dims=("customer_id",))
-            pm.Deterministic("mean_spend", p / nu, dims=("customer_id",))
+            nu = pm.Gamma("nu", p * x + q, v + x * z_mean, dims=(Dim.CUSTOMER_ID,))
+            pm.Deterministic(Var.MEAN_SPEND, p / nu, dims=(Dim.CUSTOMER_ID,))
 
             return pm.sample_posterior_predictive(
                 self.idata,
-                var_names=["nu", "mean_spend"],
+                var_names=["nu", Var.MEAN_SPEND],
                 random_seed=random_seed,
-            ).posterior_predictive["mean_spend"]
+            ).posterior_predictive[Var.MEAN_SPEND]
 
     def expected_customer_spend(
         self,
@@ -102,9 +103,9 @@ class BaseGammaGammaModel(CLVModel):
 
         """
         mean_transaction_value, frequency = to_xarray(
-            data["customer_id"],
-            data["monetary_value"],
-            data["frequency"],
+            data[Col.CUSTOMER_ID],
+            data[Col.MONETARY_VALUE],
+            data[Col.FREQUENCY],
         )
         posterior = self.fit_result
 
@@ -132,20 +133,20 @@ class BaseGammaGammaModel(CLVModel):
             Optional random seed to fix sampling results.
 
         """
-        coords = {"new_customer_id": range(n)}
+        coords = {Dim.NEW_CUSTOMER_ID: range(n)}
         with pm.Model(coords=coords):
             p = pm.HalfFlat("p")
             q = pm.HalfFlat("q")
             v = pm.HalfFlat("v")
 
-            nu = pm.Gamma("nu", q, v, dims=("new_customer_id",))
-            pm.Deterministic("mean_spend", p / nu, dims=("new_customer_id",))
+            nu = pm.Gamma("nu", q, v, dims=(Dim.NEW_CUSTOMER_ID,))
+            pm.Deterministic(Var.MEAN_SPEND, p / nu, dims=(Dim.NEW_CUSTOMER_ID,))
 
             return pm.sample_posterior_predictive(
                 self.idata,
-                var_names=["nu", "mean_spend"],
+                var_names=["nu", Var.MEAN_SPEND],
                 random_seed=random_seed,
-            ).posterior_predictive["mean_spend"]
+            ).posterior_predictive[Var.MEAN_SPEND]
 
     def expected_new_customer_spend(self) -> xarray.DataArray:
         """Compute the expected mean spend value for a new customer."""
@@ -174,7 +175,9 @@ class BaseGammaGammaModel(CLVModel):
 
         In addition, it applies a discount rate for net present value estimations.
 
-        Note `future_t` is measured in months regardless of `time_unit` specified.
+        Note: ``future_t`` is always in months regardless of the ``time_unit``
+        used for the transaction model. The value is converted internally to
+        the given ``time_unit`` for computing expected purchases per period.
 
         Adapted from the legacy ``lifetimes`` library:
         https://github.com/CamDavidsonPilon/lifetimes/blob/41e394923ad72b17b5da93e88cfabab43f51abe2/lifetimes/fitters/gamma_gamma_fitter.py#L246
@@ -182,7 +185,8 @@ class BaseGammaGammaModel(CLVModel):
         Parameters
         ----------
         transaction_model : ~CLVModel
-            Predictive model for future transactions. `BetaGeoModel` and `ParetoNBDModel` are currently supported.
+            Predictive model for future transactions. `BetaGeoModel`,
+            `ModifiedBetaGeoModel`, and `ParetoNBDModel` are currently supported.
         data : ~pandas.DataFrame
             DataFrame containing the following columns:
 
@@ -192,7 +196,8 @@ class BaseGammaGammaModel(CLVModel):
             * `T`: Time between the first purchase and the end of the observation period
             * `monetary_value`: Mean spend values of repeat purchases for each customer
         future_t : int, optional
-            The lifetime expected for the user in months. Default: 12
+            The number of months to project lifetime value for. This is always
+            specified in months, independent of ``time_unit``. Default: 12
         discount_rate : float, optional
             The monthly adjusted discount rate. Default: 0.00
         time_unit : string, optional
@@ -209,9 +214,8 @@ class BaseGammaGammaModel(CLVModel):
         """
         # Use Gamma-Gamma estimates for the expected_spend values
         predicted_monetary_value = self.expected_customer_spend(data=data)
-        data.loc[:, "future_spend"] = predicted_monetary_value.mean(
-            ("chain", "draw")
-        ).copy()
+        future_spend = predicted_monetary_value.mean(("chain", "draw")).to_numpy()
+        data = data.assign(**{Col.FUTURE_SPEND: future_spend})
 
         return customer_lifetime_value(
             transaction_model=transaction_model,
@@ -256,6 +260,7 @@ class GammaGammaModel(BaseGammaGammaModel):
 
         import pandas as pd
         import pymc as pm
+        from pymc_extras.prior import Prior
 
         data = pd.DataFrame(
                 {
@@ -267,9 +272,9 @@ class GammaGammaModel(BaseGammaGammaModel):
         model = GammaGammaModel(
             ),
             model_config={
-                "p": {"dist": "HalfNormal", kwargs: {}},
-                "q": {"dist": "HalfStudentT", kwargs: {"nu": 4, "sigma": 10}},
-                "v": {"dist": "HalfCauchy", kwargs: {"beta": 1}},
+                "p": Prior("HalfNormal"),
+                "q": Prior("HalfStudentT", nu=4, sigma=10),
+                "v": Prior("HalfCauchy", beta=1),
             },
             sampler_config={
                 "draws": 1000,
@@ -322,14 +327,16 @@ class GammaGammaModel(BaseGammaGammaModel):
     ):
         super().__init__(model_config=model_config, sampler_config=sampler_config)
 
-    # TODO: This placeholder will be superceded by https://github.com/pymc-labs/pymc-marketing/pull/2305
     def _validate_data(self, data: pandas.DataFrame) -> None:
         """Validate Gamma-Gamma-specific data requirements."""
         self._validate_cols(
             data,
-            required_cols=["customer_id", "monetary_value", "frequency"],
-            must_be_unique=["customer_id"],
+            required_cols=[Col.CUSTOMER_ID, Col.MONETARY_VALUE, Col.FREQUENCY],
+            must_be_unique=[Col.CUSTOMER_ID],
         )
+        self._validate_frequency(data)
+        if (data[Col.MONETARY_VALUE] <= 0).any():
+            raise ValueError("Column monetary_value contains zeroes or negative values")
 
     def build_model(self, data: pandas.DataFrame) -> None:  # type: ignore[override]
         """Build the model.
@@ -342,10 +349,10 @@ class GammaGammaModel(BaseGammaGammaModel):
         self._validate_data(data)
         self.data = data
 
-        z_mean = pt.as_tensor_variable(self.data["monetary_value"])
-        x = pt.as_tensor_variable(self.data["frequency"])
+        z_mean = pt.as_tensor_variable(self.data[Col.MONETARY_VALUE])
+        x = pt.as_tensor_variable(self.data[Col.FREQUENCY])
 
-        coords = {"customer_id": self.data["customer_id"]}
+        coords = {Dim.CUSTOMER_ID: self.data[Col.CUSTOMER_ID]}
         with pm.Model(coords=coords) as self.model:
             p = self.model_config["p"].create_variable("p")
             q = self.model_config["q"].create_variable("q")
@@ -400,6 +407,8 @@ class GammaGammaModelIndividual(BaseGammaGammaModel):
     .. code-block:: python
 
         import pymc as pm
+        from pymc_extras.prior import Prior
+
         from pymc_marketing.clv import GammaGammaModelIndividual
 
         model = GammaGammaModelIndividual(
@@ -410,9 +419,9 @@ class GammaGammaModelIndividual(BaseGammaGammaModel):
                 }
             ),
             model_config={
-                "p": {dist: 'HalfNorm', kwargs: {}},
-                "q": {dist: 'HalfStudentT', kwargs: {"nu": 4, "sigma": 10}},
-                "v": {dist: 'HalfCauchy', kwargs: {}},
+                "p": Prior("HalfNormal"),
+                "q": Prior("HalfStudentT", nu=4, sigma=10),
+                "v": Prior("HalfCauchy", beta=1),
             },
             sampler_config={
                 "draws": 1000,
@@ -466,8 +475,12 @@ class GammaGammaModelIndividual(BaseGammaGammaModel):
     def _validate_data(self, data: pandas.DataFrame) -> None:
         """Validate Gamma-Gamma Individual-specific data requirements."""
         self._validate_cols(
-            data, required_cols=["customer_id", "individual_transaction_value"]
+            data, required_cols=[Col.CUSTOMER_ID, Col.INDIVIDUAL_TRANSACTION_VALUE]
         )
+        if (data[Col.INDIVIDUAL_TRANSACTION_VALUE] <= 0).any():
+            raise ValueError(
+                "Column individual_transaction_value contains zeroes or negative values"
+            )
 
     def build_model(self, data: pandas.DataFrame) -> None:  # type: ignore[override]
         """Build the model.
@@ -480,18 +493,18 @@ class GammaGammaModelIndividual(BaseGammaGammaModel):
         self._validate_data(data)
         self.data = data
 
-        z = self.data["individual_transaction_value"]
+        z = self.data[Col.INDIVIDUAL_TRANSACTION_VALUE]
 
         coords = {
-            "customer_id": np.unique(self.data["customer_id"]),
-            "obs": range(self.data.shape[0]),
+            Dim.CUSTOMER_ID: np.unique(self.data[Col.CUSTOMER_ID]),
+            Dim.OBS: range(self.data.shape[0]),
         }
         with pm.Model(coords=coords) as self.model:
             p = self.model_config["p"].create_variable("p")
             q = self.model_config["q"].create_variable("q")
             v = self.model_config["v"].create_variable("v")
 
-            nu = pm.Gamma("nu", q, v, dims=("customer_id",))
+            nu = pm.Gamma("nu", q, v, dims=(Dim.CUSTOMER_ID,))
             pm.Gamma(
-                "spend", p, nu[self.data["customer_id"]], observed=z, dims=("obs",)
+                "spend", p, nu[self.data[Col.CUSTOMER_ID]], observed=z, dims=(Dim.OBS,)
             )

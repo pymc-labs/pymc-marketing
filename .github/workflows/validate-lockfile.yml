@@ -2,16 +2,21 @@ name: Validate Lockfile
 
 on:
   pull_request:
-    branches: [main, v1.0.0]
+    branches: [main]
     paths:
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/validate-lockfile.yml"
 
+permissions:
+  contents: read
+
 jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.0
       - run: uv lock --check

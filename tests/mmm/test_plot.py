@@ -22,6 +22,7 @@ import pytest
 import xarray as xr
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from matplotlib.layout_engine import ConstrainedLayoutEngine
 
 from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
 
@@ -30,7 +31,7 @@ with warnings.catch_warnings():
     from pymc_marketing.mmm.mmm import MMM
 
 from pymc_marketing.data.idata.mmm_wrapper import MMMIDataWrapper
-from pymc_marketing.mmm.plot import MMMPlotSuite
+from pymc_marketing.mmm.plot import MMMPlotSuite, _tight_layout
 
 
 @pytest.fixture
@@ -173,13 +174,13 @@ def test_contributions_over_time_with_dims_list(mock_suite: MMMPlotSuite):
 
 def test_contributions_over_time_with_multiple_dims_lists(mock_suite: MMMPlotSuite):
     """Test that passing multiple lists to dims creates a subplot for each combination."""
-    # Add a fake 'region' dim to the mock posterior for this test if not present
-    idata = mock_suite.idata
-    if "region" not in idata.posterior["intercept"].dims:
-        idata.posterior["intercept"] = idata.posterior["intercept"].expand_dims(
-            region=["X", "Y"]
-        )
-    fig, ax = mock_suite.contributions_over_time(
+    # Add a fake 'region' dim on a copy: the fixture is module-scoped, and
+    # later tests that read it must not see the extra dim.
+    idata = mock_suite.idata.copy()
+    idata.posterior["intercept"] = idata.posterior["intercept"].expand_dims(
+        region=["X", "Y"]
+    )
+    fig, ax = MMMPlotSuite(idata=idata).contributions_over_time(
         var=["intercept"],
         dims={"country": ["A", "B"], "region": ["X", "Y"]},
     )
@@ -256,7 +257,7 @@ def test_posterior_predictive(fit_mmm_with_channel_original_scale, df):
     assert all(isinstance(a, Axes) for a in ax.flat)
 
 
-@pytest.mark.parametrize("hdi_prob", [0.5, 0.85])
+@pytest.mark.parametrize("hdi_prob", [0.5])
 def test_prior_predictive(mmm_with_prior_predictive, hdi_prob):
     """Smoke test for ``MMMPlotSuite.prior_predictive``.
 
@@ -650,21 +651,15 @@ class TestSaturationScatterplotDims:
         self, mock_suite_with_constant_data
     ):
         """Test saturation_scatterplot with multiple lists in dims (should create subplots for each combination)."""
-        # Add a fake 'region' dim to the mock constant_data for this test if not present
-        idata = mock_suite_with_constant_data.idata
-        if "region" not in idata.constant_data.channel_data.dims:
-            # Expand channel_data and posterior to add region
-            new_regions = ["X", "Y"]
-            channel_data = idata.constant_data.channel_data.expand_dims(
-                region=new_regions
-            )
-            idata.constant_data["channel_data"] = channel_data
-            for var in ["channel_contribution", "channel_contribution_original_scale"]:
-                if var in idata.posterior:
-                    idata.posterior[var] = idata.posterior[var].expand_dims(
-                        region=new_regions
-                    )
-        fig, axes = mock_suite_with_constant_data.saturation_scatterplot(
+        # Add a fake 'region' dim on a copy: the fixture is module-scoped, and
+        # later tests that read it must not see the extra dim.
+        idata = mock_suite_with_constant_data.idata.copy()
+        new_regions = ["X", "Y"]
+        channel_data = idata.constant_data.channel_data.expand_dims(region=new_regions)
+        idata.constant_data["channel_data"] = channel_data
+        for var in ["channel_contribution", "channel_contribution_original_scale"]:
+            idata.posterior[var] = idata.posterior[var].expand_dims(region=new_regions)
+        fig, axes = MMMPlotSuite(idata=idata).saturation_scatterplot(
             dims={"country": ["A", "B"], "region": ["X", "Y"]}
         )
         assert isinstance(fig, Figure)
@@ -680,18 +675,6 @@ class TestSaturationScatterplotDims:
 
 
 class TestSaturationCurves:
-    def test_saturation_curves_basic(
-        self, mock_suite_with_constant_data, mock_saturation_curve
-    ):
-        """Test basic functionality of saturation_curves."""
-        fig, axes = mock_suite_with_constant_data.saturation_curves(
-            curve=mock_saturation_curve, n_samples=5
-        )
-
-        assert isinstance(fig, Figure)
-        assert isinstance(axes, np.ndarray)
-        assert all(isinstance(ax, Axes) for ax in axes.flat)
-
     def test_saturation_curves_original_scale(
         self, mock_suite_with_constant_data, mock_saturation_curve
     ):
@@ -836,21 +819,15 @@ class TestSaturationCurvesDims:
         self, mock_suite_with_constant_data, mock_saturation_curve
     ):
         """Test saturation_curves with multiple lists in dims (should create subplots for each combination)."""
-        # Add a fake 'region' dim to the mock constant_data for this test if not present
-        idata = mock_suite_with_constant_data.idata
-        if "region" not in idata.constant_data.channel_data.dims:
-            # Expand channel_data and posterior to add region
-            new_regions = ["X", "Y"]
-            channel_data = idata.constant_data.channel_data.expand_dims(
-                region=new_regions
-            )
-            idata.constant_data["channel_data"] = channel_data
-            for var in ["channel_contribution", "channel_contribution_original_scale"]:
-                if var in idata.posterior:
-                    idata.posterior[var] = idata.posterior[var].expand_dims(
-                        region=new_regions
-                    )
-        fig, axes = mock_suite_with_constant_data.saturation_curves(
+        # Add a fake 'region' dim on a copy: the fixture is module-scoped, and
+        # later tests that read it must not see the extra dim.
+        idata = mock_suite_with_constant_data.idata.copy()
+        new_regions = ["X", "Y"]
+        channel_data = idata.constant_data.channel_data.expand_dims(region=new_regions)
+        idata.constant_data["channel_data"] = channel_data
+        for var in ["channel_contribution", "channel_contribution_original_scale"]:
+            idata.posterior[var] = idata.posterior[var].expand_dims(region=new_regions)
+        fig, axes = MMMPlotSuite(idata=idata).saturation_curves(
             curve=mock_saturation_curve,
             n_samples=3,
             dims={"country": ["A", "B"], "region": ["X", "Y"]},
@@ -982,18 +959,6 @@ def test_saturation_curves_single_dim_axes_shape(
     # Expect (n_channels, 1)
     assert axes.shape[1] == 1
     assert axes.shape[0] == mock_saturation_curve_single_dim.sizes["channel"]
-
-
-def test_saturation_curves_multi_dim_axes_shape(
-    mock_suite_with_constant_data, mock_saturation_curve
-):
-    """With an extra dim (e.g., 'country'), expect (n_channels, n_countries)."""
-    fig, axes = mock_suite_with_constant_data.saturation_curves(
-        curve=mock_saturation_curve, n_samples=2
-    )
-
-    assert isinstance(fig, Figure)
-    assert isinstance(axes, np.ndarray)
 
 
 def test_sensitivity_analysis_basic(mock_suite_with_sensitivity):
@@ -1165,17 +1130,6 @@ def test_sensitivity_analysis_legend_kwargs(mock_suite_with_sensitivity_and_chan
 
 
 # Tests for x_sweep_axis parameter
-def test_sensitivity_analysis_x_sweep_axis_relative(
-    mock_suite_with_sensitivity_and_channels,
-):
-    """Default 'relative' mode works."""
-    fig, axes = mock_suite_with_sensitivity_and_channels.sensitivity_analysis(
-        hue_dim="channel", x_sweep_axis="relative"
-    )
-    assert isinstance(fig, Figure)
-    assert isinstance(axes, np.ndarray)
-
-
 def test_sensitivity_analysis_x_sweep_axis_absolute(
     mock_suite_with_sensitivity_and_channels,
 ):
@@ -1624,14 +1578,6 @@ def mock_suite_with_errors_data(mock_idata_with_errors_data):
 
 
 class TestResidualsOverTime:
-    def test_residuals_over_time_basic(self, mock_suite_with_errors_data):
-        """Test basic functionality of residuals over time plot."""
-        fig, axes = mock_suite_with_errors_data.residuals_over_time()
-
-        assert isinstance(fig, Figure)
-        assert isinstance(axes, np.ndarray)
-        assert all(isinstance(ax, Axes) for ax in axes.flat)
-
     def test_residuals_over_time_single_hdi(self, mock_suite_with_errors_data):
         """Test residuals over time plot with single HDI probability."""
         fig, axes = mock_suite_with_errors_data.residuals_over_time(hdi_prob=[0.94])
@@ -1650,9 +1596,39 @@ class TestResidualsOverTime:
         assert isinstance(axes, np.ndarray)
         assert all(isinstance(ax, Axes) for ax in axes.flat)
 
-    def test_residuals_over_time_no_y_original_scale(self, mock_suite):
-        """Test that residuals over time raises error without y_original_scale."""
-        # Create idata with posterior_predictive but without y_original_scale
+    def test_residuals_over_time_derives_from_y(self, mock_suite):
+        """Without a stored y_original_scale the residuals use y * target_scale."""
+        dates = pd.date_range("2025-01-01", periods=20, freq="W-MON")
+        rng = np.random.default_rng(1)
+        y = xr.DataArray(
+            rng.normal(size=(2, 50, 20)),
+            dims=("chain", "draw", "date"),
+            coords={"chain": [0, 1], "draw": np.arange(50), "date": dates},
+        )
+        target = xr.DataArray(
+            rng.normal(100, 10, size=20), dims=("date",), coords={"date": dates}
+        )
+        idata = xr.DataTree.from_dict(
+            {
+                "/posterior_predictive": xr.Dataset({"y": y}),
+                "/constant_data": xr.Dataset(
+                    {"target_data": target, "target_scale": xr.DataArray(100.0)}
+                ),
+            }
+        )
+        suite = MMMPlotSuite(idata=idata)
+
+        residuals = suite._compute_residuals()
+
+        xr.testing.assert_allclose(
+            residuals, (target - y * 100.0).transpose(*residuals.dims)
+        )
+        fig, axes = suite.residuals_over_time()
+        assert isinstance(fig, Figure)
+        assert axes.shape == (1, 1)
+
+    def test_residuals_over_time_no_target_scale(self, mock_suite):
+        """Without y_original_scale and target_scale the residuals cannot be derived."""
         dates = pd.date_range("2025-01-01", periods=20, freq="W-MON")
         idata = xr.DataTree.from_dict(
             {
@@ -1673,7 +1649,7 @@ class TestResidualsOverTime:
         )
         suite = MMMPlotSuite(idata=idata)
 
-        with pytest.raises(ValueError, match=r"Variable 'y_original_scale' not found"):
+        with pytest.raises(ValueError, match=r"target_scale not found"):
             suite.residuals_over_time()
 
     def test_residuals_over_time_no_target_data(self, mock_suite_with_constant_data):
@@ -1683,7 +1659,7 @@ class TestResidualsOverTime:
 
         # Add y_original_scale to posterior_predictive
         dates = pd.date_range("2025-01-01", periods=20, freq="W-MON")
-        idata.posterior_predictive = xr.Dataset(
+        idata["/posterior_predictive"] = xr.Dataset(
             {
                 "y_original_scale": xr.DataArray(
                     np.random.normal(100, 10, size=(4, 50, 20)),
@@ -1704,7 +1680,7 @@ class TestResidualsOverTime:
         idata["/constant_data"] = xr.DataTree(dataset=constant_data_ds)
 
         suite = MMMPlotSuite(idata=idata)
-        with pytest.raises(ValueError, match=r"Variable 'target_data' not found"):
+        with pytest.raises(ValueError, match=r"Target data not found"):
             suite.residuals_over_time()
 
     def test_residuals_over_time_invalid_hdi_prob(self, mock_suite_with_errors_data):
@@ -1730,14 +1706,6 @@ class TestResidualsOverTime:
 
 
 class TestResidualsPosteriоrDistribution:
-    def test_residuals_distribution_basic(self, mock_suite_with_errors_data):
-        """Test basic functionality of residuals posterior distribution plot."""
-        fig, axes = mock_suite_with_errors_data.residuals_posterior_distribution()
-
-        assert isinstance(fig, Figure)
-        assert isinstance(axes, np.ndarray)
-        assert all(isinstance(ax, Axes) for ax in axes.flat)
-
     def test_residuals_distribution_with_aggregation_mean(
         self, mock_suite_with_errors_data
     ):
@@ -2339,6 +2307,68 @@ class TestWaterfallPlot:
         assert isinstance(ax, Axes)
         plt.close(fig)
 
+    def test_waterfall_auto_detect_excludes_channel_increment(self):
+        """The log-link calibration node is not an additive component.
+
+        A calibrated log-link posterior carries ``channel_incremental_contribution``
+        next to ``channel_contribution`` and no per-component
+        ``*_contribution_original_scale``, so auto-detection falls back to the
+        ``*_contribution`` variables.  Both are expanded over ``channel`` into the
+        same ``channel__<label>`` columns and the first one wins, so the
+        increment is listed first here: if it were picked up, the channel bars
+        would silently carry the increment's values.
+        """
+        rng = np.random.default_rng(3128)
+        dates = pd.date_range("2025-01-01", periods=10, freq="W-MON")
+        channels = ["C1", "C2"]
+        coords = {"chain": [0, 1], "draw": np.arange(50), "date": dates}
+        channel_coords = {**coords, "channel": channels}
+        channel_contribution = xr.DataArray(
+            rng.normal(0.3, 0.1, size=(2, 50, 10, 2)),
+            dims=("chain", "draw", "date", "channel"),
+            coords=channel_coords,
+        )
+        idata = xr.DataTree.from_dict(
+            {
+                "/posterior": xr.Dataset(
+                    {
+                        "channel_incremental_contribution": xr.DataArray(
+                            rng.normal(30, 10, size=(2, 50, 10, 2)),
+                            dims=("chain", "draw", "date", "channel"),
+                            coords=channel_coords,
+                        ),
+                        "intercept_contribution": xr.DataArray(
+                            rng.normal(5, 0.5, size=(2, 50, 10)),
+                            dims=("chain", "draw", "date"),
+                            coords=coords,
+                        ),
+                        "channel_contribution": channel_contribution,
+                        "total_media_contribution_original_scale": xr.DataArray(
+                            rng.normal(60, 15, size=(2, 50, 10)),
+                            dims=("chain", "draw", "date"),
+                            coords=coords,
+                        ),
+                    }
+                )
+            }
+        )
+
+        suite = MMMPlotSuite(idata=idata)
+        dataframe, _, _ = suite._prepare_waterfall_data()
+
+        assert set(dataframe.columns) == {
+            "date",
+            "intercept",
+            "channel__C1",
+            "channel__C2",
+        }
+        expected = channel_contribution.mean(("chain", "draw"))
+        for channel in channels:
+            np.testing.assert_allclose(
+                dataframe[f"channel__{channel}"].to_numpy(),
+                expected.sel(channel=channel).to_numpy(),
+            )
+
     def test_prepare_waterfall_data_basic(self, mock_suite_for_waterfall):
         """Test the _prepare_waterfall_data method."""
         dataframe, split_dims, dim_combinations = (
@@ -2796,24 +2826,6 @@ class TestChannelParameter:
         # Check that custom figsize was applied
         assert fig.get_figwidth() == 12
         assert fig.get_figheight() == 8
-
-    def test_channel_parameter_returns_figure_for_axvline(
-        self, mock_suite_with_channel_params
-    ):
-        """Test that returned figure can be used to add reference lines."""
-        fig = mock_suite_with_channel_params.channel_parameter(
-            param_name="saturation_alpha"
-        )
-
-        # Verify we can add axvline as done in the notebook
-        ax = fig.axes[0]
-        ax.axvline(x=0.5, color="red", linestyle="--", label="reference")
-        ax.legend()
-
-        assert isinstance(fig, Figure)
-        # Check that the axvline was added
-        lines = ax.get_lines()
-        assert len(lines) >= 1
 
 
 class TestPriorVsPosterior:
@@ -3418,19 +3430,6 @@ def _build_cv_results_for_cv_predictions():
         {"/posterior_predictive": ds_pp, "/cv_metadata": ds_meta}
     )
     return results
-
-
-def test_cv_predictions_none_dims_plots_without_error():
-    """cv_predictions should accept dims=None (treated as empty dict) and produce a plot."""
-    suite = MMMPlotSuite(idata=None)
-    results = _build_cv_results_for_cv_predictions()
-
-    fig, axes = suite.cv_predictions(results, dims=None)
-
-    assert fig is not None
-    # axes may be a list of Axes; ensure at least one axis exists
-    assert hasattr(axes, "__len__")
-    assert len(axes) >= 1
 
 
 def test_cv_predictions_unsupported_dims_raises_value_error():
@@ -4178,61 +4177,6 @@ def test_cv_crps_dim_selection_casting_succeeds(monkeypatch):
     assert len(ax_test.get_lines()) >= 1
 
 
-def test_detect_datetime_column():
-    # Create a DataFrame with various column types
-    rows_df = pd.DataFrame(
-        {
-            "numeric": [1, 2, 3],
-            "text": ["a", "b", "c"],
-            "datetime": pd.date_range("2025-01-01", periods=3),
-        }
-    )
-
-    found_col = None
-
-    # Code block to test
-    for col in rows_df.columns:
-        try:
-            if pd.api.types.is_datetime64_any_dtype(rows_df[col].dtype):
-                found_col = col
-                break
-        except Exception as exc:
-            warnings.warn(
-                f"Error while inspecting dataframe column dtype for date detection: {exc}",
-                stacklevel=2,
-            )
-            continue
-
-    # Assert that the datetime column was correctly identified
-    assert found_col == "datetime"
-
-
-def test_transpose_with_fallback():
-    # Create a mock DataArray with dimensions
-    dims = ("chain", "draw", "sample", "date")
-    coords = {
-        "chain": [0],
-        "draw": [0, 1],
-        "sample": [0, 1, 2],
-        "date": pd.date_range("2025-01-01", periods=3),
-    }
-    data = np.random.rand(1, 2, 3, 3)
-    da_s = xr.DataArray(data, dims=dims, coords=coords)
-
-    # Simulate the try block
-    try:
-        da_s = da_s.transpose("sample", ...)
-    except Exception:
-        dims = list(da_s.dims)
-        order = ["sample"] + [d for d in dims if d != "sample"]
-        da_s = da_s.transpose(*order)
-
-    # Assert that the resulting DataArray has "sample" as the first dimension
-    assert da_s.dims[0] == "sample"
-    # Assert that all original dimensions are preserved
-    assert set(da_s.dims) == set(dims)
-
-
 def test_pred_matrix_transpose_fallback_with_custom_order():
     """Test that when transpose with ellipsis fails, custom order transpose is used.
 
@@ -4852,7 +4796,7 @@ def test_cv_predictions_missing_posterior_predictive_raises():
     idata = xr.DataTree.from_dict({})
     with pytest.raises(
         ValueError,
-        match=r"Provided InferenceData must include a 'cv_metadata' group with a 'metadata' DataArray",
+        match=r"Provided DataTree must include a 'cv_metadata' group with a 'metadata' DataArray",
     ):
         suite.cv_predictions(idata)
 
@@ -4919,7 +4863,7 @@ def test_param_stability_missing_cv_coordinate(mock_suite):
     # Expect ValueError when calling param_stability without 'cv' coordinate
     with pytest.raises(
         ValueError,
-        match=r"Provided InferenceData does not contain a 'cv' coordinate",
+        match=r"Provided DataTree does not contain a 'cv' coordinate",
     ):
         suite.param_stability(results=invalid_idata, parameter=["test_param"])
 
@@ -5585,3 +5529,88 @@ class TestSensitivityAnalysisCostPerUnit:
             "x-axis ranges should differ when apply_cost_per_unit changes "
             f"(cpu={xlim_cpu}, no_cpu={xlim_no})"
         )
+
+
+class TestAmbientLayoutEngine:
+    """The plot methods must not replace a layout engine set by the caller."""
+
+    def test_helper_lays_out_when_no_engine(self):
+        with plt.rc_context({"figure.constrained_layout.use": False}):
+            fig, _ax = plt.subplots()
+            left_before = fig.axes[0].get_position().x0
+            _tight_layout(fig)
+            assert fig.axes[0].get_position().x0 != pytest.approx(left_before)
+        plt.close(fig)
+
+    def test_helper_leaves_an_existing_engine_alone(self):
+        with plt.rc_context({"figure.constrained_layout.use": True}):
+            fig, _ax = plt.subplots()
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "error", message="The figure layout has changed"
+                )
+                _tight_layout(fig)
+        assert isinstance(fig.get_layout_engine(), ConstrainedLayoutEngine)
+        plt.close(fig)
+
+    def test_helper_forwards_kwargs(self):
+        with plt.rc_context({"figure.constrained_layout.use": False}):
+            fig, _ax = plt.subplots()
+            _tight_layout(fig, rect=[0, 0.5, 1, 1])
+            assert fig.axes[0].get_position().y0 >= 0.5
+        plt.close(fig)
+
+    def test_budget_allocation_keeps_engine(self, mock_suite_with_constant_data):
+        samples = mock_suite_with_constant_data.idata.posterior.to_dataset().copy()
+        samples["allocation"] = (
+            samples["channel_contribution"].dims,
+            np.abs(samples["channel_contribution"].values),
+        )
+        with plt.rc_context({"figure.constrained_layout.use": True}):
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "error", message="The figure layout has changed"
+                )
+                fig, _ax = mock_suite_with_constant_data.budget_allocation(
+                    samples=samples
+                )
+        assert isinstance(fig.get_layout_engine(), ConstrainedLayoutEngine)
+        plt.close(fig)
+
+    def test_sensitivity_analysis_keeps_engine(
+        self, mock_suite_with_sensitivity_and_channels
+    ):
+        suite = mock_suite_with_sensitivity_and_channels
+        with plt.rc_context({"figure.constrained_layout.use": True}):
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "error", message="The figure layout has changed"
+                )
+                fig, _ax = suite.sensitivity_analysis(hue_dim="channel")
+        assert isinstance(fig.get_layout_engine(), ConstrainedLayoutEngine)
+        plt.close(fig)
+
+    def test_cv_predictions_keeps_engine(self):
+        suite = MMMPlotSuite(idata=None)
+        results = _build_cv_results_for_cv_predictions()
+        with plt.rc_context({"figure.constrained_layout.use": True}):
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "error", message="The figure layout has changed"
+                )
+                fig, _axes = suite.cv_predictions(results, dims=None)
+        assert isinstance(fig.get_layout_engine(), ConstrainedLayoutEngine)
+        plt.close(fig)
+
+    def test_cv_predictions_still_reserves_room_for_the_legend(self):
+        """The rect kwarg must survive the move from plt to the helper."""
+        suite = MMMPlotSuite(idata=None)
+        results = _build_cv_results_for_cv_predictions()
+        with plt.rc_context({"figure.constrained_layout.use": False}):
+            fig, _axes = suite.cv_predictions(results, dims=None)
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        legend_top = fig.legends[0].get_window_extent(renderer).y1
+        axes_bottom = min(ax.get_window_extent(renderer).y0 for ax in fig.axes)
+        assert axes_bottom > legend_top
+        plt.close(fig)

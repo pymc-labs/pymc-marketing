@@ -20,7 +20,9 @@ The recommended interface is :class:`BassModel` – a
 access to the PyMC model object.
 
 The standalone functions :func:`F`, :func:`f`, and :func:`create_bass_model`
-are still exposed for direct use.
+are still exposed for direct use. :func:`F` and :func:`f` take xtensor
+inputs or scalars; wrap arrays with :func:`pymc.dims.as_xtensor` to call
+them outside a model.
 
 Adapted from Wiki: https://en.wikipedia.org/wiki/Bass_diffusion_model
 
@@ -134,6 +136,8 @@ Create a basic Bass model for multiple products:
 
 """
 
+from contextlib import contextmanager
+from inspect import signature
 from typing import Any, TypedDict, cast
 
 import arviz as az
@@ -142,6 +146,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import pymc as pm
+import pymc.dims as pmd
 import pytensor.tensor as pt
 import xarray as xr
 from matplotlib.axes import Axes
@@ -150,19 +155,67 @@ from numpy.typing import (
 )
 from pymc.model import Model
 from pymc.util import RandomState
-from pymc_extras.prior import Censored, Prior, VariableFactory, create_dim_handler
+from pymc_extras.prior import (
+    Censored,
+    MuAlreadyExistsError,
+    Prior,
+    UnsupportedDistributionError,
+    VariableFactory,
+)
+from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.bass import plotting
 from pymc_marketing.bass.data import to_bass_dataset
-from pymc_marketing.model_builder import ModelBuilder, create_sample_kwargs
+from pymc_marketing.model_builder import ModelBuilder, SamplingMethod
+from pymc_marketing.model_config import parse_model_config
+from pymc_marketing.names import Group
+from pymc_marketing.names.bass import Dim, Var
+from pymc_marketing.terms import (
+    ModelTerm,
+    Named,
+    Product,
+    Sum,
+    build_param,
+    collect_coords,
+    data_vars,
+    register_data,
+)
 from pymc_marketing.version import __version__
+
+#: What :func:`F` and :func:`f` accept for ``t``: a labelled xtensor, or any
+#: of these left 0-d. ``_SCALAR_LIKE`` below is the runtime half of this, kept
+#: beside it so the two cannot drift apart again.
+type TimeLike = (
+    float | np.number | npt.NDArray | xr.DataArray | XTensorVariable | pt.TensorVariable
+)
+
+# `isinstance` cannot take `TimeLike` itself, since `npt.NDArray` is a generic.
+# `int` is spelled out because `isinstance(1, float)` is False.
+_SCALAR_LIKE = (int, float, np.number, np.ndarray, xr.DataArray, pt.TensorVariable)
+
+
+def _check_time(t: object) -> None:
+    """Reject a ``t`` that ``pymc.dims`` cannot label on its own.
+
+    A 0-d number, array or tensor carries no axes, so it converts cleanly. An
+    array or a dim-less vector does not, and the conversion error it raises
+    does not say what to do about it.
+    """
+    if isinstance(t, XTensorVariable):
+        return
+    if isinstance(t, _SCALAR_LIKE) and np.ndim(t) == 0:
+        return
+    raise TypeError(
+        f"`t` must be an XTensorVariable or a scalar, got {type(t).__name__}. "
+        "Wrap arrays with `pymc.dims.as_xtensor(t, dims=('T',))`."
+    )
 
 
 def F(
-    p: float | pt.TensorVariable,
-    q: float | pt.TensorVariable,
-    t: float | pt.TensorVariable,
-) -> pt.TensorVariable:
+    p: float | XTensorVariable,
+    q: float | XTensorVariable,
+    t: TimeLike,
+) -> XTensorVariable:
     r"""Installed base fraction (cumulative adoption proportion).
 
     This function calculates the cumulative proportion of adopters at time t,
@@ -170,16 +223,17 @@ def F(
 
     Parameters
     ----------
-    p : float or TensorVariable
+    p : float or XTensorVariable
         Coefficient of innovation (external influence)
-    q : float or TensorVariable
+    q : float or XTensorVariable
         Coefficient of imitation (internal influence)
-    t : array-like or TensorVariable
-        Time points
+    t : XTensorVariable or scalar
+        Time points. An array carries no axis labels, so wrap it with
+        :func:`pymc.dims.as_xtensor` first.
 
     Returns
     -------
-    TensorVariable
+    XTensorVariable
         The cumulative proportion of adopters at each time point
 
     Notes
@@ -192,14 +246,15 @@ def F(
 
     When :math:`t=0`, :math:`F(t)=0`, and as :math:`t` approaches infinity, :math:`F(t)` approaches 1.
     """
-    return (1 - pt.exp(-(p + q) * t)) / (1 + (q / p) * pt.exp(-(p + q) * t))
+    _check_time(t)
+    return (1 - pmd.math.exp(-(p + q) * t)) / (1 + (q / p) * pmd.math.exp(-(p + q) * t))
 
 
 def f(
-    p: float | pt.TensorVariable,
-    q: float | pt.TensorVariable,
-    t: float | pt.TensorVariable,
-) -> pt.TensorVariable:
+    p: float | XTensorVariable,
+    q: float | XTensorVariable,
+    t: TimeLike,
+) -> XTensorVariable:
     r"""Installed base fraction rate of change (adoption rate).
 
     This function calculates the rate of new adoptions at time t as a
@@ -208,16 +263,17 @@ def f(
 
     Parameters
     ----------
-    p : float or TensorVariable
+    p : float or XTensorVariable
         Coefficient of innovation (external influence)
-    q : float or TensorVariable
+    q : float or XTensorVariable
         Coefficient of imitation (internal influence)
-    t : array-like or TensorVariable
-        Time points
+    t : XTensorVariable or scalar
+        Time points. An array carries no axis labels, so wrap it with
+        :func:`pymc.dims.as_xtensor` first.
 
     Returns
     -------
-    TensorVariable
+    XTensorVariable
         The adoption rate at each time point as a fraction of potential market
 
     Notes
@@ -236,26 +292,140 @@ def f(
 
     The peak adoption rate occurs at time :math:`t^* = \frac{\ln(q/p)}{p+q}`
     """
-    return (p * pt.square(p + q) * pt.exp(t * (p + q))) / pt.square(
-        p * pt.exp(t * (p + q)) + q
+    _check_time(t)
+    exp_t = pmd.math.exp(t * (p + q))
+    return (p * (p + q) ** 2 * exp_t) / (p * exp_t + q) ** 2
+
+
+def _create_likelihood_variable(
+    prior: Prior | Censored,
+    name: str,
+    mu: XTensorVariable,
+    observed: XTensorVariable | None,
+) -> XTensorVariable:
+    """Create the outcome variable, observed or not.
+
+    ``create_likelihood_variable`` is for the observed case only: a
+    likelihood needs data, so pymc_extras refuses ``observed=None`` there
+    (pymc-devs/pymc-extras#731). Prior predictive still needs the outcome
+    node, so build it with ``create_variable`` and ``mu`` attached, keeping
+    the same guards the pymc_extras method applies.
+
+    Both guards are repeated rather than left to ``Prior``. A distribution
+    with no ``mu`` is caught by ``Prior._checks`` anyway, but as a plain
+    ``ValueError``, so raising here is what keeps the error type equal to
+    the observed path. A ``mu`` the caller set has no such backstop: the
+    twin below would replace it without a word.
+    """
+    if observed is not None:
+        return prior.create_likelihood_variable(
+            name, mu=mu, observed=observed, xdist=True
+        )
+
+    # Censored keeps its parameters on the wrapped distribution.
+    inner = prior.distribution if isinstance(prior, Censored) else prior
+    if "mu" not in signature(inner.pymc_distribution.dist).parameters:
+        raise UnsupportedDistributionError(
+            f"Likelihood distribution {inner.distribution!r} is not supported."
+        )
+    if "mu" in inner.parameters:
+        raise MuAlreadyExistsError(inner)
+
+    # TODO(pymc-devs/pymc-extras#731): drop this branch once observed=None is
+    # supported upstream. Build a twin rather than mutate the caller's prior,
+    # and pass the caller's own parameter tensors through, since `deepcopy`
+    # would hand the model clones of them.
+    unobserved = Prior(
+        inner.distribution,
+        dims=inner.dims,
+        centered=inner.centered,
+        transform=inner.transform,
+        core_dims=inner.core_dims,
+        **{**inner.parameters, "mu": mu},
     )
+    outcome: Prior | Censored = (
+        Censored(unobserved, lower=prior.lower, upper=prior.upper)
+        if isinstance(prior, Censored)
+        else unobserved
+    )
+    return outcome.create_variable(name, xdist=True)
+
+
+@contextmanager
+def _borrow_dims(prior: Prior | Censored, dims: tuple[str, ...]):
+    """Lend ``dims`` to ``prior`` for the block, leaving it as it was found.
+
+    Setting ``dims`` outright would leave the caller's prior carrying this
+    model's dims, so a config reused for a second model fails on dims that
+    model does not have. A copy is not used instead: ``Prior.__deepcopy__``
+    also copies ``parameters``, which would hand the model clones of any
+    tensor the caller passed in. ``Censored.dims`` forwards to the wrapped
+    distribution, so both types are covered.
+    """
+    original = prior.dims
+    prior.dims = dims
+    try:
+        yield prior
+    finally:
+        prior.dims = original
+
+
+def _missing_data_vars(specs: list[Any], ds: xr.Dataset) -> list[str]:
+    """Return the data variables the recipes reference that ``ds`` lacks.
+
+    Reported up front, instead of surfacing as a bare ``KeyError`` from
+    ``Dot.create_variable`` halfway through the build.
+    """
+    missing: list[str] = []
+    for spec in specs:
+        for name in data_vars(spec):
+            if name not in ds and name not in missing:
+                missing.append(name)
+    return missing
+
+
+def _observed_dims(
+    observed: pt.TensorLike | xr.DataArray,
+    model: Model,
+    combined_dims: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Axis labels for ``observed``: its own, else the model's, else positional.
+
+    An ``xr.DataArray`` carries its labels; a registered ``pm.Data`` has them
+    on the model. Anything else is labelled positionally in ``combined_dims``
+    order.
+    """
+    own = getattr(observed, "dims", None)
+    if own:
+        return tuple(own)
+
+    # Name equality is not identity: a variable that never reached the model
+    # can share a name with one that did, and would borrow its dims.
+    name = getattr(observed, "name", None)
+    if name is not None and model.named_vars.get(name) is observed:
+        registered = model.named_vars_to_dims.get(name)
+        if registered and all(dim is not None for dim in registered):
+            return tuple(registered)
+
+    return combined_dims
 
 
 class BassPriors(TypedDict):
     """Priors for the Bass diffusion model."""
 
-    m: Prior | Censored | VariableFactory
-    p: Prior | Censored | VariableFactory
-    q: Prior | Censored | VariableFactory
+    m: Prior | Censored | VariableFactory | ModelTerm | Sum | Product
+    p: Prior | Censored | VariableFactory | ModelTerm | Sum | Product
+    q: Prior | Censored | VariableFactory | ModelTerm | Sum | Product
     likelihood: Prior | Censored
 
 
 def create_bass_model(
     t: pt.TensorLike,
-    observed: pt.TensorLike | None,
+    observed: pt.TensorLike | xr.DataArray | None,
     priors: BassPriors,
     coords: dict[str, Any],
     model: Model | None = None,
+    ds: xr.Dataset | None = None,
 ) -> Model:
     r"""Define a Bass diffusion model for product adoption forecasting.
 
@@ -278,15 +448,30 @@ def create_bass_model(
     ----------
     t : pt.TensorLike
         Time points for which the adoption is modeled.
-    observed : pt.TensorLike | None
+    observed : pt.TensorLike or xr.DataArray or None
         Observed adoption data at each time point. If None, only
-        prior predictive sampling is possible.
+        prior predictive sampling is possible. Axis labels are read from
+        the data itself (an ``xr.DataArray``) or from the model (a
+        ``pm.Data`` registered with dims); anything else, such as a plain
+        array or a ``pm.Data`` without dims, is labelled positionally in
+        ``(T, ...)`` order with the extra dims following their first
+        appearance across the ``likelihood`` prior and the dims that
+        ``m``, ``p`` and ``q`` actually built with, in that order. An
+        array laid out the way the ``likelihood`` prior declares it is
+        therefore read the way it is laid out.
     priors : BassPriors
-        Dictionary containing priors for:
-        - 'm': Market potential prior
-        - 'p': Innovation coefficient prior
-        - 'q': Imitation coefficient prior
+        Dictionary containing priors or term recipes for:
+        - 'm': Market potential prior or term
+        - 'p': Innovation coefficient prior or term
+        - 'q': Imitation coefficient prior or term
         - 'likelihood': Observation likelihood model
+
+        A recipe may carry covariates through ``Dot`` when a dataset is
+        passed via ``ds``; pass covariates that vary across a dimension
+        such as ``product``. ``m``, ``p`` and ``q`` are built in that
+        order, so a recipe may reference an earlier coefficient with
+        ``Ref``; a forward reference fails with an error naming the
+        missing variable.
     coords : dict[str, Any]
         Coordinate values for dimensions in the model, including
         'date' for the time dimension and any other dimensions
@@ -294,6 +479,12 @@ def create_bass_model(
     model : Model, optional
         An existing PyMC model to use. If not provided, a new model is
         created with the given coords.
+    ds : xr.Dataset, optional
+        Dataset the recipes read covariates from. A recipe references a
+        covariate by name through ``Dot``, and only the variables a recipe
+        names are registered, so passing the full dataset is safe. Omit it
+        when no recipe carries data. A covariate varying over ``T`` is
+        rejected for ``p``/``q``; see the note above.
 
     Returns
     -------
@@ -318,48 +509,116 @@ def create_bass_model(
     """
     model = model or pm.Model(coords=coords)
     with model:
-        parameter_dims = (
-            set(priors["p"].dims or ())
-            .union(priors["q"].dims or ())
-            .union(priors["m"].dims or ())
-        )
-        likelihood_dims = set(getattr(priors["likelihood"], "dims", ()) or ())
+        if ds is not None:
+            # Register what the recipes actually reference, so a covariate
+            # travels with the term that names it (and nothing else does).
+            specs = [priors[key] for key in ("m", "p", "q")]
+            missing = _missing_data_vars(specs, ds)
+            if missing:
+                raise ValueError(
+                    f"priors reference data variables that are not in the "
+                    f"dataset: {', '.join(missing)}. Pass a dataset "
+                    f"containing them to create_bass_model(ds=...)."
+                )
+            for name, values in collect_coords(*specs, ds=ds).items():
+                if name not in model.coords:
+                    model.add_coord(name, values)
+            for spec in specs:
+                register_data(spec, ds=ds)
 
+        def build(key: str) -> pmd.XTensorVariable:
+            """Build ``priors[key]`` so the posterior holds a variable ``key``.
+
+            A recipe that already names itself must name itself ``key``; that
+            check runs up front so a mismatch fails before anything is built.
+            Compositions and nameless terms (e.g. ``Transform``) have no name
+            of their own, so they are wrapped in ``Named(key, ...)`` -- without
+            that wrap the composition's leaves would be labelled, and
+            ``az.summary(var_names=["q"])`` would report a leaf rather than
+            the value the equations use.
+            """
+            spec: Any = cast("Any", priors)[key]
+            if isinstance(spec, ModelTerm):
+                name = getattr(spec, "name", None)
+                if name is None:
+                    spec = Named(key, spec)
+                elif name != key:
+                    raise ValueError(
+                        f"Config key {key!r} must match the term name "
+                        f"{name!r}; rename the term or the key so the "
+                        f"posterior keeps a variable named {key!r}."
+                    )
+            elif isinstance(spec, (Sum, Product)):
+                spec = Named(key, spec)
+
+            built = cast("pmd.XTensorVariable", build_param(spec, key))
+            if model.named_vars.get(key) is not built:
+                raise ValueError(
+                    f"priors[{key!r}] must build the variable {key!r}; got "
+                    f"{type(spec).__name__}. Name the term {key!r} or wrap it "
+                    f"in Named({key!r}, ...)."
+                )
+            if key in ("p", "q") and Dim.T in built.dims:
+                # The closed form below is the solution for *constant* rates.
+                # A time-varying p/q builds and samples without error but the
+                # cumulative curve stops being cumulative, so refuse it.
+                raise ValueError(
+                    f"priors[{key!r}] varies over 'T' (dims {built.dims}). "
+                    "Bass uses the closed-form solution, which assumes "
+                    "time-constant innovation and imitation rates. Give the "
+                    "term a dimension other than 'T' (e.g. 'product') for a "
+                    "per-product rate."
+                )
+            return built
+
+        time = pmd.as_xtensor(t, dims=(Dim.T,))
+        # Build order matters: a recipe may reference an earlier coefficient
+        # with `Ref`, so `m` must exist before `p`, and `p` before `q`.
+        m = build("m")
+        p = build("p")
+        q = build("q")
+
+        # Declaration order, not set order: `combined_dims` labels the axes of
+        # `observed` positionally, so an order that varies between processes
+        # would silently mislabel the data. The likelihood comes first because
+        # it is the variable `observed` has to line up with. `p`, `q` and `m`
+        # report the dims they actually built with, so a term recipe does not
+        # have to re-declare them.
+        declared_dims = (
+            *(priors["likelihood"].dims or ()),
+            *getattr(p, "dims", ()),
+            *getattr(q, "dims", ()),
+            *getattr(m, "dims", ()),
+        )
         combined_dims = (
-            "T",
-            *tuple(parameter_dims.union(likelihood_dims).difference(["T"])),
-        )
-        dim_handler = create_dim_handler(combined_dims)
-
-        m = dim_handler(priors["m"].create_variable("m"), priors["m"].dims)
-        p = dim_handler(priors["p"].create_variable("p"), priors["p"].dims)
-        q = dim_handler(priors["q"].create_variable("q"), priors["q"].dims)
-
-        time = dim_handler(t, "T")
-
-        adopters = pm.Deterministic("adopters", m * f(p, q, time), dims=combined_dims)
-
-        pm.Deterministic(
-            "innovators",
-            m * p * (1 - F(p, q, time)),
-            dims=combined_dims,
-        )
-        pm.Deterministic(
-            "imitators",
-            m * q * F(p, q, time) * (1 - F(p, q, time)),
-            dims=combined_dims,
+            Dim.T,
+            *(dim for dim in dict.fromkeys(declared_dims) if dim != Dim.T),
         )
 
-        peak = (pt.log(q) - pt.log(p)) / (p + q)
-        peak_dims = tuple(parameter_dims) if parameter_dims else None
-        pm.Deterministic("peak", peak, dims=peak_dims)
+        def deterministic(name: str, value: XTensorVariable) -> XTensorVariable:
+            """Store ``value`` with the dims it has, in ``combined_dims`` order."""
+            order = tuple(dim for dim in combined_dims if dim in value.dims)
+            return pmd.Deterministic(name, value, dims=order)
 
-        priors["likelihood"].dims = combined_dims
-        priors["likelihood"].create_likelihood_variable(  # type: ignore
-            "y",
-            mu=adopters,
-            observed=observed,
+        adopters = deterministic(Var.ADOPTERS, m * f(p, q, time))
+        deterministic(Var.INNOVATORS, m * p * (1 - F(p, q, time)))
+        deterministic(Var.IMITATORS, m * q * F(p, q, time) * (1 - F(p, q, time)))
+        deterministic(Var.PEAK, (pmd.math.log(q) - pmd.math.log(p)) / (p + q))
+
+        observed_xt = (
+            None
+            if observed is None
+            else pmd.as_xtensor(
+                observed, dims=_observed_dims(observed, model, combined_dims)
+            )
         )
+        with _borrow_dims(priors["likelihood"], combined_dims) as likelihood:
+            _create_likelihood_variable(
+                likelihood,
+                Var.Y,
+                mu=adopters,
+                observed=observed_xt,
+            )
 
     return model
 
@@ -377,8 +636,21 @@ class BassModel(ModelBuilder):
     ----------
     model_config : dict, optional
         Dictionary with keys ``"m"``, ``"p"``, ``"q"``, ``"likelihood"``
-        mapping to :class:`~pymc_extras.prior.Prior` (or equivalent dict).
+        mapping to :class:`~pymc_extras.prior.Prior` or a term recipe
+        built from :mod:`pymc_marketing.terms`. A recipe may carry
+        covariates through ``Dot``; the dataset they are read from is the
+        one passed to :meth:`fit`.
+
+        A recipe that carries its own name must name itself after the
+        config key, so the posterior keeps a variable named ``m``/``p``/
+        ``q``; compositions and nameless terms (e.g. ``Transform``) are
+        wrapped in ``Named`` automatically, so no ``Named`` is needed
+        here.         ``p`` and ``q`` must not vary over ``T`` --- Bass uses the
+        closed-form solution, which assumes time-constant rates, and a
+        time-varying rate is rejected --- but may carry other dimensions
+        such as ``product``, giving a per-product rate.
         See :meth:`default_model_config` for defaults.
+
     sampler_config : dict, optional
         Dictionary of sampler settings (draws, tune, chains, …).
         See :meth:`default_sampler_config` for defaults.
@@ -449,6 +721,52 @@ class BassModel(ModelBuilder):
         idata = model.fit(data=data)
         print(az.summary(idata, var_names=["m", "p", "q"]))
 
+    **Term recipes, with a per-product covariate**
+
+    ``m``/``p``/``q`` accept recipes composed from
+    :mod:`pymc_marketing.terms`, so a rate can be scaled by a covariate
+    read from the dataset. A recipe that names itself must use the config
+    key as its name; compositions and nameless terms are wrapped
+    automatically, so no ``Named`` is needed here. Only the variables a
+    recipe names are registered, and a covariate must vary across a
+    dimension other than ``T`` (``p`` and ``q`` assume time-constant
+    rates).
+
+    .. code-block:: python
+
+        import pytensor.xtensor as ptx
+        from pymc_extras.prior import Prior
+        from pymc_marketing.terms import Dot, Parameter, Transform
+
+        data = xr.Dataset(
+            {
+                "observed": (("T", "product"), np.random.poisson(100, size=(50, 3))),
+                # one covariate value per product
+                "log_market_size": ("product", np.log([100.0, 250.0, 60.0])),
+            },
+            coords={"T": np.arange(50), "product": ["A", "B", "C"]},
+        )
+        model = BassModel(
+            model_config={
+                "m": Parameter("m", prior=Prior("HalfNormal", sigma=100_000)),
+                # a per-product innovation rate, positive by construction
+                "p": Parameter("p_base", prior=Prior("Beta", alpha=1.5, beta=20))
+                * Transform(
+                    Dot(
+                        var_name="log_market_size",
+                        name="p_coef",
+                        prior=Prior("Normal", mu=0, sigma=0.3),
+                    ),
+                    ptx.math.exp,
+                ),
+                "q": Prior("Beta", alpha=2, beta=5),
+                "likelihood": Prior("NegativeBinomial", n=1.5, dims="product"),
+            },
+        )
+        idata = model.fit(data=data)
+        # p now carries a "product" dim, and the covariate is shared data
+        print(az.summary(idata, var_names=["m", "p", "q", "p_coef"]))
+
     **Generate synthetic data and fit**
 
     Build the model without an ``observed`` variable (only a ``T``
@@ -490,11 +808,40 @@ class BassModel(ModelBuilder):
     _model_type = "BassModel"
     version = __version__
 
+    def __init__(
+        self,
+        model_config: dict | None = None,
+        sampler_config: dict | None = None,
+    ):
+        super().__init__(model_config=model_config, sampler_config=sampler_config)
+        # Restore Prior objects from the dicts produced by the JSON
+        # round-trip in save/load
+        self.model_config = parse_model_config(self.model_config)
+        self.data: xr.Dataset | None = None
+
     @property
     def default_model_config(self) -> dict:
-        """Default model configuration with weakly informative priors."""
+        """Default model configuration with weakly informative priors.
+
+        ``m`` is the market potential, a headcount, so its prior is restricted to
+        positive values. A prior straddling zero puts the Poisson mean at zero at
+        ``model.initial_point()``, making the likelihood ``-inf`` there; ``fit(
+        method="map")`` then fails outright, while ``"mcmc"`` only survives it
+        because ``jitter+adapt_diag`` moves off the starting point.
+
+        The default ``m`` prior here is a placeholder: because ``m`` is a headcount
+        whose scale is entirely dataset-dependent, :meth:`build_model` builds the graph
+        with ``HalfNormal(sigma=2 * observed.sum())`` instead whenever the user has not
+        overridden it. The rescale is applied per build and does not modify
+        ``model_config``, so every fit is scaled to the data it is looking at. Pass an
+        ``m`` prior that differs from the default in ``model_config`` to opt out; a
+        prior identical to the default is indistinguishable from not passing one.
+        Wrapping the default prior in a ``Parameter`` term counts as passing one,
+        so the rescale does not apply - the fitted ``m`` scale is the prior's own
+        sigma, not ``2 * observed.sum()``.
+        """
         return {
-            "m": Prior("Normal", mu=0, sigma=10),
+            "m": Prior("HalfNormal", sigma=10),
             "p": Prior("Beta", alpha=1.5, beta=20),
             "q": Prior("Beta", alpha=2, beta=5),
             "likelihood": Prior("Poisson"),
@@ -513,7 +860,7 @@ class BassModel(ModelBuilder):
     @property
     def output_var(self) -> str:
         """Return the name of the output variable."""
-        return "y"
+        return Var.Y
 
     @property
     def _serializable_model_config(self) -> dict:
@@ -536,15 +883,28 @@ class BassModel(ModelBuilder):
             Ignored; included for compatibility with ModelBuilder API.
         """
         ds = to_bass_dataset(X)
-        new_t = ds.coords["T"].values
-        set_data: dict[str, Any] = {"t": new_t}
-        if "observed" in ds:
-            set_data["y_obs"] = ds["observed"].values
-        elif "y_obs" in self.model:
-            dtype = self.model["y_obs"].get_value().dtype
-            set_data["y_obs"] = np.zeros(len(new_t), dtype=dtype)
+        new_t = ds.coords[Dim.T].values
+        set_data: dict[str, Any] = {Var.TIME: new_t}
+        # Refresh any covariate the recipes registered, so an out-of-sample
+        # call uses the new covariate values rather than the fitted ones.
+        # A covariate whose time length disagrees with the new grid is
+        # rejected by ``pm.set_data`` below, which reports the conflict.
+        for spec in (self.model_config.get(key) for key in ("m", "p", "q")):
+            for var_name in data_vars(spec):
+                if var_name in self.model and var_name in ds:
+                    set_data[var_name] = ds[var_name].values
+        if Var.OBSERVED in ds:
+            set_data[Var.Y_OBS] = ds[Var.OBSERVED].values
+        elif Var.Y_OBS in self.model:
+            old_value = self.model[Var.Y_OBS].get_value()
+            dims = self.model.named_vars_to_dims[Var.Y_OBS]
+            new_shape = tuple(
+                len(new_t) if d == Dim.T else size
+                for d, size in zip(dims, old_value.shape, strict=True)
+            )
+            set_data[Var.Y_OBS] = np.zeros(new_shape, dtype=old_value.dtype)
         with self.model:
-            pm.set_data(set_data, coords={"T": new_t})
+            pm.set_data(set_data, coords={Dim.T: new_t})
 
     def sample_posterior_predictive(
         self,
@@ -636,7 +996,7 @@ class BassModel(ModelBuilder):
         """
         if data is not None:
             ds = to_bass_dataset(data)
-        elif self.idata is not None and "fit_data" in self.idata:
+        elif self.idata is not None and Group.FIT_DATA in self.idata:
             ds = self.idata.fit_data
         else:
             raise ValueError(
@@ -644,47 +1004,92 @@ class BassModel(ModelBuilder):
                 "Pass data directly or call build_model(data=...) first."
             )
 
-        t = ds.coords["T"].values
-        observed = ds.get("observed")
+        t = ds.coords[Dim.T].values
+        observed = ds.get(Var.OBSERVED)
+
+        # `m` is the market potential -- the total number of eventual adopters -- so a
+        # fixed-scale default prior is wrong for almost every dataset. When the user has
+        # not overridden the default `m` prior, rescale it to the data: the observed
+        # cumulative adoptions are a lower bound on `m`, so twice that keeps the prior
+        # weakly informative at the right order of magnitude.
+        #
+        # The resolved prior is local to this build and is deliberately *not* written
+        # back into `self.model_config`: doing so would make the check below read a
+        # value it had itself produced, so a second `fit` on a different dataset would
+        # keep the first dataset's scale. Leaving the config untouched also keeps `id`
+        # identical either side of a save/load round trip, since `build_model` recomputes
+        # the same sigma from `fit_data`.
+        priors = dict(self.model_config)
+        # `Prior.__eq__` is already `False` for any term, so the comparison
+        # below opts term recipes out of the rescale on its own.
+        if observed is not None and priors["m"] == self.default_model_config["m"]:
+            total_adopters = max(float(observed.sum()), 1.0)
+            priors["m"] = Prior("HalfNormal", sigma=2 * total_adopters)
 
         coords = {name: ds.coords[name].values for name in ds.coords}
 
         self.model = pm.Model(coords=coords)
 
         with self.model:
-            t_data = pm.Data("t", t, dims="T")
+            t_data = pm.Data(Var.TIME, t, dims=Dim.T)
             if observed is not None:
-                y_obs = pm.Data("y_obs", observed.values, dims=observed.dims)
+                y_obs = pm.Data(Var.Y_OBS, observed.values, dims=observed.dims)
             else:
                 y_obs = None
 
             create_bass_model(
                 t=t_data,
                 observed=y_obs,
-                priors=cast(BassPriors, self.model_config),
+                priors=cast(BassPriors, priors),
                 coords=coords,
                 model=self.model,
+                ds=ds,
             )
+
+    def _prepare_fit(
+        self,
+        data: xr.Dataset | pd.DataFrame | pd.Series | np.ndarray | None = None,
+    ) -> None:
+        """Normalize the input data and rebuild the model against it.
+
+        The Bass model bakes the time grid into the graph, so the model is rebuilt on
+        every fit rather than reused.
+        """
+        self.data = to_bass_dataset(data) if data is not None else self.data
+        if self.data is None:
+            raise ValueError("Data must be provided to fit the Bass model.")
+        self.build_model(self.data)
 
     def fit(  # type: ignore[override]
         self,
-        data: xr.Dataset | pd.DataFrame | pd.Series | np.ndarray,
+        data: xr.Dataset | pd.DataFrame | pd.Series | np.ndarray | None = None,
+        *,
+        method: SamplingMethod = "mcmc",
         progressbar: bool | None = None,
         random_seed: RandomState | None = None,
+        sample_kwargs: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> xr.DataTree:
-        """Fit the Bass diffusion model via MCMC.
+        """Fit the Bass diffusion model.
+
+        Thin wrapper around :meth:`ModelFitter.fit`; see there for the full parameter
+        reference.
 
         Parameters
         ----------
         data : xr.Dataset, pd.DataFrame, pd.Series, np.ndarray
             Adoption counts over time. See :func:`to_bass_dataset` for formats.
+        method : str
+            Method used to fit the model. One of ``"mcmc"``, ``"map"``, ``"demz"``,
+            ``"advi"`` or ``"fullrank_advi"``.
         progressbar : bool, optional
             Whether to show the progress bar. Defaults to ``True``.
         random_seed : optional
             Random seed for reproducibility.
+        sample_kwargs : dict, optional
+            Only used by the variational methods; forwarded to ``Approximation.sample``.
         **kwargs
-            Additional arguments forwarded to :func:`pymc.sample`.
+            Additional arguments forwarded to the underlying PyMC routine.
 
         Returns
         -------
@@ -716,38 +1121,14 @@ class BassModel(ModelBuilder):
 
             pp = model.sample_posterior_predictive(X=new_data)
         """
-        ds = to_bass_dataset(data)
-        self.build_model(ds)
-
-        sampler_kwargs = create_sample_kwargs(
-            self.sampler_config, progressbar, random_seed, **kwargs
+        return super().fit(
+            data=data,
+            method=method,
+            progressbar=progressbar,
+            random_seed=random_seed,
+            sample_kwargs=sample_kwargs,
+            **kwargs,
         )
-        var_names = [v.name for v in self.model.free_RVs]
-
-        with self.model:
-            idata = pm.sample(var_names=var_names, **sampler_kwargs)
-            # Assign to the DataTree node, not the ``posterior`` property.
-            # Under arviz>=1.2 InferenceData subclasses xarray.DataTree, so
-            # ``idata.posterior = ...`` sets a shadowing instance attribute and
-            # leaves the actual group unchanged, dropping the deterministics.
-            idata["posterior"] = pm.compute_deterministics(
-                idata.posterior, merge_dataset=True
-            )
-
-        if self.idata is not None:
-            self.idata = self.idata.copy()
-            self.idata.update(idata)
-        else:
-            self.idata = idata
-
-        self.idata["posterior"].attrs["pymc_marketing_version"] = __version__
-
-        if "fit_data" in self.idata:
-            del self.idata["fit_data"]
-
-        self.idata["fit_data"] = xr.DataTree(ds)
-        self.set_idata_attrs(self.idata)
-        return self.idata
 
     def plot_adoption_curve(
         self, **kwargs: Any
