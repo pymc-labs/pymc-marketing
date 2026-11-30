@@ -2151,7 +2151,9 @@ class TestDateAxisMustMatchTheBlocks:
         The last training dates are not the spend just before such a window, so
         ``create_optimization_model`` prepends none and the adstock starts cold.
         ``window_layout`` counts a carry-in of 0 where taking
-        ``effective_carryover_lags()`` would count a full one.
+        ``effective_carryover_lags()`` would count a full one. A later
+        *start_date* then counts a planned date as carry-in, and only that date
+        coming after the training data reveals it.
         """
         mmm = funnel_identity_fitted_mmm
         lags = mmm.effective_carryover_lags()
@@ -2178,6 +2180,41 @@ class TestDateAxisMustMatchTheBlocks:
             response_variable="total_media_contribution_original_scale",
         )
         assert optimizer.num_periods == layout.decisions
+
+        with pytest.raises(
+            ValueError, match="later than the one this model was built with"
+        ):
+            mmm.window_layout(model, start + pd.Timedelta(weeks=1))
+
+    @pytest.mark.parametrize(
+        "weeks_after_training", [1, -13], ids=["after_training", "inside_training"]
+    )
+    def test_window_layout_refuses_a_later_start_date(
+        self, funnel_identity_fitted_mmm, weeks_after_training
+    ):
+        """A start_date later than the model's would turn decisions into carry-in.
+
+        The three blocks would still add up to the date axis, so
+        ``BudgetOptimizer`` could not catch it (#3491). With a full carry-in, the
+        model has more dates before the later start_date than
+        ``create_optimization_model`` prepends, whether the window opens after
+        training or inside it.
+        """
+        mmm = funnel_identity_fitted_mmm
+        lags = mmm.effective_carryover_lags()
+        training_end = pd.Timestamp(mmm.xarray_dataset.coords["date"].values[-1])
+        start = training_end + pd.Timedelta(weeks=weeks_after_training)
+        model = mmm.create_optimization_model(
+            start, start + pd.Timedelta(weeks=self.N_PERIODS - 1)
+        )
+
+        assert mmm.window_layout(model, start) == WindowLayout(
+            carry_in=lags, decisions=self.N_PERIODS, carry_over=lags
+        )
+        with pytest.raises(
+            ValueError, match="later than the one this model was built with"
+        ):
+            mmm.window_layout(model, start + pd.Timedelta(weeks=2))
 
     def test_the_private_window_layout_name_warns(self, funnel_identity_fitted_mmm):
         """The private name released up to 1.5.0 still works, with a warning."""
