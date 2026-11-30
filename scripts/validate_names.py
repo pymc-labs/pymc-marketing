@@ -193,7 +193,7 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
     "mmm/fourier.py": {
         "fourier_mode": (_DEFAULT, 1),
     },
-    "mmm/incrementality.py": {
+    "mmm/incrementality/__init__.py": {
         "adstock": ("name of the component passed to a check", 2),
         "saturation": ("name of the component passed to a check", 1),
         "allocation": ("estimand option", 4),
