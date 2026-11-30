@@ -90,6 +90,8 @@ RESPONSE_SCALE_LIKELIHOODS = (
 #: of that scale.  Rejected under the identity link.
 NON_RESPONSE_SCALE_LIKELIHOODS = {"LogNormal": "log"}
 
+# TODO(pymc-devs/pymc#8676): drop a row once the pinned pymc refuses it;
+# test_mu_overriding_parameters_match_pymc fails when that happens.
 #: Parameters that, when all given, make pymc ignore the ``mu`` the model
 #: passes in, by distribution name.  pymc reads them before ``mu``, so the
 #: linear predictor would have no path to the observed variable.
@@ -229,12 +231,13 @@ def _reject_mu_overriding_parameters(likelihood: Prior) -> None:
     given = set(inner.parameters)
     if overriding <= given:
         dist_name = inner.distribution
-        named = sorted(given & {"alpha", "beta"})
+        # Everything but keeps_mu goes: Beta ignores nu when sigma is given.
+        drop = ", ".join(sorted(given - {keeps_mu}))
         raise ValueError(
-            f"Likelihood '{dist_name}' with {named} ignores 'mu': pymc "
-            "uses those parameters instead of the linear predictor, so no "
-            "channel, control or intercept term would reach the target. "
-            f"Drop {named} and give '{dist_name}' a '{keeps_mu}' instead. "
+            f"Likelihood '{dist_name}' given {drop} ignores 'mu': pymc builds "
+            "it without the linear predictor, so no channel, control or "
+            f"intercept term would reach the target. Drop {drop}; with 'mu' "
+            f"from the model, '{dist_name}' needs only a '{keeps_mu}'. "
             "A model already fitted with this likelihood must be refit: its "
             "posterior never saw the target through 'mu'."
         )
@@ -927,8 +930,6 @@ class LinkSpec(ABC):
                     "kwargs['model_config']['likelihood']\n"
                     "    mmm = MMM(**kwargs)"
                 )
-            # The non-identity links accept none of these distributions, so
-            # their own error below already covers them.
             _reject_mu_overriding_parameters(likelihood)
             if dist_name not in RESPONSE_SCALE_LIKELIHOODS:
                 warnings.warn(
@@ -952,6 +953,7 @@ class LinkSpec(ABC):
                 f"Using an incompatible likelihood will produce incorrect "
                 f"decomposition and optimisation results."
             )
+        _reject_mu_overriding_parameters(likelihood)
 
     @staticmethod
     def validate_likelihood_support(
