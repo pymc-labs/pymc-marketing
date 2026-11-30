@@ -32,7 +32,6 @@ from pymc.backends.base import MultiTrace
 from pymc.model.core import Model
 from pymc.util import RandomState
 from pymc.variational.callbacks import CheckParametersConvergence
-from pymc_extras.deserialize import DeserializableError, deserialize
 from pymc_extras.printing import model_table
 from rich.table import Table
 
@@ -397,13 +396,10 @@ class ModelIO:
         back to tuples (for ``dims``) or numpy arrays (everything else) to undo
         the JSON round-trip.
         """
-        from pymc_marketing.serialization import serialization
-
-        def _looks_like_prior_spec(value: Any) -> bool:
-            return isinstance(value, dict) and (
-                isinstance(value.get("dist"), str)
-                or (isinstance(value.get("class"), str) and "data" in value)
-            )
+        from pymc_marketing.serialization import (
+            _looks_like_prior_spec,
+            serialization,
+        )
 
         def _format(d: dict) -> dict:
             for key, value in d.items():
@@ -412,20 +408,10 @@ class ModelIO:
                 # Must precede the generic dict branch: recursing first would
                 # rebuild the nested ``dist`` and leave the wrapper unreadable.
                 elif _looks_like_prior_spec(value):
-                    try:
-                        d[key] = deserialize(value)
-                    except DeserializableError as err:
-                        # ``deserialize`` raises this for two different
-                        # situations. With ``__cause__`` unset, no registered
-                        # deserializer matched, so this is an unrelated config
-                        # mapping that merely uses these keys: recurse rather
-                        # than making the whole model unloadable. With
-                        # ``__cause__`` set, a deserializer did match and its
-                        # ``from_dict`` failed, which is a real error and must
-                        # not be silently downgraded to a raw dict.
-                        if err.__cause__ is not None:
-                            raise
-                        d[key] = _format(value)
+                    prior = serialization._deserialize_prior_spec(value)
+                    # None: an unrelated config mapping that merely uses these
+                    # keys, so recurse rather than make the model unloadable.
+                    d[key] = _format(value) if prior is None else prior
                 elif isinstance(value, dict):
                     d[key] = _format(value)
                 elif isinstance(value, list):

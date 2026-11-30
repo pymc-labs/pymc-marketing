@@ -2403,6 +2403,13 @@ class TestSerializationIntegration:
         assert isinstance(loaded.model_config["intercept"], Scaled)
         assert loaded.model_config["intercept"].factor == 2.0
 
+        # The documented recovery: refresh the attrs, then save again.
+        loaded.set_idata_attrs()
+        new_fname = str(tmp_path / "model_resaved.nc")
+        loaded.save(new_fname)
+        resaved = MMM.load(new_fname)
+        assert isinstance(resaved.model_config["intercept"], Scaled)
+
     def test_roundtrip_with_tvp(self, minimal_fit_data, tmp_path, mock_pymc_sample):
         """Save/load with time-varying parameters (HSGP) preserves HSGP config."""
         X, y = minimal_fit_data

@@ -172,7 +172,10 @@ class TypeRegistry:
         ``serializer`` and ``deserializer`` belong to the key they are registered
         under: :meth:`serialize` uses the ``serializer`` of the written key (a
         custom serializer writes ``__type__`` itself; use :meth:`key_for`), and a
-        dict is loaded with the ``deserializer`` of its ``__type__``. Registering
+        dict is loaded with the ``deserializer`` of its ``__type__``. A custom
+        serializer may also write a shape without ``__type__`` (``Scaled`` writes
+        its pymc-extras ``class``/``data`` shape), which :meth:`deserialize` does
+        not read and ``pymc_extras.deserialize`` does. Registering
         a key for another class makes it load that class, and the previous class
         stops writing it.
 
@@ -268,7 +271,12 @@ class TypeRegistry:
         return self.key_for(obj.__class__) in self._registry
 
     def serialize(self, obj: Serializable) -> dict[str, Any]:
-        """Serialize an object to a JSON-safe dict with ``__type__`` key."""
+        """Serialize an object to a JSON-safe dict.
+
+        The dict has a ``__type__`` key, unless the type was registered with a
+        custom serializer that writes another shape, such as ``Scaled``, whose
+        output is read by ``pymc_extras.deserialize``.
+        """
         type_key = self.key_for(obj.__class__)
         if type_key not in self._registry:
             raise KeyError(
@@ -427,11 +435,7 @@ class TypeRegistry:
             if Key.TYPE in value:
                 return self.deserialize(value)
 
-            # A Prior spec, or a pymc-extras wrapper such as Scaled or
-            # Censored, which ``to_dict`` writes as a ``class``/``data`` pair.
-            if isinstance(value.get("dist"), str) or (
-                isinstance(value.get("class"), str) and "data" in value
-            ):
+            if _looks_like_prior_spec(value):
                 prior = self._deserialize_prior_spec(value)
                 if prior is not None:
                     return prior
@@ -447,15 +451,33 @@ class TypeRegistry:
         return value
 
     def _deserialize_prior_spec(self, data: dict[str, Any]) -> Any | None:
-        """Deserialize a Prior spec dict."""
+        """Deserialize a Prior spec dict, or return None if no reader matches."""
         from pymc_extras.deserialize import DeserializableError, deserialize
 
         try:
             return deserialize(data)
         except DeserializableError as err:
+            # ``deserialize`` raises this for two different situations. With
+            # ``__cause__`` unset, no registered deserializer matched, so this is
+            # an unrelated config mapping that merely uses these keys. With
+            # ``__cause__`` set, a deserializer did match and its ``from_dict``
+            # failed, which is a real error and must not be downgraded to a raw
+            # dict.
             if err.__cause__ is not None:
                 raise
             return None
+
+
+def _looks_like_prior_spec(value: Any) -> bool:
+    """Check whether a dict is a Prior spec or a pymc-extras wrapper.
+
+    A Prior spec has a string ``dist``. Wrappers such as ``Scaled`` or
+    ``Censored`` are written by ``to_dict`` as a ``class``/``data`` pair.
+    """
+    return isinstance(value, dict) and (
+        isinstance(value.get("dist"), str)
+        or (isinstance(value.get("class"), str) and "data" in value)
+    )
 
 
 def _merge_shared_decompositions(config: dict[str, Any]) -> dict[str, Any]:
