@@ -576,7 +576,7 @@ def subsample_draws(
 
     See Also
     --------
-    pymc_marketing.mmm.incrementality.subsample_draws_per_chain :
+    pymc_marketing.mmm.incrementality.posterior.subsample_draws_per_chain :
         Keeps the same draws in every chain under their own labels; the
         :class:`~pymc_marketing.mmm.incrementality.Incrementality` methods
         subsample with it.

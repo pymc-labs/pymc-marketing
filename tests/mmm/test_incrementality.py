@@ -82,6 +82,41 @@ from pymc_marketing.mmm.incrementality import (
     kernel_trailing_lags,
     subsample_draws_per_chain,
 )
+from pymc_marketing.mmm.incrementality import carryover as carryover_module
+from pymc_marketing.mmm.incrementality import kernel as kernel_module
+from pymc_marketing.mmm.incrementality import posterior as posterior_module
+from pymc_marketing.mmm.incrementality import preparation as preparation_module
+from pymc_marketing.mmm.incrementality.arguments import _validate_horizon
+from pymc_marketing.mmm.incrementality.carryover import _stack_current_future
+from pymc_marketing.mmm.incrementality.closed_form import (
+    _cut_periods,
+    _lags_within_window,
+    _saturated_media,
+    _sum_by_period,
+)
+from pymc_marketing.mmm.incrementality.guards import _check_reach_supports_split
+from pymc_marketing.mmm.incrementality.kernel import (
+    _adstock_kernel,
+    _adstock_parameters,
+)
+from pymc_marketing.mmm.incrementality.periods import (
+    _create_period_groups,
+    _current_window_end,
+    _tail_dates,
+    _validate_input,
+)
+from pymc_marketing.mmm.incrementality.pipeline import (
+    _carryover_lags,
+    _join_sample_blocks,
+)
+from pymc_marketing.mmm.incrementality.preparation import _probe_reach
+from pymc_marketing.mmm.incrementality.readouts import _append_unobserved_tail
+from pymc_marketing.mmm.incrementality.reducers import _build_reducer, _stack_samples
+from pymc_marketing.mmm.incrementality.reduction import (
+    _path_deltas,
+    _terms_off_on_window,
+)
+from pymc_marketing.mmm.incrementality.spend import _aggregate_spend
 from pymc_marketing.mmm.link import LinkFunction
 from pymc_marketing.mmm.spend_reach import (
     LINEAR_PREDICTOR,
@@ -220,7 +255,7 @@ def compute_ground_truth_incremental_by_period(
     incr = mmm.incrementality
     start_date = dates[0] if start_date is None else pd.Timestamp(start_date)
     end_date = dates[-1] if end_date is None else pd.Timestamp(end_date)
-    periods = incr._create_period_groups(start_date, end_date, frequency)
+    periods = _create_period_groups(incr.data.dates, start_date, end_date, frequency)
 
     # Evaluate baseline once (reused for all periods), always in original scale
     baseline_contrib = evaluate_channel_contribution(
@@ -353,7 +388,9 @@ def compute_log_link_ground_truth_by_period(
 
     start = dates[0] if start_date is None else pd.to_datetime(start_date)
     end = dates[-1] if end_date is None else pd.to_datetime(end_date)
-    periods = mmm.incrementality._create_period_groups(start, end, frequency)
+    periods = _create_period_groups(
+        mmm.incrementality.data.dates, start, end, frequency
+    )
     if l_max is None:
         l_max = mmm.adstock.l_max
     freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
@@ -1232,7 +1269,7 @@ class TestIncrementality:
         """Test that _aggregate_spend delegates correctly to data wrapper."""
         incr = simple_fitted_mmm.incrementality
 
-        spend_incr = incr._aggregate_spend(frequency="monthly")
+        spend_incr = _aggregate_spend(incr, frequency="monthly")
 
         data_monthly = simple_fitted_mmm.data.aggregate_time(
             period="monthly", method="sum"
@@ -1246,7 +1283,8 @@ class TestIncrementality:
         incr, _ = incrementality_lite
 
         with pytest.raises(ValueError, match="falls in the middle of a"):
-            incr._create_period_groups(
+            _create_period_groups(
+                incr.data.dates,
                 pd.Timestamp("2023-01-01"),
                 pd.Timestamp("2023-02-15"),
                 "monthly",
@@ -1262,21 +1300,21 @@ class TestHelperMethods:
         dates = incr.data.dates
 
         # None dates default to data bounds
-        start, end = incr._validate_input(None, None)
+        start, end = _validate_input(incr, None, None)
         assert start == dates[0]
         assert end == dates[-1]
 
         # Start before data raises
         with pytest.raises(ValueError, match="before fitted data"):
-            incr._validate_input("1900-01-01", None)
+            _validate_input(incr, "1900-01-01", None)
 
         # End after data raises
         with pytest.raises(ValueError, match="after fitted data"):
-            incr._validate_input(None, "2099-12-31")
+            _validate_input(incr, None, "2099-12-31")
 
         # Reversed range raises
         with pytest.raises(ValueError, match="is after"):
-            incr._validate_input(dates[-1], dates[0])
+            _validate_input(incr, dates[-1], dates[0])
 
     def test_an_interior_window_reaches_l_max_either_side(self, incrementality_lite):
         """An interior period reaches l_max fitted dates either side."""
@@ -1325,7 +1363,7 @@ class TestHelperMethods:
         incr, l_max = incrementality_lite
         dates = incr.data.dates
         freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
-        periods = incr._create_period_groups(dates[0], dates[-1], "monthly")
+        periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], "monthly")
 
         windows = EvaluationWindows.build(
             periods=periods,
@@ -1349,7 +1387,7 @@ class TestHelperMethods:
         baseline_array = incr.data.get_channel_spend().values
         extra_shape = baseline_array.shape[1:]
 
-        periods = incr._create_period_groups(dates[0], dates[-1], "monthly")
+        periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], "monthly")
         windows = EvaluationWindows.build(
             periods=periods, dates=dates, l_max=l_max, freq_offset=freq_offset
         )
@@ -1384,7 +1422,9 @@ class TestHelperMethods:
         extra_shape = baseline_array.shape[1:]
 
         # Use "original" frequency: each period is a single date
-        periods = incr._create_period_groups(dates[0], dates[-1], "original")
+        periods = _create_period_groups(
+            incr.data.dates, dates[0], dates[-1], "original"
+        )
         windows = EvaluationWindows.build(
             periods=periods, dates=dates, l_max=l_max, freq_offset=freq_offset
         )
@@ -1422,7 +1462,8 @@ class TestHelperMethods:
         incr, _ = incrementality_lite
 
         with pytest.raises(ValidationError):
-            incr._create_period_groups(
+            _create_period_groups(
+                incr.data.dates,
                 pd.Timestamp("2023-01-01"),
                 pd.Timestamp("2023-03-31"),
                 "biweekly",  # invalid
@@ -1494,13 +1535,15 @@ class TestConvenienceFunctions:
         incr = simple_fitted_mmm.incrementality
 
         # Get actual spend and inject a zero entry
-        spend = incr._aggregate_spend("original")
+        spend = _aggregate_spend(incr, "original")
         zero_spend = spend.copy(deep=True)
         zero_date = zero_spend.date.values[0]
         zero_channel = zero_spend.channel.values[0]
         zero_spend.loc[dict(date=zero_date, channel=zero_channel)] = 0.0
 
-        with patch.object(incr, "_aggregate_spend", return_value=zero_spend):
+        with patch.object(
+            incrementality_module, "_aggregate_spend", return_value=zero_spend
+        ):
             roas = incr.contribution_over_spend(frequency="original")
 
         # Where spend is zero, ROAS should be NaN
@@ -1602,7 +1645,7 @@ class TestStackSamples:
             coords={"country": ["US", "UK"]},
         )
 
-        stacked = Incrementality._stack_samples(da)
+        stacked = _stack_samples(da)
 
         assert stacked.dims == ("sample", "country")
         assert stacked.coords["country"].values.tolist() == ["US", "UK"]
@@ -1618,7 +1661,7 @@ class TestStackSamples:
             dims=("chain", "draw"),
         )
 
-        stacked = Incrementality._stack_samples(da)
+        stacked = _stack_samples(da)
 
         assert stacked.dims == ("sample",)
         np.testing.assert_allclose(stacked.values, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
@@ -1685,7 +1728,7 @@ class TestSubsampleDraws:
         with pytest.warns(
             FutureWarning, match=r"incrementality\.subsample_draws_per_chain"
         ):
-            subsample = incrementality_module._subsample_draws_per_chain(
+            subsample = posterior_module._subsample_draws_per_chain(
                 posterior, num_samples=2, random_state=0
             )
 
@@ -2276,12 +2319,12 @@ class TestLinkDispatch:
 
     def test_identity_link_uses_identity_reducer(self, simple_fitted_mmm):
         incr = simple_fitted_mmm.incrementality
-        reducer = incr._build_reducer(incr.idata.posterior.dataset, "median")
+        reducer = _build_reducer(incr, incr.idata.posterior.dataset, "median")
         assert isinstance(reducer, IdentityLinkReducer)
 
     def test_log_link_uses_log_reducer(self, log_link_fitted_mmm):
         incr = log_link_fitted_mmm.incrementality
-        reducer = incr._build_reducer(incr.idata.posterior.dataset, "median")
+        reducer = _build_reducer(incr, incr.idata.posterior.dataset, "median")
         assert isinstance(reducer, LogLinkReducer)
 
     def test_unknown_link_raises_not_implemented(self, simple_fitted_mmm):
@@ -2354,7 +2397,7 @@ class TestLinkDispatch:
         posterior = incr.idata.posterior.dataset.drop_vars("mu_original_scale")
 
         with pytest.raises(ValueError, match="mu_original_scale"):
-            incr._build_reducer(posterior, "median")
+            _build_reducer(incr, posterior, "median")
 
     def test_fixed_sigma_lognormal_refuses_mean_central_tendency(
         self, log_link_fixed_sigma_fitted_mmm
@@ -2485,7 +2528,7 @@ class TestMediatedMuEffects:
         full = incr.compute_incremental_contribution(frequency="all_time")
 
         monkeypatch.setattr(
-            incrementality_module, "resolve_channel_dependent_effects", lambda model: ()
+            preparation_module, "resolve_channel_dependent_effects", lambda model: ()
         )
         with pytest.raises(NotImplementedError, match="Some path from spend"):
             incr.compute_incremental_contribution(frequency="all_time")
@@ -2510,14 +2553,14 @@ class TestMediatedMuEffects:
     def probed(self, monkeypatch):
         """Every :class:`ProbedReach` ``_probe_reach`` returns during the test."""
         results = []
-        probe_reach = Incrementality._probe_reach
+        probe_reach = _probe_reach
 
-        def spy(self, *args, **kwargs):
-            result = probe_reach(self, *args, **kwargs)
+        def spy(fitted, *args, **kwargs):
+            result = probe_reach(fitted, *args, **kwargs)
             results.append(result)
             return result
 
-        monkeypatch.setattr(Incrementality, "_probe_reach", spy)
+        monkeypatch.setattr(preparation_module, "_probe_reach", spy)
         return results
 
     def test_the_retained_baseline_drops_the_predictor(
@@ -3078,7 +3121,9 @@ class TestMediatedMuEffects:
         incr, l_max = incrementality_lite
         dates = incr.data.dates
         freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
-        periods = incr._create_period_groups(dates[0], dates[-1], "original")
+        periods = _create_period_groups(
+            incr.data.dates, dates[0], dates[-1], "original"
+        )
         windows = EvaluationWindows.build(
             periods=periods, dates=dates, l_max=l_max, freq_offset=freq_offset
         )
@@ -3100,7 +3145,7 @@ class TestMediatedMuEffects:
         dates = incr.data.dates
         freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
         baseline_array = incr.data.get_channel_spend().values
-        periods = incr._create_period_groups(dates[0], dates[-1], frequency)
+        periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
         windows = EvaluationWindows.build(
             periods=periods, dates=dates, l_max=l_max, freq_offset=freq_offset
         )
@@ -4026,6 +4071,15 @@ def no_carryover_fitted_mmm(simple_mmm_data):
     return _fit_custom_mmm(simple_mmm_data, adstock=GeometricAdstock(l_max=1))
 
 
+def forbid_evaluation(monkeypatch):
+    """Make evaluating the periods fail, to show a check runs before it."""
+
+    def evaluated(*args, **kwargs):
+        raise AssertionError("the periods were evaluated")
+
+    monkeypatch.setattr(CounterfactualEvaluator, "iter_counterfactual", evaluated)
+
+
 class TestSplitIncrementalContribution:
     """``split_incremental_contribution_over_time`` and its reduction.
 
@@ -4057,15 +4111,6 @@ class TestSplitIncrementalContribution:
     def _any_nan_per_row(values):
         """Whether each spend date has a NaN anywhere in its cells."""
         return values.isnull().any([d for d in values.dims if d != "spend_date"])
-
-    @staticmethod
-    def _evaluation_forbidden(monkeypatch):
-        """Make evaluating the periods fail, to show a check runs before it."""
-
-        def evaluated(*args, **kwargs):
-            raise AssertionError("the periods were evaluated")
-
-        monkeypatch.setattr(CounterfactualEvaluator, "iter_counterfactual", evaluated)
 
     @pytest.mark.parametrize(
         "model_fixture, frequency, counterfactual_spend_factor",
@@ -4534,7 +4579,7 @@ class TestSplitIncrementalContribution:
         """No measured horizon means no future share, known before evaluating."""
         mmm = global_normalization_fitted_mmm
         assert mmm.adstock.mode == ConvMode.After
-        self._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
         with pytest.raises(ValueError, match="full date axis"):
             mmm.incrementality.split_incremental_contribution_current_future(
                 frequency="monthly"
@@ -4683,7 +4728,7 @@ class TestSplitIncrementalContribution:
         self, simple_fitted_mmm, monkeypatch, frequency, horizon, match
     ):
         """A bad horizon fails before any period is evaluated."""
-        self._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
         with pytest.raises(ValueError, match=match):
             simple_fitted_mmm.incrementality.split_incremental_contribution_current_future(
                 frequency=frequency, horizon=horizon
@@ -5136,7 +5181,7 @@ class TestAllocationEstimand:
         self, request, monkeypatch, model_fixture, error, match
     ):
         mmm = request.getfixturevalue(model_fixture)
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(error, match=match):
             self._allocation(mmm, frequency="monthly")
@@ -5144,7 +5189,7 @@ class TestAllocationEstimand:
     def test_a_leading_kernel_raises_before_evaluating(
         self, non_after_fitted_mmm, monkeypatch
     ):
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(NotImplementedError, match=r"ConvMode\.After"):
             self._allocation(non_after_fitted_mmm, frequency="monthly")
@@ -5169,7 +5214,7 @@ class TestAllocationEstimand:
             adstock=GeometricAdstock(l_max=4),
             adstock_first=False,
         )
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(NotImplementedError, match="dies out within the fitted"):
             self._allocation(mmm, frequency="monthly")
@@ -5204,7 +5249,7 @@ class TestAllocationEstimand:
         logger = logging.getLogger("pymc.sampling.forward")
 
         with caplog.at_level(logging.INFO, logger=logger.name):
-            with incrementality_module._quiet_posterior_predictive_log():
+            with posterior_module._quiet_posterior_predictive_log():
                 logger.info("Sampling: [x]")
                 logger.info("something else")
 
@@ -5268,7 +5313,7 @@ class TestAllocationInputGuards:
             LogisticSaturation(),
             adstock=GeometricAdstock(l_max=4),
         )
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(NotImplementedError, match="negative channel data"):
             self._allocation(mmm)
@@ -5291,7 +5336,7 @@ class TestAllocationInputGuards:
         mmm = simple_fitted_mmm
         pruned = mmm.idata.posterior.dataset.drop_vars("adstock_alpha")
         monkeypatch.setattr(mmm.idata.posterior, "dataset", pruned, raising=False)
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(ValueError, match=r"adstock_alpha.*posterior"):
             self._allocation(mmm)
@@ -5316,7 +5361,7 @@ class TestAllocationInputGuards:
             LogisticSaturation(),
             adstock=SquaredGeometric(l_max=4, normalize=False),
         )
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(NotImplementedError, match="linear convolution"):
             self._allocation(mmm)
@@ -5332,7 +5377,7 @@ class TestAllocationInputGuards:
                 l_max=4, normalize=False, priors={"alpha": 0.3}
             ),
         )
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(NotImplementedError, match="non-negative"):
             self._allocation(mmm)
@@ -5356,7 +5401,7 @@ class TestAllocationInputGuards:
             adstock=GeometricAdstock(l_max=3),
             adstock_first=adstock_first,
         )
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(
             NotImplementedError,
@@ -5439,17 +5484,17 @@ class TestAllocationInputGuards:
         posterior = mmm.idata.posterior.dataset
         incrementality = mmm.incrementality
 
-        kept = incrementality._adstock_parameters(posterior)
-        pruned = incrementality._adstock_parameters(
-            posterior.drop_vars("adstock_alpha_alpha")
+        kept = _adstock_parameters(incrementality, posterior)
+        pruned = _adstock_parameters(
+            incrementality, posterior.drop_vars("adstock_alpha_alpha")
         )
 
         assert set(kept.data_vars) == {"adstock_alpha", "adstock_alpha_alpha"}
         assert set(pruned.data_vars) == {"adstock_alpha"}
         xr.testing.assert_allclose(
-            incrementality._adstock_kernel(posterior, divides=True),
-            incrementality._adstock_kernel(
-                posterior.drop_vars("adstock_alpha_alpha"), divides=True
+            _adstock_kernel(incrementality, posterior, divides=True),
+            _adstock_kernel(
+                incrementality, posterior.drop_vars("adstock_alpha_alpha"), divides=True
             ),
         )
 
@@ -5458,7 +5503,7 @@ class TestAllocationInputGuards:
     ):
         mmm = simple_fitted_mmm
 
-        kept = mmm.incrementality._adstock_parameters(mmm.idata.posterior.dataset)
+        kept = _adstock_parameters(mmm.incrementality, mmm.idata.posterior.dataset)
 
         assert set(kept.data_vars) == {"adstock_alpha"}
         assert kept.sizes["draw"] == mmm.idata.posterior.dataset.sizes["draw"]
@@ -5481,7 +5526,7 @@ class TestAllocationInputGuards:
             )
         )
 
-        kept = Incrementality._adstock_parameters(mmm, posterior)
+        kept = _adstock_parameters(mmm, posterior)
 
         assert set(kept.data_vars) == {"adstock_alpha", "adstock_alpha_alpha"}
 
@@ -5499,7 +5544,7 @@ class TestAllocationInputGuards:
             and cls.__module__ == adstock_module.__name__
         }
 
-        assert defined == set(incrementality_module.BUILTIN_ADSTOCKS)
+        assert defined == set(kernel_module.BUILTIN_ADSTOCKS)
 
     def test_a_nonlinear_custom_adstock_is_refused_with_adstock_last(
         self, simple_mmm_data, monkeypatch
@@ -5517,7 +5562,7 @@ class TestAllocationInputGuards:
             adstock=SquaredOutputGeometric(l_max=4, normalize=False),
             adstock_first=False,
         )
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(NotImplementedError, match="linear convolution"):
             self._allocation(mmm)
@@ -5573,7 +5618,7 @@ class TestAllocationInputGuards:
         )
         pruned = mmm.idata.posterior.dataset.drop_vars("adstock_alpha")
         monkeypatch.setattr(mmm.idata.posterior, "dataset", pruned, raising=False)
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(ValueError, match=r"adstock_alpha.*posterior"):
             self._allocation(mmm)
@@ -5651,8 +5696,8 @@ class TestAllocationInputGuards:
         assert not any("homogeneity" in n for n in json.loads(matrix.attrs["warnings"]))
 
     def test_a_subclass_of_a_built_in_adstock_is_not_built_in(self):
-        assert incrementality_module._is_builtin_adstock(GeometricAdstock(l_max=2))
-        assert not incrementality_module._is_builtin_adstock(DoubledGeometric(l_max=2))
+        assert kernel_module._is_builtin_adstock(GeometricAdstock(l_max=2))
+        assert not kernel_module._is_builtin_adstock(DoubledGeometric(l_max=2))
 
 
 def _assert_same_matrix(closed, pipeline):
@@ -5973,10 +6018,10 @@ class TestClosedFormMatrix:
         incrementality = mmm.incrementality
         posterior = mmm.idata.posterior.dataset
 
-        saturated = incrementality._saturated_media(posterior, 0.0)
+        saturated = _saturated_media(incrementality, posterior, 0.0)
         saturated = saturated * float(mmm.data.get_target_scale())
-        weights = incrementality._adstock_kernel(posterior, divides=False)
-        rebuilt = sum(incrementality_module._adstock_terms(weights, saturated))
+        weights = _adstock_kernel(incrementality, posterior, divides=False)
+        rebuilt = sum(kernel_module._adstock_terms(weights, saturated))
 
         stored = posterior["channel_contribution_original_scale"]
         np.testing.assert_allclose(
@@ -5995,7 +6040,7 @@ class TestClosedFormProbeGuards:
 
     @pytest.fixture(autouse=True)
     def _nothing_is_evaluated(self, monkeypatch):
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
     def test_a_saturation_that_carries_spend_past_the_kernel_is_refused(
         self, simple_mmm_data
@@ -6323,7 +6368,7 @@ class TestClosedFormCurrentFuture:
         )
         complete = closed.sel(spend_date=closed.complete)
         share = mmm.adstock.cumulative_weights(
-            mmm.incrementality._adstock_parameters(mmm.idata.posterior.dataset),
+            _adstock_parameters(mmm.incrementality, mmm.idata.posterior.dataset),
             horizon,
             progressbar=False,
         )
@@ -6402,7 +6447,7 @@ class TestClosedFormCurrentFuture:
         mmm = _fit_custom_mmm(
             simple_mmm_data, adstock=GeometricAdstock(l_max=4), adstock_first=False
         )
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         split = mmm.incrementality.split_incremental_contribution_current_future(
             frequency="monthly", method="closed_form"
@@ -6426,7 +6471,7 @@ class TestClosedFormCurrentFuture:
     def test_a_horizon_the_split_cannot_use_raises_before_evaluating(
         self, adstock_last_fitted_mmm, monkeypatch, kwargs, match
     ):
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(ValueError, match=match):
             adstock_last_fitted_mmm.incrementality.split_incremental_contribution_current_future(
@@ -6434,7 +6479,7 @@ class TestClosedFormCurrentFuture:
             )
 
     def test_adstock_first_is_refused(self, simple_fitted_mmm, monkeypatch):
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         # The split has no estimand, so the message must not suggest one.
         with pytest.raises(
@@ -6455,7 +6500,7 @@ class TestClosedFormCurrentFuture:
             adstock=GeometricAdstock(l_max=3),
             adstock_first=False,
         )
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
         with pytest.raises(
             NotImplementedError,
@@ -6657,7 +6702,7 @@ class TestClosedFormGuards:
 
     @pytest.fixture(autouse=True)
     def _nothing_is_evaluated(self, monkeypatch):
-        TestSplitIncrementalContribution._evaluation_forbidden(monkeypatch)
+        forbid_evaluation(monkeypatch)
 
     @pytest.mark.parametrize("estimand", ["counterfactual", "allocation"])
     def test_adstock_first_is_refused(self, simple_fitted_mmm, estimand):
@@ -6732,7 +6777,7 @@ class TestAllocationHelpers:
         periods = [(dates[1], dates[2]), (dates[3], dates[3])]
 
         np.testing.assert_array_equal(
-            incrementality_module._row_of_dates(dates, periods), [-1, 0, 0, 1, -1]
+            carryover_module._row_of_dates(dates, periods), [-1, 0, 0, 1, -1]
         )
 
     def test_scatter_by_cohort_places_a_lag_by_its_spend_date(self):
@@ -6741,7 +6786,7 @@ class TestAllocationHelpers:
         landed = np.arange(1.0, 5.0).reshape(1, 1, 4)
         values = np.zeros((1, 1, 2, 4))
 
-        incrementality_module._scatter_by_cohort(values, landed, row_of=row_of, lag=1)
+        carryover_module._scatter_by_cohort(values, landed, row_of=row_of, lag=1)
 
         # Spent on 0 and 1 (row 0) lands on 1 and 2; spent on 2 (row 1) on 3;
         # what was spent on 3 would land past the axis.
@@ -6752,7 +6797,7 @@ class TestAllocationHelpers:
     def test_scatter_by_cohort_ignores_a_lag_longer_than_the_axis(self):
         values = np.zeros((1, 1, 1, 2))
 
-        incrementality_module._scatter_by_cohort(
+        carryover_module._scatter_by_cohort(
             values, np.ones((1, 1, 2)), row_of=np.array([0, 0]), lag=3
         )
 
@@ -6766,7 +6811,7 @@ class TestAllocationHelpers:
             dims=("date", "channel"),
         )
 
-        terms = list(incrementality_module._adstock_terms(weights, spend))
+        terms = list(kernel_module._adstock_terms(weights, spend))
         convolved = batched_convolution(
             ptx.as_xtensor(spend.values, dims=spend.dims),
             ptx.as_xtensor(weights.values, dims=("lag",)),
@@ -6847,7 +6892,7 @@ class TestSplitIncrementalContributionHelpers:
     ]
 
     def _month_rows(self):
-        return incrementality_module._row_of_dates(self.WEEKS, self.MONTHS)
+        return carryover_module._row_of_dates(self.WEEKS, self.MONTHS)
 
     @pytest.mark.parametrize(
         "lags, expected",
@@ -6855,7 +6900,7 @@ class TestSplitIncrementalContributionHelpers:
     )
     def test_current_window_end(self, lags, expected):
         """A zero lag leaves an off-anchor period end where it is."""
-        end = Incrementality._current_window_end(
+        end = _current_window_end(
             pd.Timestamp("2023-01-31"), lags=lags, freq_offset=self.WEEKLY
         )
 
@@ -6873,7 +6918,7 @@ class TestSplitIncrementalContributionHelpers:
         """
         current_end = pd.DatetimeIndex([end for _, end in self.MONTHS])
 
-        spent, counted = Incrementality._lags_within_window(
+        spent, counted = _lags_within_window(
             self.WEEKS,
             self._month_rows(),
             current_end,
@@ -6890,14 +6935,14 @@ class TestSplitIncrementalContributionHelpers:
         periods = [(date, date) for date in self.WEEKS]
         current_end = pd.DatetimeIndex(
             [
-                Incrementality._current_window_end(end, lags=1, freq_offset=self.WEEKLY)
+                _current_window_end(end, lags=1, freq_offset=self.WEEKLY)
                 for _, end in periods
             ]
         )
 
-        _, counted = Incrementality._lags_within_window(
+        _, counted = _lags_within_window(
             self.WEEKS,
-            incrementality_module._row_of_dates(self.WEEKS, periods),
+            carryover_module._row_of_dates(self.WEEKS, periods),
             current_end,
             l_max=4,
             max_lag=3,
@@ -6916,7 +6961,7 @@ class TestSplitIncrementalContributionHelpers:
         """
         current_end = pd.DatetimeIndex([end for _, end in self.MONTHS])
 
-        cut, current_unobserved, future_unobserved = Incrementality._cut_periods(
+        cut, current_unobserved, future_unobserved = _cut_periods(
             self.WEEKS,
             self._month_rows(),
             current_end,
@@ -6932,7 +6977,7 @@ class TestSplitIncrementalContributionHelpers:
         """A one-weight kernel lands on its spend date, inside the data."""
         current_end = pd.DatetimeIndex([end for _, end in self.MONTHS])
 
-        cut, current_unobserved, future_unobserved = Incrementality._cut_periods(
+        cut, current_unobserved, future_unobserved = _cut_periods(
             self.WEEKS,
             self._month_rows(),
             current_end,
@@ -6946,12 +6991,10 @@ class TestSplitIncrementalContributionHelpers:
         """Contiguous dates add up per period; a period without dates is zero."""
         values = np.array([1.0, 2.0, 3.0, 4.0]).reshape(1, 1, 4)
 
-        summed = Incrementality._sum_by_period(values, np.array([0, 0, 2, 2]), 3)
+        summed = _sum_by_period(values, np.array([0, 0, 2, 2]), 3)
 
         np.testing.assert_array_equal(summed, [[[3.0, 0.0, 7.0]]])
-        assert Incrementality._sum_by_period(
-            values[:, :, :0], np.array([], int), 2
-        ).shape == (1, 1, 2)
+        assert _sum_by_period(values[:, :, :0], np.array([], int), 2).shape == (1, 1, 2)
 
     @pytest.mark.parametrize(
         "horizon, frequency, error, match",
@@ -6965,7 +7008,7 @@ class TestSplitIncrementalContributionHelpers:
     def test_validate_horizon_refuses(self, horizon, frequency, error, match):
         """Non-integers, ``bool``, negatives, and positives off ``original``."""
         with pytest.raises(error, match=match):
-            Incrementality._validate_horizon(horizon, frequency)
+            _validate_horizon(horizon, frequency)
 
     @pytest.mark.parametrize(
         "horizon, frequency, lags",
@@ -6979,7 +7022,7 @@ class TestSplitIncrementalContributionHelpers:
     )
     def test_validate_horizon_returns_the_lags(self, horizon, frequency, lags):
         """An accepted ``horizon`` comes back as a plain ``int`` of lags."""
-        result = Incrementality._validate_horizon(horizon, frequency)
+        result = _validate_horizon(horizon, frequency)
 
         assert result == lags
         assert type(result) is int
@@ -6988,16 +7031,16 @@ class TestSplitIncrementalContributionHelpers:
         """The measured horizon is the last lag allowed, not the first refused."""
         reach = SpendReach(effective_l_max=4, requires_full_axis=False, max_lag=3)
 
-        Incrementality._check_reach_supports_split(reach, lags=3)
+        _check_reach_supports_split(reach, lags=3)
         with pytest.raises(ValueError, match=r"horizon must be in 0\.\.3"):
-            Incrementality._check_reach_supports_split(reach, lags=4)
+            _check_reach_supports_split(reach, lags=4)
 
     def test_a_full_axis_reach_supports_no_split(self):
         """Without a measured horizon even the same-period split is refused."""
         reach = SpendReach(effective_l_max=4, requires_full_axis=True)
 
         with pytest.raises(ValueError, match="full date axis"):
-            Incrementality._check_reach_supports_split(reach, lags=0)
+            _check_reach_supports_split(reach, lags=0)
 
     def _split(self, band, *, start, end, lags, dates, tail_lags):
         """Split *band* through :class:`PeriodCurrentFuture`, in one block."""
@@ -7106,7 +7149,7 @@ class TestSplitIncrementalContributionHelpers:
         spend_dates = pd.DatetimeIndex(["2023-01-31", "2023-02-28"])
         period_starts = pd.DatetimeIndex(["2023-01-01", "2023-02-01"])
 
-        result = Incrementality._stack_current_future(
+        result = _stack_current_future(
             self._per_period([3.0, -1.0]),
             self._per_period([1.0, 1.0]),
             [True, False],
@@ -7138,7 +7181,7 @@ class TestSplitIncrementalContributionHelpers:
 
     def test_stack_current_future_all_time(self):
         """``all_time`` keeps the single period's labels as scalar coordinates."""
-        result = Incrementality._stack_current_future(
+        result = _stack_current_future(
             self._per_period([3.0]),
             self._per_period([1.0]),
             [True],
@@ -7161,9 +7204,7 @@ def _split_joined_band(band, *, start, end, lags, freq_offset):
     over every sample block, extended by its unobserved tail, summed over the
     current and the future window.  Neither sum skips ``NaN``.
     """
-    current_end = Incrementality._current_window_end(
-        end, lags=lags, freq_offset=freq_offset
-    )
+    current_end = _current_window_end(end, lags=lags, freq_offset=freq_offset)
     realization = band.indexes["realization_date"]
     in_current = (realization >= start) & (realization <= current_end)
     current = band.isel(realization_date=in_current).sum(
@@ -7301,7 +7342,7 @@ class TestPeriodReadouts:
         )
 
     def _reference(self, band, window, lags):
-        joined = Incrementality._append_unobserved_tail(
+        joined = _append_unobserved_tail(
             band,
             window=window,
             dates=self.DATES,
@@ -7335,7 +7376,7 @@ class TestPeriodReadouts:
             for start, stop in itertools.pairwise(edges)
         ]
         return readout.finish_period(
-            Incrementality._join_sample_blocks(parts),
+            _join_sample_blocks(parts),
             window=window,
             context=self.CONTEXT,
         )
@@ -7365,7 +7406,7 @@ class TestPeriodReadouts:
             freq_offset=self.WEEKLY,
         ).windows[0]
 
-        tail = Incrementality._tail_dates(
+        tail = _tail_dates(
             window=window,
             dates=self.DATES,
             tail_lags=tail_lags,
@@ -7634,7 +7675,7 @@ class TestEvaluatorCache:
     def constructed(self, monkeypatch):
         """Patch the evaluator global so each construction's arguments are recorded."""
         calls = []
-        real = incrementality_module.CounterfactualEvaluator
+        real = preparation_module.CounterfactualEvaluator
 
         class CountingEvaluator(real):
             def __init__(self, *args, **kwargs):
@@ -7642,7 +7683,7 @@ class TestEvaluatorCache:
                 super().__init__(*args, **kwargs)
 
         monkeypatch.setattr(
-            incrementality_module, "CounterfactualEvaluator", CountingEvaluator
+            preparation_module, "CounterfactualEvaluator", CountingEvaluator
         )
         return calls
 
@@ -8383,7 +8424,7 @@ def oracle(mmm, *, frequency, factor=0.0, scope="per_channel", held=()) -> dict:
     """
     incr = mmm.incrementality
     dates = incr.data.dates
-    periods = incr._create_period_groups(dates[0], dates[-1], frequency)
+    periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
     channels = list(mmm.channel_columns)
     keys = range(len(channels)) if scope == "per_channel" else [None]
     factual = response(mmm, mmm.model["channel_data"].get_value())
@@ -8565,7 +8606,7 @@ class TestPathsOnThePublicMethods:
     ):
         """The ratio methods keep their own denominators, the marginal one included."""
         incr = funnel_log_link_fitted_mmm.incrementality
-        spend = incr._aggregate_spend("all_time")
+        spend = _aggregate_spend(incr, "all_time")
         direct = incr.compute_incremental_contribution(
             frequency="all_time", paths="direct"
         )
@@ -8906,7 +8947,7 @@ class TestAccountingOnRows:
         baseline = {name: np.zeros((2, 3)) for name in offsets}
         factual = {name: np.full((2, 3), offset) for name, offset in offsets.items()}
 
-        found = Incrementality._terms_off_on_window(
+        found = _terms_off_on_window(
             factual, baseline, accounted=list(offsets), atol=0.5
         )
 
@@ -8946,7 +8987,7 @@ class TestTheDecomposition:
     ):
         """The denominator of any ratio of the parts, on the same periods."""
         incr = funnel_log_link_fitted_mmm.incrementality
-        spend = incr._aggregate_spend("monthly")
+        spend = _aggregate_spend(incr, "monthly")
 
         parts = incr.decompose_incremental_contribution(
             frequency="monthly", counterfactual_spend_factor=factor, scope=scope
@@ -9142,7 +9183,7 @@ def movement_oracle(
     """The node's movement by brute force, laid out as the module's."""
     incr = mmm.incrementality
     dates = incr.data.dates
-    periods = incr._create_period_groups(dates[0], dates[-1], frequency)
+    periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
     channels = list(mmm.channel_columns)
     keys = range(len(channels)) if scope == "per_channel" else [None]
     factual = response(mmm, mmm.model["channel_data"].get_value(), var=variable)
@@ -9173,7 +9214,7 @@ def expected_complete(mmm, frequency, max_lag) -> list[bool]:
     """Per period, whether its last spend date plus *max_lag* dates is still fitted."""
     incr = mmm.incrementality
     dates = incr.data.dates
-    periods = incr._create_period_groups(dates[0], dates[-1], frequency)
+    periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
     step = dates[1] - dates[0]
     return [
         bool(dates[dates <= end][-1] + max_lag * step <= dates[-1])
@@ -9769,7 +9810,7 @@ class TestIncrementalMediator:
             max_lag=None if full_axis else 2,
         )
 
-        found = Incrementality._carryover_lags(
+        found = _carryover_lags(
             ["hub"],
             reach,
             kernel_lags=3,
@@ -9807,7 +9848,7 @@ class TestInducedSpend:
         """Numerator and denominator are each the intervention's, on the same draws."""
         mmm = funnel_log_link_fitted_mmm
         incr = mmm.incrementality
-        spend = incr._aggregate_spend("all_time")
+        spend = _aggregate_spend(incr, "all_time")
 
         roas = incr.contribution_over_spend(
             frequency="all_time", induced_spend=[LF_SPEND]
@@ -9826,7 +9867,7 @@ class TestInducedSpend:
     ):
         """Each method adds the induced movement to its own denominator."""
         incr = funnel_log_link_fitted_mmm.incrementality
-        spend = incr._aggregate_spend("monthly")
+        spend = _aggregate_spend(incr, "monthly")
         raised = {"frequency": "monthly", "counterfactual_spend_factor": 1.05}
         total = incr.compute_incremental_contribution(**raised)
         induced = incr.compute_incremental_mediator(**raised, mediators=[LF_SPEND])
@@ -10157,7 +10198,7 @@ class TestPathDeltas:
         for period_idx, window in enumerate(windows.windows):
             row = 2 * period_idx + 1
             mask = eval_mask(window, windows.max_window)
-            got = Incrementality._path_deltas(
+            got = _path_deltas(
                 row=row,
                 cf_slice=window.window_eval_slice,
                 window_dates=window.eval_dates,

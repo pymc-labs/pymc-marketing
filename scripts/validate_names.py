@@ -194,12 +194,23 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "fourier_mode": (_DEFAULT, 1),
     },
     "mmm/incrementality/__init__.py": {
-        "adstock": ("name of the component passed to a check", 2),
-        "saturation": ("name of the component passed to a check", 1),
-        "allocation": ("estimand option", 4),
+        "allocation": ("estimand option", 2),
+        "induced_spend": ("name of the argument, in the message that refuses it", 1),
+    },
+    "mmm/incrementality/arguments.py": {
+        "induced_spend": ("name of the argument, in the message that refuses it", 1),
+    },
+    "mmm/incrementality/carryover.py": {
+        "allocation": ("estimand option", 1),
         "link": ("key of the reported assumptions", 1),
         "time_varying_media": ("key of the reported assumptions", 1),
-        "induced_spend": ("name of the argument, in the message that refuses it", 2),
+    },
+    "mmm/incrementality/closed_form.py": {
+        "allocation": ("estimand option", 1),
+    },
+    "mmm/incrementality/guards.py": {
+        "adstock": ("name of the component passed to a check", 2),
+        "saturation": ("name of the component passed to a check", 1),
     },
     "mmm/lift_test.py": {
         "channel": (_COLUMN, 1),
