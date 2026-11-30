@@ -1864,14 +1864,21 @@ class TestProbeStatistics:
         assert stats.max_residual > 1e-3
         assert stats.accounting_gap() is None
 
+    @pytest.mark.parametrize(
+        "unattributed, complete",
+        [(0.0, True), (1.0, False)],
+        ids=["matched", "unattributed"],
+    )
     def test_float32_nodes_summed_in_float32_under_a_float64_predictor_get_a_float32_floor(
-        self,
+        self, unattributed, complete
     ):
         """Float32 terms summed before the upcast to a float64 mu round in float32.
 
         float32 contributions plus a float64 term upcast mu to float64.  When
         the channels are summed in float32 first, the sum carries float32
-        rounding of its size, far above mu's float64 floor.
+        rounding of its size, far above mu's float64 floor.  The floor is
+        float32's at the nodes' own size, about 0.12, not at mu's, about 12: a
+        move of 1 in mu that the nodes do not carry is still refused.
         """
         n_dates = 4
         baseline = {CHANNEL_CONTRIBUTION: np.full((1, n_dates, 3), 1e4, np.float32)}
@@ -1881,6 +1888,7 @@ class TestProbeStatistics:
             values[LINEAR_PREDICTOR] = (
                 values[CHANNEL_CONTRIBUTION].sum(-1).astype(np.float64) + 1e6
             )
+        probed[LINEAR_PREDICTOR][0, 1] += unattributed
         stats = ProbeStatistics.fold(
             probed,
             baseline,
@@ -1889,7 +1897,7 @@ class TestProbeStatistics:
         )
 
         assert stats.max_residual > 1e-4
-        assert stats.accounting_gap() is None
+        assert (stats.accounting_gap() is None) is complete
 
     @pytest.mark.parametrize("with_predictor", [True, False])
     def test_one_probe_evaluation_alive_at_a_time(self, with_predictor):
