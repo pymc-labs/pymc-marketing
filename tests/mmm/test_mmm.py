@@ -1834,14 +1834,29 @@ def test_create_fit_data_names_the_join_when_label_types_differ(mismatch):
         mmm.create_fit_data(X, y)
 
 
-def test_fit_after_failed_fit_builds_the_model_from_the_new_y(mock_pymc_sample):
-    """A fit that fails in ``create_fit_data`` does not leave its model behind."""
-    mmm, X, y = _labeled_y_with_shuffled_X("no_dims")
-    with pytest.raises(ValueError, match="no label in y"):
-        mmm.fit(X, y.isel(date=slice(1, None)))
+@pytest.mark.parametrize(
+    "case, make_bad_y, match",
+    [
+        ("no_dims", lambda y: y.isel(date=slice(1, None)), "no label in y"),
+        (
+            "panel_date_week",
+            lambda y: y.expand_dims(extra=["e1", "e2"]),
+            "Provided dims",
+        ),
+    ],
+    ids=["create_fit_data_raises", "build_model_raises"],
+)
+def test_fit_after_failed_fit_builds_the_model_from_the_new_y(
+    case, make_bad_y, match, mock_pymc_sample
+):
+    """A fit that fails does not leave its model behind for the next fit."""
+    mmm, X, y = _labeled_y_with_shuffled_X(case)
+    with pytest.raises(ValueError, match=match):
+        mmm.fit(X, make_bad_y(y))
 
     mmm.fit(X, y)
 
+    assert [rv.name for rv in mmm.model.observed_RVs] == ["y"]
     np.testing.assert_array_equal(mmm.xarray_dataset["_target"].values, y.values)
     np.testing.assert_array_equal(mmm.idata.fit_data["y"].values, y.values)
 

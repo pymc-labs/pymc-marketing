@@ -1597,14 +1597,14 @@ class RegressionModelBuilder(ModelBuilder):
         X, y = self._validate_fit_inputs(X, y)
 
         built_here = not hasattr(self, "model")
-        if built_here:
-            self.build_model(X, y)
-
         try:
+            if built_here:
+                self.build_model(X, y)
             self._fit_data_group = self.create_fit_data(X, y)
         except Exception:
-            if built_here:
-                # The next fit must build the model from its own y.
+            # build_model assigns self.model before it adds the likelihood, so a
+            # failed call can leave a partial model; the next fit must build its own.
+            if built_here and hasattr(self, "model"):
                 del self.model
             raise
 
