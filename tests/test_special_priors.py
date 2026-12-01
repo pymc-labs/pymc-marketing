@@ -3479,3 +3479,62 @@ def test_grouped_zero_sum_is_an_isometry_onto_the_zero_sum_plane_of_each_group()
     same = codes[:, None] == codes[None, :]
     projection = np.where(same, np.eye(6) - 1 / np.bincount(codes)[codes], 0.0)
     np.testing.assert_allclose(basis.T @ basis, projection, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        [0.6, 0.7, 0.3, 1.0, 0.3, 0.1],
+        [0.6, 0.0, 0.3, 1.0, 0.3, 0.1],  # a child out of its group's constraint
+        [
+            0.6,
+            0.0,
+            0.3,
+            0.0,
+            0.0,
+            0.1,
+        ],  # a group, and a lone child, whose weights are all 0
+        [0.2, 0.2, 0.2, 0.2, 0.2, 0.2],  # equal weights: the identity
+    ],
+    ids=["positive", "zero_child", "zero_group", "equal"],
+)
+def test_weighted_reflection_maps_each_plain_zero_sum_plane_onto_its_weighted_plane(
+    weights,
+):
+    from pymc_marketing.special_priors import (
+        GroupedZeroSumTransform,
+        WeightedReflection,
+    )
+
+    codes, weights = np.array([0, 2, 0, 3, 2, 0]), np.array(weights)
+    grouped = GroupedZeroSumTransform("brand", "free", codes)
+    reflect = WeightedReflection(grouped, weights)
+    matrix = pt.matrix("raw")
+    plain = grouped.backward(as_xtensor(matrix, dims=("row", "free")))
+    evaluate = lambda x: x.transpose("row", "brand").values.eval({matrix: np.eye(3)})  # noqa: E731
+    basis, plain_basis = evaluate(reflect(plain)), evaluate(plain)
+    np.testing.assert_allclose(
+        evaluate(reflect(reflect(plain))), plain_basis, atol=1e-12
+    )
+    np.testing.assert_allclose(basis @ basis.T, np.eye(3), atol=1e-12)
+    expected = np.zeros(
+        (6, 6)
+    )  # the projection onto each group's weighted plane, or its plain plane
+    for g in np.unique(codes):
+        idx = np.flatnonzero(codes == g)
+        w = weights[idx] if weights[idx].any() else np.ones(len(idx))
+        u = w / np.linalg.norm(w)
+        expected[np.ix_(idx, idx)] = np.eye(len(idx)) - np.outer(u, u)
+    np.testing.assert_allclose(basis.T @ basis, expected, atol=1e-12)
+
+
+@pytest.mark.parametrize("bad", [-0.5, np.nan, np.inf], ids=["negative", "nan", "inf"])
+def test_weighted_reflection_rejects_negative_or_non_finite_weights(bad):
+    from pymc_marketing.special_priors import (
+        GroupedZeroSumTransform,
+        WeightedReflection,
+    )
+
+    grouped = GroupedZeroSumTransform("brand", "free", [0, 0, 1])
+    with pytest.raises(ValueError, match="non-negative"):
+        WeightedReflection(grouped, [0.5, bad, 1.0])

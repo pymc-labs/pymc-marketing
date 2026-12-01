@@ -1530,6 +1530,41 @@ class GroupedZeroSumTransform:
         return free.rename({self.child_dim: self.free_dim})
 
 
+class WeightedReflection:
+    r"""Reflect each group of ``child_dim`` between its plain and its weighted zero-sum plane; its own inverse.
+
+    The Householder map sends :math:`u = w / \lVert w \rVert` to :math:`-\mathbf{1} / \sqrt{n}` within each group,
+    so it carries :math:`\sum_c x_c = 0` onto :math:`\sum_c w_c x_c = 0` and back. It is an isometry.
+    A child with weight 0 is left out of its group's constraint, and a group whose weights are all 0 stays plain.
+
+    Parameters
+    ----------
+    grouped : GroupedZeroSumTransform
+        The groups, and their sums.
+    weights : array-like of float
+        Non-negative, finite weight of each child, in the order of the labels of ``child_dim``.
+    """
+
+    def __init__(self, grouped: GroupedZeroSumTransform, weights: ArrayLike) -> None:
+        weights, codes = np.asarray(weights, dtype=float), grouped.codes
+        if not (np.isfinite(weights).all() and (weights >= 0).all()):
+            raise ValueError(f"weights must be finite and non-negative, got {weights}")
+        norm = np.sqrt(np.bincount(codes, weights**2))[codes]
+        u = np.where(
+            norm > 0, weights / np.where(norm > 0, norm, 1), 1 / np.sqrt(grouped.n)
+        )
+        v = u + 1 / np.sqrt(grouped.n)
+        self.grouped, self.v, self.vv = grouped, v, np.bincount(codes, v**2)[codes]
+
+    def __call__(self, x: XTensorVariable) -> XTensorVariable:
+        """Reflect ``x``."""
+        v, vv = (
+            as_xtensor(a.astype(x.dtype), dims=(self.grouped.child_dim,))
+            for a in (self.v, self.vv)
+        )
+        return x - 2 * v * self.grouped.group_sum(v * x) / vv
+
+
 def _non_scalar_params(prior: Prior, path: str) -> list[str]:
     """Return the parameters of ``prior``, and of the priors inside it, that hold more than one value."""
     found = []
