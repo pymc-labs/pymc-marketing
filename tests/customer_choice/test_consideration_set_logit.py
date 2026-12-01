@@ -14,7 +14,6 @@
 
 
 import json
-import re
 
 import numpy as np
 import pandas as pd
@@ -784,12 +783,8 @@ def _assert_loaded_model_matches(model, loaded, expected_instruments=None):
     )
     xr.testing.assert_equal(loaded.idata["posterior"], model.idata["posterior"])
 
-    fit_data = model.idata["fit_data"].dataset
+    fit_data = model.idata["fit_data/consideration"].dataset
     np.testing.assert_array_equal(fit_data["Z_tilde"], expected_Z)
-    expected_dims = ("z_tilde_rows", "z_tilde_alts")
-    if expected_Z.ndim == 3:
-        expected_dims += ("z_tilde_instruments",)
-    assert fit_data["Z_tilde"].dims == expected_dims
     assert len(loaded.choice_df) == len(model.choice_df)
     assert "Z_tilde" not in loaded.choice_df.columns
 
@@ -876,6 +871,86 @@ class TestConsiderationSetMixedLogitRoundTrip:
         prediction = loaded.sample_posterior_predictive(extend_idata=False)
         assert prediction["posterior_predictive"]["p"].sizes["obs"] == len(hiring_df)
 
+    @pytest.mark.parametrize(
+        ("storage", "groups"),
+        [
+            pytest.param("nc", None, id="nc"),
+            pytest.param("zarr", None, id="zarr"),
+            pytest.param("nc", ["posterior", "fit_data"], id="nc-posterior-fit-data"),
+        ],
+    )
+    def test_roundtrip_with_choice_columns_named_like_stored_arrays(
+        self,
+        storage,
+        groups,
+        hiring_df,
+        Z_tilde,
+        utility_equations,
+        tmp_path,
+        mock_pymc_sample,
+    ):
+        columns = ("X_instruments", "y_price", "Z_tilde", "z_tilde_rows")
+        choice_df = hiring_df.assign(
+            **{
+                name: np.arange(len(hiring_df)) + index
+                for index, name in enumerate(columns)
+            }
+        )
+        instruments = _z_instrument_inputs("3d-named", Z_tilde)
+        instrumental_vars = _instrumental_vars(len(hiring_df))
+        model = ConsiderationSetMixedLogit(
+            choice_df=choice_df,
+            utility_equations=utility_equations,
+            depvar="choice",
+            covariates=["age", "exp"],
+            consideration_instruments=instruments,
+            instrumental_vars=instrumental_vars,
+        )
+        model.fit(random_seed=42)
+
+        path = tmp_path / f"consideration-storage-names.{storage}"
+        model.save(str(path), groups=groups)
+        loaded = ConsiderationSetMixedLogit.load(str(path))
+
+        pd.testing.assert_frame_equal(
+            loaded.choice_df,
+            choice_df,
+            check_dtype=False,
+            check_index_type=False,
+            check_names=False,
+        )
+        for name in columns:
+            assert name in loaded.choice_df.columns
+        np.testing.assert_array_equal(
+            loaded.consideration_instruments["Z_tilde"], instruments["Z_tilde"]
+        )
+        for name in ("X_instruments", "y_price"):
+            np.testing.assert_array_equal(
+                loaded.instrumental_vars[name], instrumental_vars[name]
+            )
+
+    def test_second_fit_with_new_data_or_equations_raises(
+        self,
+        consideration_model_factory,
+        hiring_df,
+        Z_tilde,
+        utility_equations,
+        mock_pymc_sample,
+    ):
+        model = consideration_model_factory(_z_instrument_inputs("2d", Z_tilde))
+        model.fit(random_seed=42)
+
+        other_df = hiring_df.copy()
+        other_df["age_A"] += 1
+        with pytest.raises(ValueError, match="Create a new model"):
+            model.fit(other_df, random_seed=42)
+
+        with pytest.raises(ValueError, match="Create a new model"):
+            model.fit(
+                utility_equations=list(reversed(utility_equations)),
+                random_seed=42,
+            )
+
     @pytest.mark.parametrize("z_variant", ["2d", "3d-named"])
     @pytest.mark.parametrize("operation", ["predictive", "intervention"])
     def test_loaded_model_counterfactual_save_preserves_training_instruments(
@@ -952,22 +1027,15 @@ class TestConsiderationSetMixedLogitRoundTrip:
         )
         model.fit(random_seed=42)
         released = model.idata.copy(deep=True)
-        fit_data = released["fit_data"].dataset.drop_vars("Z_tilde", errors="ignore")
-        if instrumented:
-            fit_data = fit_data.drop_vars(["X_instruments", "y_price"], errors="ignore")
-            fit_data.attrs.pop("diagonal", None)
-        fit_data = fit_data.drop_dims(
-            ["z_tilde_rows", "z_tilde_alts", "z_tilde_instruments"],
-            errors="ignore",
-        )
         if choice_column is not None:
+            fit_data = released["fit_data"].dataset.copy(deep=True)
             fit_data[choice_column] = ("obs", np.arange(len(hiring_df)))
             columns = json.loads(fit_data.attrs["choice_data_columns"])
             fit_data.attrs["choice_data_columns"] = json.dumps(
                 [*columns, choice_column]
             )
-        released = released.drop_nodes("fit_data")
-        released["/fit_data"] = fit_data
+            released["fit_data"].dataset = fit_data
+        released["fit_data"] = released["fit_data"].drop_nodes("consideration")
         released.attrs["id"] = "0" * 16
         path = tmp_path / "released.nc"
         released.to_netcdf(str(path))
@@ -1005,39 +1073,6 @@ class TestConsiderationSetMixedLogitRoundTrip:
 
         with pytest.raises(ValueError, match="fit_data"):
             ConsiderationSetMixedLogit.load(str(path))
-
-    @pytest.mark.parametrize(
-        ("z_variant", "column"),
-        [
-            ("2d", "Z_tilde"),
-            ("2d", "z_tilde_rows"),
-            ("2d", "z_tilde_alts"),
-            ("3d-named", "Z_tilde"),
-            ("3d-named", "z_tilde_rows"),
-            ("3d-named", "z_tilde_alts"),
-            ("3d-named", "z_tilde_instruments"),
-        ],
-    )
-    def test_consideration_storage_columns_are_rejected(
-        self,
-        z_variant,
-        column,
-        hiring_df,
-        Z_tilde,
-        utility_equations,
-        mock_pymc_sample,
-    ):
-        choice_df = hiring_df.assign(**{column: np.arange(len(hiring_df))})
-        model = ConsiderationSetMixedLogit(
-            choice_df=choice_df,
-            utility_equations=utility_equations,
-            depvar="choice",
-            covariates=["age", "exp"],
-            consideration_instruments=_z_instrument_inputs(z_variant, Z_tilde),
-        )
-
-        with pytest.raises(ValueError, match=re.escape(column)):
-            model.fit(random_seed=42)
 
     @pytest.mark.parametrize("z_variant", ["2d", "3d-named"])
     def test_consideration_instruments_use_immutable_build_snapshot(

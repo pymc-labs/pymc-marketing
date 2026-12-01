@@ -29,6 +29,8 @@ from pymc_extras.prior import Prior
 from pytensor.tensor.variable import TensorVariable
 
 from pymc_marketing.customer_choice._choice_data_mixin import (
+    CHOICE_DATA_COLUMNS,
+    ChoiceDataMixin,
     choice_df_to_dataset,
     dataset_to_choice_df,
 )
@@ -39,14 +41,8 @@ from pymc_marketing.names import Group
 from pymc_marketing.names.customer_choice import Attr, Dim, Var
 from pymc_marketing.version import __version__
 
-INSTRUMENT_ARRAY_DIMS: Final = {
-    Var.X_INSTRUMENTS: (Dim.X_INSTRUMENTS_ROWS, Dim.X_INSTRUMENTS_COLS),
-    Var.Y_PRICE: (Dim.Y_PRICE_ROWS, Dim.Y_PRICE_COLS),
-}
-INSTRUMENT_DATA_NAMES: Final = (
-    *INSTRUMENT_ARRAY_DIMS,
-    *(dim for dims in INSTRUMENT_ARRAY_DIMS.values() for dim in dims),
-)
+INSTRUMENT_GROUP: Final = "instruments"
+INSTRUMENT_COLUMNS_DIM: Final = "instrument_columns"
 
 
 def _copy_instrumental_vars(
@@ -62,39 +58,27 @@ def _copy_instrumental_vars(
     }
 
 
-def _stored_instrument_arrays(fit_data: xr.Dataset) -> list[str]:
-    """Return the instrument arrays ``fit_data`` holds on their own dims.
-
-    The dims are checked because a choice-data column may carry the same name.
-    """
-    return [
-        name
-        for name, dims in INSTRUMENT_ARRAY_DIMS.items()
-        if name in fit_data.data_vars and fit_data[name].dims == dims
-    ]
-
-
-def _missing_instrument_data_names(fit_data: xr.Dataset) -> list[str]:
-    """Return stored instrument arrays or settings that are absent or malformed."""
-    stored = _stored_instrument_arrays(fit_data)
-    missing: list[str] = [name for name in INSTRUMENT_ARRAY_DIMS if name not in stored]
-    if "diagonal" not in fit_data.attrs:
-        missing.append("diagonal")
-    return missing
-
-
 def _instrumental_vars_from_idata(idata: xr.DataTree) -> dict[str, Any]:
-    """Restore instrument arrays, rejecting incomplete stored instrument data."""
-    fit_data = idata[Group.FIT_DATA].dataset
-    if missing := _missing_instrument_data_names(fit_data):
+    """Restore instrument arrays from their own child node under ``fit_data``."""
+    instruments_node = idata[Group.FIT_DATA].children.get(INSTRUMENT_GROUP)
+    if instruments_node is None:
+        missing = [Var.X_INSTRUMENTS, Var.Y_PRICE, "diagonal"]
+    else:
+        stored = instruments_node.dataset
+        missing = [
+            name for name in (Var.X_INSTRUMENTS, Var.Y_PRICE) if name not in stored
+        ]
+        if "diagonal" not in stored.attrs:
+            missing.append("diagonal")
+    if instruments_node is None or missing:
         raise ValueError(
             "Cannot load the model with instrumental_vars because fit_data is "
             f"missing required instrument data: {', '.join(missing)}."
         )
     return {
-        Var.X_INSTRUMENTS: np.array(fit_data[Var.X_INSTRUMENTS].values, copy=True),
-        Var.Y_PRICE: np.array(fit_data[Var.Y_PRICE].values, copy=True),
-        "diagonal": json.loads(fit_data.attrs["diagonal"]),
+        Var.X_INSTRUMENTS: np.array(stored[Var.X_INSTRUMENTS].values, copy=True),
+        Var.Y_PRICE: np.array(stored[Var.Y_PRICE].values, copy=True),
+        "diagonal": json.loads(stored.attrs["diagonal"]),
     }
 
 
@@ -104,22 +88,19 @@ def _drop_legacy_alt_encoded(choice_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _choice_df_from_idata(idata: xr.DataTree) -> pd.DataFrame:
-    """Decode choice data without the model arrays also stored in ``fit_data``.
+    """Decode the choice data from the root ``fit_data`` dataset.
 
-    Choice columns have only the ``obs`` dim. Model arrays have their own dims,
-    including those of a subclass file loaded as ``MixedLogit``.
+    An older file written before this model stored ``choice_data_columns`` may
+    still hold the derived ``alt_encoded`` column; drop it only in that case.
     """
     fit_data = idata[Group.FIT_DATA].dataset
-    model_arrays = [
-        name
-        for name, variable in fit_data.data_vars.items()
-        if variable.dims != (Dim.OBS,)
-    ]
-    choice_data = fit_data.drop_vars(model_arrays)
-    return _drop_legacy_alt_encoded(dataset_to_choice_df(choice_data))
+    choice_df = dataset_to_choice_df(fit_data)
+    if CHOICE_DATA_COLUMNS not in fit_data.attrs:
+        choice_df = _drop_legacy_alt_encoded(choice_df)
+    return choice_df
 
 
-class MixedLogit(ModelBuilder):
+class MixedLogit(ChoiceDataMixin, ModelBuilder):
     """
     Mixed Logit (Random Parameters Logit) class.
 
@@ -162,9 +143,8 @@ class MixedLogit(ModelBuilder):
         {'X_instruments': np.ndarray, 'y_price': np.ndarray, 'diagonal': bool}
         ``diagonal`` defaults to ``True`` when omitted.
         If ``None``, no control function is used.
-        With instruments, choice-data columns named ``X_instruments`` or ``y_price`` are rejected.
-        With instruments, columns named ``x_instruments_rows`` or ``x_instruments_cols`` are also rejected.
-        With instruments, columns named ``y_price_rows`` or ``y_price_cols`` are also rejected.
+        The arrays are copied and stored under the ``fit_data/instruments`` node,
+        so choice-data columns may use any name.
 
     non_centered : bool, optional
         Whether to use non-centered parameterization for random coefficients.
@@ -218,13 +198,14 @@ class MixedLogit(ModelBuilder):
         instrumental_vars: dict | None = None,
         non_centered: bool = True,
     ):
-        self.choice_df = choice_df
-        self.utility_equations = utility_equations
+        self.choice_df: pd.DataFrame | None = None
+        self.utility_equations: list[str] = []
         self.depvar = depvar
         self.covariates = covariates
         self.group_id = group_id
-        self.instrumental_vars = instrumental_vars
+        self.instrumental_vars = _copy_instrumental_vars(instrumental_vars)
         self.non_centered = non_centered
+        self._set_choice_inputs(choice_df, utility_equations)
 
         model_config = model_config or {}
         model_config = parse_model_config(model_config)
@@ -303,11 +284,6 @@ class MixedLogit(ModelBuilder):
         return Var.Y
 
     @property
-    def _build_instrumental_vars(self) -> dict[str, Any] | None:
-        """Return the instrument settings captured when the model was built."""
-        return getattr(self, "_training_instrumental_vars", self.instrumental_vars)
-
-    @property
     def _serializable_model_config(self) -> dict[str, int | float | dict]:
         result: dict[str, int | float | dict] = {
             "alphas_": self.model_config["alphas_"].to_dict(),
@@ -321,7 +297,7 @@ class MixedLogit(ModelBuilder):
             "likelihood": self.model_config["likelihood"].to_dict(),
         }
 
-        instrumental_vars = self._build_instrumental_vars
+        instrumental_vars = self.instrumental_vars
         if instrumental_vars is not None:
             result["gamma"] = self.model_config["gamma"].to_dict()
             result["lambda_cf"] = self.model_config["lambda_cf"].to_dict()
@@ -667,30 +643,11 @@ class MixedLogit(ModelBuilder):
 
         This is the abstract method from ModelBuilder. For discrete choice,
         we don't pass data as arguments - we use the stored data from __init__.
-
-        Raises
-        ------
-        ValueError
-            If ``instrumental_vars`` is used and a choice-data column has a reserved instrument storage name.
         """
-        training_choice_df = self.choice_df.copy()
-        training_utility_equations = list(self.utility_equations)
-        training_instrumental_vars = _copy_instrumental_vars(self.instrumental_vars)
-        reserved_columns = [
-            name for name in INSTRUMENT_DATA_NAMES if name in training_choice_df.columns
-        ]
-        if training_instrumental_vars is not None and reserved_columns:
-            raise ValueError(
-                "Choice data columns are reserved when instrumental_vars is used: "
-                f"{', '.join(reserved_columns)}. Rename these columns before fitting."
-            )
         X, F, y = self.preprocess_model_data(
-            training_choice_df, training_utility_equations
+            self._require_choice_df(), self.utility_equations
         )
         self.model = self.make_model(X, F, y)
-        self._training_choice_df = training_choice_df
-        self._training_utility_equations = training_utility_equations
-        self._training_instrumental_vars = training_instrumental_vars
 
     def make_intercepts(self) -> TensorVariable:
         """Create alternative-specific intercepts with reference alternative set to zero.
@@ -1110,16 +1067,13 @@ class MixedLogit(ModelBuilder):
             The attributes for the DataTree.
         """
         attrs = super().create_idata_attrs()
-        utility_equations = getattr(
-            self, "_training_utility_equations", self.utility_equations
-        )
         attrs[Attr.COVARIATES] = json.dumps(self.covariates)
         attrs["random_covariates"] = json.dumps(self.random_covar_names)
         attrs[Attr.DEPVAR] = json.dumps(self.depvar)
         attrs["choice_df"] = json.dumps(None)
-        attrs[Attr.UTILITY_EQUATIONS] = json.dumps(utility_equations)
+        attrs[Attr.UTILITY_EQUATIONS] = json.dumps(self.utility_equations)
         attrs["group_id"] = json.dumps(self.group_id)
-        instrumental_vars = self._build_instrumental_vars
+        instrumental_vars = self.instrumental_vars
         attrs["instrumental_vars"] = json.dumps(
             "Placeholder for instrumental_vars"
             if instrumental_vars is not None
@@ -1216,11 +1170,15 @@ class MixedLogit(ModelBuilder):
         -------
         xr.DataTree
             Prior predictive samples
+
+        Raises
+        ------
+        ValueError
+            If no choice data has been provided, or if the model was already
+            built and the passed choice data or utility equations differ from
+            the ones it was built with.
         """
-        if choice_df is not None:
-            self.choice_df = choice_df
-        if utility_equations is not None:
-            self.utility_equations = utility_equations
+        self._set_choice_inputs(choice_df, utility_equations)
 
         if not hasattr(self, "model"):
             self.build_model()
@@ -1239,30 +1197,39 @@ class MixedLogit(ModelBuilder):
 
         return prior_pred
 
-    def create_fit_data_group(self) -> xr.Dataset:
+    def create_fit_data_group(self) -> xr.Dataset | xr.DataTree:
         """Create the ``fit_data`` group from the data used to build the model.
 
         Returns
         -------
-        xr.Dataset
-            Choice data with an ``obs`` dimension and, when used, the instrument
-            arrays on separate dimensions plus the diagonal setting.
+        xr.Dataset or xr.DataTree
+            Choice data with an ``obs`` dimension. When instrumental variables
+            are used, the instrument arrays and the diagonal setting live in a
+            separate ``instruments`` child node.
         """
-        choice_df = getattr(self, "_training_choice_df", self.choice_df)
-        fit_data = choice_df_to_dataset(_drop_legacy_alt_encoded(choice_df))
-        instrumental_vars = self._build_instrumental_vars
-        if instrumental_vars is None:
+        fit_data = choice_df_to_dataset(self._require_choice_df())
+        if self.instrumental_vars is None:
             return fit_data
-        fit_data[Var.X_INSTRUMENTS] = xr.DataArray(
-            instrumental_vars[Var.X_INSTRUMENTS],
-            dims=(Dim.X_INSTRUMENTS_ROWS, Dim.X_INSTRUMENTS_COLS),
+
+        instruments = xr.Dataset(
+            {
+                Var.X_INSTRUMENTS: (
+                    (Dim.OBS, INSTRUMENT_COLUMNS_DIM),
+                    self.instrumental_vars[Var.X_INSTRUMENTS],
+                ),
+                Var.Y_PRICE: (
+                    (Dim.OBS, Dim.ALTS),
+                    self.instrumental_vars[Var.Y_PRICE],
+                ),
+            }
         )
-        fit_data[Var.Y_PRICE] = xr.DataArray(
-            instrumental_vars[Var.Y_PRICE],
-            dims=(Dim.Y_PRICE_ROWS, Dim.Y_PRICE_COLS),
+        instruments.attrs["diagonal"] = json.dumps(
+            self.instrumental_vars.get("diagonal", True)
         )
-        fit_data.attrs["diagonal"] = json.dumps(instrumental_vars.get("diagonal", True))
-        return fit_data
+        return xr.DataTree(
+            dataset=fit_data,
+            children={INSTRUMENT_GROUP: xr.DataTree(dataset=instruments)},
+        )
 
     def fit(  # type: ignore[override]
         self,
@@ -1300,12 +1267,15 @@ class MixedLogit(ModelBuilder):
         -------
         xr.DataTree
             Fitted model with posterior samples
+
+        Raises
+        ------
+        ValueError
+            If no choice data has been provided, or if the model was already
+            built with different choice data or utility equations.
         """
-        # Allow updating data at fit time
-        if choice_df is not None:
-            self.choice_df = choice_df
-        if utility_equations is not None:
-            self.utility_equations = utility_equations
+        # Allow updating data at fit time; reject changes to a built model.
+        self._set_choice_inputs(choice_df, utility_equations)
 
         return super().fit(
             method=method,

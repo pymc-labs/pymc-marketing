@@ -765,13 +765,14 @@ class ModelFitter:
         if not hasattr(self, "model"):
             self.build_model()  # type: ignore[attr-defined]
 
-    def create_fit_data_group(self) -> xr.Dataset | None:
+    def create_fit_data_group(self) -> xr.Dataset | xr.DataTree | None:
         """Build the ``fit_data`` group stored alongside the posterior.
 
         Returns
         -------
-        xr.Dataset or None
-            The training data as a Dataset, or ``None`` to omit the group entirely.
+        xr.Dataset, xr.DataTree or None
+            The training data as a Dataset or DataTree, or ``None`` to omit
+            the group entirely.
 
         """
         data = getattr(self, "data", None)
@@ -1541,7 +1542,7 @@ class RegressionModelBuilder(ModelBuilder):
     def _prepare_fit(self, data: Any = None) -> None:
         """No-op: :meth:`fit` builds the model from the X/y pair before delegating."""
 
-    def create_fit_data_group(self) -> xr.Dataset | None:
+    def create_fit_data_group(self) -> xr.Dataset | xr.DataTree | None:
         """Return the ``fit_data`` group built by :meth:`fit` from the X/y pair."""
         return getattr(self, "_fit_data_group", None)
 

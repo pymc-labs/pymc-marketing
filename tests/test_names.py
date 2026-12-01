@@ -186,13 +186,6 @@ EXPECTED = {
         "FIXED_COVARIATES": "fixed_covariates",
         "COVARIATES": "covariates",
         "INDIVIDUALS": "individuals",
-        "X_INSTRUMENTS_ROWS": "x_instruments_rows",
-        "X_INSTRUMENTS_COLS": "x_instruments_cols",
-        "Y_PRICE_ROWS": "y_price_rows",
-        "Y_PRICE_COLS": "y_price_cols",
-        "Z_TILDE_ROWS": "z_tilde_rows",
-        "Z_TILDE_ALTS": "z_tilde_alts",
-        "Z_TILDE_INSTRUMENTS": "z_tilde_instruments",
     },
     (customer_choice, "Var"): {
         "P": "p",
