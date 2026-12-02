@@ -398,7 +398,7 @@ class ChoiceDataMixin:
             "sampler_config": json.loads(attrs[Attr.SAMPLER_CONFIG]),
         }
 
-    def create_fit_data_group(self) -> xr.Dataset:
+    def create_fit_data_group(self) -> xr.Dataset | xr.DataTree:
         """Build the ``fit_data`` group storing the choice data.
 
         Categorical columns are stored as their integer codes, with the
@@ -408,8 +408,10 @@ class ChoiceDataMixin:
 
         Returns
         -------
-        xr.Dataset
-            Choice data as an xarray Dataset with an ``obs`` dimension.
+        xr.Dataset or xr.DataTree
+            Choice data as an xarray Dataset with an ``obs`` dimension. A
+            subclass may return a DataTree to store further arrays in child
+            nodes.
         """
         return choice_df_to_dataset(self._require_choice_df())
 

@@ -90,8 +90,8 @@ def _drop_legacy_alt_encoded(choice_df: pd.DataFrame) -> pd.DataFrame:
 def _choice_df_from_idata(idata: xr.DataTree) -> pd.DataFrame:
     """Decode the choice data from the root ``fit_data`` dataset.
 
-    An older file written before this model stored ``choice_data_columns`` may
-    still hold the derived ``alt_encoded`` column; drop it only in that case.
+    A file written by an earlier version, before ``choice_data_columns`` was
+    stored, may still hold the derived ``alt_encoded`` column; drop it only in that case.
     """
     fit_data = idata[Group.FIT_DATA].dataset
     choice_df = dataset_to_choice_df(fit_data)
