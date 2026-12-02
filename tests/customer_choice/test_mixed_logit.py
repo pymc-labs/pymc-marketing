@@ -122,7 +122,14 @@ def instrumental_vars(sample_df, utility_eqs_basic):
 
 @pytest.fixture
 def instrument_storage_names():
-    return ("X_instruments", "y_price", "Z_tilde", "z_tilde_rows")
+    return (
+        "X_instruments",
+        "y_price",
+        "Z_tilde",
+        "z_tilde_rows",
+        "instruments",
+        "consideration",
+    )
 
 
 @pytest.fixture

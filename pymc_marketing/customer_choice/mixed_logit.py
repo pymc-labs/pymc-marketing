@@ -41,7 +41,7 @@ from pymc_marketing.names import Group
 from pymc_marketing.names.customer_choice import Attr, Dim, Var
 from pymc_marketing.version import __version__
 
-INSTRUMENT_GROUP: Final = "instruments"
+INSTRUMENT_GROUP: Final = "_instruments"
 INSTRUMENT_COLUMNS_DIM: Final = "instrument_columns"
 
 

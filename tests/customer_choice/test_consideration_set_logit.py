@@ -831,7 +831,14 @@ class TestConsiderationSetMixedLogitRoundTrip:
         tmp_path,
         mock_pymc_sample,
     ):
-        columns = ("X_instruments", "y_price", "Z_tilde", "z_tilde_rows")
+        columns = (
+            "X_instruments",
+            "y_price",
+            "Z_tilde",
+            "z_tilde_rows",
+            "instruments",
+            "consideration",
+        )
         choice_df = hiring_df.assign(
             **{
                 name: np.arange(len(hiring_df)) + index
@@ -938,7 +945,7 @@ class TestConsiderationSetMixedLogitRoundTrip:
         columns = json.loads(fit_data.attrs["choice_data_columns"])
         fit_data.attrs["choice_data_columns"] = json.dumps([*columns, "Z_tilde"])
         released["fit_data"].dataset = fit_data
-        released["fit_data"] = released["fit_data"].drop_nodes("consideration")
+        released["fit_data"] = released["fit_data"].drop_nodes("_consideration")
         released.attrs["id"] = "0" * 16
         path = tmp_path / "released.nc"
         released.to_netcdf(str(path))

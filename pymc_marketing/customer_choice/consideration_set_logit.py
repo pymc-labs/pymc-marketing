@@ -29,7 +29,7 @@ from pymc_marketing.customer_choice.mixed_logit import MixedLogit
 from pymc_marketing.names import Group
 from pymc_marketing.names.customer_choice import Dim, Var
 
-CONSIDERATION_GROUP: Final = "consideration"
+CONSIDERATION_GROUP: Final = "_consideration"
 Z_INSTRUMENTS_DIM: Final = "z_instruments"
 
 
