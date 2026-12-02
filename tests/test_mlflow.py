@@ -2050,6 +2050,11 @@ def test_nutpie_callback_requires_a_run(mocker) -> None:
         create_nutpie_log_callback(stats=["divergences"])
 
 
+def test_nutpie_stats_documented() -> None:
+    for stat in sorted((*pmm_mlflow.NUTPIE_CHAIN_STATS, "divergences_new")):
+        assert f"``{stat}``" in create_nutpie_log_callback.__doc__
+
+
 def test_nutpie_callback_rejects_unknown_stats() -> None:
     with pytest.raises(ValueError, match="Unknown stats"):
         create_nutpie_log_callback(stats=["not_a_stat"], run_id="r")
