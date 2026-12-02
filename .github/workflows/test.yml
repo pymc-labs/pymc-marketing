@@ -62,14 +62,13 @@ jobs:
         run: uv python install ${{ matrix.config.python-version }}
       - name: Set up environment
         run: uv venv --python ${{ matrix.config.python-version }}
-      # Install from the lock so hashFiles('uv.lock') below actually
-      # pins the toolchain; uv pip install resolves fresh from PyPI and
-      # ignores uv.lock, which would leave the key blind to dependency
-      # bumps until someone touches the lock
+      # Install resolves fresh from PyPI so CI keeps testing latest
+      # releases; the cache key below hashes the versions actually
+      # installed, so the key follows the code that compiles
       - name: Install package and dependencies
         run: |
           sudo apt-get install graphviz graphviz-dev
-          uv sync --frozen --no-dev --extra test
+          uv pip install -e .[test]
       - name: Pin oldest versions of PyMC and extras
         if: ${{ matrix.config.oldest-pymc }}
         run: |
@@ -83,19 +82,30 @@ jobs:
           uv run --no-sync --frozen python -c "import pymc; assert pymc.__version__ == '${OLDEST}', pymc.__version__"
       # Split-invariant cache: compiled modules are content-addressed
       # and the union over all groups covers the whole suite, so the
-      # key carries only the toolchain (uv.lock), never the group.
-      # pytest-split reshuffles the group-to-test mapping whenever the
-      # weekly durations PR lands, so per-group lineages go stale.
+      # key carries only the toolchain, never the group. pytest-split
+      # reshuffles the group-to-test mapping whenever the weekly
+      # durations PR lands, so per-group lineages go stale.
       # The run-id exact key misses on a fresh push (the write happens
       # at run end) and hits on re-runs; restore-keys pulls the newest
-      # published union, and only main ever writes
+      # published union, and only main ever writes.
+      # The last fallback drops the version hash: after a toolchain
+      # bump, PRs still restore something until main's first push
+      # reseeds under the new hash
+      - name: Compute toolchain hash
+        id: toolchain
+        run: |
+          H=$(uv pip freeze \
+            | grep -iE '^(pytensor|numba|llvmlite|numpy)==' \
+            | sort | sha256sum | cut -c1-16)
+          echo "hash=$H" >> "$GITHUB_OUTPUT"
       - name: Restore PyTensor compile cache
         uses: actions/cache/restore@v6.1.0
         with:
           path: .pytensor
-          key: pytensor-compiled-${{ runner.os }}-py${{ matrix.config.python-version }}-${{ hashFiles('uv.lock') }}-${{ github.run_id }}
+          key: pytensor-compiled-${{ runner.os }}-py${{ matrix.config.python-version }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
           restore-keys: |
-            pytensor-compiled-${{ runner.os }}-py${{ matrix.config.python-version }}-${{ hashFiles('uv.lock') }}-
+            pytensor-compiled-${{ runner.os }}-py${{ matrix.config.python-version }}-${{ steps.toolchain.outputs.hash }}-
+            pytensor-compiled-${{ runner.os }}-py${{ matrix.config.python-version }}-
       - name: Record restored cache state
         id: cache-state
         run: |
@@ -118,16 +128,20 @@ jobs:
           echo "fresh numba compiles:   $((after - before))"
       - name: Snapshot PyTensor compile cache
         if: success()
+        env:
+          TOOLCHAIN_HASH: ${{ steps.toolchain.outputs.hash }}
         run: |
           # Archive only what this job compiled (files newer than the
           # pre-test marker); combine unions these slices on top of the
           # previous entry, so re-uploading restored contents would
           # multiply artifact size by 12
+          echo "$TOOLCHAIN_HASH" > toolchain-hash.txt
           if [ -d .pytensor ]; then
-            find .pytensor -type f -newer compile-marker -print0 \
-              | tar czf pytensor-cache.tgz --null -T -
+            { find .pytensor -type f -newer compile-marker -print0
+              printf '%s\0' toolchain-hash.txt
+            } | tar czf pytensor-cache.tgz --null -T -
           else
-            tar czf pytensor-cache.tgz --files-from /dev/null
+            tar czf pytensor-cache.tgz toolchain-hash.txt
           fi
       - name: Upload PyTensor compile cache slice
         if: success()
@@ -199,21 +213,32 @@ jobs:
       matrix:
         python-version: ["3.14"]
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Restore current PyTensor compile cache
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: .pytensor
-          key: pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ github.run_id }}
-          restore-keys: |
-            pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-
       - name: Download group snapshots
         uses: actions/download-artifact@v8.0.2
         with:
           pattern: pytensor-cache-py${{ matrix.python-version }}-*
           path: parts
+      - name: Read toolchain hash
+        id: toolchain
+        run: |
+          # Each snapshot ships the toolchain hash its producing job
+          # computed post-install, so combine keys on what the jobs
+          # actually ran, not on its own (absent) environment
+          shopt -s nullglob
+          for t in parts/*/pytensor-cache.tgz; do
+            tar xzf "$t" toolchain-hash.txt && break
+          done
+          shopt -u nullglob
+          H=$(head -1 toolchain-hash.txt)
+          echo "toolchain hash: $H"
+          echo "hash=$H" >> "$GITHUB_OUTPUT"
+      - name: Restore current union for this toolchain
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .pytensor
+          key: pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
+          restore-keys: |
+            pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-${{ steps.toolchain.outputs.hash }}-
       - name: Union group snapshots
         run: |
           # Archives store members as .pytensor/..., so extract at the
@@ -236,27 +261,25 @@ jobs:
             echo "::error::union is empty; refusing to publish a cache PyTensor cannot read"
             exit 1
           fi
-      # TEMP before merge: the head_ref arm lets this PR itself publish
-      # a PR-scoped snapshot so a second push can be measured warm.
-      # Remove the arm before merging.
       - name: Save combined PyTensor compile cache
-        if: github.event_name == 'push' || github.head_ref == 'ci/pytensor-cache-union'
+        if: github.event_name == 'push'
         uses: actions/cache/save@v6.1.0
         with:
           path: .pytensor
-          key: pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ github.run_id }}
+          key: pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
       - name: Delete superseded cache entries
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          KEEP_KEY: pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}-${{ github.run_id }}
+          KEEP_KEY: pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
           KEY_PREFIX: pytensor-compiled-${{ runner.os }}-py${{ matrix.python-version }}-
         run: |
           gh cache list \
             --key "$KEY_PREFIX" \
             --json key -R "$GITHUB_REPOSITORY" --limit 100 \
             | jq -r --arg keep "$KEEP_KEY" '.[].key | select(. != $keep)' \
-            | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY"
+            | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY" \
+            || echo "::warning::cache cleanup skipped (delete failed or raced)"
 
   all_tests:
     if: ${{ always() }}
