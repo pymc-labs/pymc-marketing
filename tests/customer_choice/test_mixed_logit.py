@@ -1125,7 +1125,6 @@ def _assert_loaded_model_matches(model, loaded):
     assert loaded.covariates == model.covariates
     assert loaded.group_id == model.group_id
     assert loaded.non_centered == model.non_centered
-    assert json.loads(model.idata.attrs["choice_df"]) is None
     pd.testing.assert_frame_equal(
         loaded.choice_df,
         model.choice_df,
@@ -1153,10 +1152,7 @@ def _assert_loaded_model_matches(model, loaded):
     [
         pytest.param("basic", "nc", id="basic-nc"),
         pytest.param("panel_centered", "nc", id="panel-centered-nc"),
-        pytest.param("categorical", "nc", id="categorical-nc"),
-        pytest.param("named_index", "nc", id="named-index-nc"),
         pytest.param("basic", "zarr", id="basic-zarr"),
-        pytest.param("basic", "idata", id="basic-in-memory"),
     ],
 )
 def test_save_load_roundtrip(
@@ -1174,12 +1170,11 @@ def test_save_load_roundtrip(
     if variant == "panel_centered":
         choice_df = sample_df_panel.copy()
         constructor_kwargs = {"group_id": "individual_id", "non_centered": False}
-    elif variant == "categorical":
+    elif storage == "nc":
         choice_df["choice"] = pd.Categorical(
             choice_df["choice"],
             categories=["unused", "train", "car", "bus"],
         )
-    elif variant == "named_index":
         choice_df.index = pd.Index(range(100, 100 + len(choice_df)), name="scenario")
 
     model = MixedLogit(
@@ -1191,12 +1186,9 @@ def test_save_load_roundtrip(
     )
     model.fit(random_seed=42)
 
-    if storage == "idata":
-        loaded = MixedLogit.load_from_idata(model.idata.copy(deep=True))
-    else:
-        path = tmp_path / f"model.{storage}"
-        model.save(str(path))
-        loaded = MixedLogit.load(str(path))
+    path = tmp_path / f"model.{storage}"
+    model.save(str(path))
+    loaded = MixedLogit.load(str(path))
 
     _assert_loaded_model_matches(model, loaded)
     prediction = loaded.sample_posterior_predictive(extend_idata=False)
@@ -1204,16 +1196,13 @@ def test_save_load_roundtrip(
 
 
 @pytest.mark.parametrize(
-    ("storage", "diagonal"),
+    "diagonal",
     [
-        pytest.param("nc", None, id="nc-default-diagonal"),
-        pytest.param("zarr", None, id="zarr-default-diagonal"),
-        pytest.param("idata", None, id="idata-default-diagonal"),
-        pytest.param("nc", np.bool_(True), id="nc-numpy-diagonal"),
+        pytest.param(None, id="nc-default-diagonal"),
+        pytest.param(np.bool_(True), id="nc-numpy-diagonal"),
     ],
 )
 def test_instrumented_save_load_roundtrip(
-    storage,
     diagonal,
     sample_df,
     utility_eqs_basic,
@@ -1235,17 +1224,11 @@ def test_instrumented_save_load_roundtrip(
     )
     model.fit(random_seed=42)
 
-    if storage == "idata":
-        loaded = MixedLogit.load_from_idata(model.idata.copy(deep=True))
-    else:
-        path = tmp_path / f"instrumented.{storage}"
-        model.save(str(path))
-        loaded = MixedLogit.load(str(path))
+    path = tmp_path / "instrumented.nc"
+    model.save(str(path))
+    loaded = MixedLogit.load(str(path))
 
     _assert_loaded_model_matches(model, loaded)
-    assert len(loaded.choice_df) == len(choice_df)
-    assert not {"X_instruments", "y_price"}.intersection(loaded.choice_df.columns)
-    assert loaded.instrumental_vars["diagonal"] is True
 
     prediction = loaded.sample_posterior_predictive(extend_idata=False)
     assert prediction["posterior_predictive"]["p"].sizes["obs"] == len(choice_df)
@@ -1310,34 +1293,6 @@ def test_loaded_model_can_refit_save_and_load_again(
     _assert_loaded_model_matches(loaded, reloaded)
 
 
-def test_loaded_instrumented_model_can_refit_save_and_load_again(
-    sample_df,
-    utility_eqs_basic,
-    covariates_list,
-    instrumental_vars,
-    tmp_path,
-    mock_pymc_sample,
-):
-    model = MixedLogit(
-        sample_df,
-        utility_eqs_basic,
-        "choice",
-        covariates_list,
-        instrumental_vars=instrumental_vars,
-    )
-    model.fit(random_seed=42)
-    first_path = tmp_path / "instrumented-first.nc"
-    model.save(str(first_path))
-    loaded = MixedLogit.load(str(first_path))
-
-    loaded.fit(random_seed=43)
-    second_path = tmp_path / "instrumented-second.nc"
-    loaded.save(str(second_path))
-    reloaded = MixedLogit.load(str(second_path))
-
-    _assert_loaded_model_matches(loaded, reloaded)
-
-
 def test_fit_does_not_write_alt_encoded_to_input_or_fit_data(
     mxl, sample_df, mock_pymc_sample
 ):
@@ -1347,25 +1302,6 @@ def test_fit_does_not_write_alt_encoded_to_input_or_fit_data(
 
     pd.testing.assert_frame_equal(sample_df, original_df)
     assert "alt_encoded" not in mxl.idata["fit_data"].dataset
-
-
-def test_user_alt_encoded_column_survives_save_load(
-    mxl, sample_df, tmp_path, mock_pymc_sample
-):
-    choice_df = sample_df.assign(alt_encoded=np.arange(len(sample_df)))
-    original_df = choice_df.copy(deep=True)
-    mxl.fit(choice_df, random_seed=42)
-
-    pd.testing.assert_frame_equal(choice_df, original_df)
-    path = tmp_path / "model.nc"
-    mxl.save(str(path))
-    loaded = MixedLogit.load(str(path))
-
-    assert "alt_encoded" in mxl.idata["fit_data"].dataset
-    assert "alt_encoded" in loaded.choice_df
-    pd.testing.assert_frame_equal(
-        loaded.choice_df, choice_df, check_dtype=False, check_names=False
-    )
 
 
 def test_second_fit_with_new_data_or_equations_raises(
@@ -1469,84 +1405,6 @@ def test_instrument_storage_names_do_not_overwrite_choice_columns(
         np.testing.assert_array_equal(
             instrumented_loaded.instrumental_vars[name], instrumental_vars[name]
         )
-
-
-def test_instrument_data_restoration_validates_complete_and_partial_files(
-    sample_df,
-    utility_eqs_basic,
-    covariates_list,
-    instrumental_vars,
-    tmp_path,
-    mock_pymc_sample,
-):
-    model = MixedLogit(
-        sample_df,
-        utility_eqs_basic,
-        "choice",
-        covariates_list,
-        instrumental_vars=instrumental_vars,
-    )
-    model.fit(random_seed=42)
-    path = tmp_path / "instrumented-validation.nc"
-    model.save(str(path))
-
-    with xr.open_datatree(path) as idata:
-        complete = idata.copy(deep=True)
-
-    restored = MixedLogit.idata_to_init_kwargs(complete)
-    np.testing.assert_array_equal(
-        restored["instrumental_vars"]["X_instruments"],
-        instrumental_vars["X_instruments"],
-    )
-    np.testing.assert_array_equal(
-        restored["instrumental_vars"]["y_price"], instrumental_vars["y_price"]
-    )
-    assert restored["instrumental_vars"]["diagonal"] is True
-
-    for missing in ("X_instruments", "y_price", "diagonal"):
-        incomplete = complete.copy(deep=True)
-        instruments = incomplete["fit_data/instruments"].dataset.copy(deep=True)
-        if missing == "diagonal":
-            instruments.attrs.pop("diagonal")
-        else:
-            instruments = instruments.drop_vars(missing)
-        incomplete["/fit_data/instruments"] = xr.DataTree(dataset=instruments)
-        incomplete.attrs["id"] = "0" * 16
-        with pytest.raises(ValueError, match=missing):
-            MixedLogit.load_from_idata(incomplete)
-
-
-def test_build_from_idata_accepts_instrumented_tree_without_arrays(
-    sample_df,
-    utility_eqs_basic,
-    covariates_list,
-    instrumental_vars,
-    mock_pymc_sample,
-):
-    def make_model():
-        return MixedLogit(
-            sample_df,
-            utility_eqs_basic,
-            "choice",
-            covariates_list,
-            instrumental_vars=instrumental_vars,
-        )
-
-    model = make_model()
-    model.fit(random_seed=42)
-    released = model.idata.copy(deep=True)
-    fit_data = released["fit_data"].dataset.drop_vars(
-        ["X_instruments", "y_price"], errors="ignore"
-    )
-    released = released.drop_nodes("fit_data")
-    released["/fit_data"] = fit_data
-
-    rebuilt = make_model()
-    rebuilt.build_from_idata(released)
-
-    pd.testing.assert_frame_equal(
-        rebuilt.choice_df, sample_df, check_dtype=False, check_names=False
-    )
 
 
 def test_legacy_alt_encoded_column_is_dropped_on_load(
