@@ -72,8 +72,11 @@ jobs:
           uv run --no-sync --frozen python -c "import pymc; assert pymc.__version__ == '${OLDEST}', pymc.__version__"
       - name: Run tests
         run: |
+          # One worker per logical CPU (-n auto counts physical cores, since psutil is installed).
+          # --dist loadfile keeps a file's tests, and so its module fixtures, on one worker.
           uv run --no-sync --frozen pytest --splits 6 \
                  --group ${{ matrix.group }} \
+                 -n logical --dist loadfile \
                  --splitting-algorithm least_duration \
                  --durations-path .test_durations
       - name: Upload coverage to Codecov
