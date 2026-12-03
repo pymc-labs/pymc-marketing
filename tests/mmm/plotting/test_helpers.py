@@ -219,7 +219,7 @@ class TestExtractMatplotlibResult:
             }
         )
         pc = azp.plot_dist(idata, backend="matplotlib")
-        assert "plot" not in pc.viz.ds
+        assert "plot" not in pc.viz.dataset
         fig, axes = _extract_matplotlib_result(pc, return_as_pc=False)
         assert isinstance(fig, Figure)
         assert isinstance(axes, np.ndarray)
