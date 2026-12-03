@@ -1376,7 +1376,6 @@ def test_parent_labels_are_not_used_in_variable_names():
         "beta",
         "beta_brand",
         "beta_brand_raw",
-        "beta_brand_raw_offset",
         "beta_family",
         "beta_family_offset",
         "beta_mu",
@@ -1505,7 +1504,7 @@ def test_the_coefficient_keeps_floatx():
     ("terms", "interactions", "duplicate"),
     [
         ({"brand": {}}, {"brand_offset": {"dims": ["brand"]}}, "beta_brand_offset"),
-        (NEST, {"brand_raw_offset": {"dims": ["brand"]}}, "beta_brand_raw_offset"),
+        (NEST, {"brand_raw": {"dims": ["brand"]}}, "beta_brand_raw"),
     ],
     ids=["crossed_term", "child_term"],
 )
@@ -1564,33 +1563,17 @@ def test_children_name_labels_missing_from_the_map():
         prior.children("brand", "f0", labels=[0, 9])
 
 
-@pytest.mark.parametrize(
-    ("centered", "expected"),
-    [
-        (  # as Prior("Normal", centered=False) names `<t>_raw`: the standardized `<t>_raw_offset`, then `<t>_raw`
-            False,
-            {
-                "beta_brand_raw_offset": ("channel", "beta_brand_free"),
-                "beta_brand_raw": ("channel", "beta_brand_free"),
-                "beta_brand": ("channel", "brand"),
-            },
-        ),
-        (  # the scaled free values `<t>_raw`, then the offset `<t>`
-            True,
-            {
-                "beta_brand_raw": ("channel", "beta_brand_free"),
-                "beta_brand": ("channel", "brand"),
-            },
-        ),
-    ],
-    ids=["non_centered", "centered"],
-)
-def test_a_child_term_mirrors_the_variables_of_a_prior(centered, expected):
+@pytest.mark.parametrize("centered", [False, True], ids=["non_centered", "centered"])
+def test_a_child_term_stores_its_free_values_once(centered):
+    # not centered, the free values are scaled where they are used, with no stored copy
     model, _ = build(nzs(NEST, centered=centered))
     child = {
         k: v for k, v in model.named_vars_to_dims.items() if k.startswith("beta_brand")
     }
-    assert child == expected
+    assert child == {
+        "beta_brand_raw": ("channel", "beta_brand_free"),
+        "beta_brand": ("channel", "brand"),
+    }
 
 
 def test_a_child_term_draws_one_free_value_per_child_less_one_per_parent():
@@ -1606,7 +1589,7 @@ def test_a_child_term_draws_one_free_value_per_child_less_one_per_parent():
     }
     prior = nzs({"family": {}, "brand": {"within": "family", "map": fam}})
     model, _ = build(prior, COORDS | {"brand": list(fam)})
-    assert model.named_vars_to_dims["beta_brand_raw_offset"] == (
+    assert model.named_vars_to_dims["beta_brand_raw"] == (
         "channel",
         "beta_brand_free",
     )
@@ -1619,7 +1602,7 @@ def test_a_child_term_with_only_lone_children_draws_nothing():
     prior = nzs({"family": {}, "brand": {"within": "family", "map": fam}})
     with pytest.warns(UserWarning, match="every family has one brand"):
         model, _ = build(prior, COORDS | {"brand": list(fam)})
-    assert "beta_brand_raw_offset" not in model.named_vars
+    assert "beta_brand_raw" not in model.named_vars
     assert "beta_brand_free" not in model.coords
 
 
@@ -2517,7 +2500,6 @@ def test_parent_effect_false_builds_nesting_without_the_parent_term():
         "beta",
         "beta_dma",
         "beta_dma_raw",
-        "beta_dma_raw_offset",
         "beta_mu",
         "beta_sigma",
         "beta_sigma_dma",
@@ -2549,10 +2531,8 @@ def test_a_chain_of_three_levels_has_one_offset_per_level():
         "beta_mu": ("channel",),
         "beta_region_offset": ("channel", "region"),
         "beta_region": ("channel", "region"),
-        "beta_tier_raw_offset": ("channel", "beta_tier_free"),
         "beta_tier_raw": ("channel", "beta_tier_free"),
         "beta_tier": ("channel", "tier"),
-        "beta_dma_raw_offset": ("channel", "beta_dma_free"),
         "beta_dma_raw": ("channel", "beta_dma_free"),
         "beta_dma": ("channel", "dma"),
         "beta": ("dma", "channel"),
@@ -3334,7 +3314,6 @@ def test_mmm_builds_with_the_prior_on_saturation_beta(panel, dims):
         "saturation_beta_brand_dma",
         "saturation_beta_brand_dma_offset",
         "saturation_beta_brand_raw",
-        "saturation_beta_brand_raw_offset",
         "saturation_beta_dma",
         "saturation_beta_dma_offset",
         "saturation_beta_family",

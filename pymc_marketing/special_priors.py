@@ -1730,8 +1730,8 @@ class NestedZeroSumPrior:
         - A model coord with ``within``: zero-sum inside each parent.
           Creates the offset ``<name>_<term>``, on the coord ``<term>``, from free values on the coord
           ``<name>_<term>_free`` (added to the model).
-          The free values are ``Prior("Normal", centered=...)`` named ``<name>_<term>_raw``, so not centered they
-          are the standardized ``<name>_<term>_raw_offset``, scaled to ``<name>_<term>_raw``.
+          The free values are one Normal ``<name>_<term>_raw``: centered, with the term's sigma; not centered,
+          standard, and scaled when used, so no scaled copy is stored.
           The number of variables does not depend on the number of parents, and no parent label is part of a name.
           A lone child has offset 0.
         - A model coord without ``within``: zero-sum over the coord. Creates
@@ -1744,7 +1744,7 @@ class NestedZeroSumPrior:
           Its ``map`` then maps its labels (the parents its child names) to its own parents, and must cover exactly
           those labels. Its offsets are zero-sum inside each of its parents, as for a child.
           As the first bullet, a middle term creates the coord ``<name>_<term>_free``
-          and the free values ``<name>_<term>_raw`` (and ``<name>_<term>_raw_offset`` when not centered).
+          and the free values ``<name>_<term>_raw``.
           Only the bottom term of a chain is a model coord, and each level adds
           its own offset to the cells.
 
@@ -2253,15 +2253,8 @@ class NestedZeroSumPrior:
         names = [
             name,
             *(f"{name}_{k}" for k in specs),
-            # a child term creates its free values `<name>_<term>_raw`, and not centered `<name>_<term>_raw_offset`
+            # a child term creates its free values `<name>_<term>_raw`
             *(f"{name}_{c}_raw" for c in groups),
-            *(
-                f"{name}_{c}_raw_offset"
-                for c in groups
-                if not (
-                    self.centered if terms[c].centered is None else terms[c].centered
-                )
-            ),
             # not centered, any other level creates `<name>_<level>_offset`, as a non-centered Prior does
             *(
                 f"{name}_{c}_offset"
@@ -2358,20 +2351,22 @@ class NestedZeroSumPrior:
             labels, codes = groups[c]
             free_dim = f"{name}_{c}_free"
             scale, centered = offset_args(c)
-            if len(codes) == len(
-                labels
-            ):  # every parent has one child: the offset is 0 and nothing is drawn
-                shape = (*(len(model.coords[d]) for d in base), len(codes))
-                offset = as_xtensor(np.zeros(shape, dtype=scale.dtype), dims=(*base, c))
+            # every parent has one child: the offset is 0 and nothing is drawn
+            if len(codes) == len(labels):
+                offset = as_xtensor(
+                    np.zeros((*n_base, len(codes)), dtype=scale.dtype), dims=(*base, c)
+                )
             else:
-                raw = Prior(
+                # one variable either way: not centered it is scaled here, so no scaled copy is stored
+                free = Prior(
                     "Normal",
                     mu=0,
-                    sigma=scale,
-                    centered=centered,
+                    sigma=scale if centered else 1,
                     dims=(*base, free_dim),
                 ).create_variable(f"{name}_{c}_raw", xdist=True)
-                offset = GroupedZeroSumTransform(c, free_dim, codes).backward(raw)
+                offset = GroupedZeroSumTransform(c, free_dim, codes).backward(
+                    free if centered else scale * free
+                )
             offset = pmd.Deterministic(f"{name}_{c}", offset.transpose(*base, c))
             if t.within in terms:  # otherwise parent_effect is False (__init__)
                 parent = term_offset(t.within)
