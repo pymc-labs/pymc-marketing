@@ -1196,16 +1196,19 @@ def test_xarray_model_builder(X_is_array, xarray_X, xarray_y, mock_pymc_sample) 
 
 def test_check_X_y_and_check_array_fallback(monkeypatch):
     """Test fallback functions for check_X_y and check_array."""
-    import importlib
+    import importlib.util
     import sys
 
-    # Remove sklearn from sys.modules to force fallback
-    sys.modules["sklearn"] = None
-    sys.modules["sklearn.utils"] = None
-    sys.modules["sklearn.utils.validation"] = None
-    import pymc_marketing.model_builder as mb
-
-    importlib.reload(mb)
+    # Hide sklearn for this test only, and run a separate copy of the module: reloading the real one
+    # would replace its classes, such as DifferentModelError, for every later test
+    for name in ("sklearn", "sklearn.utils", "sklearn.utils.validation"):
+        monkeypatch.setitem(sys.modules, name, None)
+    spec = importlib.util.find_spec("pymc_marketing.model_builder")
+    mb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mb)
+    assert (
+        mb.check_X_y.__module__ == "pymc_marketing.model_builder"
+    )  # the fallback, not sklearn's
 
     X = np.array([[1, 2], [3, 4]])
     y = np.array([1, 2])
