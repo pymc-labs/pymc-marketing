@@ -600,6 +600,22 @@ def test_save_kwargs_backward_compatibility(fitted_regression_model_instance):
             os.unlink(temp_path)
 
 
+@pytest.mark.parametrize("suffix", [".nc", ".zarr"], ids=["netcdf", "zarr"])
+def test_a_loaded_model_can_be_saved_over_its_file(
+    fitted_regression_model_instance, tmp_path, suffix
+):
+    # the loaded model holds no handle on the file: saving over it works, and loading reads the new contents
+    path = tmp_path / f"model{suffix}"
+    fitted_regression_model_instance.save(path)
+    loaded = RegressionModelBuilderTest.load(path)
+    posterior = loaded.idata["posterior"].to_dataset()
+    loaded.idata["posterior"] = xr.DataTree(posterior * 2)
+    # a Zarr store is only overwritten when asked to
+    loaded.save(path, **({"mode": "w"} if suffix == ".zarr" else {}))
+    again = RegressionModelBuilderTest.load(path)
+    xr.testing.assert_allclose(again.idata["posterior"].to_dataset(), posterior * 2)
+
+
 def test_empty_sampler_config_fit(toy_X, toy_y, mock_pymc_sample):
     sampler_config = {}
     model_builder = RegressionModelBuilderTest(sampler_config=sampler_config)
