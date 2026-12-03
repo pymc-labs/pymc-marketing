@@ -26,6 +26,7 @@ import pytensor.tensor as pt
 import pytest
 import xarray as xr
 import yaml
+from pymc.distributions.transforms import ZeroSumTransform
 from pymc.exceptions import SamplingError
 from pymc.logprob.utils import ParameterValueError
 from pymc_extras.deserialize import deserialize
@@ -1374,7 +1375,7 @@ def test_parent_labels_are_not_used_in_variable_names():
     assert sorted(model.named_vars) == [
         "beta",
         "beta_brand",
-        "beta_brand_offset",
+        "beta_brand_raw",
         "beta_family",
         "beta_family_offset",
         "beta_mu",
@@ -1398,28 +1399,21 @@ def test_the_number_of_free_rvs_does_not_grow_with_the_number_of_parents():
     assert n_free_rvs(5) == n_free_rvs(40) == (5, 6)
 
 
-def grouped_offset(scale=0.5, centered=True):
-    from pymc_marketing.special_priors import _GroupedZeroSumOffset
+def grouped_offset_draws(scale=0.5, draws=20_000):
+    """Draw grouped zero-sum offsets over (channel, brand) from Normal free values, as a child term does."""
+    from pymc_marketing.special_priors import GroupedZeroSumTransform
 
-    brands = [f"b{i}" for i in range(7)]
     codes = np.array([0, 0, 0, 0, 1, 1, 2])  # parents with 4, 2 and 1 children
-    offset = _GroupedZeroSumOffset(
-        scale=scale,
-        centered=centered,
-        dims=("channel", "brand"),
-        child_dim="brand",
-        codes=codes,
-    )
-    return offset, {"channel": ["c0", "c1"], "brand": brands}, codes
+    coords = {"channel": ["c0", "c1"], "brand": range(7), "free": range(4)}
+    with pm.Model(coords=coords):
+        free = pmd.Normal("free_values", sigma=scale, dims=("channel", "free"))
+        offset = GroupedZeroSumTransform("brand", "free", codes).backward(free)
+        offset = offset.transpose("channel", "brand")
+    return pm.draw(offset.values, draws, random_seed=0), codes  # (draw, channel, brand)
 
 
-@pytest.mark.parametrize("centered", [True, False])
-def test_a_grouped_offset_is_zero_sum_in_each_group_with_the_zero_sum_scale(centered):
-    offset, coords, codes = grouped_offset(scale=0.5, centered=centered)
-    assert isinstance(offset, VariableFactory)
-    draws = sample_prior(offset, coords=coords, draws=20_000, random_seed=0)[
-        "variable"
-    ].values.squeeze(0)  # (draw, channel, brand)
+def test_a_grouped_offset_is_zero_sum_in_each_group_with_the_zero_sum_scale():
+    draws, codes = grouped_offset_draws(scale=0.5)
     for g in np.unique(codes):
         assert np.abs(draws[..., codes == g].sum(-1)).max() < 1e-10
     n = np.bincount(codes)[codes]
@@ -1510,7 +1504,7 @@ def test_the_coefficient_keeps_floatx():
     ("terms", "interactions", "duplicate"),
     [
         ({"brand": {}}, {"brand_offset": {"dims": ["brand"]}}, "beta_brand_offset"),
-        (NEST, {"brand_offset": {"dims": ["brand"]}}, "beta_brand_offset"),
+        (NEST, {"brand_raw": {"dims": ["brand"]}}, "beta_brand_raw"),
     ],
     ids=["crossed_term", "child_term"],
 )
@@ -1569,32 +1563,17 @@ def test_children_name_labels_missing_from_the_map():
         prior.children("brand", "f0", labels=[0, 9])
 
 
-@pytest.mark.parametrize(
-    ("centered", "expected"),
-    [
-        (  # like Prior(centered=False): the standardized `<t>_offset` and the offset `<t>`, no other copy
-            False,
-            {
-                "beta_brand_offset": ("channel", "beta_brand_free"),
-                "beta_brand": ("channel", "brand"),
-            },
-        ),
-        (  # the scaled free values `<t>_raw`, then the offset `<t>`
-            True,
-            {
-                "beta_brand_raw": ("channel", "beta_brand_free"),
-                "beta_brand": ("channel", "brand"),
-            },
-        ),
-    ],
-    ids=["non_centered", "centered"],
-)
-def test_a_child_term_mirrors_the_variables_of_a_prior(centered, expected):
+@pytest.mark.parametrize("centered", [False, True], ids=["non_centered", "centered"])
+def test_a_child_term_stores_its_free_values_once(centered):
+    # not centered, the free values are scaled where they are used, with no stored copy
     model, _ = build(nzs(NEST, centered=centered))
     child = {
         k: v for k, v in model.named_vars_to_dims.items() if k.startswith("beta_brand")
     }
-    assert child == expected
+    assert child == {
+        "beta_brand_raw": ("channel", "beta_brand_free"),
+        "beta_brand": ("channel", "brand"),
+    }
 
 
 def test_a_child_term_draws_one_free_value_per_child_less_one_per_parent():
@@ -1610,7 +1589,7 @@ def test_a_child_term_draws_one_free_value_per_child_less_one_per_parent():
     }
     prior = nzs({"family": {}, "brand": {"within": "family", "map": fam}})
     model, _ = build(prior, COORDS | {"brand": list(fam)})
-    assert model.named_vars_to_dims["beta_brand_offset"] == (
+    assert model.named_vars_to_dims["beta_brand_raw"] == (
         "channel",
         "beta_brand_free",
     )
@@ -1623,16 +1602,14 @@ def test_a_child_term_with_only_lone_children_draws_nothing():
     prior = nzs({"family": {}, "brand": {"within": "family", "map": fam}})
     with pytest.warns(UserWarning, match="every family has one brand"):
         model, _ = build(prior, COORDS | {"brand": list(fam)})
-    assert "beta_brand_offset" not in model.named_vars
+    assert "beta_brand_raw" not in model.named_vars
     assert "beta_brand_free" not in model.coords
 
 
 def test_a_grouped_offset_is_distributed_as_a_zero_sum_normal_per_group():
     # the same distribution as one ZeroSumNormal per group; the variables and the graph differ
-    offset, coords, codes = grouped_offset(scale=0.5)
-    draws = sample_prior(offset, coords=coords, draws=40_000, random_seed=0)[
-        "variable"
-    ].values.squeeze(0)[:, 0, :]  # (draw, child), one channel
+    draws, codes = grouped_offset_draws(scale=0.5, draws=40_000)
+    draws = draws[:, 0, :]  # (draw, child), one channel
     for group, n in ((0, 4), (1, 2)):  # the group of one child is 0
         reference = pm.draw(
             pm.ZeroSumNormal.dist(sigma=0.5, shape=n), 40_000, random_seed=1
@@ -2522,7 +2499,7 @@ def test_parent_effect_false_builds_nesting_without_the_parent_term():
     assert sorted(model.named_vars) == [
         "beta",
         "beta_dma",
-        "beta_dma_offset",
+        "beta_dma_raw",
         "beta_mu",
         "beta_sigma",
         "beta_sigma_dma",
@@ -2554,9 +2531,9 @@ def test_a_chain_of_three_levels_has_one_offset_per_level():
         "beta_mu": ("channel",),
         "beta_region_offset": ("channel", "region"),
         "beta_region": ("channel", "region"),
-        "beta_tier_offset": ("channel", "beta_tier_free"),
+        "beta_tier_raw": ("channel", "beta_tier_free"),
         "beta_tier": ("channel", "tier"),
-        "beta_dma_offset": ("channel", "beta_dma_free"),
+        "beta_dma_raw": ("channel", "beta_dma_free"),
         "beta_dma": ("channel", "dma"),
         "beta": ("dma", "channel"),
     }
@@ -3336,7 +3313,7 @@ def test_mmm_builds_with_the_prior_on_saturation_beta(panel, dims):
         "saturation_beta_brand",
         "saturation_beta_brand_dma",
         "saturation_beta_brand_dma_offset",
-        "saturation_beta_brand_offset",
+        "saturation_beta_brand_raw",
         "saturation_beta_dma",
         "saturation_beta_dma_offset",
         "saturation_beta_family",
@@ -3456,3 +3433,49 @@ def test_docstring_examples_build(cls, dims, panel, tmp_path):
     assert isinstance(beta, NestedZeroSumPrior)
     assert isinstance(beta.sigma, IndependentSigmas | VarianceBudget)
     assert "saturation_beta" in mmm.model.named_vars
+
+
+def test_grouped_zero_sum_is_pymc_zero_sum_transform_within_each_group():
+    from pymc_marketing.special_priors import GroupedZeroSumTransform
+
+    codes = np.array([0, 1, 0, 2, 1, 0])  # interleaved groups, one a lone child
+    matrix = pt.matrix("raw")
+    offset = GroupedZeroSumTransform("brand", "free", codes).backward(
+        as_xtensor(matrix, dims=("geo", "free"))
+    )
+    values = np.random.default_rng(0).normal(size=(2, 3))
+    result = offset.transpose("geo", "brand").values.eval({matrix: values})
+    # free values follow coord order: group 0 takes 0 and 2, group 1 takes 1, the lone child none
+    for g, free in [(0, [0, 2]), (1, [1]), (2, [])]:
+        expected = ZeroSumTransform.extend_axis(
+            pt.as_tensor(values[:, free]), axis=-1
+        ).eval()
+        np.testing.assert_allclose(result[:, codes == g], expected, atol=1e-12)
+
+
+def test_grouped_zero_sum_forward_inverts_backward():
+    from pymc_marketing.special_priors import GroupedZeroSumTransform
+
+    transform = GroupedZeroSumTransform("brand", "free", [0, 1, 0, 2, 1, 0])
+    matrix = pt.matrix("raw")
+    free = as_xtensor(matrix, dims=("geo", "free"))
+    round_trip = transform.forward(transform.backward(free)).transpose("geo", "free")
+    values = np.random.default_rng(0).normal(size=(2, 3))
+    np.testing.assert_allclose(
+        round_trip.values.eval({matrix: values}), values, atol=1e-12
+    )
+
+
+def test_grouped_zero_sum_is_an_isometry_onto_the_zero_sum_plane_of_each_group():
+    from pymc_marketing.special_priors import GroupedZeroSumTransform
+
+    codes = np.array([0, 2, 0, 3, 2, 0])  # interleaved, no group 1, a lone child
+    matrix = pt.matrix("raw")
+    rows = GroupedZeroSumTransform("brand", "free", codes).backward(
+        as_xtensor(matrix, dims=("row", "free"))
+    )
+    basis = rows.transpose("row", "brand").values.eval({matrix: np.eye(3)})
+    np.testing.assert_allclose(basis @ basis.T, np.eye(3), atol=1e-12)
+    same = codes[:, None] == codes[None, :]
+    projection = np.where(same, np.eye(6) - 1 / np.bincount(codes)[codes], 0.0)
+    np.testing.assert_allclose(basis.T @ basis, projection, atol=1e-12)

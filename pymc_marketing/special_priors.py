@@ -30,8 +30,8 @@ from typing import Any, Self
 import numpy as np
 import pymc as pm
 import pymc.dims as pmd
-import pytensor
 import pytensor.tensor as pt
+import pytensor.xtensor as ptx
 import xarray as xr
 from numpy.typing import (
     ArrayLike,  # resolves pt.TensorLike's ForwardRef('ArrayLike') for sphinx_autodoc_typehints (#1197)
@@ -1465,106 +1465,69 @@ class VarianceBudget:
         return sigma if xdist else sigma.values
 
 
-def _zero_sum_basis(codes: ArrayLike) -> np.ndarray:
-    """Return an orthonormal basis of the offsets that sum to zero within each group, children by free values.
+class GroupedZeroSumTransform:
+    r"""Map free values on ``free_dim`` to offsets on ``child_dim`` that sum to zero in each group, and back, in O(n).
 
-    A group of :math:`n` children gets :math:`n - 1` columns, the Helmert contrasts of its children: column
-    :math:`k` has :math:`k` equal entries, then one of :math:`-k`, scaled to unit length.
-    A group with one child gets no column, so its child is 0.
-    """
-    codes = np.asarray(codes)
-    counts = np.bincount(codes)
-    starts = np.cumsum(counts) - counts
-    # the position of each child in its group, in coord order
-    rank = np.empty_like(codes)
-    rank[np.argsort(codes, kind="stable")] = np.arange(len(codes)) - np.repeat(
-        starts, counts
-    )
-    # the free values per group
-    free = np.maximum(counts - 1, 0)
-    column_group = np.repeat(np.arange(len(counts)), free)
-    column_k = np.arange(free.sum()) - np.repeat(np.cumsum(free) - free, free) + 1
-    r, k = rank[:, None], column_k[None, :]
-    entry = np.where(r < k, 1.0, np.where(r == k, -k, 0.0)) / np.sqrt(k * (k + 1))
-    return np.where(codes[:, None] == column_group[None, :], entry, 0.0)
-
-
-class _GroupedZeroSumOffset:
-    r"""An offset over ``child_dim`` that sums to zero within each group of children, one ``Normal`` in all.
-
-    A pymc_extras ``VariableFactory`` built by :class:`NestedZeroSumPrior`.
-    It draws :math:`n - 1` free values for a group of :math:`n` children and maps them to the group's offsets
-    with a fixed orthonormal basis whose columns sum to zero within the group.
-    This has the distribution of one ``ZeroSumNormal`` per group, with as many free values.
-    The number of variables does not depend on the number of groups, and no group label becomes a name.
-    The basis is a dense matrix of children by free values.
-    A group with one child gets no free value, and its child is 0.
+    Within each group this is pymc's ``ZeroSumTransform``: the group's last child, in coord order, has no free value.
+    It is an isometry. Each group's sum is a scatter-add over its children.
+    It is not a pymc value transform, as the free values have their own dim.
+    At least one group must have two children, or there are no free values.
 
     Parameters
     ----------
-    scale : float or XTensorVariable
-        The scale of the free values.
-        An entry of a group of :math:`n` children has the standard deviation :math:`scale \sqrt{1 - 1/n}`.
-    centered : bool
-        The parameterization of the free values, as in ``Prior(..., centered=...)``.
-    dims : tuple[str, ...]
-        The dims of the offset, including ``child_dim``.
     child_dim : str
         The dim of the children.
+    free_dim : str
+        The dim of the free values.
     codes : array-like of int
         The group of each child, from 0, in the order of the labels of ``child_dim``.
     """
 
     def __init__(
         self,
-        scale: float | XTensorVariable,
-        centered: bool,
-        dims: tuple[str, ...],
         child_dim: str,
+        free_dim: str,
         codes: ArrayLike,
     ) -> None:
-        self.scale, self.centered = scale, centered
-        self.dims, self.child_dim = tuple(dims), child_dim
-        self.codes = np.asarray(codes)
+        codes = np.asarray(codes)
+        position = np.arange(len(codes))
+        last = np.full(codes.max() + 1, -1)
+        np.maximum.at(last, codes, position)  # each group's last child
+        self.child_dim, self.free_dim = child_dim, free_dim
+        self.codes, self.last = codes, last[codes]
+        self.kept = position != self.last
+        self.n = np.bincount(codes)[codes]
 
-    def create_variable(
-        self, name: str, xdist: bool = False
-    ) -> TensorVariable | XTensorVariable:
-        """Create the offset as ``name``, from the free values on the coord ``<name>_free``.
+    def _child(self, values: ArrayLike, dtype: str | None = None) -> XTensorVariable:
+        """Return a constant over ``child_dim``."""
+        return as_xtensor(np.asarray(values, dtype=dtype), dims=(self.child_dim,))
 
-        Centered, the free values are ``<name>_raw``; not centered, they are the standardized ``<name>_offset``,
-        times the scale, as ``Prior(..., centered=False)`` names them.
-        """
-        basis = _zero_sum_basis(self.codes).astype(pytensor.config.floatX)
-        model = pm.modelcontext(None)
-        # every group has one child: the offset is 0 and nothing is drawn
-        if basis.shape[1] == 0:
-            shape = tuple(len(model.coords[d]) for d in self.dims)
-            offset = as_xtensor(
-                np.zeros(shape, dtype=pytensor.config.floatX), dims=self.dims
-            )
-        else:
-            free_dim = f"{name}_free"
-            # a no-op when the prior added the coord first
-            model.add_coord(free_dim, list(range(basis.shape[1])))
-            base = tuple(d for d in self.dims if d != self.child_dim)
-            free = (*base, free_dim)
-            # as Prior("Normal", centered=...): centered, one variable with the scale; not centered, the
-            # standardized `<name>_offset`, scaled here, with no stored copy of the scaled free values
-            if self.centered:
-                raw = Prior(
-                    "Normal", mu=0, sigma=self.scale, dims=free
-                ).create_variable(f"{name}_raw", xdist=True)
-            else:
-                standardized = Prior("Normal", mu=0, sigma=1, dims=free)
-                raw = self.scale * standardized.create_variable(
-                    f"{name}_offset", xdist=True
-                )
-            offset = pmd.dot(
-                raw, as_xtensor(basis, dims=(self.child_dim, free_dim)), dim=free_dim
-            )
-        offset = pmd.Deterministic(name, offset.transpose(*self.dims))
-        return offset if xdist else offset.values
+    def group_sum(self, x: XTensorVariable) -> XTensorVariable:
+        """Return each child's group sum, a scatter-add."""
+        group, group_dim = self._child(self.codes), f"{self.child_dim}_group"
+        first = as_xtensor(np.zeros(self.codes.max() + 1, dtype=int), dims=(group_dim,))
+        totals = ptx.zeros_like(x.isel({self.child_dim: first}))
+        return totals.isel({group_dim: group}).inc(x).isel({group_dim: group})
+
+    def backward(self, value: XTensorVariable, *rv_inputs) -> XTensorVariable:
+        """Map free values on ``free_dim`` to offsets on ``child_dim``."""
+        kept, n = self._child(self.kept), self._child(self.n, value.dtype)
+        index = self._child(np.maximum(np.cumsum(self.kept) - 1, 0))
+        x = ptx.math.where(kept, value.isel({self.free_dim: index}), 0.0)
+        s = self.group_sum(x)
+        return ptx.math.where(
+            kept, x - s / (ptx.math.sqrt(n) + n), -s / ptx.math.sqrt(n)
+        )
+
+    def forward(self, value: XTensorVariable, *rv_inputs) -> XTensorVariable:
+        """Map offsets on ``child_dim`` to free values on ``free_dim``."""
+        x = value
+        n = self._child(self.n, x.dtype)
+        s = -x.isel({self.child_dim: self._child(self.last)}) * ptx.math.sqrt(n)
+        free = (x + s / (ptx.math.sqrt(n) + n)).isel(
+            {self.child_dim: np.flatnonzero(self.kept)}
+        )
+        return free.rename({self.child_dim: self.free_dim})
 
 
 def _non_scalar_params(prior: Prior, path: str) -> list[str]:
@@ -1767,8 +1730,8 @@ class NestedZeroSumPrior:
         - A model coord with ``within``: zero-sum inside each parent.
           Creates the offset ``<name>_<term>``, on the coord ``<term>``, from free values on the coord
           ``<name>_<term>_free`` (added to the model).
-          As a ``Prior`` names them, the free values are ``<name>_<term>_raw`` when centered, and the standardized
-          ``<name>_<term>_offset`` when not.
+          The free values are one Normal ``<name>_<term>_raw``: centered, with the term's sigma; not centered,
+          standard, and scaled when used, so no scaled copy is stored.
           The number of variables does not depend on the number of parents, and no parent label is part of a name.
           A lone child has offset 0.
         - A model coord without ``within``: zero-sum over the coord. Creates
@@ -1781,7 +1744,7 @@ class NestedZeroSumPrior:
           Its ``map`` then maps its labels (the parents its child names) to its own parents, and must cover exactly
           those labels. Its offsets are zero-sum inside each of its parents, as for a child.
           As the first bullet, a middle term creates the coord ``<name>_<term>_free``
-          and the free values ``<name>_<term>_raw`` (centered) or ``<name>_<term>_offset``.
+          and the free values ``<name>_<term>_raw``.
           Only the bottom term of a chain is a model coord, and each level adds
           its own offset to the cells.
 
@@ -2290,17 +2253,14 @@ class NestedZeroSumPrior:
         names = [
             name,
             *(f"{name}_{k}" for k in specs),
-            # centered, a child term creates its free values `<name>_<term>_raw`
-            *(
-                f"{name}_{c}_raw"
-                for c in groups
-                if (self.centered if terms[c].centered is None else terms[c].centered)
-            ),
-            # not centered, a level creates `<name>_<level>_offset`, as a non-centered Prior does
+            # a child term creates its free values `<name>_<term>_raw`
+            *(f"{name}_{c}_raw" for c in groups),
+            # not centered, any other level creates `<name>_<level>_offset`, as a non-centered Prior does
             *(
                 f"{name}_{c}_offset"
                 for c, t in terms.items()
-                if not (self.centered if t.centered is None else t.centered)
+                if c not in groups
+                and not (self.centered if t.centered is None else t.centered)
             ),
             *(
                 f"{name}_{k}_offset"
@@ -2388,15 +2348,26 @@ class NestedZeroSumPrior:
             t = terms[c]
             if t.within is None:  # a crossed term, or the top of a chain
                 return zero_sum(c, (*base, c), (c,))
-            codes = groups[c][1]
+            labels, codes = groups[c]
+            free_dim = f"{name}_{c}_free"
             scale, centered = offset_args(c)
-            offset = _GroupedZeroSumOffset(
-                scale=scale,
-                centered=centered,
-                dims=(*base, c),
-                child_dim=c,
-                codes=codes,
-            ).create_variable(f"{name}_{c}", xdist=True)
+            # every parent has one child: the offset is 0 and nothing is drawn
+            if len(codes) == len(labels):
+                offset = as_xtensor(
+                    np.zeros((*n_base, len(codes)), dtype=scale.dtype), dims=(*base, c)
+                )
+            else:
+                # one variable either way: not centered it is scaled here, so no scaled copy is stored
+                free = Prior(
+                    "Normal",
+                    mu=0,
+                    sigma=scale if centered else 1,
+                    dims=(*base, free_dim),
+                ).create_variable(f"{name}_{c}_raw", xdist=True)
+                offset = GroupedZeroSumTransform(c, free_dim, codes).backward(
+                    free if centered else scale * free
+                )
+            offset = pmd.Deterministic(f"{name}_{c}", offset.transpose(*base, c))
             if t.within in terms:  # otherwise parent_effect is False (__init__)
                 parent = term_offset(t.within)
                 offset = offset + parent.isel({t.within: codes}).rename({t.within: c})
