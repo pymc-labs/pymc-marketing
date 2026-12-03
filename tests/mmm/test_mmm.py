@@ -4400,7 +4400,7 @@ def test_time_varying_intercept_with_batch_baseline(df, target_column):
     ],
 )
 def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
-    single_dim_data, hsgp_dims
+    single_dim_data, hsgp_dims, tmp_path
 ):
     """
     Ensure saved MMM with HSGP instance passed to time_varying_media can .save() and .load() (single-dim).
@@ -4438,7 +4438,7 @@ def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
 
     mmm.fit(X, y)
 
-    file = "test_hsgp_media.nc"
+    file = tmp_path / "test_hsgp_media.nc"
     mmm.save(file)
     loaded = MMM.load(file)
 
@@ -4446,8 +4446,6 @@ def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
     loaded_dict.pop("__type__", None)
     expected = {**data, "dims": tuple(data["dims"])}
     assert loaded_dict == expected
-
-    os.remove(file)
 
 
 @pytest.mark.parametrize(
@@ -4520,7 +4518,7 @@ def test_time_varying_intercept_with_custom_hsgp_single_dim_save_load(
     ],
 )
 def test_time_varying_media_with_custom_hsgp_multi_dim_save_load(
-    df, target_column, hsgp_dims
+    df, target_column, hsgp_dims, tmp_path
 ):
     """
     Ensure MMM with an HSGP instance passed to time_varying_media can .save() and .load() (multi-dim).
@@ -4558,7 +4556,7 @@ def test_time_varying_media_with_custom_hsgp_multi_dim_save_load(
     )
     mmm.fit(X, y)
 
-    file = "test_hsgp_intercept_multi_dim.nc"
+    file = tmp_path / "test_hsgp_intercept_multi_dim.nc"
     mmm.save(file)
     loaded = MMM.load(file)
 
@@ -4566,8 +4564,6 @@ def test_time_varying_media_with_custom_hsgp_multi_dim_save_load(
     loaded_dict.pop("__type__", None)
     expected = {**data, "dims": tuple(data["dims"])}
     assert loaded_dict == expected
-
-    os.remove(file)
 
 
 def test_sample_posterior_predictive_no_overlap_with_include_last_observations(
