@@ -50,6 +50,7 @@ workflows:
         - 'jtalk/url-health-check-action@v5'
     '.github/workflows/test.yml':
         - 'actions/checkout@v7.0.1'
+        - 'actions/upload-artifact@v7.0.2'
         - 'astral-sh/setup-uv@v10.4.0'
         - 'codecov/codecov-action@v7.1.1'
         - 'dorny/paths-filter@v4.0.3'

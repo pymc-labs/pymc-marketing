@@ -8,6 +8,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: read  # download artifacts of other runs
 
 jobs:
   generate-durations:
@@ -26,30 +27,30 @@ jobs:
         run: |
           sudo apt-get install graphviz graphviz-dev
           uv pip install -e .[test]
-      - name: Run all tests with duration tracking
-        # --run-slow: record real timings for slow-marked tests instead of
-        # their skip times (test_slow groups balance on this file)
-        # --clean-durations: replace the whole file each run instead of
-        # merging, so deleted tests cannot persist as phantom entries
+      - name: Download the durations recorded by recent main runs
+        # The Test workflow uploads one durations-latest-* artifact per job on main (tests/conftest.py).
+        # Runs that were cancelled, ran no tests, or whose artifacts expired are skipped, up to 5 runs with artifacts.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          uv run pytest --store-durations --durations-path .test_durations --clean-durations --run-slow -v
-        continue-on-error: true  # Generate durations even if some tests fail
-      - name: Guard against truncated durations file
-        # continue-on-error is intentional above, but a hard pytest crash
-        # (segfault/OOM) would skip sessionfinish and leave a partial file;
-        # refuse to open the PR if that happened
-        run: |
-          collected=$(uv run pytest --collect-only -q 2>/dev/null | grep -o "[0-9]* tests collected" | cut -d' ' -f1)
-          stored=$(python -c "import json; print(len(json.load(open('.test_durations'))))")
-          echo "collected=${collected} stored=${stored}"
-          if [ -z "${collected}" ] || [ "${stored}" -lt "${collected}" ]; then
-            echo "::error::Durations file is truncated (${stored} stored < ${collected} collected); not opening PR"
-            exit 1
-          fi
-      - name: Ensure newline at end of durations file
-        run: |
-          # Add newline if missing (pre-commit requirement)
-          [ -n "$(tail -c1 .test_durations)" ] && echo >> .test_durations || true
+          found=0
+          for id in $(gh run list --workflow test.yml --branch main --event push --status completed --limit 20 \
+                        --json databaseId,conclusion --jq '.[] | select(.conclusion != "cancelled") | .databaseId'); do
+            if gh run download "$id" --pattern 'durations-latest-*' --dir "runs/$id"; then
+              found=$((found + 1))
+            fi
+            [ "$found" -ge 5 ] && break
+          done
+          echo "runs with durations: $found"
+      - name: List the collected tests
+        # -o addopts="" so the -q output is one test id per line whatever pyproject adds
+        shell: bash
+        run: uv run pytest --collect-only -q -o addopts="" --run-slow -p no:cacheprovider | grep '::' > collected.txt
+      - name: Merge them into .test_durations
+        # The median per test over the runs, and unmeasured tests keep their old value.
+        # It refuses to write when fewer than half of the collected tests were measured.
+        run: uv run python scripts/merge_test_durations.py .test_durations collected.txt runs/*
       - name: Create Pull Request
         id: cpr
         uses: peter-evans/create-pull-request@v8.1.3
