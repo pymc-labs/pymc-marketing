@@ -1158,19 +1158,19 @@ class MaxDiffMixedLogit(ModelBuilder):
 
         if not hasattr(self, "model"):
             self.build_model()
-        self._check_prior_predictive_var_names(kwargs.get("var_names"))
 
         with self.model:
             prior_pred = pm.sample_prior_predictive(draws=samples, **kwargs)
+            self._drop_empty_prior_predictive(prior_pred)
             prior_pred["prior"].attrs["pymc_marketing_version"] = __version__
-            prior_pred["prior_predictive"].attrs["pymc_marketing_version"] = __version__
+            if "prior_predictive" in prior_pred.children:
+                prior_pred["prior_predictive"].attrs["pymc_marketing_version"] = (
+                    __version__
+                )
             self.set_idata_attrs(prior_pred)
 
         if extend_idata:
-            if self.idata is not None:
-                self.idata.update(prior_pred)
-            else:
-                self.idata = prior_pred
+            self._extend_idata_with_prior(prior_pred)
 
         return prior_pred
 

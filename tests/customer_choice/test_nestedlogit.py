@@ -245,12 +245,14 @@ def test_make_change_plot_returns_figure(nstL, sample_change_df):
     assert isinstance(fig, plt.Figure)
 
 
-def test_prior_predictive_var_names_without_observed_raises(nstL, sample_df):
+def test_prior_predictive_var_names_without_observed(nstL, sample_df):
     nstL._set_choice_inputs(sample_df)
     nstL.build_model()
-    with pytest.raises(ValueError, match="observed variable"):
-        nstL.sample_prior_predictive(samples=5, var_names=[nstL.model.free_RVs[0].name])
-    assert nstL.idata is None
+    name = nstL.model.free_RVs[0].name
+    prior_pred = nstL.sample_prior_predictive(samples=5, var_names=[name])
+    assert "prior_predictive" not in prior_pred.children
+    assert name in prior_pred["prior"]
+    assert "prior_predictive" not in nstL.idata.children
 
 
 @pytest.mark.parametrize("lam", [1.0, 0.5])

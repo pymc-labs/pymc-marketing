@@ -1135,7 +1135,7 @@ class TestSaveLoadNotImplemented:
             m.build_from_idata(idata=None)  # type: ignore[arg-type]
 
 
-def test_prior_predictive_var_names_without_observed_raises(blp_panel_small):
+def test_prior_predictive_var_names_without_observed(blp_panel_small):
     df, truth = blp_panel_small
     m = BayesianBLP(
         market_data=df,
@@ -1145,6 +1145,8 @@ def test_prior_predictive_var_names_without_observed_raises(blp_panel_small):
         random_seed=0,
     )
     m.build_model()
-    with pytest.raises(ValueError, match="observed variable"):
-        m.sample_prior_predictive(samples=5, var_names=[m.model.free_RVs[0].name])
-    assert m.idata is None
+    name = m.model.free_RVs[0].name
+    prior_pred = m.sample_prior_predictive(samples=5, var_names=[name])
+    assert "prior_predictive" not in prior_pred.children
+    assert name in prior_pred["prior"]
+    assert "prior_predictive" not in m.idata.children

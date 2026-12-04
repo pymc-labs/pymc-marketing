@@ -1491,12 +1491,12 @@ class TestFullCovariance:
         assert corr_post[0, 1] > corr_post[0, 3]
 
 
-def test_prior_predictive_var_names_without_observed_raises(small_maxdiff):
+def test_prior_predictive_var_names_without_observed(small_maxdiff):
     task_df, items, _ = small_maxdiff
     model = MaxDiffMixedLogit(task_df=task_df, items=items)
     model.build_model()
-    with pytest.raises(ValueError, match="observed variable"):
-        model.sample_prior_predictive(
-            samples=5, var_names=[model.model.free_RVs[0].name]
-        )
-    assert model.idata is None
+    name = model.model.free_RVs[0].name
+    prior_pred = model.sample_prior_predictive(samples=5, var_names=[name])
+    assert "prior_predictive" not in prior_pred.children
+    assert name in prior_pred["prior"]
+    assert "prior_predictive" not in model.idata.children

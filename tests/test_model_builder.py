@@ -778,11 +778,22 @@ def test_sample_prior_predictive_returns_dataset_with_attrs(toy_X, combined):
     assert "inference_library_version" in result.attrs
 
 
-def test_sample_prior_predictive_var_names_without_observed_raises(toy_X):
+def test_sample_prior_predictive_var_names_without_observed(toy_X):
     model = RegressionModelBuilderTest()
-    with pytest.raises(ValueError, match="output"):
-        model.sample_prior_predictive(toy_X, samples=10, var_names=["a", "b"])
-    assert model.idata is None
+    result = model.sample_prior_predictive(toy_X, samples=10, var_names=["a", "b"])
+    assert sorted(result.data_vars) == ["a", "b"]
+    assert "pymc_marketing_version" in result.attrs
+    assert "prior_predictive" not in model.idata.children
+    assert sorted(model.idata["prior"].data_vars) == ["a", "b"]
+
+
+def test_sample_prior_predictive_var_names_without_observed_drops_old_group(toy_X):
+    model = RegressionModelBuilderTest()
+    model.sample_prior_predictive(toy_X, samples=10)
+    assert "prior_predictive" in model.idata.children
+    model.sample_prior_predictive(toy_X, samples=10, var_names=["a"])
+    assert "prior_predictive" not in model.idata.children
+    assert list(model.idata["prior"].data_vars) == ["a"]
 
 
 def test_sample_prior_predictive_var_names_with_observed(toy_X):

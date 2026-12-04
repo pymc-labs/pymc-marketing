@@ -1357,19 +1357,33 @@ class ModelBuilder(ABC, ModelIO, ModelFitter):
                             posterior_flat[var_name] = var
                 self.idata["/posterior"] = posterior_flat
 
-    def _check_prior_predictive_var_names(self, var_names: list[str] | None) -> None:
-        """Raise if ``var_names`` leaves out every observed variable.
+    @staticmethod
+    def _drop_empty_prior_predictive(prior_pred: xr.DataTree) -> None:
+        """Remove the ``prior_predictive`` group when it holds no variables.
 
-        Without an observed variable the ``prior_predictive`` group is empty.
+        This happens when ``var_names`` leaves out every observed variable.
         """
-        if var_names is None:
+        if (
+            "prior_predictive" in prior_pred.children
+            and not prior_pred["prior_predictive"].data_vars
+        ):
+            del prior_pred["prior_predictive"]
+
+    def _extend_idata_with_prior(self, prior_pred: xr.DataTree) -> None:
+        """Merge prior draws into ``self.idata``.
+
+        If ``prior_pred`` has no ``prior_predictive`` group, an earlier one is
+        removed, because it no longer matches the new ``prior`` group.
+        """
+        if self.idata is None:
+            self.idata = prior_pred
             return
-        observed = [rv.name for rv in self.model.observed_RVs]
-        if not set(var_names) & set(observed):
-            raise ValueError(
-                f"var_names must include at least one observed variable {observed} "
-                "when sampling the prior predictive."
-            )
+        if (
+            "prior_predictive" not in prior_pred.children
+            and "prior_predictive" in self.idata.children
+        ):
+            del self.idata["prior_predictive"]
+        self.idata.update(prior_pred)
 
     prior = create_idata_accessor(
         "prior",
@@ -1773,12 +1787,12 @@ class RegressionModelBuilder(ModelBuilder):
             Combine chain and draw dims into sample. Won't work if a dim named sample already exists.
             Defaults to True.
         **kwargs: Additional arguments to pass to pymc.sample_prior_predictive
-            If ``var_names`` is given, it must include at least one observed variable.
 
         Returns
         -------
         prior_predictive_samples : DataArray, shape (n_pred, samples)
-            Prior predictive samples for each input X
+            Prior predictive samples for each input X. If ``var_names`` leaves out
+            every observed variable, the ``prior`` draws of ``var_names`` instead.
 
         """
         if y is None:
@@ -1788,27 +1802,25 @@ class RegressionModelBuilder(ModelBuilder):
 
         if not hasattr(self, "model"):
             self.build_model(X, y)
-        self._check_prior_predictive_var_names(kwargs.get("var_names"))
 
         with self.model:  # sample with new input data
             prior_pred: xr.DataTree = pm.sample_prior_predictive(
                 draws=samples, **kwargs
             )
-            prior_pred["/prior"].attrs["pymc_marketing_version"] = __version__
-            prior_pred["/prior_predictive"].attrs["pymc_marketing_version"] = (
-                __version__
+            self._drop_empty_prior_predictive(prior_pred)
+            group = (
+                "prior_predictive"
+                if "prior_predictive" in prior_pred.children
+                else "prior"
             )
+            prior_pred["/prior"].attrs["pymc_marketing_version"] = __version__
+            prior_pred[group].attrs["pymc_marketing_version"] = __version__
             self.set_idata_attrs(prior_pred)
 
         if extend_idata:
-            if self.idata is not None:
-                self.idata.update(prior_pred)
-            else:
-                self.idata = prior_pred
+            self._extend_idata_with_prior(prior_pred)
 
-        result = az.extract(
-            prior_pred, "prior_predictive", combined=combined, keep_dataset=True
-        )
+        result = az.extract(prior_pred, group, combined=combined, keep_dataset=True)
         return result
 
     def sample_posterior_predictive(
