@@ -1790,9 +1790,13 @@ class RegressionModelBuilder(ModelBuilder):
 
         Returns
         -------
-        prior_predictive_samples : DataArray, shape (n_pred, samples)
-            Prior predictive samples for each input X. If ``var_names`` leaves out
-            every observed variable, the ``prior`` draws of ``var_names`` instead.
+        prior_predictive_samples : xr.Dataset
+            Prior predictive samples for each input X. If ``var_names`` includes an
+            observed variable, only the observed variables are returned; the other
+            names in ``var_names`` are kept in the ``prior`` group of ``idata``
+            when ``extend_idata`` is True. If ``var_names`` leaves out every
+            observed variable, the ``prior`` draws of ``var_names`` are returned
+            instead.
 
         """
         if y is None:
