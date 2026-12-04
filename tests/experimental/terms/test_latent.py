@@ -601,19 +601,28 @@ def test_prior_predictive_refuses_an_equation_not_indexed_by_date_only(data):
         scm.sample_prior_predictive(ds, draws=5)
 
 
-def test_numpy_array_sigma_matches_float_sigma(data):
-    def logp(value):
+@pytest.mark.parametrize("where", ["likelihood", "parameters"])
+def test_numpy_array_sigma_matches_float_sigma(data, where):
+    def scm(value):
         lat = latent()
-        a = Equation(
-            observed="a",
-            mu=Data("z") + lat["a"],
-            likelihood=Prior("Normal", sigma=value),
+        sigma = (
+            {"likelihood": Prior("Normal", sigma=value)}
+            if where == "likelihood"
+            else {"likelihood": Prior("Normal"), "parameters": {"sigma": value}}
         )
-        return observation_logp(SCM(a, equations(lat)[1]).build_model(data))
+        a = Equation(observed="a", mu=Data("z") + lat["a"], **sigma)
+        return SCM(a, equations(lat)[1])
 
     np.testing.assert_allclose(
-        logp(np.array(SIGMA[0])), logp(float(SIGMA[0])), rtol=1e-6
+        observation_logp(scm(np.array(SIGMA[0])).build_model(data)),
+        observation_logp(scm(float(SIGMA[0])).build_model(data)),
+        rtol=1e-6,
     )
+    # Prior predictive accepts what fitting accepts
+    prior = scm(np.array(SIGMA[0])).sample_prior_predictive(
+        data, draws=5, random_seed=1
+    )
+    assert "a" in prior["prior_predictive"].data_vars
 
 
 def test_marginalization_refuses_transformed_likelihood(data):
