@@ -2576,11 +2576,10 @@ class TestSerializationIntegration:
         assert isinstance(loaded.model_config["intercept"], Scaled)
         assert loaded.model_config["intercept"].factor == 2.0
 
-        # The documented recovery: refresh the attrs, then save again.
+        # The documented recovery: refresh the attrs, then save over the file.
         loaded.set_idata_attrs()
-        new_fname = str(tmp_path / "model_resaved.nc")
-        loaded.save(new_fname)
-        resaved = MMM.load(new_fname)
+        loaded.save(fname)
+        resaved = MMM.load(fname)
         assert isinstance(resaved.model_config["intercept"], Scaled)
 
     def test_roundtrip_with_tvp(self, minimal_fit_data, tmp_path, mock_pymc_sample):
