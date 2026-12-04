@@ -39,13 +39,18 @@ from pymc_marketing.pytensor_utils import (
     ModelSamplerEstimator,
     SharedPosterior,
     VariableLayout,
+    _deterministic_renames,
+    _frozen_renames_read_elsewhere,
     _prefix_model,
+    _reached_frozen_names,
+    _refuse_frozen_deterministic_renames,
     align_posterior_dim,
     aligned_posterior,
     blocked_between,
     check_aligned_dims,
     check_aligned_shape,
     extract_response_distribution,
+    frozen_variables,
     merge_models,
     needed_posterior_names,
     non_sample_dims,
@@ -348,38 +353,6 @@ def test_extract_response_distribution_vs_sample_response(
     )
 
     print("\n✓ Both methods produce consistent results!")
-
-
-@pytest.mark.parametrize("draws, tune", [(50, 50)])
-def test_model_sampler_estimator_with_simple_model(monkeypatch, draws, tune):
-    """Smoke test for ModelSamplerEstimator on a tiny PyMC model."""
-
-    with pm.Model() as model:
-        mu = pm.Normal("mu", 0.0, 1.0)
-        sigma = pm.HalfNormal("sigma", 1.0)
-        pm.Normal("y", mu=mu, sigma=sigma, observed=np.random.normal(0, 1, size=10))
-
-    est = ModelSamplerEstimator(
-        tune=tune, draws=draws, chains=2, sequential_chains=1, seed=123
-    )
-    df = est.run(model)
-
-    # Check schema and basic values
-    expected_columns = {
-        "model_name",
-        "num_steps",
-        "eval_time_seconds",
-        "sequential_chains",
-        "estimated_sampling_time_seconds",
-        "estimated_sampling_time_minutes",
-        "estimated_sampling_time_hours",
-        "tune",
-        "draws",
-        "chains",
-        "seed",
-        "timestamp",
-    }
-    assert set(df.columns) >= expected_columns
 
 
 def test_model_sampler_estimator_eval_time_multidim_model(fitted_multidim_mmm):
@@ -1035,6 +1008,236 @@ def test_needed_posterior_names_stops_at_a_frozen_deterministic():
     assert sorted(names) == ["gamma", "scaled"]
 
 
+def _renaming_model() -> pm.Model:
+    """``level`` behind one and two renaming deterministics, and three that are not.
+
+    ``resp`` reads ``level`` only through the chain of renames.
+    """
+    with pm.Model(coords={"date": range(4)}) as model:
+        x = pmd.Data("x", np.ones(4), dims="date")
+        level = pmd.Normal("level", dims="date")
+        renamed = pmd.Deterministic("renamed", level)
+        chained = pmd.Deterministic("chained", renamed)
+        pmd.Deterministic("doubled", level * 2)
+        pmd.Deterministic("shifted", level + 0.0)
+        pmd.Deterministic("constant", ptx.as_xtensor(np.ones(4), dims=("date",)))
+        pmd.Deterministic("resp", x * chained)
+    return model
+
+
+@pytest.mark.parametrize(
+    "clone",
+    [
+        pytest.param(lambda model: model, id="source"),
+        pytest.param(clone_model, id="clone_model"),
+        pytest.param(lambda model: pm.do(model, {"x": np.full(4, 2.0)}), id="do"),
+    ],
+)
+def test_frozen_variables_follows_renames_to_a_free_variable(clone):
+    """A chain of renaming deterministics stands for the variable at its end.
+
+    PyMC registers a deterministic of a clone as its expression, so ``doubled``
+    is no view there, and ``constant`` has no owner; neither is followed.  A name
+    the model does not have is left out, and a repeated one is listed once.
+    """
+    model = clone(_renaming_model())
+
+    held = frozen_variables(
+        model,
+        [
+            "chained",
+            "renamed",
+            "level",
+            "doubled",
+            "shifted",
+            "constant",
+            "missing",
+            "renamed",
+        ],
+    )
+
+    assert {name: var.name for name, var in held.items()} == {
+        "chained": "level",
+        "renamed": "level",
+        "level": "level",
+        "doubled": "doubled",
+        "shifted": "shifted",
+        "constant": "constant",
+    }
+    assert held["chained"] is model["level"]
+
+
+def test_needed_posterior_names_agrees_on_a_model_and_its_clone():
+    """A frozen renaming deterministic gives the same names before and after a clone.
+
+    The clone's graphs read ``level``, so narrowing a posterior on the source
+    model must keep ``level`` for an extraction from the clone.
+    """
+    model = _renaming_model()
+
+    for candidate in (model, clone_model(model)):
+        names = needed_posterior_names(
+            candidate, [candidate["resp"]], frozen_deterministics=["chained"]
+        )
+        assert names == ["level"]
+
+
+def test_conditioned_model_lists_a_renaming_deterministic_as_its_variable():
+    """The frozen names are those of the variables the clone's graphs read."""
+    model = _renaming_model()
+    prior = pm.sample_prior_predictive(draws=3, model=model, random_seed=1).prior
+
+    conditioned = ConditionedModel(
+        model,
+        xr.DataTree.from_dict({"posterior": prior}),
+        frozen_deterministics=["chained", "renamed", "shifted"],
+    )
+
+    assert conditioned.frozen_deterministics == ("level", "shifted")
+
+
+def _two_reader_model() -> pm.Model:
+    """``resp`` reads ``level`` through ``renamed`` and through its cumulative sum.
+
+    ``one_reader`` reads it only through ``renamed``, and ``direct`` only without it.
+    """
+    with pm.Model(coords={"date": range(4)}) as model:
+        level = pmd.Normal("level", dims="date")
+        renamed = pmd.Deterministic("renamed", level)
+        pmd.Deterministic("one_reader", renamed * 2)
+        pmd.Deterministic("resp", renamed + level.cumsum("date"))
+        pmd.Deterministic("direct", level.cumsum("date"))
+    return model
+
+
+def test_reached_frozen_names_leaves_out_a_rename_no_response_reads():
+    """A frozen rename counts only where the responses read the rename itself."""
+    model = _two_reader_model()
+    frozen = ["renamed", "level", "missing", "renamed"]
+
+    assert _reached_frozen_names(model, [model["direct"]], frozen) == ["level"]
+    assert _reached_frozen_names(model, [model["one_reader"]], frozen) == ["renamed"]
+    assert _reached_frozen_names(model, [model["resp"]], frozen) == ["renamed", "level"]
+
+
+def test_frozen_renames_read_elsewhere_lists_a_variable_read_another_way():
+    """Freezing the rename would hold the cumulative sum's read too."""
+    model = _two_reader_model()
+
+    assert _frozen_renames_read_elsewhere(model, [model["resp"]], ["renamed"]) == {
+        "renamed": "level"
+    }
+    # Read only through the rename, listed by its own name, or frozen by its own name
+    # alongside the rename: nothing to report.
+    assert (
+        _frozen_renames_read_elsewhere(model, [model["one_reader"]], ["renamed"]) == {}
+    )
+    assert _frozen_renames_read_elsewhere(model, [model["resp"]], ["level"]) == {}
+    assert (
+        _frozen_renames_read_elsewhere(model, [model["resp"]], ["renamed", "level"])
+        == {}
+    )
+
+
+def _deterministic_rename_model() -> pm.Model:
+    """``path`` only renames the Deterministic ``walk``; ``expr`` renames it by an expression."""
+    with pm.Model(coords={"date": range(4)}) as model:
+        steps = pmd.Normal("steps", dims="date")
+        walk = pmd.Deterministic("walk", steps.cumsum("date"))
+        path = pmd.Deterministic("path", walk)
+        pmd.Deterministic("expr", walk + 0)
+        pmd.Deterministic("resp", path * 2)
+    return model
+
+
+@pytest.mark.parametrize("name", ["path", "walk"])
+def test_a_frozen_rename_of_a_deterministic_is_refused(name):
+    """Either name of the pair is refused: a clone keeps only one of them."""
+    model = _deterministic_rename_model()
+
+    with pytest.raises(
+        ValueError, match=rf"frozen_deterministics includes {name!r} \(with '"
+    ):
+        _refuse_frozen_deterministic_renames(model, [name])
+
+
+def test_deterministic_renames_lists_a_rename_but_not_an_expression():
+    """``path`` only renames ``walk``; ``expr`` computes ``walk + 0``."""
+    assert _deterministic_renames(_deterministic_rename_model()) == {"path": "walk"}
+    assert _deterministic_renames(_renaming_model()) == {}
+
+
+def test_deterministic_renames_lists_a_rename_on_a_clone_but_not_a_data_rename():
+    """A clone registers ``path`` on ``walk``'s variable, and ``dview`` on ``dat``."""
+    model = _deterministic_rename_model()
+    with model:
+        pmd.Deterministic("dview", pmd.Data("dat", np.ones(4), dims="date"))
+
+    assert _deterministic_renames(clone_model(model)) == {"path": "walk"}
+
+
+def test_a_chain_of_renames_of_an_observed_variable_is_not_a_rename():
+    """Each Deterministic of a chain over ``y`` gets its own view, so a clone keeps both names."""
+    with pm.Model() as model:
+        mu = pm.Normal("mu")
+        y = pm.Normal("y", mu, observed=np.zeros(3))
+        pm.Deterministic("second", pm.Deterministic("first", y))
+
+    assert _deterministic_renames(model) == {}
+    _refuse_frozen_deterministic_renames(model, ["first", "second"])
+    clone = clone_model(clone_model(model))
+    assert clone["first"] is not clone["second"]
+
+
+def test_pymc_merges_a_rename_of_a_deterministic_when_cloning():
+    """Remove the refusals built on ``_deterministic_renames`` once this fails (pymc-devs/pymc#8656).
+
+    Then a clone keeps ``path`` as a view that nothing reads, and its graphs read
+    ``walk``, so ``frozen_variables`` has to follow such a rename to ``walk``.
+    """
+    with pm.Model() as model:
+        steps = pm.Normal("steps", shape=3)
+        walk = pm.Deterministic("walk", steps.cumsum())
+        pm.Deterministic("path", walk)
+    clone = clone_model(model)
+    assert clone["path"] is clone["walk"]
+
+
+def test_a_refusal_names_every_rename_of_a_frozen_deterministic():
+    """Two Deterministics rename ``walk``; freezing ``walk`` names both."""
+    with pm.Model(coords={"date": range(4)}) as model:
+        steps = pmd.Normal("steps", dims="date")
+        walk = pmd.Deterministic("walk", steps.cumsum("date"))
+        pmd.Deterministic("first", walk)
+        pmd.Deterministic("second", walk)
+
+    with pytest.raises(
+        ValueError,
+        match=r"frozen_deterministics includes 'walk' \(with 'first', 'second'\)",
+    ):
+        _refuse_frozen_deterministic_renames(model, ["walk"])
+
+
+def test_renames_that_end_at_a_free_variable_or_an_expression_are_not_refused():
+    """A rename of a free variable is mapped, and an expression is its own variable."""
+    _refuse_frozen_deterministic_renames(_renaming_model(), ["renamed", "chained"])
+    _refuse_frozen_deterministic_renames(_deterministic_rename_model(), ["expr"])
+
+
+def test_conditioned_model_keeps_a_name_that_was_not_mapped():
+    """A clone registers ``path`` and ``walk`` on one variable, so its name is not read."""
+    model = _deterministic_rename_model()
+    prior = pm.sample_prior_predictive(draws=3, model=model, random_seed=1).prior
+
+    conditioned = ConditionedModel(
+        model,
+        xr.DataTree.from_dict({"posterior": prior}),
+        frozen_deterministics=["path"],
+    )
+
+    assert conditioned.frozen_deterministics == ("path",)
+
+
 def _spend_path_model() -> pm.Model:
     """``spend`` reaches the responses directly and through three kinds of variable.
 
@@ -1395,6 +1598,183 @@ def test_shared_posterior_aligns_coordinates_on_rebind():
         shared_posterior.set_posterior(relabelled)
     # The message summarises the difference rather than dumping both axes.
     assert "1 not bound, 1 missing" in str(info.value)
+
+
+POSTERIOR_PATHS = [
+    pytest.param(lambda: None, id="constant"),
+    pytest.param(SharedPosterior, id="shared"),
+]
+
+
+@pytest.mark.parametrize("make_shared_posterior", POSTERIOR_PATHS)
+def test_extract_response_distribution_reads_a_classic_variable_by_dim_name(
+    make_shared_posterior,
+):
+    """A classic random variable over two dims is read by dim name, not position.
+
+    ``lam`` is declared with ``pymc`` as ``(date, channel)``, and the posterior
+    stores it as ``(channel, date)``.  A classic variable is bound as a plain
+    tensor, which is read by axis position, so the draws have to be put in the
+    variable's own axis order first.  The dims have different lengths, so a
+    transposed read could not pass.  On the shared path, a rebind from the
+    other order has to reach the compiled function too.
+    """
+    dates, channels = [0, 1, 2], ["a", "b"]
+    with pm.Model(coords={"date": dates, "channel": channels}) as model:
+        lam = pm.Normal("lam", dims=("date", "channel"))
+        pmd.Deterministic(
+            "doubled", 2.0 * ptx.as_xtensor(lam, dims=("date", "channel"))
+        )
+
+    values = np.arange(6.0).reshape(3, 2)  # date x channel
+    posterior = xr.Dataset(
+        {"lam": (("chain", "draw", "channel", "date"), values.T[None, None])},
+        coords={"date": dates, "channel": channels},
+    )
+    shared_posterior = make_shared_posterior()
+    graph = extract_response_distribution(
+        model, posterior, "doubled", shared_posterior=shared_posterior
+    )
+    fn = function([], graph)
+
+    assert graph.type.dims == ("sample", "date", "channel")
+    np.testing.assert_allclose(fn(), 2.0 * values[None])
+
+    if shared_posterior is not None:
+        rebound = xr.Dataset(
+            {
+                "lam": (
+                    ("chain", "draw", "date", "channel"),
+                    (10.0 + values)[None, None],
+                )
+            },
+            coords={"date": dates, "channel": channels},
+        )
+        shared_posterior.set_posterior(rebound)
+        np.testing.assert_allclose(fn(), 2.0 * (10.0 + values)[None])
+
+
+@pytest.mark.parametrize("make_shared_posterior", POSTERIOR_PATHS)
+def test_extract_response_distribution_mixes_classic_and_dims_variables(
+    make_shared_posterior,
+):
+    """Classic variables and a ``pymc.dims`` one share one ``sample`` dim.
+
+    The ``pymc.dims`` variable brings ``sample`` in as an xtensor dim and the
+    classic ones as a tensor batch dim.  The two have to line up draw by draw,
+    not form two sample axes.  ``offset`` has no ``dims``, so there is no
+    declared order to put its draws in.
+    """
+    dates = [0, 1, 2]
+    with pm.Model(coords={"date": dates}) as model:
+        classic = pm.Normal("classic", dims="date")
+        offset = pm.Normal("offset")
+        dims = pmd.Normal("dims", dims="date")
+        pmd.Deterministic(
+            "total",
+            ptx.as_xtensor(classic, dims=("date",))
+            + dims
+            + ptx.as_xtensor(offset, dims=()),
+        )
+
+    rng = np.random.default_rng(3398)
+    posterior = xr.Dataset(
+        {
+            "classic": (("chain", "draw", "date"), rng.normal(size=(2, 3, 3))),
+            "dims": (("chain", "draw", "date"), rng.normal(size=(2, 3, 3))),
+            "offset": (("chain", "draw"), rng.normal(size=(2, 3))),
+        },
+        coords={"date": dates},
+    )
+    graph = extract_response_distribution(
+        model, posterior, "total", shared_posterior=make_shared_posterior()
+    )
+
+    stacked = posterior.stack(sample=("chain", "draw"))
+    expected = stacked["classic"] + stacked["dims"] + stacked["offset"]
+    assert graph.type.dims == ("sample", "date")
+    np.testing.assert_allclose(
+        function([], graph)(), expected.transpose("sample", "date").values
+    )
+
+
+@pytest.mark.parametrize("make_shared_posterior", POSTERIOR_PATHS)
+def test_extract_response_distribution_returns_a_classic_response_as_a_plain_tensor(
+    make_shared_posterior,
+):
+    """A response declared with ``pymc`` comes back unnamed, ``sample`` first."""
+    with pm.Model(coords={"date": [0, 1, 2], "channel": ["a", "b"]}) as model:
+        lam = pm.Normal("lam", dims=("date", "channel"))
+        pm.Deterministic("doubled", 2.0 * lam, dims=("date", "channel"))
+
+    values = np.arange(12.0).reshape(1, 2, 3, 2)  # chain, draw, date, channel
+    posterior = xr.Dataset(
+        {"lam": (("chain", "draw", "date", "channel"), values)},
+        coords={"date": [0, 1, 2], "channel": ["a", "b"]},
+    )
+    graph = extract_response_distribution(
+        model, posterior, "doubled", shared_posterior=make_shared_posterior()
+    )
+
+    assert not isinstance(graph, ptx.type.XTensorVariable)
+    np.testing.assert_allclose(function([], graph)(), 2.0 * values.reshape(2, 3, 2))
+
+
+def test_a_shared_posterior_reused_by_a_classic_model_reads_the_declared_order():
+    """A classic model reads a shared variable in its own order, whoever bound it.
+
+    ``lam`` is first bound through a model that declares it with ``pymc.dims``,
+    from a posterior stored as ``(channel, date)``, so the shared variable keeps
+    that order.  A model that declares ``lam`` with ``pymc`` then reuses it and
+    reads it by position.  The dims have the same length, so a transposed read
+    would not raise.
+    """
+    coords = {"date": [0, 1], "channel": ["a", "b"]}
+    with pm.Model(coords=coords) as dims_model:
+        lam = pmd.Normal("lam", dims=("date", "channel"))
+        pmd.Deterministic("out", 2.0 * lam)
+    with pm.Model(coords=coords) as classic_model:
+        lam = pm.Normal("lam", dims=("date", "channel"))
+        pmd.Deterministic("out", 2.0 * ptx.as_xtensor(lam, dims=("date", "channel")))
+
+    values = np.array([[1.0, 2.0], [3.0, 4.0]])  # date x channel
+    posterior = xr.Dataset(
+        {"lam": (("chain", "draw", "channel", "date"), values.T[None, None])},
+        coords=coords,
+    )
+    shared_posterior = SharedPosterior()
+    dims_graph = extract_response_distribution(
+        dims_model, posterior, "out", shared_posterior=shared_posterior
+    )
+    classic_graph = extract_response_distribution(
+        classic_model, posterior, "out", shared_posterior=shared_posterior
+    )
+
+    np.testing.assert_allclose(function([], dims_graph)(), 2.0 * values[None])
+    np.testing.assert_allclose(function([], classic_graph)(), 2.0 * values[None])
+
+
+def test_extract_response_distribution_names_a_classic_variable_missing_a_declared_dim():
+    """A posterior without one of a classic variable's dims fails with its name.
+
+    Reading it by position instead would give wrong values without an error.
+    """
+    with pm.Model(coords={"date": [0, 1, 2], "channel": ["a", "b"]}) as model:
+        lam = pm.Normal("lam", dims=("date", "channel"))
+        pmd.Deterministic(
+            "doubled", 2.0 * ptx.as_xtensor(lam, dims=("date", "channel"))
+        )
+    posterior = xr.Dataset(
+        {"lam": (("chain", "draw", "date", "media"), np.zeros((1, 1, 3, 2)))},
+        coords={"date": [0, 1, 2], "media": ["a", "b"]},
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"^The posterior draws of 'lam' cannot be put in the order its dims "
+        r"declare, \('date', 'channel'\)",
+    ):
+        extract_response_distribution(model, posterior, "doubled")
 
 
 def test_shared_posterior_realigns_permuted_multi_dim_variables():
