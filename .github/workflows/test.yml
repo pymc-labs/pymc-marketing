@@ -71,6 +71,8 @@ jobs:
           OLDEST=$(grep '"pymc>=' pyproject.toml | head -1 | sed 's/.*>=//' | sed 's/[",].*//')
           uv run --no-sync --frozen python -c "import pymc; assert pymc.__version__ == '${OLDEST}', pymc.__version__"
       - name: Run tests
+        env:
+          PYTEST_DURATIONS_OUT: durations.json  # tests/conftest.py
         run: |
           uv run --no-sync --frozen pytest --splits 6 \
                  --group ${{ matrix.group }} \
@@ -82,6 +84,16 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }} # use token for more robust uploads
           flags: py${{ matrix.config.python-version }}${{ matrix.config.oldest-pymc && '-oldest' || '-latest' }}
           fail_ci_if_error: false
+      - name: Upload test durations
+        # merged into .test_durations by generate-test-durations.yml
+        if: ${{ always() && github.ref == 'refs/heads/main' && !matrix.config.oldest-pymc }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: durations-latest-${{ matrix.group }}
+          path: durations.json
+          if-no-files-found: ignore
+          overwrite: true  # a re-run of a failed job uploads again
+          retention-days: 14
 
   test_slow:
     needs: changes
@@ -106,6 +118,8 @@ jobs:
           sudo apt-get install graphviz graphviz-dev
           uv pip install -e .[test]
       - name: Run tests
+        env:
+          PYTEST_DURATIONS_OUT: durations.json  # tests/conftest.py
         run: |
           uv run pytest --only-slow \
                  --splits 2 \
@@ -118,6 +132,15 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }} # use token for more robust uploads
           name: "test_slow"
           fail_ci_if_error: false
+      - name: Upload test durations
+        if: ${{ always() && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: durations-latest-slow-${{ matrix.group }}
+          path: durations.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
 
   all_tests:
     if: ${{ always() }}
