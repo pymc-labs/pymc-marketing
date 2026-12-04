@@ -14,7 +14,8 @@
 """Consideration Set Mixed Logit with optional random consideration intercepts."""
 
 import json
-from typing import TypedDict
+from collections.abc import Mapping
+from typing import Any, Final, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -25,7 +26,11 @@ from pymc_extras.prior import Prior
 from pytensor.tensor.variable import TensorVariable
 
 from pymc_marketing.customer_choice.mixed_logit import MixedLogit
+from pymc_marketing.names import Group
 from pymc_marketing.names.customer_choice import Dim, Var
+
+CONSIDERATION_GROUP: Final = "_consideration"
+Z_INSTRUMENTS_DIM: Final = "z_instruments"
 
 
 class _ConsiderationInstrumentsRequired(TypedDict):
@@ -83,6 +88,8 @@ class ConsiderationSetMixedLogit(MixedLogit):
         caller's responsibility. At ``z_tilde = 0``, ``pi = sigmoid(0) = 0.5``.
         Optionally contains ``'z_instrument_names'``: list of str of
         length K_z for labelling the instrument dimensions.
+        The training instruments are saved under a ``consideration`` child node
+        of ``fit_data`` and restored automatically by :meth:`load`.
     consideration_intercept : bool, optional
         If True, adds alternative-specific intercepts gamma_0j to the
         consideration stage. Default False. When True, gamma_0j and
@@ -134,6 +141,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
     _multi_instrument: bool
     _n_z_instruments: int
     _z_instrument_names: list[str] | None
+    _training_consideration_instruments: ConsiderationInstruments
 
     def __init__(
         self,
@@ -154,7 +162,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
         self.random_consideration = random_consideration
 
         # Validate Z_tilde
-        if "Z_tilde" not in consideration_instruments:
+        if Var.Z_TILDE not in consideration_instruments:
             raise ValueError(
                 "consideration_instruments must contain 'Z_tilde' key "
                 "with a mean-centred (N, J) or (N, J, K_z) array."
@@ -188,7 +196,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
             # gamma_z: (alts, z_instruments) — each mode has its own
             # sensitivity to each instrument
             config["gamma_z"] = Prior(
-                "Normal", mu=0, sigma=2, dims=(Dim.ALTS, "z_instruments")
+                "Normal", mu=0, sigma=2, dims=(Dim.ALTS, Z_INSTRUMENTS_DIM)
             )
         else:
             # gamma_z: (alts,) — one slope per alternative
@@ -219,6 +227,22 @@ class ConsiderationSetMixedLogit(MixedLogit):
             ].to_dict()
             result["z_consider_eta"] = self.model_config["z_consider_eta"].to_dict()
         return result
+
+    def _copy_consideration_instruments(self) -> ConsiderationInstruments:
+        """Copy the array and the instrument names used to build the model coords."""
+        copied: ConsiderationInstruments = {
+            Var.Z_TILDE: np.array(
+                self.consideration_instruments[Var.Z_TILDE], copy=True
+            )
+        }
+        if self._z_instrument_names is not None:
+            copied["z_instrument_names"] = list(self._z_instrument_names)
+        return copied
+
+    @property
+    def _build_consideration_instruments(self) -> ConsiderationInstruments:
+        """Return the consideration instruments captured when the model was built."""
+        return self._training_consideration_instruments
 
     def make_consideration_probs(
         self,
@@ -301,6 +325,12 @@ class ConsiderationSetMixedLogit(MixedLogit):
 
         return pi, log_pi
 
+    def build_model(self, **kwargs) -> None:
+        """Build the model with an immutable snapshot of consideration instruments."""
+        training_instruments = self._copy_consideration_instruments()
+        super().build_model(**kwargs)
+        self._training_consideration_instruments = training_instruments
+
     def make_model(
         self,
         X: np.ndarray,
@@ -317,18 +347,18 @@ class ConsiderationSetMixedLogit(MixedLogit):
 
         Parameters are identical to :meth:`MixedLogit.make_model`.
         """
-        Z_tilde = self.consideration_instruments["Z_tilde"]
+        Z_tilde = self.consideration_instruments[Var.Z_TILDE]
 
         # Ensure z_instruments coord is present for multi-instrument models
         if self._multi_instrument and self._z_instrument_names is not None:
-            self.coords["z_instruments"] = self._z_instrument_names
+            self.coords[Z_INSTRUMENTS_DIM] = self._z_instrument_names
 
         with pm.Model(coords=self.coords) as model:
             # --- Data ---
             X_data = pm.Data(Var.X, X, dims=(Dim.OBS, Dim.ALTS, Dim.COVARIATES))
             if self._multi_instrument:
                 Z_data = pm.Data(
-                    "Z", Z_tilde, dims=(Dim.OBS, Dim.ALTS, "z_instruments")
+                    "Z", Z_tilde, dims=(Dim.OBS, Dim.ALTS, Z_INSTRUMENTS_DIM)
                 )
             else:
                 Z_data = pm.Data("Z", Z_tilde, dims=(Dim.OBS, Dim.ALTS))
@@ -400,7 +430,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
             alternative count, z_instrument_names length mismatches K_z, or the
             new dimensionality is incompatible with an already-built model.
         """
-        Z = consideration_instruments["Z_tilde"]
+        Z = consideration_instruments[Var.Z_TILDE]
 
         if not np.issubdtype(Z.dtype, np.number):
             raise ValueError(f"Z_tilde must be numeric, got dtype {Z.dtype}.")
@@ -472,7 +502,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
             data_dict[Var.Y] = new_y
             if new_F is not None and len(new_F) > 0:
                 data_dict[Var.W] = new_F
-        data_dict["Z"] = self.consideration_instruments["Z_tilde"]
+        data_dict["Z"] = self.consideration_instruments[Var.Z_TILDE]
         return data_dict
 
     def sample_posterior_predictive(  # type: ignore[override]  # consideration_instruments param extends parent signature
@@ -505,7 +535,9 @@ class ConsiderationSetMixedLogit(MixedLogit):
         """
         if consideration_instruments is not None:
             expected_rows = (
-                len(choice_df) if choice_df is not None else len(self.choice_df)
+                len(choice_df)
+                if choice_df is not None
+                else len(self._require_choice_df())
             )
             self._update_consideration_instruments(
                 consideration_instruments,
@@ -631,23 +663,89 @@ class ConsiderationSetMixedLogit(MixedLogit):
 
         return idata_new_policy
 
+    @classmethod
+    def attrs_to_init_kwargs(cls, attrs: Mapping[str, Any]) -> dict[str, Any]:
+        """Restore consideration-stage settings from serialized attributes."""
+        init_kwargs = super().attrs_to_init_kwargs(attrs)
+        init_kwargs["consideration_intercept"] = json.loads(
+            attrs["consideration_intercept"]
+        )
+        init_kwargs["random_consideration"] = json.loads(attrs["random_consideration"])
+        return init_kwargs
+
+    @classmethod
+    def _consideration_instruments_from_idata(
+        cls, idata: xr.DataTree
+    ) -> ConsiderationInstruments:
+        """Restore the stored training array and its instrument names."""
+        consideration_node = idata[Group.FIT_DATA].children.get(CONSIDERATION_GROUP)
+        if consideration_node is None or Var.Z_TILDE not in consideration_node.dataset:
+            raise ValueError(
+                "Cannot load ConsiderationSetMixedLogit because fit_data is missing "
+                "the required Z_tilde array. Files saved by earlier versions do not "
+                "hold it, so fit the model again and save it."
+            )
+        Z_tilde = np.array(consideration_node.dataset[Var.Z_TILDE].values, copy=True)
+        instruments: ConsiderationInstruments = {Var.Z_TILDE: Z_tilde}
+        if Z_tilde.ndim == 3:
+            metadata = json.loads(idata.attrs["consideration_instruments"])
+            instruments["z_instrument_names"] = metadata["z_instrument_names"]
+        return instruments
+
+    @classmethod
+    def idata_to_init_kwargs(cls, idata: xr.DataTree) -> dict[str, Any]:
+        """Restore all constructor arguments before the model is constructed.
+
+        Raises
+        ------
+        ValueError
+            If ``fit_data`` or the stored ``Z_tilde`` array is missing.
+        """
+        init_kwargs = super().idata_to_init_kwargs(idata)
+        init_kwargs["consideration_instruments"] = (
+            cls._consideration_instruments_from_idata(idata)
+        )
+        return init_kwargs
+
+    def create_fit_data_group(self) -> xr.Dataset | xr.DataTree:
+        """Add the training consideration array to the inherited ``fit_data``."""
+        fit_data = super().create_fit_data_group()
+        Z_tilde = self._build_consideration_instruments[Var.Z_TILDE]
+        dims = (
+            (Dim.OBS, Dim.ALTS)
+            if Z_tilde.ndim == 2
+            else (Dim.OBS, Dim.ALTS, Z_INSTRUMENTS_DIM)
+        )
+        consideration = xr.Dataset(
+            {Var.Z_TILDE: (dims, Z_tilde)},
+        )
+        node = (
+            fit_data
+            if isinstance(fit_data, xr.DataTree)
+            else xr.DataTree(dataset=fit_data)
+        )
+        node[CONSIDERATION_GROUP] = xr.DataTree(dataset=consideration)
+        return node
+
     def create_idata_attrs(self) -> dict[str, str]:
         """Create attributes for the DataTree.
 
-        Z_tilde is not serialized into the attrs dict because it is a
-        large numeric array. When loading a saved model, callers must
-        re-supply ``consideration_instruments`` before prediction.
-        Shape metadata is stored so loaders can validate the new array.
+        ``Z_tilde`` is not serialized into the attrs dict because it is a large numeric array.
+        It is stored in the ``fit_data/consideration`` child node and restored
+        automatically by :meth:`load`. Shape and instrument-name metadata
+        describe the training array.
         """
         attrs = super().create_idata_attrs()
+        instruments = self._build_consideration_instruments
+        Z_tilde = instruments[Var.Z_TILDE]
         attrs["consideration_intercept"] = json.dumps(self.consideration_intercept)
         attrs["random_consideration"] = json.dumps(self.random_consideration)
         attrs["consideration_instruments"] = json.dumps(
             {
-                "note": "Z_tilde array not serialized; re-supply on load",
-                "Z_tilde_shape": list(self.consideration_instruments["Z_tilde"].shape),
-                "multi_instrument": self._multi_instrument,
-                "z_instrument_names": self._z_instrument_names,
+                "note": "Z_tilde array stored under fit_data/consideration; restored automatically on load",
+                "Z_tilde_shape": list(Z_tilde.shape),
+                "multi_instrument": Z_tilde.ndim == 3,
+                "z_instrument_names": instruments.get("z_instrument_names"),
             }
         )
         return attrs

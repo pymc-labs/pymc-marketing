@@ -198,6 +198,9 @@ EXPECTED = {
         "ALPHAS": "alphas",
         "BETAS_FIXED": "betas_fixed",
         "GRP_IDX": "grp_idx",
+        "X_INSTRUMENTS": "X_instruments",
+        "Y_PRICE": "y_price",
+        "Z_TILDE": "Z_tilde",
     },
     (customer_choice, "Attr"): {
         **SHARED_ATTR,

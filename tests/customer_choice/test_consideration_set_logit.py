@@ -13,9 +13,12 @@
 #   limitations under the License.
 
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 
 from pymc_marketing.customer_choice.consideration_set_logit import (
     ConsiderationSetMixedLogit,
@@ -707,3 +710,245 @@ class TestConsiderationSetMixedLogitValidation:
                 covariates=["age", "exp"],
                 consideration_instruments={"Z_tilde": np.full((n, 3), "a")},
             )
+
+
+def _z_instrument_inputs(z_variant, Z_tilde):
+    if z_variant == "2d":
+        return {"Z_tilde": Z_tilde.copy()}
+    Z_multi = np.stack((Z_tilde, -Z_tilde), axis=-1)
+    return {
+        "Z_tilde": Z_multi,
+        "z_instrument_names": ["visibility", "screening"],
+    }
+
+
+def _instrumental_vars(n_rows):
+    values = np.arange(1, 3 * n_rows + 1, dtype=float).reshape(n_rows, 3)
+    return {"X_instruments": values.copy(), "y_price": values + 100}
+
+
+@pytest.fixture
+def consideration_model_factory(hiring_df, utility_equations):
+    def build(consideration_instruments, **kwargs):
+        return ConsiderationSetMixedLogit(
+            choice_df=hiring_df,
+            utility_equations=utility_equations,
+            depvar="choice",
+            covariates=["age", "exp"],
+            consideration_instruments=consideration_instruments,
+            **kwargs,
+        )
+
+    return build
+
+
+def _assert_loaded_model_matches(model, loaded):
+    expected_names = model.model.coords.get("z_instruments")
+    if expected_names is not None:
+        expected_names = list(expected_names)
+    expected_Z = model.consideration_instruments["Z_tilde"]
+    assert loaded.id == model.id
+    assert loaded.model_config == model.model_config
+    assert loaded.consideration_intercept is model.consideration_intercept
+    assert loaded.random_consideration is model.random_consideration
+    assert loaded.consideration_instruments.get("z_instrument_names") == expected_names
+    if expected_names is not None:
+        assert list(loaded.model.coords["z_instruments"]) == expected_names
+    np.testing.assert_array_equal(
+        loaded.consideration_instruments["Z_tilde"], expected_Z
+    )
+    pd.testing.assert_frame_equal(
+        loaded.choice_df,
+        model.choice_df,
+        check_dtype=False,
+        check_index_type=False,
+        check_names=False,
+    )
+    xr.testing.assert_equal(loaded.idata["posterior"], model.idata["posterior"])
+
+    if model.instrumental_vars is None:
+        assert loaded.instrumental_vars is None
+    else:
+        for name in ("X_instruments", "y_price"):
+            np.testing.assert_array_equal(
+                loaded.instrumental_vars[name], model.instrumental_vars[name]
+            )
+        assert loaded.instrumental_vars["diagonal"] is True
+
+
+class TestConsiderationSetMixedLogitRoundTrip:
+    @pytest.mark.parametrize(
+        ("z_variant", "configuration"),
+        [
+            pytest.param("2d", "default", id="2d-netcdf"),
+            pytest.param("2d", "flags", id="2d-flags-netcdf"),
+            pytest.param("3d-named", "instrumented", id="3d-instrumented-netcdf"),
+        ],
+    )
+    def test_save_load_roundtrip(
+        self,
+        z_variant,
+        configuration,
+        consideration_model_factory,
+        hiring_df,
+        Z_tilde,
+        tmp_path,
+        mock_pymc_sample,
+    ):
+        kwargs = {}
+        if configuration == "flags":
+            kwargs = {"consideration_intercept": True, "random_consideration": True}
+        elif configuration == "instrumented":
+            kwargs = {"instrumental_vars": _instrumental_vars(len(hiring_df))}
+        model = consideration_model_factory(
+            _z_instrument_inputs(z_variant, Z_tilde), **kwargs
+        )
+        model.fit(random_seed=42)
+
+        path = tmp_path / "consideration.nc"
+        model.save(str(path))
+        loaded = ConsiderationSetMixedLogit.load(str(path))
+
+        _assert_loaded_model_matches(model, loaded)
+        prediction = loaded.sample_posterior_predictive(extend_idata=False)
+        assert prediction["posterior_predictive"]["p"].sizes["obs"] == len(hiring_df)
+
+    @pytest.mark.parametrize(
+        ("storage", "groups"),
+        [
+            pytest.param("nc", None, id="nc"),
+            pytest.param("zarr", None, id="zarr"),
+            pytest.param("nc", ["posterior", "fit_data"], id="nc-posterior-fit-data"),
+        ],
+    )
+    def test_roundtrip_with_choice_columns_named_like_stored_arrays(
+        self,
+        storage,
+        groups,
+        hiring_df,
+        Z_tilde,
+        utility_equations,
+        tmp_path,
+        mock_pymc_sample,
+    ):
+        columns = (
+            "X_instruments",
+            "y_price",
+            "Z_tilde",
+            "z_tilde_rows",
+            "instruments",
+            "consideration",
+        )
+        choice_df = hiring_df.assign(
+            **{
+                name: np.arange(len(hiring_df)) + index
+                for index, name in enumerate(columns)
+            }
+        )
+        instruments = _z_instrument_inputs("3d-named", Z_tilde)
+        instrumental_vars = _instrumental_vars(len(hiring_df))
+        model = ConsiderationSetMixedLogit(
+            choice_df=choice_df,
+            utility_equations=utility_equations,
+            depvar="choice",
+            covariates=["age", "exp"],
+            consideration_instruments=instruments,
+            instrumental_vars=instrumental_vars,
+        )
+        model.fit(random_seed=42)
+
+        path = tmp_path / f"consideration-storage-names.{storage}"
+        model.save(str(path), groups=groups)
+        loaded = ConsiderationSetMixedLogit.load(str(path))
+
+        pd.testing.assert_frame_equal(
+            loaded.choice_df,
+            choice_df,
+            check_dtype=False,
+            check_index_type=False,
+            check_names=False,
+        )
+        for name in columns:
+            assert name in loaded.choice_df.columns
+        np.testing.assert_array_equal(
+            loaded.consideration_instruments["Z_tilde"], instruments["Z_tilde"]
+        )
+        for name in ("X_instruments", "y_price"):
+            np.testing.assert_array_equal(
+                loaded.instrumental_vars[name], instrumental_vars[name]
+            )
+
+    def test_second_fit_with_new_data_or_equations_raises(
+        self,
+        consideration_model_factory,
+        hiring_df,
+        Z_tilde,
+        utility_equations,
+        mock_pymc_sample,
+    ):
+        model = consideration_model_factory(_z_instrument_inputs("2d", Z_tilde))
+        model.fit(random_seed=42)
+
+        other_df = hiring_df.copy()
+        other_df["age_A"] += 1
+        with pytest.raises(ValueError, match="Create a new model"):
+            model.fit(other_df, random_seed=42)
+
+        with pytest.raises(ValueError, match="Create a new model"):
+            model.fit(
+                utility_equations=list(reversed(utility_equations)),
+                random_seed=42,
+            )
+
+    def test_loaded_model_counterfactual_save_preserves_training_instruments(
+        self,
+        consideration_model_factory,
+        Z_tilde,
+        tmp_path,
+        mock_pymc_sample,
+    ):
+        instruments = _z_instrument_inputs("2d", Z_tilde)
+        model = consideration_model_factory(instruments)
+        model.fit(random_seed=42)
+        first_path = tmp_path / "first.nc"
+        model.save(str(first_path))
+        loaded = ConsiderationSetMixedLogit.load(str(first_path))
+
+        counterfactual = {"Z_tilde": loaded.consideration_instruments["Z_tilde"]}
+        counterfactual["Z_tilde"][:] += 1
+        prediction = loaded.sample_posterior_predictive(
+            consideration_instruments=counterfactual,
+            extend_idata=False,
+            random_seed=42,
+        )
+        assert "p" in prediction["posterior_predictive"]
+
+        second_path = tmp_path / "counterfactual.nc"
+        loaded.save(str(second_path))
+        reloaded = ConsiderationSetMixedLogit.load(str(second_path))
+
+        _assert_loaded_model_matches(model, reloaded)
+
+    def test_released_file_reports_missing_z_tilde(
+        self,
+        consideration_model_factory,
+        hiring_df,
+        Z_tilde,
+        tmp_path,
+        mock_pymc_sample,
+    ):
+        model = consideration_model_factory(_z_instrument_inputs("3d-named", Z_tilde))
+        model.fit(random_seed=42)
+        released = model.idata.copy(deep=True)
+        fit_data = released["fit_data"].dataset.copy(deep=True)
+        fit_data["Z_tilde"] = ("obs", np.arange(len(hiring_df)))
+        columns = json.loads(fit_data.attrs["choice_data_columns"])
+        fit_data.attrs["choice_data_columns"] = json.dumps([*columns, "Z_tilde"])
+        released["fit_data"].dataset = fit_data
+        released["fit_data"] = released["fit_data"].drop_nodes("_consideration")
+        released.attrs["id"] = "0" * 16
+        path = tmp_path / "released.nc"
+        released.to_netcdf(str(path))
+
+        with pytest.raises(ValueError, match="Z_tilde"):
+            ConsiderationSetMixedLogit.load(str(path))

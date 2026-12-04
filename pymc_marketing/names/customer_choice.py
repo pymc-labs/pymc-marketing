@@ -18,8 +18,9 @@ Covers :class:`~pymc_marketing.customer_choice.mnl_logit.MNLogit`,
 :class:`~pymc_marketing.customer_choice.mixed_logit.MixedLogit`,
 :class:`~pymc_marketing.customer_choice.consideration_set_logit.ConsiderationSetMixedLogit`
 and their shared data mixin. A name is listed when more than one of these
-modules has to agree on it. Names that a single model creates and reads stay in
-that model's module, and so do ``model_config`` keys.
+modules has to agree on it, and so are the names of the arrays a model stores in
+``fit_data``. Other names that a single model creates and reads stay in that
+model's module, and so do ``model_config`` keys.
 
 Each name is a ``Final`` string attribute, so ``mypy`` reports a typo as
 ``attr-defined`` and the runtime value stays a plain ``str``. The values are
@@ -61,6 +62,9 @@ class Var:
     ALPHAS: Final = "alphas"
     BETAS_FIXED: Final = "betas_fixed"
     GRP_IDX: Final = "grp_idx"
+    X_INSTRUMENTS: Final = "X_instruments"
+    Y_PRICE: Final = "y_price"
+    Z_TILDE: Final = "Z_tilde"
 
 
 class Attr(names.Attr):
