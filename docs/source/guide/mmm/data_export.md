@@ -124,6 +124,8 @@ records = df_roas.to_dict(orient="records")
 
 ROAS is NaN for a cell the plan does not fund, because both the contribution and `total_allocation` are zero there. The recipe covers an optimizer whose only decision variable is media spend. With `optimizable_vars` or `spend_vars`, `evaluate_response_distribution` takes the plan as a mapping of variable names to arrays (see its docstring).
 
+The recipe assumes `link="identity"`. Under `link="log"`, `channel_contribution_original_scale` is `exp(channel_contribution) * target_scale`, so the difference to the zero plan is not the channel's additive contribution to the target, and the ROAS it gives is not meaningful.
+
 ## Cross-validation results
 
 After `TimeSliceCrossValidator.run()`:
