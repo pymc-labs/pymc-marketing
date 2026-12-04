@@ -11,6 +11,7 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+import re
 import warnings
 from types import SimpleNamespace
 
@@ -3218,6 +3219,22 @@ class TestControlData:
 
         xr.testing.assert_allclose(zeros, default)
         assert not np.allclose(raised.values, zeros.values)
+
+
+def test_wrapper_deprecation_links_the_budget_samples_guide(dummy_df, fitted_mmm):
+    """The deprecation warning links the guide section that replaces the wrapper."""
+    _df_kwargs, X_dummy, _y_dummy = dummy_df
+    url = (
+        "https://www.pymc-marketing.io/en/stable/guide/mmm/data_export.html"
+        "#budget-allocation-samples"
+    )
+
+    with pytest.warns(DeprecationWarning, match=re.escape(url)):
+        BudgetOptimizerWrapper(
+            model=fitted_mmm,
+            start_date=X_dummy["date_week"].max() + pd.Timedelta(weeks=1),
+            end_date=X_dummy["date_week"].max() + pd.Timedelta(weeks=10),
+        )
 
 
 def test_a_dict_schedule_reaches_every_geo(dummy_df, fitted_mmm):
