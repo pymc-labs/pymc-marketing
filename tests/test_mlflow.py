@@ -2219,17 +2219,11 @@ def test_nutpie_callback_against_a_real_sampler() -> None:
         assert steps == sorted(steps)
         logged_totals[chain_id] = values[-1]
 
-    # nutpie's progress counter excludes warmup divergences, unlike the
-    # trace, so compare against the post-tuning draws only. The last poll
-    # can land just before the final draws, so allow a little slack, but
-    # never more divergences than actually happened.
-    trace_total = int(
-        idata.sample_stats["diverging"].isel(draw=slice(tune, None)).sum()
-    )
-    # nutpie's last poll can land just before the final draws are written
-    # to the trace, so the logged total can be off by a couple in either
-    # direction; it must never be wildly out of line.
-    assert abs(trace_total - sum(logged_totals.values())) <= 2 * chains
+    # nutpie's progress counter excludes warmup divergences, and nutpie keeps warmup in
+    # `warmup_sample_stats`, so `sample_stats` holds exactly the draws it counts.
+    # The final poll is always logged, so each chain's total matches exactly.
+    trace_totals = idata.sample_stats["diverging"].sum("draw").values.tolist()
+    assert [logged_totals[chain_id] for chain_id in range(chains)] == trace_totals
 
 
 def test_nutpie_callback_default_min_interval_reaches_the_end() -> None:
