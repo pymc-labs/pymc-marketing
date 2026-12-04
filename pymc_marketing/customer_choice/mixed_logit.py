@@ -32,7 +32,6 @@ from pymc_marketing.model_builder import ModelBuilder, SamplingMethod
 from pymc_marketing.model_config import parse_model_config
 from pymc_marketing.names import Group
 from pymc_marketing.names.customer_choice import Attr, Dim, Var
-from pymc_marketing.version import __version__
 
 
 class MixedLogit(ModelBuilder):
@@ -1048,15 +1047,11 @@ class MixedLogit(ModelBuilder):
 
         with self.model:
             prior_pred = pm.sample_prior_predictive(draws=samples, **kwargs)
-            prior_pred["prior"].attrs["pymc_marketing_version"] = __version__
-            prior_pred["prior_predictive"].attrs["pymc_marketing_version"] = __version__
+            self._prepare_prior_predictive(prior_pred)
             self.set_idata_attrs(prior_pred)
 
         if extend_idata:
-            if self.idata is not None:
-                self.idata.update(prior_pred)
-            else:
-                self.idata = prior_pred
+            self._extend_idata_with_prior(prior_pred)
 
         return prior_pred
 

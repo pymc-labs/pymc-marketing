@@ -4064,6 +4064,14 @@ class MMM(RegressionModelBuilder):
         later :meth:`fit` on it, which reuses the built model and would
         train on the placeholder rather than the real target, warns again
         (see issue #2956).
+
+        Original-scale variables, such as ``channel_contribution_original_scale``
+        from :meth:`add_original_scale_contribution_variable`, are scaled by the
+        target the model was built with. If this method builds the model without
+        a target, that target is the zeros default (or the ones placeholder above),
+        so those draws are not on the real scale; with zeros they are all exactly
+        0. Build the model with the real target first, for example with
+        ``build_model(X, y)`` or by passing ``y`` here on the first call.
         """
         placeholder_target = False
         if y is None and has_embedded_target(X, self.target_column):

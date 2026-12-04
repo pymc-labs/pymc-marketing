@@ -778,6 +778,48 @@ def test_sample_prior_predictive_returns_dataset_with_attrs(toy_X, combined):
     assert "inference_library_version" in result.attrs
 
 
+def test_sample_prior_predictive_var_names_without_observed(toy_X):
+    model = RegressionModelBuilderTest()
+    result = model.sample_prior_predictive(toy_X, samples=10, var_names=["a", "b"])
+    assert sorted(result.data_vars) == ["a", "b"]
+    assert "pymc_marketing_version" in result.attrs
+    assert "prior_predictive" not in model.idata.children
+    assert sorted(model.idata["prior"].data_vars) == ["a", "b"]
+
+
+def test_sample_prior_predictive_var_names_without_observed_drops_old_group(toy_X):
+    model = RegressionModelBuilderTest()
+    model.sample_prior_predictive(toy_X, samples=10)
+    assert "prior_predictive" in model.idata.children
+    model.sample_prior_predictive(toy_X, samples=10, var_names=["a"])
+    assert "prior_predictive" not in model.idata.children
+    assert list(model.idata["prior"].data_vars) == ["a"]
+
+
+def test_sample_prior_predictive_var_names_without_observed_no_extend_idata(toy_X):
+    model = RegressionModelBuilderTest()
+    model.sample_prior_predictive(toy_X, samples=10)
+    before = model.idata.copy()
+    result = model.sample_prior_predictive(
+        toy_X, samples=10, var_names=["a"], extend_idata=False
+    )
+    assert list(result.data_vars) == ["a"]
+    assert model.idata.identical(before)
+
+
+def test_prior_predictive_accessor_message_after_var_names_without_observed(toy_X):
+    model = RegressionModelBuilderTest()
+    model.sample_prior_predictive(toy_X, samples=10, var_names=["a"])
+    with pytest.raises(RuntimeError, match="must include an observed variable"):
+        model.prior_predictive
+
+
+def test_sample_prior_predictive_var_names_with_observed(toy_X):
+    model = RegressionModelBuilderTest()
+    result = model.sample_prior_predictive(toy_X, samples=10, var_names=["a", "output"])
+    assert list(result.data_vars) == ["output"]
+
+
 @pytest.mark.parametrize("combined", [True, False])
 def test_sample_posterior_predictive_returns_dataset_with_attrs(
     fitted_regression_model_instance, toy_X, combined
