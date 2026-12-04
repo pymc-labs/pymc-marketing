@@ -796,6 +796,13 @@ def test_sample_prior_predictive_var_names_without_observed_drops_old_group(toy_
     assert list(model.idata["prior"].data_vars) == ["a"]
 
 
+def test_prior_predictive_accessor_message_after_var_names_without_observed(toy_X):
+    model = RegressionModelBuilderTest()
+    model.sample_prior_predictive(toy_X, samples=10, var_names=["a"])
+    with pytest.raises(RuntimeError, match="must include an observed variable"):
+        model.prior_predictive
+
+
 def test_sample_prior_predictive_var_names_with_observed(toy_X):
     model = RegressionModelBuilderTest()
     result = model.sample_prior_predictive(toy_X, samples=10, var_names=["a", "output"])

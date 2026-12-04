@@ -1391,7 +1391,8 @@ class ModelBuilder(ABC, ModelIO, ModelFitter):
     )
     prior_predictive = create_idata_accessor(
         "prior_predictive",
-        "The model hasn't been sampled yet, call .sample_prior_predictive() first",
+        "The model hasn't been sampled yet, call .sample_prior_predictive() first. "
+        "If var_names is given, it must include an observed variable for this group.",
     )
     posterior = create_idata_accessor(
         "posterior", "The model hasn't been fit yet, call .fit() first"
