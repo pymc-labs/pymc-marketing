@@ -17,16 +17,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
-      - name: Set up Python
-        run: uv python install 3.13
-      - name: Set up environment
-        run: uv venv --python 3.13
-      - name: Install dependencies
-        run: |
-          sudo apt-get install graphviz graphviz-dev
-          uv pip install -e .[test]
       - name: Download the durations recorded by recent main runs
         # The Test workflow uploads one durations-latest-* artifact per job on main (tests/conftest.py).
         # Runs that were cancelled, ran no tests, or whose artifacts expired are skipped, up to 5 runs with artifacts.
@@ -43,14 +33,10 @@ jobs:
             [ "$found" -ge 5 ] && break
           done
           echo "runs with durations: $found"
-      - name: List the collected tests
-        # -o addopts="" so the -q output is one test id per line whatever pyproject adds
-        shell: bash
-        run: uv run pytest --collect-only -q -o addopts="" --run-slow -p no:cacheprovider | grep '::' > collected.txt
       - name: Merge them into .test_durations
-        # The median per test over the runs, and unmeasured tests keep their old value.
-        # It refuses to write when fewer than half of the collected tests were measured.
-        run: uv run python scripts/merge_test_durations.py .test_durations collected.txt runs/*
+        # The median per measured test over the runs; the script needs only the standard library.
+        # It refuses to write when fewer than half as many tests as before were measured.
+        run: python3 scripts/merge_test_durations.py .test_durations runs/*
       - name: Create Pull Request
         id: cpr
         uses: peter-evans/create-pull-request@v8.1.3
