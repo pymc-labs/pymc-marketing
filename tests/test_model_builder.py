@@ -796,6 +796,17 @@ def test_sample_prior_predictive_var_names_without_observed_drops_old_group(toy_
     assert list(model.idata["prior"].data_vars) == ["a"]
 
 
+def test_sample_prior_predictive_var_names_without_observed_no_extend_idata(toy_X):
+    model = RegressionModelBuilderTest()
+    model.sample_prior_predictive(toy_X, samples=10)
+    before = model.idata.copy()
+    result = model.sample_prior_predictive(
+        toy_X, samples=10, var_names=["a"], extend_idata=False
+    )
+    assert list(result.data_vars) == ["a"]
+    assert model.idata.identical(before)
+
+
 def test_prior_predictive_accessor_message_after_var_names_without_observed(toy_X):
     model = RegressionModelBuilderTest()
     model.sample_prior_predictive(toy_X, samples=10, var_names=["a"])

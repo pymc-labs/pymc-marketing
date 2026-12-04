@@ -434,3 +434,13 @@ def test_prior_predictive_var_names_without_observed(mnl, sample_df):
     assert "prior_predictive" not in prior_pred.children
     assert name in prior_pred["prior"]
     assert "prior_predictive" not in mnl.idata.children
+
+
+def test_prior_predictive_var_names_without_observed_drops_old_group(mnl, sample_df):
+    _build_with_data(mnl, sample_df)
+    mnl.sample_prior_predictive(samples=5)
+    assert "prior_predictive" in mnl.idata.children
+    name = mnl.model.free_RVs[0].name
+    mnl.sample_prior_predictive(samples=5, var_names=[name])
+    assert "prior_predictive" not in mnl.idata.children
+    assert list(mnl.idata["prior"].data_vars) == [name]
