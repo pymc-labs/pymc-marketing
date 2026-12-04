@@ -328,13 +328,14 @@ class TestToMmmDatasetWithDims:
             }
         )
         y = pd.Series([10, 20, 30])
-        with pytest.raises(ValueError, match=r"1 row repeats .*'date'"):
+        with pytest.raises(ValueError, match=r"1 row repeats .*'date'") as err:
             to_mmm_dataset(
                 X,
                 y,
                 date_column="date",
                 channel_columns=["channel_1"],
             )
+        assert "{'date': '2023-01-01'}" in str(err.value)
 
     def test_panel_column_missing_from_dims_is_rejected(self):
         # #1753: brand and geo in the data, only geo declared as a dim
@@ -357,7 +358,7 @@ class TestToMmmDatasetWithDims:
             )
 
     def test_declared_dim_without_column_is_named(self):
-        # The repeat comes from the missing dim column, not from a missing dim
+        # The repeat may come from the missing dim column or from region
         X = pd.DataFrame(
             {
                 "date": pd.to_datetime(["2023-01-02"] * 2),
@@ -365,7 +366,9 @@ class TestToMmmDatasetWithDims:
                 "channel_1": [1.0, 2.0],
             }
         )
-        with pytest.raises(ValueError, match=r"dims \['geo'\] have no column"):
+        with pytest.raises(
+            ValueError, match=r"dims \['geo'\] have no column.*add the column"
+        ):
             to_mmm_dataset(
                 X,
                 pd.Series([10.0, 20.0]),

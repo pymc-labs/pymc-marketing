@@ -228,14 +228,14 @@ def _validate_unique_rows(
     repeated = X.duplicated(subset=keys)
     if repeated.any():
         count = int(repeated.sum())
-        examples = X.loc[repeated, keys].drop_duplicates().head(3)
+        examples = X.loc[repeated, keys].drop_duplicates().head(3).astype(str)
         missing = [dim for dim in dims if dim not in X.columns]
         hint = (
-            f"dims {missing} have no column in the data"
-            if missing
-            else "add the column that tells these rows apart to dims, drop "
-            "exact copies with drop_duplicates(), or combine the rows first"
+            "add the column that tells these rows apart to dims, drop exact "
+            "copies with drop_duplicates(), or combine the rows first"
         )
+        if missing:
+            hint = f"dims {missing} have no column in the data. Otherwise, {hint}"
         raise ValueError(
             f"{count} {'row repeats' if count == 1 else 'rows repeat'} a "
             f"{tuple(keys)!r} combination of an earlier row, e.g. "
@@ -250,7 +250,7 @@ def _validate_unique_labels(ds: xr.Dataset, dims: tuple[str, ...]) -> None:
     for dim in (Dim.DATE, *dims):
         if dim in ds.indexes and not ds.indexes[dim].is_unique:
             index = ds.indexes[dim]
-            repeated = [str(label) for label in index[index.duplicated()].unique()[:3]]
+            repeated = index[index.duplicated()].unique()[:3].astype(str).tolist()
             raise ValueError(
                 f"The {dim!r} coordinate repeats labels, e.g. {repeated}. "
                 "Each label must appear once."
