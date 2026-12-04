@@ -58,8 +58,6 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(skip_slow)
 
 
-# pytest_split.plugin.STORE_DURATIONS_SETUP_AND_TEARDOWN_THRESHOLD, copied so the suite does not depend on it
-SETUP_AND_TEARDOWN_LIMIT = 600
 _durations: dict[str, float] = {}
 _ran: set[str] = set()
 
@@ -69,10 +67,6 @@ def pytest_runtest_logreport(report):
 
     Under pytest-xdist the controller receives every worker's reports.
     """
-    if report.duration < 0 or (
-        report.when != "call" and report.duration > SETUP_AND_TEARDOWN_LIMIT
-    ):
-        return
     _durations[report.nodeid] = _durations.get(report.nodeid, 0.0) + report.duration
     # Only a test whose body ran has a duration: not a skipped one, nor one cut short in setup or by a cancel.
     if report.when == "call" and (not report.skipped or hasattr(report, "wasxfail")):
