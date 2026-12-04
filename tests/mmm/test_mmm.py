@@ -1946,7 +1946,7 @@ def test_save_load_zarr_roundtrip(fit_mmm: MMM, tmp_path, path_factory):
     assert loaded == fit_mmm
 
 
-def test_save_load_equality(fit_mmm: MMM):
+def test_save_load_equality(fit_mmm: MMM, tmp_path):
     """Test that save/load produces an equivalent MMM instance.
 
     Tests the __eq__ method which validates ALL configuration aspects:
@@ -1957,7 +1957,7 @@ def test_save_load_equality(fit_mmm: MMM):
     - Causal graph configuration
     - Model and sampler configuration
     """
-    file = "test_equality.nc"
+    file = tmp_path / "test_equality.nc"
     original_mmm = fit_mmm
 
     # Save the model
@@ -1983,9 +1983,6 @@ def test_save_load_equality(fit_mmm: MMM):
     assert loaded_mmm.sampler_config == original_mmm.sampler_config
 
     # Clean up
-    import os
-
-    os.remove(file)
 
 
 def test_save_original_scale_vars_stored_in_attrs(fit_mmm: MMM, tmp_path):
@@ -2199,7 +2196,7 @@ def test_build_from_idata_fallback_infers_original_scale_from_posterior(
     assert "channel_contribution_original_scale" in loaded.model.named_vars
 
 
-def test_save_load_equality_with_all_effects(mock_pymc_sample):
+def test_save_load_equality_with_all_effects(mock_pymc_sample, tmp_path):
     """Test save/load roundtrip with all MuEffects and HSGP time-varying effects.
 
     This test ensures that an MMM with:
@@ -2256,7 +2253,7 @@ def test_save_load_equality_with_all_effects(mock_pymc_sample):
     mmm.fit(X, y)
 
     # Save the model
-    file = "test_all_effects_equality.nc"
+    file = tmp_path / "test_all_effects_equality.nc"
     mmm.save(file)
 
     # Load the model
@@ -2290,9 +2287,6 @@ def test_save_load_equality_with_all_effects(mock_pymc_sample):
     #     )
 
     # Clean up
-    import os
-
-    os.remove(file)
 
 
 def _make_minimal_mmm_idata():
@@ -4480,7 +4474,7 @@ def test_time_varying_intercept_with_batch_baseline(df, target_column):
     ],
 )
 def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
-    single_dim_data, hsgp_dims
+    single_dim_data, hsgp_dims, tmp_path
 ):
     """
     Ensure saved MMM with HSGP instance passed to time_varying_media can .save() and .load() (single-dim).
@@ -4518,7 +4512,7 @@ def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
 
     mmm.fit(X, y)
 
-    file = "test_hsgp_media.nc"
+    file = tmp_path / "test_hsgp_media.nc"
     mmm.save(file)
     loaded = MMM.load(file)
 
@@ -4526,8 +4520,6 @@ def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
     loaded_dict.pop("__type__", None)
     expected = {**data, "dims": tuple(data["dims"])}
     assert loaded_dict == expected
-
-    os.remove(file)
 
 
 @pytest.mark.parametrize(
@@ -4542,7 +4534,7 @@ def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
     ],
 )
 def test_time_varying_intercept_with_custom_hsgp_single_dim_save_load(
-    single_dim_data, hsgp_dims
+    single_dim_data, hsgp_dims, tmp_path
 ):
     """
     Ensure MMM with an HSGP instance passed to time_varying_intercept can .save() and .load() (single-dim).
@@ -4580,7 +4572,7 @@ def test_time_varying_intercept_with_custom_hsgp_single_dim_save_load(
 
     mmm.fit(X, y)
 
-    file = "test_hsgp_intercept.nc"
+    file = tmp_path / "test_hsgp_intercept.nc"
     mmm.save(file)
     loaded = MMM.load(file)
 
@@ -4588,8 +4580,6 @@ def test_time_varying_intercept_with_custom_hsgp_single_dim_save_load(
     loaded_dict.pop("__type__", None)
     expected = {**data, "dims": tuple(data["dims"])}
     assert loaded_dict == expected
-
-    os.remove(file)
 
 
 @pytest.mark.parametrize(
@@ -4602,7 +4592,7 @@ def test_time_varying_intercept_with_custom_hsgp_single_dim_save_load(
     ],
 )
 def test_time_varying_media_with_custom_hsgp_multi_dim_save_load(
-    df, target_column, hsgp_dims
+    df, target_column, hsgp_dims, tmp_path
 ):
     """
     Ensure MMM with an HSGP instance passed to time_varying_media can .save() and .load() (multi-dim).
@@ -4640,7 +4630,7 @@ def test_time_varying_media_with_custom_hsgp_multi_dim_save_load(
     )
     mmm.fit(X, y)
 
-    file = "test_hsgp_intercept_multi_dim.nc"
+    file = tmp_path / "test_hsgp_intercept_multi_dim.nc"
     mmm.save(file)
     loaded = MMM.load(file)
 
@@ -4648,8 +4638,6 @@ def test_time_varying_media_with_custom_hsgp_multi_dim_save_load(
     loaded_dict.pop("__type__", None)
     expected = {**data, "dims": tuple(data["dims"])}
     assert loaded_dict == expected
-
-    os.remove(file)
 
 
 def test_sample_posterior_predictive_no_overlap_with_include_last_observations(
