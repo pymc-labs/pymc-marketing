@@ -40,6 +40,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.should_test == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 40  # the slowest test step is about 21 min; a hang should not run for 6 h
     strategy:
       fail-fast: false
       matrix:
@@ -76,7 +77,7 @@ jobs:
           # --dist loadfile keeps a file's tests, and so its module fixtures, on one worker.
           uv run --no-sync --frozen pytest --splits 6 \
                  --group ${{ matrix.group }} \
-                 -n logical --dist loadfile \
+                 -n logical --dist loadfile -o faulthandler_timeout=600 \
                  --splitting-algorithm least_duration \
                  --durations-path .test_durations
       - name: Upload coverage to Codecov
