@@ -35,7 +35,6 @@ from pymc_marketing.model_builder import (
 )
 from pymc_marketing.model_config import parse_model_config
 from pymc_marketing.names.customer_choice import Attr, Dim, Var
-from pymc_marketing.version import __version__
 
 
 @dataclass(frozen=True)
@@ -996,12 +995,7 @@ class NestedLogit(ChoiceDataMixin, ModelBuilder):
 
         with self.model:
             prior_pred = pm.sample_prior_predictive(draws=samples, **kwargs)
-            self._drop_empty_prior_predictive(prior_pred)
-            prior_pred["prior"].attrs["pymc_marketing_version"] = __version__
-            if "prior_predictive" in prior_pred.children:
-                prior_pred["prior_predictive"].attrs["pymc_marketing_version"] = (
-                    __version__
-                )
+            self._prepare_prior_predictive(prior_pred)
             self.set_idata_attrs(prior_pred)
 
         if extend_idata:

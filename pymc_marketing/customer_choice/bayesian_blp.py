@@ -51,7 +51,6 @@ from pymc_marketing.customer_choice._choice_helpers import (
 )
 from pymc_marketing.model_builder import ModelBuilder
 from pymc_marketing.model_config import parse_model_config
-from pymc_marketing.version import __version__
 
 _VALID_LIKELIHOODS = ("normal_logshare",)
 
@@ -892,12 +891,7 @@ class BayesianBLP(ModelBuilder):
             self.build_model()
         with self.model:
             prior_pred = pm.sample_prior_predictive(samples, **kwargs)
-            self._drop_empty_prior_predictive(prior_pred)
-            prior_pred["prior"].attrs["pymc_marketing_version"] = __version__
-            if "prior_predictive" in prior_pred.children:
-                prior_pred["prior_predictive"].attrs["pymc_marketing_version"] = (
-                    __version__
-                )
+            self._prepare_prior_predictive(prior_pred)
             self.set_idata_attrs(prior_pred)
         if extend_idata:
             self._extend_idata_with_prior(prior_pred)

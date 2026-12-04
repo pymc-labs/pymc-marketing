@@ -1358,16 +1358,28 @@ class ModelBuilder(ABC, ModelIO, ModelFitter):
                 self.idata["/posterior"] = posterior_flat
 
     @staticmethod
-    def _drop_empty_prior_predictive(prior_pred: xr.DataTree) -> None:
-        """Remove the ``prior_predictive`` group when it holds no variables.
+    def _prepare_prior_predictive(prior_pred: xr.DataTree) -> str:
+        """Drop an empty ``prior_predictive`` group and set the version attribute.
 
-        This happens when ``var_names`` leaves out every observed variable.
+        The group is empty when ``var_names`` leaves out every observed variable.
+
+        Returns
+        -------
+        str
+            The group that holds the draws: ``"prior_predictive"``, or ``"prior"``
+            when that group was dropped.
         """
         if (
             "prior_predictive" in prior_pred.children
             and not prior_pred["prior_predictive"].data_vars
         ):
             del prior_pred["prior_predictive"]
+        group = (
+            "prior_predictive" if "prior_predictive" in prior_pred.children else "prior"
+        )
+        for name in {"prior", group}:
+            prior_pred[name].attrs["pymc_marketing_version"] = __version__
+        return group
 
     def _extend_idata_with_prior(self, prior_pred: xr.DataTree) -> None:
         """Merge prior draws into ``self.idata``.
@@ -1812,14 +1824,7 @@ class RegressionModelBuilder(ModelBuilder):
             prior_pred: xr.DataTree = pm.sample_prior_predictive(
                 draws=samples, **kwargs
             )
-            self._drop_empty_prior_predictive(prior_pred)
-            group = (
-                "prior_predictive"
-                if "prior_predictive" in prior_pred.children
-                else "prior"
-            )
-            prior_pred["/prior"].attrs["pymc_marketing_version"] = __version__
-            prior_pred[group].attrs["pymc_marketing_version"] = __version__
+            group = self._prepare_prior_predictive(prior_pred)
             self.set_idata_attrs(prior_pred)
 
         if extend_idata:

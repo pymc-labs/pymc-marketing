@@ -38,7 +38,6 @@ from pymc_extras.prior import Prior
 from pymc_marketing.model_builder import ModelBuilder, SamplingMethod
 from pymc_marketing.model_config import parse_model_config
 from pymc_marketing.names import Attr, Group
-from pymc_marketing.version import __version__
 
 # True negative infinity is safe as a mask sentinel: the k≥2 validation
 # guarantees at least one unmasked position per task, so softmax always has a
@@ -1161,12 +1160,7 @@ class MaxDiffMixedLogit(ModelBuilder):
 
         with self.model:
             prior_pred = pm.sample_prior_predictive(draws=samples, **kwargs)
-            self._drop_empty_prior_predictive(prior_pred)
-            prior_pred["prior"].attrs["pymc_marketing_version"] = __version__
-            if "prior_predictive" in prior_pred.children:
-                prior_pred["prior_predictive"].attrs["pymc_marketing_version"] = (
-                    __version__
-                )
+            self._prepare_prior_predictive(prior_pred)
             self.set_idata_attrs(prior_pred)
 
         if extend_idata:
