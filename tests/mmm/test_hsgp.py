@@ -36,6 +36,7 @@ from pymc_marketing.mmm.hsgp import (
     SoftPlusHSGP,
     approx_hsgp_hyperparams,
     create_complexity_penalizing_prior,
+    create_m_and_L_recommendations,
 )
 from pymc_marketing.model_graph import deterministics_to_flat
 from pymc_marketing.serialization import DeferredFactory, serialization
@@ -126,6 +127,46 @@ def test_unsupported_cov_func_raises() -> None:
             lengthscale_range=(1, 2),
             cov_func="unsupported",
         )
+
+
+FRONT_LOADED = np.r_[np.arange(100.0), np.arange(100.0, 400.0, 10.0)]
+
+
+@pytest.mark.parametrize("start", [0.0, 1000.0], ids=["zero_start", "offset"])
+def test_m_and_L_recommendations_regular_index(start) -> None:
+    # np.arange(n_dates) is the MMM time index. A dict TVP config recomputes m on
+    # every build, so these values fix the shape of the HSGP coefficients.
+    X = np.arange(156.0) + start
+    m, L = create_m_and_L_recommendations(X, X.mean(), ls_lower=2.0)
+    assert m == 434
+    assert L == pytest.approx(496.0)
+
+
+@pytest.mark.parametrize(
+    "X, X_mid",
+    [
+        (FRONT_LOADED, None),
+        (FRONT_LOADED.max() - FRONT_LOADED, None),
+        (np.arange(156.0), 0.0),
+    ],
+    ids=["front_loaded", "back_loaded", "off_center_X_mid"],
+)
+def test_m_and_L_recommendations_boundary_covers_data(X, X_mid) -> None:
+    X_mid = X.mean() if X_mid is None else X_mid
+    _, L = create_m_and_L_recommendations(X, X_mid, ls_lower=2.0, ls_upper=50.0)
+    assert L > np.max(np.abs(X - X_mid))
+
+
+def test_m_and_L_recommendations_default_ls_upper_is_the_data_range() -> None:
+    X = FRONT_LOADED
+    assert create_m_and_L_recommendations(X, X.mean(), ls_lower=2.0) == (
+        create_m_and_L_recommendations(X, X.mean(), ls_lower=2.0, ls_upper=np.ptp(X))
+    )
+
+
+def test_m_and_L_recommendations_constant_X_raises() -> None:
+    with pytest.raises(ValueError, match=r"at least two distinct values"):
+        create_m_and_L_recommendations(np.ones(5), 1.0)
 
 
 def test_X_at_init_stores_as_tensor_variable() -> None:
@@ -696,13 +737,13 @@ class TestVariableFactoryHSGP:
                 ls=non_scalar_factory,  # Non-scalar should fail
             )
 
-    def test_hsgp_rejects_non_scalar_eta_variable_factory(self):
-        """Test that HSGP rejects non-scalar VariableFactory for eta."""
+    def test_hsgp_rejects_eta_variable_factory_over_input_dim(self):
+        """Test that HSGP rejects a VariableFactory for eta that varies over time."""
         data = np.arange(10)
         non_scalar_factory = NonScalarVariableFactory()
         scalar_factory = ScalarVariableFactory()
 
-        with pytest.raises(ValueError, match="eta prior must be scalar"):
+        with pytest.raises(ValueError, match="eta prior cannot vary over 'time'"):
             HSGP(
                 X=data,
                 dims="time",
@@ -765,12 +806,12 @@ class TestVariableFactoryHSGPPeriodic:
                 dims="time",
             )
 
-    def test_hsgp_periodic_rejects_non_scalar_scale_variable_factory(self):
-        """Test that HSGPPeriodic rejects non-scalar VariableFactory for scale."""
+    def test_hsgp_periodic_rejects_scale_variable_factory_over_input_dim(self):
+        """Test that HSGPPeriodic rejects a VariableFactory for scale that varies over time."""
         non_scalar_factory = NonScalarVariableFactory()
         scalar_factory = ScalarVariableFactory()
 
-        with pytest.raises(ValueError, match="scale prior must be scalar"):
+        with pytest.raises(ValueError, match="scale prior cannot vary over 'time'"):
             HSGPPeriodic(
                 scale=non_scalar_factory,  # Non-scalar should fail
                 ls=scalar_factory,
@@ -795,6 +836,87 @@ class TestVariableFactoryHSGPPeriodic:
 
         assert hsgp.ls is ls_prior
         assert hsgp.scale is scale_prior
+
+
+class StrDimsFactory:
+    """A VariableFactory whose dims are a plain string, which ``Prior`` never stores."""
+
+    dims = "time"
+
+    def create_variable(self, name, xdist=False):
+        raise NotImplementedError
+
+
+HSGP_KWARGS = dict(ls=5.0, m=10, L=15)
+PERIODIC_KWARGS = dict(ls=1.0, m=10, period=12)
+AMPLITUDE_CASES = [
+    pytest.param(HSGP, "eta", HSGP_KWARGS, id="HSGP-eta"),
+    pytest.param(HSGPPeriodic, "scale", PERIODIC_KWARGS, id="HSGPPeriodic-scale"),
+]
+
+
+class TestAmplitudePriorDims:
+    """The amplitude prior (eta / scale) can vary over the non-input dims."""
+
+    @pytest.mark.parametrize("cls, param, kwargs", AMPLITUDE_CASES)
+    def test_scales_each_cell_with_transposed_dims(self, cls, param, kwargs) -> None:
+        # Equal sizes, so a positional broadcasting bug would not raise but
+        # would scale the wrong cells.
+        values = np.arange(1.0, 10.0).reshape(3, 3)
+        coords = {
+            "time": np.arange(10),
+            "channel": ["A", "B", "C"],
+            "product": ["X", "Y", "Z"],
+        }
+
+        def sample(values):
+            # c must be a DataArray: pymc-extras gives a plain 2-D array the
+            # dims in reverse order.
+            amplitude = xr.DataArray(values, dims=("product", "channel"))
+            hsgp = cls(
+                X=np.arange(10),
+                dims=("time", "channel", "product"),
+                **{
+                    param: Prior("DiracDelta", c=amplitude, dims=("product", "channel"))
+                },
+                **kwargs,
+            )
+            prior = hsgp.sample_prior(draws=5, coords=coords, random_seed=1)
+            return (
+                prior["f"]
+                .transpose("chain", "draw", "time", "channel", "product")
+                .values
+            )
+
+        np.testing.assert_allclose(sample(values), sample(np.ones((3, 3))) * values.T)
+
+    def test_prior_with_unknown_dim_raises(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=r"The eta prior has dims \('something else',\) which are not part",
+        ):
+            HSGP(
+                dims=("time", "channel"),
+                eta=Prior("HalfNormal", dims=("channel", "something else")),
+                **HSGP_KWARGS,
+            )
+
+    def test_str_dims_over_input_dim_raises(self) -> None:
+        with pytest.raises(ValueError, match="eta prior cannot vary over 'time'"):
+            HSGP(dims=("time", "channel"), eta=StrDimsFactory(), **HSGP_KWARGS)
+
+
+def test_eta_sign_does_not_change_the_curve() -> None:
+    # eta is an amplitude (the GP covariance is eta**2 * k), so its sign must
+    # not change the curve.
+    def sample(eta):
+        hsgp = HSGP(X=np.arange(10), dims="time", eta=eta, centered=True, **HSGP_KWARGS)
+        prior = hsgp.sample_prior(
+            draws=5, coords={"time": np.arange(10)}, random_seed=1
+        )
+        return prior["f"].values
+
+    np.testing.assert_allclose(sample(-0.5), sample(0.5))
 
 
 class TestVariableFactorySerialization:
@@ -977,10 +1099,6 @@ class TestHSGPKwargsRoundtrips:
         assert "__type__" in data
         expected = f"{HSGPKwargs.__module__}.{HSGPKwargs.__qualname__}"
         assert data["__type__"] == expected
-
-    def test_registered_in_type_registry(self):
-        type_key = f"{HSGPKwargs.__module__}.{HSGPKwargs.__qualname__}"
-        assert type_key in serialization._registry
 
     def test_roundtrip_all_parameters(self):
         original = HSGPKwargs(

@@ -14,18 +14,18 @@
 
 import logging
 import warnings
+from itertools import permutations
 
 import numpy as np
 import pandas as pd
 import pymc as pm
 import pytest
 import xarray as xr
-from pytensor.compile.mode import Mode
 from sklearn.preprocessing import MaxAbsScaler
 
 from pymc_marketing.mmm.additive_effect import IncrementalitySpec
 from pymc_marketing.mmm.utils import (
-    _convert_frequency_to_timedelta,
+    _shift_by_periods,
     add_noise_to_channel_allocation,
     align_planned_controls,
     apply_sklearn_transformer_across_dim,
@@ -194,6 +194,33 @@ def test_add_noise_to_channel_allocation():
     assert (result[channels] >= 0).all().all(), "No negative values in channels"
 
 
+@pytest.mark.parametrize("dims", list(permutations(("date", "geo", "channel"))))
+@pytest.mark.parametrize("n_dates", [2, 3])
+def test_add_noise_to_channel_allocation_dataset_dimension_order(dims, n_dates):
+    """Each channel keeps its own noise scale regardless of axis position."""
+    channel_values = xr.DataArray(
+        [10.0, 100.0], dims="channel", coords={"channel": ["search", "video"]}
+    )
+    allocation = channel_values.expand_dims(
+        date=pd.date_range("2025-01-01", periods=n_dates),
+        geo=["north", "south", "east", "west"],
+    ).transpose(*dims)
+    data = allocation.to_dataset(name="_channel")
+    data["target"] = ("date", np.arange(n_dates, dtype=float))
+    original = data.copy(deep=True)
+
+    result = add_noise_to_channel_allocation(
+        data, ["search", "video"], rel_std=0.1, seed=42
+    )
+
+    relative_noise = (result["_channel"] - allocation) / channel_values
+    expected = 0.1 * np.random.default_rng(42).standard_normal(allocation.shape)
+    np.testing.assert_allclose(relative_noise.values, expected)
+    assert result["_channel"].dims == dims
+    xr.testing.assert_identical(result["target"], data["target"])
+    xr.testing.assert_identical(data, original)
+
+
 class FakeMMM:
     def __init__(self):
         # Create a simple dataset
@@ -224,51 +251,6 @@ class FakeMMM:
             l_max = 7  # Example adstock lag
 
         self.adstock = FakeAdstock()
-
-
-def test_create_zero_dataset():
-    # Create a fake model
-    model = FakeMMM()
-
-    # Test basic zero dataset
-    start_date = "2022-02-01"
-    end_date = "2022-02-10"
-    result = create_zero_dataset(model, start_date, end_date)
-
-    # Check results
-    assert isinstance(result, xr.Dataset)
-    # With l_max=7, the function adds 7 days to the end date
-    # So we get 17 days (Feb 1 to Feb 17) * 2 regions
-    assert len(result.coords["date"]) == 17  # 17 days
-    assert len(result.coords["region"]) == 2  # 2 regions
-    assert set(result.data_vars) == {"_channel", "_control"}
-    assert np.all(result["_channel"].values == 0)
-    assert np.all(result["_control"].values == 0)
-
-    # Test with channel_xr
-    # Create a simple xarray Dataset with channel values
-    region_coords = np.array(["A", "B"])
-    channel_values = xr.Dataset(
-        data_vars={
-            "channel1": (["region"], np.array([5.0, 7.0])),
-        },
-        coords={"region": region_coords},
-    )
-
-    result_with_channels = create_zero_dataset(
-        model, start_date, end_date, channel_values
-    )
-
-    # Check results
-    assert np.all(
-        result_with_channels["_channel"].sel(region="A", channel="channel1") == 5.0
-    )
-    assert np.all(
-        result_with_channels["_channel"].sel(region="B", channel="channel1") == 7.0
-    )
-    assert np.all(
-        result_with_channels["_channel"].sel(channel="channel2") == 0
-    )  # Not provided in channel_xr
 
 
 @pytest.mark.parametrize(
@@ -328,78 +310,130 @@ class TestInferFrequency:
             infer_frequency(pd.DatetimeIndex(["2024-01-01", "2024-01-08"]))
 
 
-class TestConvertFrequencyToTimedelta:
-    """Test cases for _convert_frequency_to_timedelta function."""
+class TestShiftByPeriods:
+    """``_shift_by_periods`` moves a date by whole steps of its frequency (#3204)."""
 
     @pytest.mark.parametrize(
-        "periods, freq, expected",
+        "date, periods, freq, expected",
         [
-            # Daily frequencies
-            (1, "D", pd.Timedelta(days=1)),
-            (7, "D", pd.Timedelta(days=7)),
-            (0, "D", pd.Timedelta(days=0)),
-            # Weekly frequencies
-            (1, "W", pd.Timedelta(weeks=1)),
-            (4, "W", pd.Timedelta(weeks=4)),
-            (1, "W-MON", pd.Timedelta(weeks=1)),  # Complex frequency string
-            (2, "W-SUN", pd.Timedelta(weeks=2)),
-            # Monthly frequencies (approximated as 30 days)
-            (1, "M", pd.Timedelta(days=30)),
-            (3, "M", pd.Timedelta(days=90)),
-            (12, "M", pd.Timedelta(days=360)),
-            # Yearly frequencies (approximated as 365 days)
-            (1, "Y", pd.Timedelta(days=365)),
-            (2, "Y", pd.Timedelta(days=730)),
-            # Hourly frequencies
-            (1, "H", pd.Timedelta(hours=1)),
-            (24, "H", pd.Timedelta(hours=24)),
-            # Minute frequencies
-            (1, "T", pd.Timedelta(minutes=1)),
-            (60, "T", pd.Timedelta(minutes=60)),
-            # Second frequencies
-            (1, "S", pd.Timedelta(seconds=1)),
-            (3600, "S", pd.Timedelta(seconds=3600)),
+            ("2024-01-01", 7, "D", "2024-01-08"),
+            ("2024-01-07", 2, "W-SUN", "2024-01-21"),
+            # Months are calendar months, not 30 days: Mar 1 + 4 months.
+            ("2025-03-01", 4, "MS", "2025-07-01"),
+            ("2025-01-31", 1, "ME", "2025-02-28"),
+            ("2024-01-01", 2, "QS-OCT", "2024-07-01"),
+            ("2024-01-01", 1, "YS-JAN", "2025-01-01"),
+            # The lower-case aliases pandas 2.2+ infers.
+            ("2024-01-01 00:00", 3, "h", "2024-01-01 03:00"),
+            ("2024-01-01 00:00", 15, "min", "2024-01-01 00:15"),
+            ("2024-01-01 00:00:00", 30, "s", "2024-01-01 00:00:30"),
+            ("2024-01-05", 1, "B", "2024-01-08"),  # Friday -> Monday
+            ("2024-01-07", 2, "2W-SUN", "2024-02-04"),
+            ("2025-07-01", -4, "MS", "2025-03-01"),
+            # Off the grid, the first step lands on the next (previous) grid date.
+            ("2025-05-15", 4, "MS", "2025-09-01"),
+            ("2025-05-15", -1, "MS", "2025-05-01"),
         ],
     )
-    def test_supported_frequencies(self, periods, freq, expected):
-        """Test conversion of supported frequency strings."""
-        result = _convert_frequency_to_timedelta(periods, freq)
-        assert result == expected
+    def test_shifts_by_whole_steps_of_the_frequency(
+        self, date, periods, freq, expected
+    ):
+        assert _shift_by_periods(pd.Timestamp(date), periods, freq) == pd.Timestamp(
+            expected
+        )
 
-    def test_unrecognized_frequency_with_warning(self):
-        """Test that unrecognized frequencies default to weeks and issue a warning."""
-        with pytest.warns(
-            UserWarning, match=r"Unrecognized frequency 'XYZ'. Defaulting to weeks."
-        ):
-            result = _convert_frequency_to_timedelta(2, "XYZ")
-            expected = pd.Timedelta(weeks=2)
-            assert result == expected
+    def test_zero_periods_leaves_an_unanchored_date_as_it_is(self):
+        date = pd.Timestamp("2025-05-15")
+        assert _shift_by_periods(date, 0, "MS") == date
 
-    def test_single_character_frequencies(self):
-        """Test single character frequency strings."""
-        assert _convert_frequency_to_timedelta(5, "D") == pd.Timedelta(days=5)
-        assert _convert_frequency_to_timedelta(3, "W") == pd.Timedelta(weeks=3)
-        assert _convert_frequency_to_timedelta(2, "M") == pd.Timedelta(days=60)
 
-    def test_complex_frequency_strings(self):
-        """Test that complex frequency strings are parsed correctly."""
-        # Should extract base frequency 'W' from 'W-MON', 'W-TUE', etc.
-        assert _convert_frequency_to_timedelta(1, "W-MON") == pd.Timedelta(weeks=1)
-        assert _convert_frequency_to_timedelta(1, "W-TUE") == pd.Timedelta(weeks=1)
-        assert _convert_frequency_to_timedelta(1, "W-WED") == pd.Timedelta(weeks=1)
-        assert _convert_frequency_to_timedelta(1, "W-THU") == pd.Timedelta(weeks=1)
-        assert _convert_frequency_to_timedelta(1, "W-FRI") == pd.Timedelta(weeks=1)
-        assert _convert_frequency_to_timedelta(1, "W-SAT") == pd.Timedelta(weeks=1)
-        assert _convert_frequency_to_timedelta(1, "W-SUN") == pd.Timedelta(weeks=1)
+def _build_carryover_mmm(freq, start, periods, l_max):
+    """Build a two-channel MMM on *periods* dates of *freq* for carry-over tests."""
+    from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
+    from pymc_marketing.mmm.mmm import MMM
 
-    def test_edge_cases(self):
-        """Test edge cases like zero periods and negative periods."""
-        assert _convert_frequency_to_timedelta(0, "D") == pd.Timedelta(days=0)
-        assert _convert_frequency_to_timedelta(0, "W") == pd.Timedelta(weeks=0)
+    rng = np.random.default_rng(0)
+    dates = pd.date_range(start, periods=periods, freq=freq)
+    X = pd.DataFrame(
+        {
+            "date": dates,
+            "c1": rng.uniform(1, 2, periods),
+            "c2": rng.uniform(1, 2, periods),
+        }
+    )
+    y = pd.Series(rng.uniform(5, 10, periods), name="y")
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["c1", "c2"],
+        target_column="y",
+        adstock=GeometricAdstock(l_max=l_max),
+        saturation=LogisticSaturation(),
+    )
+    mmm.build_model(X, y)
+    return mmm
 
 
 class TestCreateZeroDataset:
     """Extended test cases for create_zero_dataset function."""
+
+    @pytest.mark.parametrize(
+        "freq, start, periods, window_start, window_end, decisions",
+        [
+            ("MS", "2023-03-01", 24, "2025-03-01", "2025-05-01", 3),
+            ("MS", "2023-03-01", 24, "2025-03-01", "2025-03-01", 1),
+            ("h", "2023-01-01", 48, "2023-01-03 00:00", "2023-01-03 02:00", 3),
+            ("QS-OCT", "2020-01-01", 16, "2024-01-01", "2024-07-01", 3),
+        ],
+    )
+    def test_carryover_counts_whole_periods(
+        self, freq, start, periods, window_start, window_end, decisions
+    ):
+        """The carry-over block is exactly l_max dates, whatever the frequency (#3204).
+
+        Months used to be 30 days, so a window of 31-day months got fewer than
+        l_max carry-over dates and the last planned month was counted as
+        carry-over; 'h' and 'QS-OCT' fell back to weeks.
+        """
+        l_max = 4
+        mmm = _build_carryover_mmm(freq, start, periods, l_max)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)  # e.g. a frequency fallback
+            zeros = create_zero_dataset(mmm, window_start, window_end)
+
+        assert zeros.sizes["date"] == decisions + l_max
+        expected = pd.date_range(window_start, periods=decisions + l_max, freq=freq)
+        pd.testing.assert_index_equal(
+            pd.DatetimeIndex(zeros.coords["date"].values), expected, check_names=False
+        )
+
+        model = mmm.create_optimization_model(window_start, window_end)
+        assert mmm._window_layout(model, window_start).decisions == decisions
+
+    @pytest.mark.parametrize(
+        "freq, start, periods, window_start, window_end, decisions",
+        [
+            ("MS", "2023-03-01", 24, "2025-03-01", "2025-05-01", 3),
+            ("QS-OCT", "2020-01-01", 16, "2024-01-01", "2024-07-01", 3),
+        ],
+    )
+    def test_wrapper_carryover_zeroes_only_the_carryover_block(
+        self, freq, start, periods, window_start, window_end, decisions
+    ):
+        """BudgetOptimizerWrapper zeroes the l_max carry-over dates and nothing else (#3204)."""
+        from pymc_marketing.mmm.mmm import BudgetOptimizerWrapper
+
+        l_max = 4
+        mmm = _build_carryover_mmm(freq, start, periods, l_max)
+        with pytest.warns(DeprecationWarning):
+            wrapper = BudgetOptimizerWrapper(mmm, window_start, window_end)
+        assert wrapper.num_periods == decisions
+
+        data = wrapper.zero_data.copy(deep=True)
+        data["_channel"][:] = 1.0
+        carried = wrapper._apply_carryover_effect(data)["_channel"]
+        spent = (carried.sum("channel") > 0).values.ravel()
+        assert spent.tolist() == [True] * decisions + [False] * l_max
 
     def test_create_zero_dataset_basic(self):
         """Test basic functionality of create_zero_dataset."""
@@ -1082,15 +1116,10 @@ class TestEffectDataInTheOptimizationWindow:
         fix is *for*. Scored against the objective that sees the mediated path,
         so the plan reflects the demand the upper funnel creates rather than the
         direct path alone.
-
-        `cvm` because the numba backend cannot compile the gradient of this
-        effect's second, sample-batched adstock (pytensor#2360); that is
-        upstream and unrelated to the window.
         """
         optimizer = funnel_identity_fitted_mmm.budget_optimizer(
             **self.WINDOW,
             response_variable="total_response_original_scale",
-            compile_kwargs={"mode": Mode(linker="cvm")},
         )
 
         result = optimizer.allocate_budget(total_budget=10.0)
@@ -1140,7 +1169,6 @@ class TestEffectDataInTheOptimizationWindow:
             adstock_periods=lags,
             carry_in_periods=lags,
             response_variable="total_response_original_scale",
-            compile_kwargs={"mode": Mode(linker="cvm")},
         )
         result = optimizer.allocate_budget(total_budget=10.0)
 
@@ -1151,7 +1179,6 @@ class TestEffectDataInTheOptimizationWindow:
         substituted = function(
             [optimizer._budgets_flat],
             optimizer._pymc_model["channel_data"],
-            mode=Mode(linker="cvm"),
         )(result.scipy_result.x)
         substituted = np.asarray(substituted)
         history = np.asarray(model["channel_data"].get_value())[:lags]
@@ -1468,17 +1495,6 @@ class TestAdstockCarryIn:
         lags = mmm.effective_carryover_lags()
         assert len(opt.coords["date"]) == lags + self.N_PERIODS + lags
 
-    def test_the_date_axis_is_carry_in_plus_decisions_plus_carry_over(
-        self, funnel_identity_fitted_mmm
-    ):
-        mmm = funnel_identity_fitted_mmm
-        lags = mmm.effective_carryover_lags()
-        start, end = self._window(mmm)
-
-        opt = mmm.create_optimization_model(start_date=start, end_date=end)
-
-        assert len(opt.coords["date"]) == lags + self.N_PERIODS + lags
-
     def test_the_leading_dates_are_not_decisions(self, funnel_identity_fitted_mmm):
         """The budget must be spread over the window, never over history.
 
@@ -1493,7 +1509,6 @@ class TestAdstockCarryIn:
             start_date=start,
             end_date=end,
             response_variable="total_response_original_scale",
-            compile_kwargs={"mode": Mode(linker="cvm")},
         )
 
         assert optimizer.num_periods == self.N_PERIODS

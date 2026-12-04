@@ -60,6 +60,8 @@ sections:
             notebook: mmm/mmm_halo
           - title: "Splitting MMM Channel Impact Across Campaigns"
             notebook: mmm/mmm_credibility_disaggregation
+          - title: "Campaign-Granularity MMM with `NestedMediaEffect`"
+            notebook: mmm/mmm_campaign_media
           - title: "Year-over-Year Target Transform for Highly Seasonal KPIs"
             notebook: mmm/mmm_yoy_target_transform
       - title: Data Connectors
@@ -88,6 +90,8 @@ sections:
             notebook: mmm/mmm_roas_calibration
           - title: How Much Would One Lift Test Reduce ROAS Uncertainty?
             notebook: mmm/mmm_roas_experimentation
+          - title: "Endogenous Budgets: Separating Designed from Chosen Spend"
+            notebook: mmm/mmm_endogenous_budget
       - title: Time-Varying Parameters
         cards:
           - title: MMM with time-varying media baseline
@@ -129,6 +133,8 @@ sections:
             notebook: mmm/mmm_case_study
           - title: "MMM Case Study II: Funnel-Aware Modeling, ROAS Calibration, and Budget Planning"
             notebook: mmm/mmm_case_study2
+          - title: "MMM Case Study III: Multiplicative Funnel Model, Channel Synergies, and Prior Sensitivity"
+            notebook: mmm/mmm_case_study3
           - title: Pareto Optimization Across Products with a Shared Media Budget
             notebook: mmm/mmm_pareto_optimization
             thumb: mmm_pareto_optimization_frontier.png

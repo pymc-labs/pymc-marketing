@@ -12,10 +12,25 @@ jobs:
       contents: write
 
     steps:
-      - name: Install git-ai
+      # Pinned release binary with SHA-256 verification instead of piping the
+      # mutable https://usegitai.com/install.sh into bash. This job holds a
+      # contents: write token, so the installer must not be able to change
+      # underneath us. To upgrade: bump GIT_AI_VERSION and take the new digest
+      # for git-ai-linux-x64 from the release's SHA256SUMS asset.
+      - name: Install git-ai (pinned, checksum verified)
+        env:
+          GIT_AI_VERSION: v1.7.6
+          GIT_AI_SHA256: f6cda0cb43c1c9a3d68e7efe2d79577680ea6f382c31bf36a2162906f93f6c1c
         run: |
-          curl -fsSL https://usegitai.com/install.sh | bash
-          echo "$HOME/.git-ai/bin" >> $GITHUB_PATH
+          set -euo pipefail
+          mkdir -p "$HOME/.git-ai/bin"
+          curl --fail --location --silent --show-error \
+            -o "$HOME/.git-ai/bin/git-ai" \
+            "https://github.com/git-ai-project/git-ai/releases/download/${GIT_AI_VERSION}/git-ai-linux-x64"
+          echo "${GIT_AI_SHA256}  $HOME/.git-ai/bin/git-ai" | sha256sum --check --strict
+          chmod +x "$HOME/.git-ai/bin/git-ai"
+          echo "$HOME/.git-ai/bin" >> "$GITHUB_PATH"
+          "$HOME/.git-ai/bin/git-ai" --version
       - name: Run git-ai
         id: run-git-ai
         env:

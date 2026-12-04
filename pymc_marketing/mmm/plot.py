@@ -186,6 +186,7 @@ Notes
 
 import itertools
 import warnings
+from collections import namedtuple
 from collections.abc import Iterable
 from typing import Any, Literal, cast
 
@@ -205,6 +206,7 @@ from pymc_marketing.data.idata.mmm_wrapper import MMMIDataWrapper
 from pymc_marketing.metrics import crps
 from pymc_marketing.mmm.summary.helpers import compute_residuals
 from pymc_marketing.mmm.utils import build_contributions
+from pymc_marketing.names.mmm import ORIGINAL_SCALE_SUFFIX, Dim, Group, Var
 
 __all__ = ["MMMPlotSuite"]
 
@@ -313,6 +315,115 @@ class MMMPlotSuite:
             return ", ".join(title_parts)
         return fallback_title
 
+    def _align_y_axes(self, ax_left: Axes, ax_right: Axes) -> None:
+        """Align y=0 position between primary and secondary y-axes.
+
+        This function ensures that the zero point (y=0) appears at the same
+        relative position on both axes, making it easier to compare values
+        across axes with different scales. The function adjusts the y-limits
+        of one or both axes to achieve this alignment.
+
+        Parameters
+        ----------
+        ax_left : matplotlib.axes.Axes
+            The primary axis (left y-axis) to align.
+        ax_right : matplotlib.axes.Axes
+            The secondary axis (right y-axis) to align with the primary axis.
+
+        Returns
+        -------
+        None
+            This function modifies the axes in-place and returns nothing.
+
+        Notes
+        -----
+        The alignment algorithm works by:
+        1. Calculating the relative position of zero on both axes (0 = bottom,
+           1 = top, values in between indicate mixed positive/negative ranges).
+        2. If both axes have mixed values, adjusting one axis to match the
+           other's zero position.
+        3. If one axis is all positive (zero at bottom) and the other has
+           negative values, adjusting the bottom limit of the positive axis.
+        4. If one axis is all negative (zero at top) and the other has
+           positive values, adjusting the top limit of the negative axis.
+
+        This ensures visual alignment of the zero baseline across dual-axis plots.
+        """
+        # Store limits of both axes in named tuples.
+        YLimits = namedtuple("YLimits", ["bottom", "top"])
+        ylims_left = YLimits(*ax_left.axes.get_ylim())
+        ylims_right = YLimits(*ax_right.axes.get_ylim())
+
+        # Calculate the relative position of zero on both axes.
+        # 0 means all values are positive (zero is at the bottom)
+        # 1 means all values are negative (zero is at the top)
+        zero_rel_pos_left = -ylims_left.bottom / (ylims_left.top - ylims_left.bottom)
+        zero_rel_pos_right = -ylims_right.bottom / (
+            ylims_right.top - ylims_right.bottom
+        )
+
+        # If relative positions are equal, no action needed
+        if zero_rel_pos_left == zero_rel_pos_right:
+            return
+
+        # If both axes include mixed values, edit one to match the other by solving
+        # rel_pos_other = (0 - new_bottom) / (top - new_bottom) for new_bottom.
+        if zero_rel_pos_left not in [0, 1] and zero_rel_pos_right not in [0, 1]:
+            if zero_rel_pos_left < zero_rel_pos_right:
+                ax_left.set_ylim(
+                    bottom=-zero_rel_pos_right
+                    * ylims_left.top
+                    / (1 - zero_rel_pos_right)
+                )
+            else:
+                ax_right.set_ylim(
+                    bottom=-zero_rel_pos_left
+                    * ylims_right.top
+                    / (1 - zero_rel_pos_left)
+                )
+
+        # If one relative position is 1, edit the top by solving
+        # rel_pos_other = (0 - bottom) / (new_top - bottom) for new_top.
+        if zero_rel_pos_left == 1:
+            # Left axis is all negative, right axis has positive values
+            # if other axis is fully positive, place y=0 at the center of this axis.
+            ax_left.set_ylim(
+                top=ylims_left.bottom * (1 - 1 / zero_rel_pos_right)
+                if zero_rel_pos_right
+                else -ylims_left.bottom
+            )
+            # Update lims and zero_rel_pos in case we need to edit the other axis.
+            ylims_left = YLimits(*ax_left.axes.get_ylim())
+            zero_rel_pos_left = -ylims_left.bottom / (
+                ylims_left.top - ylims_left.bottom
+            )
+        elif zero_rel_pos_right == 1:
+            # Right axis is all negative, left axis has positive values
+            # if other axis is fully positive, place y=0 at the center of this axis.
+            ax_right.set_ylim(
+                top=ylims_right.bottom * (1 - 1 / zero_rel_pos_left)
+                if zero_rel_pos_left
+                else -ylims_right.bottom
+            )
+            # Update lims and zero_rel_pos in case we need to edit the other axis.
+            ylims_right = YLimits(*ax_right.axes.get_ylim())
+            zero_rel_pos_right = -ylims_right.bottom / (
+                ylims_right.top - ylims_right.bottom
+            )
+
+        # If one relative position is 0, edit bottom by solving
+        # rel_pos_other = (0 - new_bottom) / (top - new_bottom) for new_bottom.
+        if zero_rel_pos_left == 0:
+            # Left axis is all positive, right axis has negative values
+            ax_left.set_ylim(
+                bottom=-zero_rel_pos_right * ylims_left.top / (1 - zero_rel_pos_right)
+            )
+        elif zero_rel_pos_right == 0:
+            # Right axis is all positive, left axis has negative values
+            ax_right.set_ylim(
+                bottom=-zero_rel_pos_left * ylims_right.top / (1 - zero_rel_pos_left)
+            )
+
     def _get_additional_dim_combinations(
         self,
         data: xr.Dataset,
@@ -340,7 +451,7 @@ class MMMPlotSuite:
     ) -> xr.DataArray:
         """Sum over leftover dims and stack chain+draw into sample if present."""
         if dims_to_ignore is None:
-            dims_to_ignore = {"date", "chain", "draw", "sample"}
+            dims_to_ignore = {Dim.DATE, "chain", "draw", "sample"}
 
         leftover_dims = [d for d in data.dims if d not in dims_to_ignore]
         if leftover_dims:
@@ -380,7 +491,7 @@ class MMMPlotSuite:
         if idata is not None:
             return idata
 
-        # Otherwise, check if self.idata has posterior_predictive
+        # Otherwise, check if self.idata has prior_predictive
         if (
             not hasattr(self.idata, "prior_predictive")  # type: ignore
             or self.idata.prior_predictive is None  # type: ignore
@@ -424,9 +535,9 @@ class MMMPlotSuite:
             label = var
         median = data.median(dim="sample") if "sample" in data.dims else data.median()
 
-        if "date" not in data.dims:
+        if Dim.DATE not in data.dims:
             raise ValueError(f"Expected 'date' dimension in {var}, but none found.")
-        dates = data.coords["date"].values
+        dates = data.coords[Dim.DATE].values
         ax.plot(dates, median, label=label, alpha=0.9)
 
         if "sample" in data.dims:
@@ -547,11 +658,11 @@ class MMMPlotSuite:
 
         # 2. Determine variables to plot
         if var is None:
-            var = ["y"]
+            var = [Var.Y]
         main_var = var[0]
 
         # 3. Identify additional dims & get all combos
-        ignored_dims = {"chain", "draw", "date", "sample"}
+        ignored_dims = {"chain", "draw", Dim.DATE, "sample"}
         additional_dims, dim_combinations = self._get_additional_dim_combinations(
             data=pp_data, variable=main_var, ignored_dims=ignored_dims
         )
@@ -601,18 +712,18 @@ class MMMPlotSuite:
         idata: xr.Dataset | None = None,
         hdi_prob: float = 0.85,
     ) -> tuple[Figure, NDArray[Axes]]:
-        """Plot time series from the posterior predictive distribution.
+        """Plot time series from the prior predictive distribution.
 
         By default, if both `var` and `idata` are not provided, uses
-        `self.idata.posterior_predictive` and defaults the variable to `"y"`.
+        `self.idata.prior_predictive` and defaults the variable to `"y"`.
 
         Parameters
         ----------
         var : str, optional
             The variable name to plot. Default is "y" if not provided.
         idata : xarray.Dataset, optional
-            The posterior predictive dataset to plot. If not provided, tries to
-            use `self.idata.posterior_predictive`.
+            The prior predictive dataset to plot. If not provided, tries to
+            use `self.idata.prior_predictive`.
         hdi_prob: float, optional
             The probability mass of the highest density interval to be displayed. Default is 0.85.
 
@@ -626,22 +737,23 @@ class MMMPlotSuite:
         Raises
         ------
         ValueError
-            If no `idata` is provided and `self.idata.posterior_predictive` does
-            not exist, instructing the user to run `MMM.sample_posterior_predictive()`.
+            If no `idata` is provided and `self.idata.prior_predictive` does
+            not exist, instructing the user to run `MMM.sample_prior_predictive()`.
+            If `var` is not in the prior predictive data.
             If `hdi_prob` is not between 0 and 1, instructing the user to provide a valid value.
         """
         if not 0 < hdi_prob < 1:
             raise ValueError("HDI probability must be between 0 and 1.")
-        # 1. Retrieve or validate posterior_predictive data
+        # 1. Retrieve or validate prior_predictive data
         pp_data = self._get_prior_predictive_data(idata)
 
         # 2. Determine variable to plot
         if var is None:
-            var = "y"
+            var = Var.Y
         main_var = var
 
         # 3. Identify additional dims & get all combos
-        ignored_dims = {"chain", "draw", "date", "sample"}
+        ignored_dims = {"chain", "draw", Dim.DATE, "sample"}
         additional_dims, dim_combinations = self._get_additional_dim_combinations(
             data=pp_data, variable=main_var, ignored_dims=ignored_dims
         )
@@ -661,11 +773,6 @@ class MMMPlotSuite:
             )
 
             # 6. Plot the requested variable
-            if var not in pp_data:
-                raise ValueError(
-                    f"Variable '{var}' not in the posterior_predictive dataset."
-                )
-
             data = pp_data[var].sel(**indexers)
             # Sum leftover dims, stack chain+draw if needed
             data = self._reduce_and_stack(data, ignored_dims)
@@ -675,11 +782,11 @@ class MMMPlotSuite:
             title = self._build_subplot_title(
                 dims=additional_dims,
                 combo=combo,
-                fallback_title="Posterior Predictive Time Series",
+                fallback_title="Prior Predictive Time Series",
             )
             ax.set_title(title)
             ax.set_xlabel("Date")
-            ax.set_ylabel("Posterior Predictive")
+            ax.set_ylabel("Prior Predictive")
             ax.legend(loc="best")
 
         return fig, axes
@@ -772,7 +879,7 @@ class MMMPlotSuite:
         residuals = self._compute_residuals()
 
         # 3. Identify additional dims & get all combos
-        ignored_dims = {"chain", "draw", "date", "sample"}
+        ignored_dims = {"chain", "draw", Dim.DATE, "sample"}
         additional_dims, dim_combinations = self._get_additional_dim_combinations(
             data=residuals.to_dataset(), variable="residuals", ignored_dims=ignored_dims
         )
@@ -797,11 +904,11 @@ class MMMPlotSuite:
             residuals_subset = self._reduce_and_stack(residuals_subset, ignored_dims)
 
             # Get date coordinate
-            if "date" not in residuals_subset.dims:
+            if Dim.DATE not in residuals_subset.dims:
                 raise ValueError(
                     "Expected 'date' dimension in residuals, but none found."
                 )
-            dates = residuals_subset.coords["date"].values
+            dates = residuals_subset.coords[Dim.DATE].values
 
             # 6. Plot HDI bands (wider bands first with lighter alpha)
             alphas = [0.2 + i * 0.2 for i in range(len(hdi_prob))]
@@ -955,7 +1062,7 @@ class MMMPlotSuite:
             return fig, axes
 
         # 4. Without aggregation: plot for each dimension combination
-        ignored_dims = {"chain", "draw", "date", "sample"}
+        ignored_dims = {"chain", "draw", Dim.DATE, "sample"}
         additional_dims, dim_combinations = self._get_additional_dim_combinations(
             data=residuals.to_dataset(), variable="residuals", ignored_dims=ignored_dims
         )
@@ -977,9 +1084,9 @@ class MMMPlotSuite:
             # Select residuals for this combination and flatten over date
             residuals_subset = residuals.sel(**indexers)
             # Flatten date dimension for distribution plot
-            if "date" in residuals_subset.dims:
+            if Dim.DATE in residuals_subset.dims:
                 residuals_flat = residuals_subset.stack(
-                    all_samples=("chain", "draw", "date")
+                    all_samples=("chain", "draw", Dim.DATE)
                 )
             else:
                 residuals_flat = residuals_subset.stack(all_samples=("chain", "draw"))
@@ -1068,7 +1175,7 @@ class MMMPlotSuite:
 
         main_var = var[0]
         all_dims = list(self.idata.posterior[main_var].dims)  # type: ignore
-        ignored_dims = {"chain", "draw", "date"}
+        ignored_dims = {"chain", "draw", Dim.DATE}
         additional_dims = [d for d in all_dims if d not in ignored_dims]
 
         coords = {
@@ -1123,14 +1230,14 @@ class MMMPlotSuite:
             """Prepare variable data for plotting."""
             data = self.idata.posterior[var_name]
             # Only expand 'date' if missing (needed for time series plotting)
-            if "date" not in data.dims and "date" in coords:
-                data = data.expand_dims(date=coords["date"])
+            if Dim.DATE not in data.dims and Dim.DATE in coords:
+                data = data.expand_dims(date=coords[Dim.DATE])
             # Filter indexers to only include dimensions that exist in this variable
             var_indexers = {k: val for k, val in indexers.items() if k in data.dims}
             if var_indexers:
                 data = data.sel(**var_indexers)
             data = self._reduce_and_stack(
-                data, dims_to_ignore={"date", "chain", "draw", "sample"}
+                data, dims_to_ignore={Dim.DATE, "chain", "draw", "sample"}
             )
             return data, var_indexers
 
@@ -1473,7 +1580,7 @@ class MMMPlotSuite:
         all_dims = list(var_data.dims)
 
         # Determine if this is a channel-indexed parameter
-        has_channel_dim = "channel" in all_dims
+        has_channel_dim = Dim.CHANNEL in all_dims
 
         # Validate dims parameter
         if dims:
@@ -1485,7 +1592,7 @@ class MMMPlotSuite:
         # Identify additional dimensions (beyond chain, draw, and channel if present)
         ignored_dims = {"chain", "draw"}
         if has_channel_dim:
-            ignored_dims.add("channel")
+            ignored_dims.add(Dim.CHANNEL)
         additional_dims = [
             d for d in all_dims if d not in ignored_dims and d not in (dims or {})
         ]
@@ -1540,7 +1647,7 @@ class MMMPlotSuite:
 
             if has_channel_dim:
                 # Get channel values for labeling
-                channel_values = subset.coords["channel"].values
+                channel_values = subset.coords[Dim.CHANNEL].values
 
                 # Convert to DataFrame for seaborn
                 # Transpose so that channel values are columns
@@ -2014,17 +2121,19 @@ class MMMPlotSuite:
             )
 
         # Identify additional dimensions beyond 'date' and 'channel'
-        cdims = self.idata.constant_data["channel_data"].dims
-        additional_dims = [dim for dim in cdims if dim not in ("date", "channel")]
+        cdims = self.idata.constant_data[Var.CHANNEL_DATA].dims
+        additional_dims = [dim for dim in cdims if dim not in (Dim.DATE, Dim.CHANNEL)]
 
         # Validate dims and remove filtered dims from additional_dims
         if dims:
             self._validate_dims(
-                dims, list(self.idata.constant_data["channel_data"].dims)
+                dims, list(self.idata.constant_data[Var.CHANNEL_DATA].dims)
             )
             additional_dims = [d for d in additional_dims if d not in dims]
         else:
-            self._validate_dims({}, list(self.idata.constant_data["channel_data"].dims))
+            self._validate_dims(
+                {}, list(self.idata.constant_data[Var.CHANNEL_DATA].dims)
+            )
 
         # Build all combinations for dims with lists
         dims_keys, dims_combos = self._dim_list_handler(dims)
@@ -2038,7 +2147,7 @@ class MMMPlotSuite:
         else:
             additional_combinations = [()]
 
-        channels = self.idata.constant_data.coords["channel"].values
+        channels = self.idata.constant_data.coords[Dim.CHANNEL].values
         n_channels = len(channels)
         n_addl = len(additional_combinations)
         n_dims = len(dims_combos)
@@ -2067,9 +2176,9 @@ class MMMPlotSuite:
         )
 
         channel_contribution = (
-            "channel_contribution_original_scale"
+            Var.CHANNEL_CONTRIBUTION_ORIGINAL_SCALE
             if original_scale
-            else "channel_contribution"
+            else Var.CHANNEL_CONTRIBUTION
         )
 
         if original_scale and not hasattr(
@@ -2111,7 +2220,7 @@ class MMMPlotSuite:
                 for k, v in (dims or {}).items():
                     if k not in dims_keys:
                         indexers[k] = v
-            indexers["channel"] = channel
+            indexers[Dim.CHANNEL] = channel
 
             x_data = self._select_channel_x_for_indexers(
                 apply_cost_per_unit, **indexers
@@ -2128,11 +2237,11 @@ class MMMPlotSuite:
                 label=str(channel),
             )
             title_dims = (
-                ["channel"] + (list(dims.keys()) if dims else []) + additional_dims
+                [Dim.CHANNEL] + (list(dims.keys()) if dims else []) + additional_dims
             )
             title_combo = (
                 channel,
-                *[indexers[k] for k in title_dims if k != "channel"],
+                *[indexers[k] for k in title_dims if k != Dim.CHANNEL],
             )
             title = self._build_subplot_title(
                 dims=title_dims,
@@ -2221,9 +2330,9 @@ class MMMPlotSuite:
             )
 
         contrib_var = (
-            "channel_contribution_original_scale"
+            Var.CHANNEL_CONTRIBUTION_ORIGINAL_SCALE
             if original_scale
-            else "channel_contribution"
+            else Var.CHANNEL_CONTRIBUTION
         )
 
         if original_scale and not hasattr(self.idata.posterior.dataset, contrib_var):
@@ -2239,16 +2348,16 @@ class MMMPlotSuite:
                 """
             )
         curve_data = (
-            curve * self.idata.constant_data["target_scale"]
+            curve * self.idata.constant_data[Var.TARGET_SCALE]
             if original_scale
             else curve
         )
         curve_data = curve_data.rename("saturation_curve")
 
         # — 1. figure out grid shape based on scatter data dimensions / identify dims and combos
-        cdims = self.idata.constant_data["channel_data"].dims
+        cdims = self.idata.constant_data[Var.CHANNEL_DATA].dims
         all_dims = list(cdims)
-        additional_dims = [d for d in cdims if d not in ("date", "channel")]
+        additional_dims = [d for d in cdims if d not in (Dim.DATE, Dim.CHANNEL)]
         # Validate dims and remove filtered dims from additional_dims
         if dims:
             self._validate_dims(dims, all_dims)
@@ -2265,7 +2374,7 @@ class MMMPlotSuite:
             additional_combinations = list(itertools.product(*additional_coords))
         else:
             additional_combinations = [()]
-        channels = self.idata.constant_data.coords["channel"].values
+        channels = self.idata.constant_data.coords[Dim.CHANNEL].values
         n_channels = len(channels)
         n_addl = len(additional_combinations)
         n_dims = len(dims_combos)
@@ -2327,7 +2436,7 @@ class MMMPlotSuite:
                 for k, v in (dims or {}).items():
                     if k not in dims_keys:
                         indexers[k] = v
-            indexers["channel"] = ch
+            indexers[Dim.CHANNEL] = ch
             # Select and broadcast curve data for this channel
             curve_idx = {
                 dim: val for dim, val in indexers.items() if dim in curve_data.dims
@@ -2399,11 +2508,11 @@ class MMMPlotSuite:
                 color=colors[list(channels).index(ch)],
             )
             title_dims = (
-                ["channel"] + (list(dims.keys()) if dims else []) + additional_dims
+                [Dim.CHANNEL] + (list(dims.keys()) if dims else []) + additional_dims
             )
             title_combo = (
                 ch,
-                *[indexers[k] for k in title_dims if k != "channel"],
+                *[indexers[k] for k in title_dims if k != Dim.CHANNEL],
             )
             title = self._build_subplot_title(
                 dims=title_dims,
@@ -2499,19 +2608,19 @@ class MMMPlotSuite:
             The Axes object with the plot, or array of Axes for multiple subplots.
         """
         # Get the channels from samples
-        if "channel" not in samples.dims:
+        if Dim.CHANNEL not in samples.dims:
             raise ValueError(
                 "Expected 'channel' dimension in samples dataset, but none found."
             )
 
         # Check for required variables in samples
         if not any(
-            "channel_contribution" in var_name for var_name in samples.data_vars
+            Var.CHANNEL_CONTRIBUTION in var_name for var_name in samples.data_vars
         ):
             raise ValueError(
                 "Expected a variable containing 'channel_contribution' in samples, but none found."
             )
-        if "allocation" not in samples:
+        if Var.ALLOCATION not in samples:
             raise ValueError(
                 "Expected 'allocation' variable in samples, but none found."
             )
@@ -2520,7 +2629,7 @@ class MMMPlotSuite:
         channel_contrib_var = next(
             var_name
             for var_name in samples.data_vars
-            if "channel_contribution" in var_name
+            if Var.CHANNEL_CONTRIBUTION in var_name
         )
 
         all_dims = list(samples.dims)
@@ -2534,7 +2643,7 @@ class MMMPlotSuite:
         dims_keys, dims_combos = self._dim_list_handler(dims)
 
         # After filtering with dims, only use extra dims not in dims and not ignored for subplotting
-        ignored_dims = {"channel", "date", "sample", "chain", "draw"}
+        ignored_dims = {Dim.CHANNEL, Dim.DATE, "sample", "chain", "draw"}
         channel_contribution_dims = list(samples[channel_contrib_var].dims)
         extra_dims = [
             d
@@ -2588,7 +2697,7 @@ class MMMPlotSuite:
             allocation_data = allocation_data.sel(**allocation_indexers)
 
             # Average over all dims except channel (and those used for this subplot)
-            used_dims = set(indexers.keys()) | {"channel"}
+            used_dims = set(indexers.keys()) | {Dim.CHANNEL}
             reduction_dims = [
                 dim for dim in channel_contrib_data.dims if dim not in used_dims
             ]
@@ -2600,7 +2709,7 @@ class MMMPlotSuite:
             if original_scale and scale_factor is not None:
                 channel_contribution *= scale_factor
 
-            allocation_used_dims = set(allocation_indexers.keys()) | {"channel"}
+            allocation_used_dims = set(allocation_indexers.keys()) | {Dim.CHANNEL}
             allocation_reduction_dims = [
                 dim for dim in allocation_data.dims if dim not in allocation_used_dims
             ]
@@ -2615,7 +2724,7 @@ class MMMPlotSuite:
 
             self._plot_budget_allocation_bars(
                 ax_,
-                samples.coords["channel"].values,
+                samples.coords[Dim.CHANNEL].values,
                 allocated_spend,
                 channel_contribution,
             )
@@ -2690,6 +2799,9 @@ class MMMPlotSuite:
         ax.set_xticklabels(channels)
         ax.tick_params(axis="x", rotation=90)
 
+        # Ensure that y=0 are aligned between ax and ax2.
+        self._align_y_axes(ax, ax2)
+
         # Turn off grid and add legend
         ax.grid(False)
         ax2.grid(False)
@@ -2756,11 +2868,11 @@ class MMMPlotSuite:
             samples = samples.stack(sample=("chain", "draw"))
 
         # Validate required dimensions
-        if "channel" not in samples.dims:
+        if Dim.CHANNEL not in samples.dims:
             raise ValueError(
                 "Expected 'channel' dimension in samples dataset, but none found."
             )
-        if "date" not in samples.dims:
+        if Dim.DATE not in samples.dims:
             raise ValueError(
                 "Expected 'date' dimension in samples dataset, but none found."
             )
@@ -2771,7 +2883,7 @@ class MMMPlotSuite:
 
         # Check if any variable contains channel contributions
         if not any(
-            "channel_contribution" in var_name for var_name in samples.data_vars
+            Var.CHANNEL_CONTRIBUTION in var_name for var_name in samples.data_vars
         ):
             raise ValueError(
                 "Expected a variable containing 'channel_contribution' in samples, "
@@ -2781,14 +2893,14 @@ class MMMPlotSuite:
         # Get channel contributions data - prefer original scale if requested
         if (
             original_scale
-            and "channel_contribution_original_scale" in samples.data_vars
+            and Var.CHANNEL_CONTRIBUTION_ORIGINAL_SCALE in samples.data_vars
         ):
-            channel_contrib_var = "channel_contribution_original_scale"
+            channel_contrib_var = Var.CHANNEL_CONTRIBUTION_ORIGINAL_SCALE
         else:
             channel_contrib_var = next(
                 var_name
                 for var_name in samples.data_vars
-                if "channel_contribution" in var_name
+                if Var.CHANNEL_CONTRIBUTION in var_name
             )
 
         channel_contribution = samples[channel_contrib_var]
@@ -2826,7 +2938,7 @@ class MMMPlotSuite:
             dim_combinations = list(itertools.product(*unique_values))
         else:
             # Auto-detect extra dimensions for backward compatibility
-            ignored_dims = {"channel", "date", "sample"}
+            ignored_dims = {Dim.CHANNEL, Dim.DATE, "sample"}
             extra_dims = [
                 dim for dim in channel_contribution.dims if dim not in ignored_dims
             ]
@@ -2867,11 +2979,11 @@ class MMMPlotSuite:
             Title for the subplot.
         """
         # Plot mean values by channel
-        data.mean(dim="sample").plot(hue="channel", ax=ax)
+        data.mean(dim="sample").plot(hue=Dim.CHANNEL, ax=ax)
 
         # Add HDI intervals for each channel
-        channels = data.coords["channel"].values
-        dates = data.coords["date"].values
+        channels = data.coords[Dim.CHANNEL].values
+        dates = data.coords[Dim.DATE].values
 
         for i, channel in enumerate(channels):
             channel_data = data.sel(channel=channel)
@@ -3200,7 +3312,7 @@ class MMMPlotSuite:
                 xlabel="Total Spend",
             )
         """
-        if not hasattr(self.idata, "sensitivity_analysis"):
+        if not hasattr(self.idata, Group.SENSITIVITY_ANALYSIS):
             raise ValueError(
                 "No sensitivity analysis results found. Call .sensitivity.run_sweep() first."
             )
@@ -3232,7 +3344,7 @@ class MMMPlotSuite:
                 else:
                     x = x.median(dim=dims_list)
         # Determine plotting dimensions (excluding sample, sweep, and hue)
-        excluded_dims = {"sample", "sweep"}
+        excluded_dims = {"sample", Dim.SWEEP}
         if hue_dim is not None:
             if hue_dim in excluded_dims:
                 raise ValueError(
@@ -3256,15 +3368,15 @@ class MMMPlotSuite:
                 raise ValueError(
                     "x_sweep_axis='absolute' requires idata.constant_data to exist."
                 )
-            if "channel_scale" not in self.idata.constant_data:
+            if Var.CHANNEL_SCALE not in self.idata.constant_data:
                 raise ValueError(
                     "x_sweep_axis='absolute' requires 'channel_scale' in "
                     "idata.constant_data."
                 )
             if apply_cost_per_unit:
-                channel_scale = self.data.get_channel_spend().sum(dim="date")
+                channel_scale = self.data.get_channel_spend().sum(dim=Dim.DATE)
             else:
-                channel_scale = self.data.get_channel_data().sum(dim="date")
+                channel_scale = self.data.get_channel_data().sum(dim=Dim.DATE)
 
         plot_dims = [d for d in x.dims if d not in excluded_dims]
         if plot_dims:
@@ -3351,8 +3463,8 @@ class MMMPlotSuite:
         ) -> None:
             line_data = line_data.squeeze(drop=True).astype(float)
 
-            if "sweep" in line_data.dims:
-                sweep_dim = "sweep"
+            if Dim.SWEEP in line_data.dims:
+                sweep_dim = Dim.SWEEP
             else:
                 cand = [d for d in line_data.dims if d != "sample"]
                 if not cand:
@@ -3404,8 +3516,8 @@ class MMMPlotSuite:
 
         # Get sweep coordinate values for absolute x-axis computation
         sweep_coord_values = None
-        if x_sweep_axis == "absolute" and "sweep" in x.coords:
-            sweep_coord_values = np.asarray(x.coords["sweep"].values)
+        if x_sweep_axis == "absolute" and Dim.SWEEP in x.coords:
+            sweep_coord_values = np.asarray(x.coords[Dim.SWEEP].values)
 
         axes_flat = axes_array.flatten()
         for idx, combo in enumerate(dim_combinations):
@@ -3525,22 +3637,23 @@ class MMMPlotSuite:
 
         .. code-block:: python
 
-            from pymc_marketing.mmm.sensitivity_analysis import SensitivityAnalysis
-
             sweeps = np.linspace(0.5, 1.5, 11)
-            sa = SensitivityAnalysis(mmm.model, mmm.idata)
-            results = sa.run_sweep(
+            sa = mmm.sensitivity
+            # With extend_idata=True the sweep is stored and run_sweep returns None.
+            sa.run_sweep(
                 var_input="channel_data",
                 sweep_values=sweeps,
                 var_names="channel_contribution",
                 sweep_type="multiplicative",
+                extend_idata=True,
             )
+            results = mmm.idata.sensitivity_analysis["x"]
             uplift = sa.compute_uplift_curve_respect_to_base(
                 results, ref=1.0, extend_idata=True
             )
             _ = mmm.plot.uplift_curve(hdi_prob=0.9)
         """
-        if not hasattr(self.idata, "sensitivity_analysis"):
+        if not hasattr(self.idata, Group.SENSITIVITY_ANALYSIS):
             raise ValueError(
                 "No sensitivity analysis results found in 'self.idata'. "
                 "Run 'mmm.sensitivity.run_sweep()' first."
@@ -3628,20 +3741,21 @@ class MMMPlotSuite:
 
         .. code-block:: python
 
-            from pymc_marketing.mmm.sensitivity_analysis import SensitivityAnalysis
-
             sweeps = np.linspace(0.5, 1.5, 11)
-            sa = SensitivityAnalysis(mmm.model, mmm.idata)
-            results = sa.run_sweep(
+            sa = mmm.sensitivity
+            # With extend_idata=True the sweep is stored and run_sweep returns None.
+            sa.run_sweep(
                 var_input="channel_data",
                 sweep_values=sweeps,
                 var_names="channel_contribution",
                 sweep_type="multiplicative",
+                extend_idata=True,
             )
+            results = mmm.idata.sensitivity_analysis["x"]
             me = sa.compute_marginal_effects(results, extend_idata=True)
             _ = mmm.plot.marginal_curve(hdi_prob=0.9)
         """
-        if not hasattr(self.idata, "sensitivity_analysis"):
+        if not hasattr(self.idata, Group.SENSITIVITY_ANALYSIS):
             raise ValueError(
                 "No sensitivity analysis results found in 'self.idata'. "
                 "Run 'mmm.sensitivity.run_sweep()' first."
@@ -3803,16 +3917,16 @@ class MMMPlotSuite:
             # into the same channel__<label> columns as channel_contribution and
             # whichever comes first would silently win.
             excluded_vars = {
-                "total_media_contribution_original_scale",
+                Var.TOTAL_MEDIA_CONTRIBUTION_ORIGINAL_SCALE,
                 "total_media_contribution",
-                "channel_incremental_contribution",
+                Var.CHANNEL_INCREMENTAL_CONTRIBUTION,
             }
             if original_scale:
                 # Prefer original scale variables
                 var = [
                     v
                     for v in posterior_vars
-                    if v.endswith("_contribution_original_scale")
+                    if v.endswith(f"_contribution{ORIGINAL_SCALE_SUFFIX}")
                     and v not in excluded_vars
                 ]
                 # If no original scale vars, fall back to regular contribution vars
@@ -4237,7 +4351,7 @@ class MMMPlotSuite:
             )
 
         # Check if channel_contribution_original_scale exists
-        if "channel_contribution_original_scale" not in self.idata.posterior.dataset:
+        if Var.CHANNEL_CONTRIBUTION_ORIGINAL_SCALE not in self.idata.posterior.dataset:
             raise ValueError(
                 "Variable 'channel_contribution_original_scale' not found in posterior. "
                 "Add it using:\n"
@@ -4250,7 +4364,7 @@ class MMMPlotSuite:
         channel_contribution_original_scale = az.extract(
             data=self.idata,
             group="posterior",
-            var_names=["channel_contribution_original_scale"],
+            var_names=[Var.CHANNEL_CONTRIBUTION_ORIGINAL_SCALE],
             combined=False,
         )
 
@@ -4271,14 +4385,14 @@ class MMMPlotSuite:
                 )
 
         # Sum over date dimension to get total per channel
-        if "date" in channel_contribution_original_scale.dims:
-            numerator = channel_contribution_original_scale.sum(["date"])
+        if Dim.DATE in channel_contribution_original_scale.dims:
+            numerator = channel_contribution_original_scale.sum([Dim.DATE])
         else:
             numerator = channel_contribution_original_scale
 
         # Divide by sum across channels to get share
-        if "channel" in numerator.dims:
-            denominator = numerator.sum("channel")
+        if Dim.CHANNEL in numerator.dims:
+            denominator = numerator.sum(Dim.CHANNEL)
             channel_contribution_share = numerator / denominator
         else:
             raise ValueError(
@@ -4380,25 +4494,25 @@ class MMMPlotSuite:
 
         # Validate presence of cv metadata and posterior predictive
         if (
-            not hasattr(results, "cv_metadata")
-            or "metadata" not in results.cv_metadata.dataset
+            not hasattr(results, Group.CV_METADATA)
+            or Var.METADATA not in results.cv_metadata.dataset
         ):
             raise ValueError(
                 "Provided DataTree must include a 'cv_metadata' group with a 'metadata' DataArray."
             )
         if (
             not hasattr(results, "posterior_predictive")
-            or "y_original_scale" not in results.posterior_predictive.dataset
+            or Var.Y_ORIGINAL_SCALE not in results.posterior_predictive.dataset
         ):
             raise ValueError(
                 "Provided DataTree must include posterior_predictive['y_original_scale']."
             )
 
         # Discover posterior_predictive dataarray we'll be working with
-        pp = results.posterior_predictive.dataset["y_original_scale"]
+        pp = results.posterior_predictive.dataset[Var.Y_ORIGINAL_SCALE]
 
         # Determine which coordinate dims are available for paneling (exclude technical dims)
-        technical_dims = {"chain", "draw", "sample", "date", "cv"}
+        technical_dims = {"chain", "draw", "sample", Dim.DATE, Dim.CV}
         available_dims = [d for d in pp.dims if d not in technical_dims]
 
         # If the user supplied dims, validate they are a subset of available_dims
@@ -4433,7 +4547,7 @@ class MMMPlotSuite:
                     indexer.update(dict(zip(additional_dims, addl_combo, strict=False)))
                 total_panels.append(indexer)
 
-        cv_labels = list(results.cv_metadata.dataset.coords["cv"].values)
+        cv_labels = list(results.cv_metadata.dataset.coords[Dim.CV].values)
         n_folds = len(cv_labels)
         n_panels = len(total_panels)
         n_axes = max(1, n_panels * n_folds)
@@ -4453,32 +4567,32 @@ class MMMPlotSuite:
             return merged["y_value"], merged["date"]
 
         # Robust wrapper to call arviz.plot_hdi from an xarray DataArray `sel`.
-        def _plot_hdi_from_sel(sel, ax, color, label):
+        def _plot_hdi_from_sel(sel, ax, color, label) -> None:
             sel2 = sel.squeeze()
             arr = getattr(sel2, "values", sel2)
             if arr.ndim == 1:
                 if hasattr(sel2, "coords") and "sample" in sel2.coords:
                     arr = arr.reshape((-1, 1))
                     x = (
-                        sel2.coords["date"].values
-                        if "date" in sel2.coords
-                        else [sel2.coords.get("date")]
+                        sel2.coords[Dim.DATE].values
+                        if Dim.DATE in sel2.coords
+                        else [sel2.coords.get(Dim.DATE)]
                     )
                 else:
                     arr = arr.reshape((1, -1))
                     x = (
-                        sel2.coords["date"].values
-                        if "date" in sel2.coords
-                        else [sel2.coords.get("date")]
+                        sel2.coords[Dim.DATE].values
+                        if Dim.DATE in sel2.coords
+                        else [sel2.coords.get(Dim.DATE)]
                     )
             else:
                 if hasattr(sel2, "dims"):
                     dims = list(sel2.dims)
-                    if dims == ["date", "sample"]:
+                    if dims == [Dim.DATE, "sample"]:
                         arr = arr.T
-                    elif dims != ["sample", "date"]:
+                    elif dims != ["sample", Dim.DATE]:
                         try:
-                            sel2 = sel2.transpose("sample", "date")
+                            sel2 = sel2.transpose("sample", Dim.DATE)
                             arr = sel2.values
                         except Exception as exc:
                             warnings.warn(
@@ -4487,8 +4601,8 @@ class MMMPlotSuite:
                             )
                             arr = getattr(sel2, "values", sel2)
                 x = (
-                    sel2.coords["date"].values
-                    if hasattr(sel2, "coords") and "date" in sel2.coords
+                    sel2.coords[Dim.DATE].values
+                    if hasattr(sel2, "coords") and Dim.DATE in sel2.coords
                     else None
                 )
 
@@ -4497,7 +4611,7 @@ class MMMPlotSuite:
                 x = np.atleast_1d(x)
 
             # Compute HDI and median, then plot
-            da = xr.DataArray(arr, dims=["sample", "date"], coords={"date": x})
+            da = xr.DataArray(arr, dims=["sample", Dim.DATE], coords={Dim.DATE: x})
             hdi = az.hdi(da, prob=0.94, dim="sample")
             median = da.median(dim="sample")
             ax.fill_between(
@@ -4525,7 +4639,7 @@ class MMMPlotSuite:
                 # Select posterior predictive array for this CV and this panel
                 arr = (
                     results["/posterior_predictive"]
-                    .dataset["y_original_scale"]
+                    .dataset[Var.Y_ORIGINAL_SCALE]
                     .sel(cv=cv_label)
                 )
                 try:
@@ -4545,8 +4659,8 @@ class MMMPlotSuite:
                 try:
                     arr_s = arr_s.transpose(
                         "sample",
-                        "date",
-                        *[d for d in arr_s.dims if d not in ("sample", "date")],
+                        Dim.DATE,
+                        *[d for d in arr_s.dims if d not in ("sample", Dim.DATE)],
                     )
                 except (ValueError, KeyError) as exc:
                     # If transpose fails, continue with whatever ordering exists
@@ -4556,7 +4670,7 @@ class MMMPlotSuite:
                     )
 
                 # Extract train/test metadata for this fold from cv_metadata
-                meta_da = results.cv_metadata["metadata"].sel(cv=cv_label)
+                meta_da = results.cv_metadata[Var.METADATA].sel(cv=cv_label)
                 try:
                     meta = meta_da.values.item()
                 except (ValueError, AttributeError):
@@ -4786,8 +4900,8 @@ class MMMPlotSuite:
                 ds = None
             if ds is None:
                 continue
-            if "cv" in ds.dataset.coords:
-                cv_labels = list(ds.dataset.coords["cv"].values)
+            if Dim.CV in ds.dataset.coords:
+                cv_labels = list(ds.dataset.coords[Dim.CV].values)
                 break
 
         if cv_labels is None:
@@ -4946,15 +5060,15 @@ class MMMPlotSuite:
                 "cv_crps expects an xr.DataTree returned by TimeSliceCrossValidator._combine_idata(...)"
             )
         if (
-            "cv_metadata" not in results.children
-            or "metadata" not in results["/cv_metadata"].dataset.data_vars
+            Group.CV_METADATA not in results.children
+            or Var.METADATA not in results[f"/{Group.CV_METADATA}"].dataset.data_vars
         ):
             raise ValueError(
                 "Provided DataTree must include a 'cv_metadata' group with a 'metadata' DataArray."
             )
         if (
             "posterior_predictive" not in results.children
-            or "y_original_scale"
+            or Var.Y_ORIGINAL_SCALE
             not in results["/posterior_predictive"].dataset.data_vars
         ):
             raise ValueError(
@@ -4971,7 +5085,7 @@ class MMMPlotSuite:
             """
             da = (
                 idata["/posterior_predictive"]
-                .dataset["y_original_scale"]
+                .dataset[Var.Y_ORIGINAL_SCALE]
                 .sel(cv=cv_label)
             )
             da_s = da.stack(sample=("chain", "draw"))
@@ -4991,8 +5105,8 @@ class MMMPlotSuite:
             for j, (_idx, row) in enumerate(rows_df.iterrows()):
                 # determine date coord
                 date_coord = None
-                if "date" in da_s.coords:
-                    date_coord = "date"
+                if Dim.DATE in da_s.coords:
+                    date_coord = Dim.DATE
                 else:
                     technical_skip = {"sample", "chain", "draw"}
                     for coord, vals in da_s.coords.items():
@@ -5060,22 +5174,24 @@ class MMMPlotSuite:
         # derive dims from the posterior_predictive (use first cv to inspect dims)
         # discover cv labels from cv_metadata (preferred) or posterior_predictive coords
         if (
-            hasattr(results, "cv_metadata")
-            and "cv" in results.cv_metadata.dataset.coords
+            hasattr(results, Group.CV_METADATA)
+            and Dim.CV in results.cv_metadata.dataset.coords
         ):
-            cv_labels = list(results.cv_metadata.dataset.coords["cv"].values)
+            cv_labels = list(results.cv_metadata.dataset.coords[Dim.CV].values)
         elif (
             hasattr(results, "posterior_predictive")
-            and "cv" in results.posterior_predictive.dataset.coords
+            and Dim.CV in results.posterior_predictive.dataset.coords
         ):
-            cv_labels = list(results.posterior_predictive.dataset.coords["cv"].values)
+            cv_labels = list(results.posterior_predictive.dataset.coords[Dim.CV].values)
         else:
             raise ValueError(
                 "No 'cv' coordinate found in provided DataTree (checked cv_metadata and posterior_predictive)"
             )
         if not cv_labels:
             raise ValueError("No CV labels found in provided DataTree")
-        main_da = results.posterior_predictive["y_original_scale"].sel(cv=cv_labels[0])
+        main_da = results.posterior_predictive[Var.Y_ORIGINAL_SCALE].sel(
+            cv=cv_labels[0]
+        )
         all_dims = list(main_da.dims)
 
         # validate dims
@@ -5086,7 +5202,7 @@ class MMMPlotSuite:
         dims_keys, dims_combos = self._dim_list_handler(dims)
 
         # identify additional dims to iterate over
-        ignored_dims = {"chain", "draw", "sample", "date"}
+        ignored_dims = {"chain", "draw", "sample", Dim.DATE}
         additional_dims = [
             d for d in all_dims if d not in ignored_dims and d not in (dims or {})
         ]
@@ -5137,7 +5253,7 @@ class MMMPlotSuite:
 
             # loop over cv folds using cv_metadata
             for _cv_idx, cv_label in enumerate(cv_labels):
-                meta_da = results.cv_metadata["metadata"].sel(cv=cv_label)
+                meta_da = results.cv_metadata[Var.METADATA].sel(cv=cv_label)
                 vals = getattr(meta_da, "values", None)
                 if isinstance(vals, np.ndarray) and vals.size == 1:
                     meta = vals.item()

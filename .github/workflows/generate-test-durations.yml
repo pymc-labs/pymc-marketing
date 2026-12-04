@@ -9,35 +9,54 @@ permissions:
   contents: write
   pull-requests: write
 
+# Same portable targeting as test.yml: without it the restore lands in
+# the default ~/.pytensor compiledir and numba keys on the host CPU, so
+# the restored cache is dead weight and durations are measured cold
+env:
+  NUMBA_CPU_NAME: generic
+  PYTENSOR_FLAGS: base_compiledir=${{ github.workspace }}/.pytensor
+
 jobs:
   generate-durations:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@v8.3.2
+        uses: astral-sh/setup-uv@v10.4.0
       - name: Set up Python
-        run: uv python install 3.13
+        run: uv python install 3.14
       - name: Set up environment
-        run: uv venv --python 3.13
+        run: uv venv --python 3.14
       - name: Install dependencies
         run: |
           sudo apt-get install graphviz graphviz-dev
           uv pip install -e .[test]
+      # Read-only consumer of the same cache the test jobs maintain:
+      # restores only, never saves or deletes, so the single-writer
+      # property is untouched
+      - name: Restore PyTensor compile cache
+        id: pytensor-cache
+        uses: $/.github/actions/pytensor-cache/restore
+        with:
+          python-version: "3.14"
       - name: Run all tests with duration tracking
+        # --no-sync: the venv must stay exactly what `uv pip install`
+        # resolved, which is the toolchain the cache was keyed on
         # --run-slow: record real timings for slow-marked tests instead of
         # their skip times (test_slow groups balance on this file)
         # --clean-durations: replace the whole file each run instead of
         # merging, so deleted tests cannot persist as phantom entries
         run: |
-          uv run pytest --store-durations --durations-path .test_durations --clean-durations --run-slow -v
+          uv run --no-sync pytest --store-durations --durations-path .test_durations --clean-durations --run-slow -v
         continue-on-error: true  # Generate durations even if some tests fail
       - name: Guard against truncated durations file
         # continue-on-error is intentional above, but a hard pytest crash
         # (segfault/OOM) would skip sessionfinish and leave a partial file;
         # refuse to open the PR if that happened
         run: |
-          collected=$(uv run pytest --collect-only -q 2>/dev/null | grep -o "[0-9]* tests collected" | cut -d' ' -f1)
+          collected=$(uv run --no-sync pytest --collect-only -q 2>/dev/null | grep -o "[0-9]* tests collected" | cut -d' ' -f1)
           stored=$(python -c "import json; print(len(json.load(open('.test_durations'))))")
           echo "collected=${collected} stored=${stored}"
           if [ -z "${collected}" ] || [ "${stored}" -lt "${collected}" ]; then
@@ -50,7 +69,7 @@ jobs:
           [ -n "$(tail -c1 .test_durations)" ] && echo >> .test_durations || true
       - name: Create Pull Request
         id: cpr
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@v8.1.3
         with:
           # PAT so that pushing the PR branch triggers CI workflows
           # (GITHUB_TOKEN-created commits leave checks in `action_required`
@@ -80,4 +99,5 @@ jobs:
         if: steps.cpr.outputs.pull-request-number != ''
         env:
           GH_TOKEN: ${{ secrets.TEST_DURATIONS_PAT || github.token }}
-        run: gh pr merge --auto --squash ${{ steps.cpr.outputs.pull-request-number }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+        run: gh pr merge --auto --squash "$PR_NUMBER"

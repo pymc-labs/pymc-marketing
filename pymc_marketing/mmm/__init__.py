@@ -19,7 +19,9 @@ from pymc_marketing.mmm.additive_effect import (
     DataVarMuEffect,
     IncrementalitySpec,
     MediaMuEffect,
+    MediatorSpec,
 )
+from pymc_marketing.mmm.budget_model import BudgetModelEffect, lift_test_design
 from pymc_marketing.mmm.budget_optimizer import (
     BudgetOptimizationResult,
     BudgetOptimizer,
@@ -49,6 +51,7 @@ from pymc_marketing.mmm.components.saturation import (
     TanhSaturation,
     TanhSaturationBaselined,
 )
+from pymc_marketing.mmm.estimand_label import EstimandLabel
 from pymc_marketing.mmm.fourier import MonthlyFourier, WeeklyFourier, YearlyFourier
 from pymc_marketing.mmm.hsgp import (
     HSGP,
@@ -73,6 +76,10 @@ from pymc_marketing.mmm.media_transformation import (
 from pymc_marketing.mmm.mmm import (
     MMM,
     BudgetOptimizerWrapper,
+    WindowLayout,
+)
+from pymc_marketing.mmm.nested_media import (
+    NestedMediaEffect,
 )
 from pymc_marketing.mmm.optimization_variables import (
     OptimizationVariable,
@@ -83,7 +90,11 @@ from pymc_marketing.mmm.preprocessing import (
     preprocessing_method_X,
     preprocessing_method_y,
 )
-from pymc_marketing.mmm.price_response import PowerPriceResponse, PriceResponse
+from pymc_marketing.mmm.price_response import (
+    PowerPriceResponse,
+    PriceResponse,
+    TieredPriceResponse,
+)
 from pymc_marketing.mmm.scaling import (
     DataDerivedScaling,
     FixedScaling,
@@ -97,12 +108,14 @@ from pymc_marketing.mmm.time_slice_cross_validation import (
 )
 from pymc_marketing.mmm.types import MMMBuilder
 from pymc_marketing.mmm.validating import validation_method_X, validation_method_y
+from pymc_marketing.mmm.var_baseline import VARBaselineEffect
 
 __all__ = [
     "HSGP",
     "MMM",
     "AdstockTransformation",
     "BinomialAdstock",
+    "BudgetModelEffect",
     "BudgetOptimizationResult",
     "BudgetOptimizer",
     "BudgetOptimizerWrapper",
@@ -111,6 +124,7 @@ __all__ = [
     "DataDerivedScaling",
     "DataVarMuEffect",
     "DelayedAdstock",
+    "EstimandLabel",
     "FancyLinearRegression",
     "FixedScaling",
     "GeometricAdstock",
@@ -129,8 +143,10 @@ __all__ = [
     "MediaConfigList",
     "MediaMuEffect",
     "MediaTransformation",
+    "MediatorSpec",
     "MichaelisMentenSaturation",
     "MonthlyFourier",
+    "NestedMediaEffect",
     "NoAdstock",
     "NoSaturation",
     "OptimizationVariable",
@@ -146,18 +162,22 @@ __all__ = [
     "SoftPlusHSGP",
     "TanhSaturation",
     "TanhSaturationBaselined",
+    "TieredPriceResponse",
     "TimeSliceCrossValidationResult",
     "TimeSliceCrossValidator",
+    "VARBaselineEffect",
     "VariableScaling",
     "WeeklyFourier",
     "WeibullCDFAdstock",
     "WeibullPDFAdstock",
+    "WindowLayout",
     "YearlyFourier",
     "approx_hsgp_hyperparams",
     "create_complexity_penalizing_prior",
     "create_constrained_inverse_gamma_prior",
     "create_eta_prior",
     "create_m_and_L_recommendations",
+    "lift_test_design",
     "merge_inference_data",
     "merge_models_and_idata",
     "preprocessing",
