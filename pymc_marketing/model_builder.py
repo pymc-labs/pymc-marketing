@@ -344,6 +344,9 @@ class ModelIO:
               Library to use for writing netCDF files.
             - ``groups`` : list of str, optional
               Groups to save. If None, all groups are saved.
+            - ``mode`` : str, optional
+              For a Zarr store, ``"w"`` replaces an existing store; without it, saving to an existing store
+              raises. A netCDF file is always replaced.
 
         Returns
         -------
@@ -502,7 +505,9 @@ class ModelIO:
             model = MyModel.load(file_name)
 
         """
-        idata = load_idata(str(fname))
+        # read into memory and close the file, so the model doesn't hold it open and saving over it works
+        with load_idata(str(fname)) as tree:
+            idata = tree.load()
 
         try:
             return cls.load_from_idata(idata, check=check)
