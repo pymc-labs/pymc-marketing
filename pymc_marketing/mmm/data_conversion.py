@@ -161,7 +161,8 @@ def to_mmm_dataset(
         or if *y* has no ``date`` coordinate for a panel ``xr.Dataset`` or
         ``xr.DataArray`` *X*. Also if two rows of a ``pd.DataFrame`` *X* share
         the date and every column of *dims*, for example a ``brand`` column
-        missing from *dims*.
+        missing from *dims*, or if an ``xr.Dataset`` or ``xr.DataArray`` *X*
+        repeats a label of ``date`` or of a dim in *dims*.
     """
     # 1. Coerce date column to datetime for DataFrame inputs.
     if isinstance(X, pd.DataFrame) and date_column in X.columns:
@@ -177,6 +178,8 @@ def to_mmm_dataset(
         control_columns=control_columns,
         extra_vars=extra_vars,
     )
+    if not isinstance(X, pd.DataFrame):
+        _validate_unique_labels(ds, dims)
 
     # 3. Normalise y and merge into the dataset.
     if y is not None:
@@ -239,6 +242,19 @@ def _validate_unique_rows(
             f"{examples.to_dict('records')}. Each combination must appear "
             f"once: {hint}."
         )
+
+
+def _validate_unique_labels(ds: xr.Dataset, dims: tuple[str, ...]) -> None:
+    # A repeated label would make the model treat one date (or dim label) as
+    # two, e.g. fit_data saved from rows the old code deduplicated (#1753).
+    for dim in (Dim.DATE, *dims):
+        if dim in ds.indexes and not ds.indexes[dim].is_unique:
+            index = ds.indexes[dim]
+            repeated = [str(label) for label in index[index.duplicated()].unique()[:3]]
+            raise ValueError(
+                f"The {dim!r} coordinate repeats labels, e.g. {repeated}. "
+                "Each label must appear once."
+            )
 
 
 def _dataset_has_target(ds: xr.Dataset) -> bool:

@@ -11328,3 +11328,37 @@ def test_build_model_rejects_a_panel_column_missing_from_dims():
     )
     with pytest.raises(ValueError, match=r"12 rows repeat .*\('date', 'geo'\)"):
         mmm.build_model(X, y)
+
+
+def test_sample_posterior_predictive_rejects_a_panel_column_missing_from_dims(
+    mock_pymc_sample,
+):
+    """#1753: new data with a brand column not in dims is refused at prediction."""
+    rng = np.random.default_rng(0)
+    dates = pd.date_range("2024-01-01", periods=6, freq="W-MON")
+    X = pd.DataFrame(
+        [
+            {"date": d, "geo": g, "x1": rng.uniform(1, 10)}
+            for d in dates
+            for g in ("g1", "g2")
+        ]
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["x1"],
+        target_column="y",
+        dims=("geo",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    mmm.fit(X, pd.Series(rng.uniform(10, 50, len(X))))
+    X_new = pd.DataFrame(
+        [
+            {"date": d, "brand": b, "geo": g, "x1": 1.0}
+            for d in pd.date_range("2024-02-12", periods=2, freq="W-MON")
+            for b in ("b1", "b2")
+            for g in ("g1", "g2")
+        ]
+    )
+    with pytest.raises(ValueError, match=r"4 rows repeat .*\('date', 'geo'\)"):
+        mmm.sample_posterior_predictive(X_new)

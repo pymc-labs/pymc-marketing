@@ -542,6 +542,28 @@ class TestToMmmDatasetValidation:
                 control_columns=control_columns,
             )
 
+    @pytest.mark.parametrize(
+        "dates, geos, repeated",
+        [
+            (["2023-01-01", "2023-01-01"], ["g1", "g2"], "'date'"),
+            (["2023-01-01", "2023-01-08"], ["g1", "g1"], "'geo'"),
+        ],
+    )
+    def test_dataset_with_repeated_labels_raises(self, dates, geos, repeated):
+        # #1753: fit_data saved from repeated rows has a repeated date label
+        ds = xr.Dataset(
+            {
+                "_channel": xr.DataArray(
+                    np.ones((2, 2, 1)), dims=("date", "geo", "channel")
+                )
+            },
+            coords={"date": pd.to_datetime(dates), "geo": geos, "channel": ["tv"]},
+        )
+        with pytest.raises(ValueError, match=rf"The {repeated} coordinate repeats"):
+            to_mmm_dataset(
+                ds, date_column="date", dims=("geo",), channel_columns=["tv"]
+            )
+
     def test_dataframe_missing_date_column_raises(self):
         X = pd.DataFrame({"channel_1": [1.0, 2.0, 3.0]})
         with pytest.raises(ValueError, match="date_column"):
