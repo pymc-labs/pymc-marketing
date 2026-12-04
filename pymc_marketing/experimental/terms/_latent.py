@@ -738,7 +738,7 @@ class Marginalization:
                     for obs in likelihood.observations
                 }
             )
-        self.check(context)
+        self._check(context)
 
     def build(self, context: BuildContext) -> None:
         """Add each latent's joint likelihood when marginalizing; call after building the equations."""
@@ -747,7 +747,7 @@ class Marginalization:
         for likelihood in self._likelihoods:
             likelihood.build(context)
 
-    def check(self, context: BuildContext) -> None:
+    def _check(self, context: BuildContext) -> None:
         """Refuse what fitting refuses, in every build; called on construction.
 
         When fitting, the observing equations already build to their observations,
