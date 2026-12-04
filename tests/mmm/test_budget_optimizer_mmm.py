@@ -2376,9 +2376,6 @@ class TestMonetarySpendVariables:
     `LeverVariable` cannot carry it -- a lever is optimized in its own units and
     deliberately sits outside the budget-sum constraint -- so it rides the media
     path over a different node instead.
-
-    `cvm` because numba cannot compile the gradient of this effect's second,
-    sample-batched adstock (pytensor#2360), which is upstream and unrelated.
     """
 
     # Large enough that media has saturated and the lower funnel is worth
@@ -2393,7 +2390,6 @@ class TestMonetarySpendVariables:
         return mmm.budget_optimizer(
             start_date=t0 + pd.Timedelta(weeks=1),
             end_date=t0 + pd.Timedelta(weeks=8),
-            compile_kwargs={"mode": Mode(linker="cvm")},
             **kwargs,
         )
 
