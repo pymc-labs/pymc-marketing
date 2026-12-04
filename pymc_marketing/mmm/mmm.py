@@ -6162,7 +6162,7 @@ class BudgetOptimizerWrapper(OptimizerCompatibleModelWrapper):
         --------
         .. code-block:: python
 
-            samples = optimizer.allocate_budget(...)
+            samples = optimizer.sample_response_distribution(...)
             df = optimizer.summary.allocation_roas(samples=samples)
             records = df.to_dict(orient="records")
 
