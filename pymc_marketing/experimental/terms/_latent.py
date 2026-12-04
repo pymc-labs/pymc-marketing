@@ -450,7 +450,16 @@ class _Observation:
     equation: Equation
     state: str
     offset: ModelTerm | Sum | Product | None
-    sigma: Prior | float | ModelTerm | Sum | Product
+    sigma: (
+        VariableFactory
+        | float
+        | np.ndarray
+        | np.generic
+        | xr.DataArray
+        | ModelTerm
+        | Sum
+        | Product
+    )
 
 
 @dataclass
