@@ -628,9 +628,9 @@ class SpendReach:
         path sizes the window to exactly its own last lag.  Never less than the
         kernel's own trailing lags (``l_max - 1`` under ``ConvMode.After``,
         ``l_max // 2`` under ``Overlap``, none under ``Before``; see
-        :func:`~pymc_marketing.mmm.incrementality.kernel_trailing_lags`), so a
-        plain adstock's horizon is its kernel length and does not shift with
-        how far the sampled weights stay above
+        :func:`~pymc_marketing.mmm.incrementality.kernel.kernel_trailing_lags`),
+        so a plain adstock's horizon is its kernel length and does not shift
+        with how far the sampled weights stay above
         :attr:`SpendProbe.REACH_TOLERANCE`.  Measured only: a declaration wider
         than the measurement widens the window, but the documented recipe
         declares a mediator's own ``l_max``, which overstates the chained
@@ -1541,7 +1541,7 @@ class SpendProbe:
         trailing_lags : int
             Lags after a spend date that the model's adstock kernel itself
             reaches, the floor under the measured ``max_lag``; see
-            :func:`~pymc_marketing.mmm.incrementality.kernel_trailing_lags`.
+            :func:`~pymc_marketing.mmm.incrementality.kernel.kernel_trailing_lags`.
             Passed in rather than derived here, so this module needs nothing
             about convolution modes.
         accounting_needs_probe : bool, default=True

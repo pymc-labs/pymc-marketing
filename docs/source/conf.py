@@ -249,8 +249,16 @@ def linkcode_resolve(domain, info):
         source, lineno = inspect.getsourcelines(obj)
         return fn, lineno, lineno + len(source) - 1
 
+    def module_source(module: str) -> str:
+        # A package's code lives in its ``__init__.py``, not in ``<name>.py``.
+        path = module.replace(".", "/")
+        suffix = (
+            "/__init__.py" if hasattr(sys.modules.get(module), "__path__") else ".py"
+        )
+        return path + suffix
+
     def fallback_source():
-        return info["module"].replace(".", "/") + ".py"
+        return module_source(info["module"])
 
     if domain != "py" or not info["module"]:
         return None
@@ -265,7 +273,7 @@ def linkcode_resolve(domain, info):
             filename = f"pymc_marketing/{path}#L{start_line}-L{end_line}"
         except Exception:
             try:
-                filename = obj.__module__.replace(".", "/") + ".py"
+                filename = module_source(obj.__module__)
             except AttributeError:
                 # Some objects do not have a __module__ attribute (?)
                 filename = fallback_source()
