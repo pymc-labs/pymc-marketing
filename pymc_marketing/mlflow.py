@@ -538,7 +538,17 @@ def create_nutpie_log_callback(
     Parameters
     ----------
     stats : list of str, optional
-        Chain-level statistics to log, from :data:`NUTPIE_CHAIN_STATS`.
+        Chain-level statistics to log, including the entries in
+        ``NUTPIE_CHAIN_STATS`` and the derived ``divergences_new`` statistic:
+
+        - ``divergences``: Running divergence count per chain.
+        - ``divergences_new``: Divergence count since the previous poll.
+        - ``step_size``: Current step size.
+        - ``num_steps``: Steps in the latest trajectory.
+        - ``total_num_steps``: Running total of steps taken.
+        - ``progress_fraction``: ``finished_draws / total_draws``.
+        - ``runtime_seconds``: Elapsed sampling time in seconds.
+
         Defaults to ``["divergences", "step_size"]``. ``divergences_new``
         is also accepted and logs the delta since the previous poll, so a
         burst is visible as a spike rather than only a change in slope.
