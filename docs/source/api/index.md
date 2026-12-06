@@ -17,6 +17,7 @@
   metrics
   mlflow
   mmm
+  coupled
   model_builder
   model_config
   model_graph
