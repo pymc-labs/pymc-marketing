@@ -12,9 +12,13 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 import sys
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+import pymc as pm
+import pymc.dims as pmd
+import pytensor.tensor as pt
 import pytest
 from pymc_bart.split_rules import ContinuousSplitRule, OneHotSplitRule
 from pymc_extras.prior import Prior
@@ -22,7 +26,8 @@ from scipy.stats import pearsonr
 
 from pymc_marketing.bart import Bart
 from pymc_marketing.pie import PIEModel
-from pymc_marketing.terms import Dot, Transform
+from pymc_marketing.serialization import serialization
+from pymc_marketing.terms import Dot, ModelTerm, Transform
 
 EXPECTED_COLUMNS = [
     "campaign_id",
@@ -744,6 +749,91 @@ def test_mu_recipe_dict_without_type_raises(small_corpus):
     )
     with pytest.raises(ValueError, match="ModelTerm or a serialized term dict"):
         model.build_model(X, y)
+
+
+@serialization.register
+@dataclass(kw_only=True)
+class PlainMean(ModelTerm):
+    """Test-only mean term that deliberately returns a plain tensor.
+
+    Mimics a non-dims-native PyMC op: the free scale is a plain scalar and
+    the output is a plain ``(obs,)`` tensor built from the shared data.
+    Registered so a fit's ``create_idata_attrs`` write-side check accepts
+    it as a ``mu`` recipe.
+    """
+
+    var_name: str
+    name: str = "plain_scale"
+
+    def to_dict(self):
+        return {"var_name": self.var_name, "name": self.name}
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(var_name=data["var_name"], name=data.get("name", "plain_scale"))
+
+    def get_coords(self, ds):
+        return {
+            dim: ds[self.var_name].coords[dim].values.tolist()
+            for dim in ds[self.var_name].dims
+        }
+
+    def register_data(self, ds):
+        model = pm.modelcontext(None)
+        if self.var_name not in model:
+            pmd.Data(self.var_name, ds[self.var_name])
+
+    def set_data(self, ds, model=None):
+        if self.var_name in ds:
+            da = ds[self.var_name]
+            coords = {d: ds[d].values for d in da.dims if d in ds.coords}
+            pm.set_data({self.var_name: da.values}, model=model, coords=coords)
+
+    def create_variable(self):
+        model = pm.modelcontext(None)
+        x = model[self.var_name]
+        scale = Prior("Normal").create_variable(self.name)
+        return pt.mean(x.values, axis=1) * scale
+
+
+def test_plain_tensor_recipe_is_lifted_to_obs_dims(small_corpus):
+    """A custom term returning a plain tensor works as the mean function.
+
+    ``build_model`` lifts the plain output with ``pmd.as_xtensor`` into the
+    ``obs`` dims, so a non-dims-native term needs no dims plumbing.
+    """
+    X, y = small_corpus
+    model = PIEModel(
+        pre_determined_features=PRE,
+        post_determined_features=POST,
+        model_config={
+            "sigma": Prior("HalfNormal", sigma=1.0),
+            "mu": PlainMean(var_name="X"),
+        },
+    )
+    model.build_model(X, y)
+
+    mu = model.model["mu"]
+    assert tuple(mu.dims) == ("obs",)
+    assert "plain_scale" in model.model.named_vars
+
+
+def test_plain_tensor_recipe_fit_and_predict(small_corpus):
+    """The plain-tensor recipe fits and predicts out of sample."""
+    X, y = small_corpus
+    model = PIEModel(
+        pre_determined_features=PRE,
+        post_determined_features=POST,
+        model_config={
+            "sigma": Prior("HalfNormal", sigma=1.0),
+            "mu": PlainMean(var_name="X"),
+        },
+    )
+    model.fit(X, y, draws=10, tune=5, chains=1, random_seed=0)
+    X_new = X.iloc[:20].reset_index(drop=True)
+    preds = model.predict(X_new)
+    assert len(preds) == 20
+    assert not np.isnan(preds).any()
 
 
 def test_make_split_rules_onehot_mode():

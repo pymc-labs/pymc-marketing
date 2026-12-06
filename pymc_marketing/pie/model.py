@@ -72,9 +72,11 @@ import numpy as np
 import pandas as pd
 import pymc as pm
 import pymc.dims as pmd
+import pytensor.tensor as pt
 import xarray as xr
 from pydantic import Field, validate_call
 from pymc_extras.prior import Prior
+from pytensor.xtensor.type import XTensorVariable
 from sklearn.preprocessing import LabelEncoder
 
 from pymc_marketing.model_builder import RegressionModelBuilder
@@ -222,7 +224,10 @@ class PIEModel(RegressionModelBuilder):
           ``Dot(var_name="X", name="mu_coef", prior=Prior("Normal", dims="feature"))``
           — which removes the ``pymc-bart`` requirement — or a custom
           :class:`~pymc_marketing.bart.Bart` instance. See
-          :mod:`pymc_marketing.bart` for the swappable BART term.
+          :mod:`pymc_marketing.bart` for the swappable BART term. A recipe
+          that returns a plain tensor (the usual output of non-dims-native
+          ops) is lifted into the observation dims automatically via
+          ``pmd.as_xtensor``, so custom terms need no dims plumbing.
     sampler_config : dict, optional
         Passed to :func:`pymc.sample`. Defaults to ``{}``.
 
@@ -530,7 +535,16 @@ class PIEModel(RegressionModelBuilder):
             model = pm.modelcontext(None)
             if "y_obs" not in model:
                 pmd.Data("y_obs", ds["y_obs"])
-            mu_det = pmd.Deterministic("mu", build_param(recipe), dims="obs")
+            # A recipe built from non-dims-native ops returns a plain
+            # tensor (exactly what ``pmb.BART`` emits). Lift it into the
+            # observation dims so any such term can serve as the mean
+            # function without its own dims plumbing.
+            mu_value = build_param(recipe)
+            if isinstance(mu_value, pt.TensorVariable) and not isinstance(
+                mu_value, XTensorVariable
+            ):
+                mu_value = pmd.as_xtensor(mu_value, dims=("obs",))
+            mu_det = pmd.Deterministic("mu", mu_value, dims="obs")
             # Plain (non-xdist) free variables: PGBART's logp machinery can
             # only replace plain-tensor values, so any xtensor free variable
             # breaks BART sampling. A prior that carries dims is lifted for
