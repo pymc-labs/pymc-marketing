@@ -230,15 +230,14 @@ def test_log_with_data_in_likelihood(model_with_data_in_likelihood) -> None:
 
     assert inputs[0].dataset.name == "inference_data"
     assert inputs[0].dataset.schema
-    assert profile == {
-        "vars": {
-            "constant_data": {},
-            "observed_data": {"obs": [15]},
-        },
-        "coords": {
-            "observed_data": {"obs_id": {"values": list(range(15))}},
-        },
+    assert profile["vars"] == {
+        "constant_data": {},
+        "observed_data": {"obs": [15]},
     }
+    assert profile["coords"] == {
+        "observed_data": {"obs_id": {"values": list(range(15))}},
+    }
+    assert set(profile["stats"]["observed_data"]) == {"obs"}
 
     assert run_data.params["likelihood"] == "Normal"
     assert run_data.params["n_free_RVs"] == "2"
@@ -335,6 +334,7 @@ def test_datatree_dataset_coords_summary() -> None:
                 "channel": {"values": ["tv", "radio"]},
             }
         },
+        "stats": {"constant_data": {"channel_data": {"min": 1.0, "max": 1.0}}},
     }
     json.dumps(dataset.profile)  # the profile must stay JSON-serializable
 
@@ -360,9 +360,8 @@ def test_datatree_dataset_coords_variants() -> None:
         {"/": xr.Dataset(), "constant_data": ds, "observed_data": xr.Dataset()}
     )
 
-    coords = pmm_mlflow.DataTreeDataset("inference_data", tree).profile["coords"][
-        "constant_data"
-    ]
+    profile = pmm_mlflow.DataTreeDataset("inference_data", tree).profile
+    coords = profile["coords"]["constant_data"]
 
     assert coords["d"] == {
         "min": "2023-01-01T00:00:00",
@@ -375,6 +374,29 @@ def test_datatree_dataset_coords_variants() -> None:
         "n": 3,
     }
     assert coords["big"] == {"n": pmm_mlflow.MAX_COORD_LABELS + 1}
+    assert profile["stats"]["constant_data"] == {"x": {"min": 1.0, "max": 1.0}}
+
+
+def test_datatree_dataset_stats() -> None:
+    tree = make_model_data_tree(
+        constant_data={
+            "scale": np.array(2.5),
+            "spend": np.array([1.0, np.nan, 3.0]),
+            "labels": np.array(["a", "b"], dtype=object),
+        },
+        observed_data={"obs": np.zeros(4)},
+    )
+
+    profile = pmm_mlflow.DataTreeDataset("inference_data", tree).profile
+
+    assert profile["stats"] == {
+        "constant_data": {
+            "scale": {"min": 2.5, "max": 2.5},
+            "spend": {"min": 1.0, "max": 3.0, "n_nan": 1},
+        },
+        "observed_data": {"obs": {"min": 0.0, "max": 0.0}},
+    }
+    json.dumps(profile)  # the profile must stay JSON-serializable
 
 
 def test_datatree_dataset_groups_selection() -> None:
@@ -393,6 +415,10 @@ def test_datatree_dataset_groups_selection() -> None:
             "posterior": {"mu": [1]},
         },
         "coords": {},
+        "stats": {
+            "constant_data": {"n_obs": {"min": 5.0, "max": 5.0}},
+            "posterior": {"mu": {"min": 0.0, "max": 0.0}},
+        },
     }
     assert "posterior/mu" in str(dataset.schema)
 
@@ -419,6 +445,10 @@ def test_log_metadata_direct_tree() -> None:
             "observed_data": {"obs": [15]},
         },
         "coords": {},
+        "stats": {
+            "constant_data": {"n_obs": {"min": 5.0, "max": 5.0}},
+            "observed_data": {"obs": {"min": 0.0, "max": 0.0}},
+        },
     }
 
 
@@ -856,15 +886,15 @@ def test_log_with_scalar_data() -> None:
     assert inputs[0].dataset.name == "inference_data"
     assert inputs[0].dataset.schema
     profile = json.loads(inputs[0].dataset.profile)
-    assert profile == {
-        "vars": {
-            "constant_data": {"n_obs": []},
-            "observed_data": {"obs": [5]},
-        },
-        "coords": {
-            "observed_data": {"obs_dim_0": {"values": [0, 1, 2, 3, 4]}},
-        },
+    assert profile["vars"] == {
+        "constant_data": {"n_obs": []},
+        "observed_data": {"obs": [5]},
     }
+    assert profile["coords"] == {
+        "observed_data": {"obs_dim_0": {"values": [0, 1, 2, 3, 4]}},
+    }
+    assert profile["stats"]["constant_data"] == {"n_obs": {"min": 5.0, "max": 5.0}}
+    assert set(profile["stats"]["observed_data"]) == {"obs"}
 
 
 def test_log_mmm_configuration_keeps_large_lift_metadata_as_artifact(mmm, mocker):

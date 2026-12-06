@@ -1085,6 +1085,31 @@ def _summarize_coords(dataset: xr.Dataset) -> dict[str, Any]:
     return summaries
 
 
+def _summarize_values(dataset: xr.Dataset) -> dict[str, dict[str, Any]]:
+    """Summarize numeric ranges of each variable, e.g. the scale of the data.
+
+    Only numeric variables are summarized; string and object arrays are
+    skipped. Non-finite values are excluded from the range and reported
+    through ``n_nan``.
+    """
+    summaries: dict[str, dict[str, Any]] = {}
+    for name, variable in dataset.data_vars.items():
+        values = variable.to_numpy()
+        if values.size == 0 or values.dtype.kind not in "biufM":
+            continue
+        finite = values[np.isfinite(values)] if values.dtype.kind == "f" else values
+        entry: dict[str, Any] = {}
+        if finite.size:
+            entry["min"] = _coord_value(finite.min())
+            entry["max"] = _coord_value(finite.max())
+        if values.dtype.kind == "f":
+            n_nan = int(np.isnan(values).sum())
+            if n_nan:
+                entry["n_nan"] = n_nan
+        summaries[name] = entry
+    return summaries
+
+
 def _coord_value(value: Any) -> Any:
     """Convert a scalar into a JSON-serializable value.
 
@@ -1112,9 +1137,10 @@ class DataTreeDataset(Dataset):
     tensor spec is created per variable of the selected groups, named
     ``"<group>/<var>"`` with the variable's original shape.
 
-    The profile carries the variables' shapes (``vars``) and a bounded summary
-    of each group's coordinates (``coords``), e.g. the date range and channel
-    labels of MMM data.
+    The profile carries the variables' shapes (``vars``), a bounded summary of
+    each group's coordinates (``coords``), e.g. the date range and channel
+    labels of MMM data, and numeric ranges of the variables (``stats``), e.g.
+    the scale of the target and channels.
     """
 
     def __init__(
@@ -1164,7 +1190,7 @@ class DataTreeDataset(Dataset):
 
     @property
     def profile(self) -> dict[str, Any]:
-        """Variable shapes (``vars``) and coordinate summaries (``coords``), keyed by group."""
+        """Variable shapes, coordinate summaries, and numeric ranges, keyed by group."""
         return {
             "vars": {
                 group: {
@@ -1177,6 +1203,11 @@ class DataTreeDataset(Dataset):
                 group: _summarize_coords(self._tree[group])
                 for group in self._groups
                 if self._tree[group].coords
+            },
+            "stats": {
+                group: _summarize_values(self._tree[group])
+                for group in self._groups
+                if _summarize_values(self._tree[group])
             },
         }
 
