@@ -112,6 +112,8 @@ test = [
     "pytest>=7.0.1",
     "pytest-split",
     "pytest-xdist>=3.6",
+    "cloudpickle",
+    "filelock",
     "mlflow>=2.0.0",
     "networkx",
     "dowhy",

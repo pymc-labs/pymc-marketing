@@ -11,8 +11,79 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+import inspect
+import re
+from contextlib import contextmanager
+from functools import partial
+from unittest.mock import patch
+
+import cloudpickle
+import numpy as np
+import pymc as pm
 import pytest
-from pymc.testing import mock_sample_setup_and_teardown
+from filelock import FileLock
+from pymc.testing import mock_sample, mock_sample_setup_and_teardown
+
+
+def session_artifact(fixture_func):
+    """Decorator for a session fixture whose artifact is built once per run.
+
+    xdist workers are separate processes, so a plain ``scope="session"``
+    fixture rebuilds on every worker that needs it. This follows the recipe
+    from the pytest-xdist documentation ("Making session-scoped fixtures
+    execute only once"): the first worker builds under a ``FileLock`` and
+    writes the artifact into the run's shared temp directory; the other
+    workers load it with ``cloudpickle``. Serial runs take the
+    ``worker_id == "master"`` path and build directly.
+
+    Replaces ``@pytest.fixture(scope="session")``::
+
+        @session_artifact
+        def fitted_model(blp_panel_small):
+            ...expensive fit...
+            return model, truth
+
+    The cache key is the fixture's qualified name, so the name must be
+    unique across test modules. The decorated fixture must not declare
+    ``request`` or ``params``.
+    """
+
+    deps = [
+        name for name in inspect.signature(fixture_func).parameters if name != "request"
+    ]
+
+    @pytest.fixture(scope="session")
+    def wrapper(request):
+        # not functools.wraps: pytest reads the fixture's parameters through
+        # inspect.signature, which follows __wrapped__, and would then try
+        # to inject the decorated fixture's dependencies itself
+        worker_id = request.getfixturevalue("worker_id")
+        tmp_path_factory = request.getfixturevalue("tmp_path_factory")
+
+        def build():
+            return fixture_func(*[request.getfixturevalue(p) for p in deps])
+
+        key = re.sub(
+            r"<[^>]+>", "", f"{fixture_func.__module__}.{fixture_func.__qualname__}"
+        )
+        if worker_id == "master":
+            return build()
+        shared_dir = tmp_path_factory.getbasetemp().parent
+        path = shared_dir / f"{key}.pkl"
+        with FileLock(str(path) + ".lock"):
+            if path.is_file():
+                with open(path, "rb") as f:
+                    return cloudpickle.load(f)
+            artifact = build()
+            tmp_path = path.with_suffix(".tmp")
+            with open(tmp_path, "wb") as f:
+                cloudpickle.dump(artifact, f)
+            tmp_path.replace(path)
+            return artifact
+
+    wrapper.__name__ = fixture_func.__name__
+    wrapper.__doc__ = fixture_func.__doc__
+    return wrapper
 
 
 def pytest_addoption(parser):
@@ -54,4 +125,28 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(skip_slow)
 
 
-mock_pymc_sample = pytest.fixture(scope="module")(mock_sample_setup_and_teardown)
+@pytest.fixture(scope="module")
+def mock_pymc_sample():
+    """Mock ``pm.sample`` with prior draws for a whole test module."""
+    yield from mock_sample_setup_and_teardown()
+
+
+@pytest.fixture
+def mock_pymc_sample_diverging():
+    """``mock_pymc_sample`` for a single fit, carrying a zero ``diverging``
+    statistic as a clean NUTS fit would.
+
+    Function-scoped so it is safe in modules that also run real NUTS fits:
+    a module-scoped mock would stay active past its consumers and turn
+    those fits into prior draws.
+    """
+    # the upstream helper is a plain generator; wrap it for `with`
+    with contextmanager(mock_sample_setup_and_teardown)():
+        # the helper's plain mock creates no sample_stats; layer the zero
+        # diverging statistic on top for this fit only
+        with patch.object(
+            pm,
+            "sample",
+            partial(mock_sample, sample_stats={"diverging": np.zeros}),
+        ):
+            yield
