@@ -14,8 +14,7 @@
 """PyMC-Marketing."""
 
 # Load the data accessor
-# Register the BART term serializer
-import pymc_marketing.bart
+# The BART term serializer registers as a side effect of importing terms
 import pymc_marketing.data.fivetran
 
 # Register R2D2 deserializers

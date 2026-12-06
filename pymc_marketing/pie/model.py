@@ -37,10 +37,10 @@ point-estimated, the predicted incrementality for a new campaign with features
 
 The mean function is expressed with the **terms** framework
 (:mod:`pymc_marketing.terms`): by default a
-:class:`~pymc_marketing.bart.Bart` term wrapping ``pymc_bart`` built from the
+:class:`~pymc_marketing.terms.Bart` term wrapping ``pymc_bart`` built from the
 ``"bart"`` configuration keys, but the mean function is configuration, not
 code — ``model_config['mu']`` takes any term recipe
-(:class:`~pymc_marketing.bart.Bart`, :class:`~pymc_marketing.terms.Dot`,
+(:class:`~pymc_marketing.terms.Bart`, :class:`~pymc_marketing.terms.Dot`,
 compositions thereof), so the ensemble is swapped for a plain linear
 regression by passing a ``Dot`` recipe. See the :class:`PIEModel` docstring
 for details.
@@ -223,8 +223,8 @@ class PIEModel(RegressionModelBuilder):
           passing e.g.
           ``Dot(var_name="X", name="mu_coef", prior=Prior("Normal", dims="feature"))``
           — which removes the ``pymc-bart`` requirement — or a custom
-          :class:`~pymc_marketing.bart.Bart` instance. See
-          :mod:`pymc_marketing.bart` for the swappable BART term. A recipe
+          :class:`~pymc_marketing.terms.Bart` instance. See
+          :mod:`pymc_marketing.terms.bart` for the swappable BART term. A recipe
           that returns a plain tensor (the usual output of non-dims-native
           ops) is lifted into the observation dims automatically via
           ``pmd.as_xtensor``, so custom terms need no dims plumbing.
@@ -390,7 +390,7 @@ class PIEModel(RegressionModelBuilder):
 
     def _default_bart_recipe(self) -> ModelTerm:
         """Build the default BART recipe from the ``"bart"`` config keys."""
-        from pymc_marketing import bart as bart_module
+        from pymc_marketing.terms import bart as bart_module
 
         if bart_module.pmb is None:
             raise ImportError(
@@ -414,7 +414,7 @@ class PIEModel(RegressionModelBuilder):
                 f"or 'mix', got {response!r}."
             )
 
-        from pymc_marketing.bart import Bart
+        from pymc_marketing.terms import Bart
 
         return Bart(
             var_name="X",
@@ -435,7 +435,7 @@ class PIEModel(RegressionModelBuilder):
         """Resolve the likelihood mean recipe from the model configuration.
 
         ``model_config["mu"]`` (a live term or serialized dict) takes
-        precedence; otherwise a :class:`~pymc_marketing.bart.Bart` recipe is
+        precedence; otherwise a :class:`~pymc_marketing.terms.Bart` recipe is
         built from the ``"bart"`` configuration keys.
 
         Returns

@@ -11,7 +11,7 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Tests for the ``pymc_marketing.bart`` term."""
+"""Tests for the ``pymc_marketing.terms.bart`` term."""
 
 import sys
 from typing import Any
@@ -22,9 +22,9 @@ import xarray as xr
 from pymc_bart.split_rules import ContinuousSplitRule, OneHotSplitRule
 from pymc_extras.prior import Prior
 
-from pymc_marketing.bart import Bart
 from pymc_marketing.serialization import serialization
 from pymc_marketing.terms import (
+    Bart,
     Dot,
     Intercept,
     build_param,
@@ -140,7 +140,7 @@ def test_collect_terms_finds_bart(ds: xr.Dataset) -> None:
 def test_serialization_roundtrip() -> None:
     term = make_term(split_rules=[OneHotSplitRule(), ContinuousSplitRule()])
     data = serialization.serialize(term)
-    assert data["__type__"] == "pymc_marketing.bart.Bart"
+    assert data["__type__"] == "pymc_marketing.terms.bart.Bart"
     rebuilt = serialization.deserialize(data)
     assert isinstance(rebuilt, Bart)
     assert rebuilt.m == term.m
@@ -164,7 +164,7 @@ def test_deserialize_unknown_split_rule_raises() -> None:
 def test_create_variable_without_pymc_bart_raises(ds: xr.Dataset, monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "pymc_bart", None)
 
-    import pymc_marketing.bart as bart_module
+    import pymc_marketing.terms.bart as bart_module
 
     monkeypatch.setattr(bart_module, "pmb", None)
 

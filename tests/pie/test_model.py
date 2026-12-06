@@ -24,10 +24,9 @@ from pymc_bart.split_rules import ContinuousSplitRule, OneHotSplitRule
 from pymc_extras.prior import Prior
 from scipy.stats import pearsonr
 
-from pymc_marketing.bart import Bart
 from pymc_marketing.pie import PIEModel
 from pymc_marketing.serialization import serialization
-from pymc_marketing.terms import Dot, ModelTerm, Transform
+from pymc_marketing.terms import Bart, Dot, ModelTerm, Transform
 
 EXPECTED_COLUMNS = [
     "campaign_id",
@@ -267,7 +266,7 @@ def test_pymc_bart_missing_raises(small_corpus, monkeypatch):
     """build_model raises ImportError when pymc-bart is unavailable."""
     monkeypatch.setitem(sys.modules, "pymc_bart", None)
 
-    import pymc_marketing.bart as bart_module
+    import pymc_marketing.terms.bart as bart_module
 
     monkeypatch.setattr(bart_module, "pmb", None)
 
@@ -947,7 +946,7 @@ def test_registered_bart_recipe_is_serializable(small_corpus):
     )
     recipe = serialization.serialize(model.model_config["mu"])
     assert "__type__" in recipe
-    assert recipe["__type__"] == "pymc_marketing.bart.Bart"
+    assert recipe["__type__"] == "pymc_marketing.terms.bart.Bart"
 
 
 def test_save_load_roundtrip_linear_recipe(small_corpus, tmp_path):

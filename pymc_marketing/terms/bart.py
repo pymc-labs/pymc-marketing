@@ -13,7 +13,7 @@
 #   limitations under the License.
 """BART term for the ``pymc_marketing.terms`` framework.
 
-``pymc_marketing.bart`` exposes :class:`Bart`, a :class:`~pymc_marketing.terms.ModelTerm`
+``pymc_marketing.terms.bart`` exposes :class:`Bart`, a :class:`~pymc_marketing.terms.ModelTerm`
 that wraps :class:`pymc_bart.BART` so Bayesian Additive Regression Trees
 can be composed like any other term in the ``pymc_marketing.terms`` vocabulary,
 e.g. interchangeably with :class:`~pymc_marketing.terms.Dot`.
@@ -43,7 +43,7 @@ Swap a BART mean function for a linear dot product:
     import xarray as xr
     from pymc_extras.prior import Prior
 
-    from pymc_marketing.bart import Bart
+    from pymc_marketing.terms import Bart
     from pymc_marketing.terms import (
         Dot,
         build_param,
@@ -67,7 +67,6 @@ Swap a BART mean function for a linear dot product:
     coords = collect_coords(mu, ds=ds)
     with pm.Model(coords=coords) as model:
         register_data(mu, ds=ds)
-        model = pm.modelcontext(None)
         sigma = Prior("HalfNormal", sigma=1.0).create_variable("sigma", xdist=True)
         pmd.Normal(
             "y",
@@ -97,9 +96,8 @@ from typing import Any, cast
 
 import pymc as pm
 import pymc.dims as pmd
-import pytensor.tensor as pt
 import xarray as xr
-from pytensor.xtensor.type import as_xtensor
+from pytensor.xtensor.type import XTensorVariable, as_xtensor
 
 from pymc_marketing.serialization import serialization
 from pymc_marketing.terms import ModelTerm
@@ -193,7 +191,7 @@ class Bart(ModelTerm):
 
         from pymc_extras.prior import Prior
 
-        from pymc_marketing.bart import Bart
+        from pymc_marketing.terms import Bart
         from pymc_marketing.terms import Dot
 
         bart_mean = Bart(var_name="X", m=200, name="bart")
@@ -246,12 +244,12 @@ class Bart(ModelTerm):
         if self.y_name in ds and self.y_name not in model:
             pmd.Data(self.y_name, ds[self.y_name])
 
-    def create_variable(self) -> pt.TensorVariable:
+    def create_variable(self) -> XTensorVariable:
         """Build the BART ensemble tensor.
 
         Returns
         -------
-        pt.TensorVariable
+        XTensorVariable
             Dimensional tensor over the observation dimensions.
         """
         if pmb is None:

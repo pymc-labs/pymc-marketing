@@ -7,7 +7,6 @@
   :recursive:
   :toctree: generated/
 
-  bart
   bass
   causal_utils
   clv
@@ -46,6 +45,7 @@ or forecast it through `pymc_marketing.experimental.terms.SCM`.
 .. autosummary::
   :toctree: generated/
 
+  Bart
   Data
   Equation
   Observed
