@@ -217,6 +217,7 @@ Autologging for a PyMC-Marketing Bass model:
 
 """
 
+import datetime
 import hashlib
 import inspect
 import json
@@ -1055,6 +1056,54 @@ class _PyMCDataDatasetSource(DatasetSource):
         return _PyMCDataDatasetSource()
 
 
+MAX_COORD_LABELS = 64
+"""Max number of coordinate labels to log in full before summarizing to a count."""
+
+
+def _summarize_coords(dataset: xr.Dataset) -> dict[str, Any]:
+    """Summarize the coordinates of a dataset, bounded to stay small.
+
+    Ordered (numeric, datetime) dimensions become ``min``/``max``/``n``; small
+    categoricals become the full label list; anything bigger or higher-dimensional
+    becomes just ``n``.
+    """
+    summaries: dict[str, Any] = {}
+    for name, coord in dataset.coords.items():
+        values = coord.to_numpy()
+        if values.ndim != 1 or values.size == 0:
+            summaries[name] = {"n": int(values.size)}
+        elif values.dtype.kind in ("M", "m", "biuf"):
+            summaries[name] = {
+                "min": _coord_value(values.min()),
+                "max": _coord_value(values.max()),
+                "n": int(values.size),
+            }
+        elif values.size <= MAX_COORD_LABELS:
+            summaries[name] = {"values": [_coord_value(v) for v in values.tolist()]}
+        else:
+            summaries[name] = {"n": int(values.size)}
+    return summaries
+
+
+def _coord_value(value: Any) -> Any:
+    """Convert a scalar into a JSON-serializable value.
+
+    Handles numpy scalars, pandas timestamps, and datetime objects, which all
+    appear depending on how the coordinates were constructed.
+    """
+    if isinstance(value, np.datetime64):
+        return pd.Timestamp(value).isoformat()
+    if isinstance(value, np.timedelta64):
+        return str(value)
+    if isinstance(value, datetime.timedelta):
+        return str(value)
+    if isinstance(value, datetime.datetime | datetime.date):
+        return value.isoformat()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
 class DataTreeDataset(Dataset):
     """A dataset wrapping an ``xr.DataTree`` of PyMC model data.
 
@@ -1062,6 +1111,10 @@ class DataTreeDataset(Dataset):
     (0-d arrays) are represented truthfully and no inference is attempted. One
     tensor spec is created per variable of the selected groups, named
     ``"<group>/<var>"`` with the variable's original shape.
+
+    The profile carries the variables' shapes (``vars``) and a bounded summary
+    of each group's coordinates (``coords``), e.g. the date range and channel
+    labels of MMM data.
     """
 
     def __init__(
@@ -1110,14 +1163,21 @@ class DataTreeDataset(Dataset):
         return self._schema
 
     @property
-    def profile(self) -> dict[str, dict[str, list[int]]]:
-        """The original shape of each variable, keyed by group."""
+    def profile(self) -> dict[str, Any]:
+        """Variable shapes (``vars``) and coordinate summaries (``coords``), keyed by group."""
         return {
-            group: {
-                var_name: list(array.shape)
-                for var_name, array in self._tree[group].data_vars.items()
-            }
-            for group in self._groups
+            "vars": {
+                group: {
+                    var_name: list(array.shape)
+                    for var_name, array in self._tree[group].data_vars.items()
+                }
+                for group in self._groups
+            },
+            "coords": {
+                group: _summarize_coords(self._tree[group])
+                for group in self._groups
+                if self._tree[group].coords
+            },
         }
 
 

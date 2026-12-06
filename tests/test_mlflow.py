@@ -231,8 +231,13 @@ def test_log_with_data_in_likelihood(model_with_data_in_likelihood) -> None:
     assert inputs[0].dataset.name == "inference_data"
     assert inputs[0].dataset.schema
     assert profile == {
-        "constant_data": {},
-        "observed_data": {"obs": [15]},
+        "vars": {
+            "constant_data": {},
+            "observed_data": {"obs": [15]},
+        },
+        "coords": {
+            "observed_data": {"obs_id": {"values": list(range(15))}},
+        },
     }
 
     assert run_data.params["likelihood"] == "Normal"
@@ -304,6 +309,74 @@ def test_datatree_dataset_no_variables_raises() -> None:
         pmm_mlflow.DataTreeDataset("inference_data", tree)
 
 
+def test_datatree_dataset_coords_summary() -> None:
+    ds = xr.Dataset(
+        {"channel_data": (("date", "channel"), np.ones((4, 2)))},
+        coords={
+            "date": pd.date_range("2023-01-01", periods=4),
+            "channel": ["tv", "radio"],
+        },
+    )
+    tree = xr.DataTree.from_dict(
+        {"/": xr.Dataset(), "constant_data": ds, "observed_data": xr.Dataset()}
+    )
+
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    assert dataset.profile == {
+        "vars": {"constant_data": {"channel_data": [4, 2]}, "observed_data": {}},
+        "coords": {
+            "constant_data": {
+                "date": {
+                    "min": "2023-01-01T00:00:00",
+                    "max": "2023-01-04T00:00:00",
+                    "n": 4,
+                },
+                "channel": {"values": ["tv", "radio"]},
+            }
+        },
+    }
+    json.dumps(dataset.profile)  # the profile must stay JSON-serializable
+
+
+def test_datatree_dataset_coords_variants() -> None:
+    """Datetime64 arrays, timestamp objects, and over-limit categoricals."""
+    ds = xr.Dataset(
+        {"x": (("d", "t"), np.ones((2, 3)))},
+        coords={
+            "d": np.array(["2023-01-01", "2023-01-02"], dtype="datetime64[ns]"),
+            "t": np.array(
+                [
+                    pd.Timestamp("2023-01-01"),
+                    pd.Timestamp("2023-01-02"),
+                    pd.Timestamp("2023-01-03"),
+                ],
+                dtype=object,
+            ),
+            "big": [f"geo_{i}" for i in range(pmm_mlflow.MAX_COORD_LABELS + 1)],
+        },
+    )
+    tree = xr.DataTree.from_dict(
+        {"/": xr.Dataset(), "constant_data": ds, "observed_data": xr.Dataset()}
+    )
+
+    coords = pmm_mlflow.DataTreeDataset("inference_data", tree).profile["coords"][
+        "constant_data"
+    ]
+
+    assert coords["d"] == {
+        "min": "2023-01-01T00:00:00",
+        "max": "2023-01-02T00:00:00",
+        "n": 2,
+    }
+    assert coords["t"] == {
+        "min": "2023-01-01T00:00:00",
+        "max": "2023-01-03T00:00:00",
+        "n": 3,
+    }
+    assert coords["big"] == {"n": pmm_mlflow.MAX_COORD_LABELS + 1}
+
+
 def test_datatree_dataset_groups_selection() -> None:
     tree = make_model_data_tree(constant_data={"n_obs": np.array(5.0)})
     tree["posterior"] = xr.DataTree.from_dict(
@@ -315,8 +388,11 @@ def test_datatree_dataset_groups_selection() -> None:
     )
 
     assert dataset.profile == {
-        "constant_data": {"n_obs": []},
-        "posterior": {"mu": [1]},
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "posterior": {"mu": [1]},
+        },
+        "coords": {},
     }
     assert "posterior/mu" in str(dataset.schema)
 
@@ -338,8 +414,11 @@ def test_log_metadata_direct_tree() -> None:
     assert dataset.name == "inference_data"
     assert dataset.schema
     assert json.loads(dataset.profile) == {
-        "constant_data": {"n_obs": []},
-        "observed_data": {"obs": [15]},
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "observed_data": {"obs": [15]},
+        },
+        "coords": {},
     }
 
 
@@ -751,10 +830,14 @@ def test_autolog_mmm(idata_format, mmm, toy_X, toy_y) -> None:
     if "channel_scale" in idata.constant_data:
         expected_constant_data["channel_scale"] = [2]
 
-    assert profile == {
+    assert profile["vars"] == {
         "constant_data": expected_constant_data,
         "observed_data": {"y": [135]},
     }
+    # A datetime coordinate is summarized, e.g. the training window
+    assert any(
+        "min" in summary for summary in profile["coords"]["constant_data"].values()
+    )
 
 
 def test_log_with_scalar_data() -> None:
@@ -774,8 +857,13 @@ def test_log_with_scalar_data() -> None:
     assert inputs[0].dataset.schema
     profile = json.loads(inputs[0].dataset.profile)
     assert profile == {
-        "constant_data": {"n_obs": []},
-        "observed_data": {"obs": [5]},
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "observed_data": {"obs": [5]},
+        },
+        "coords": {
+            "observed_data": {"obs_dim_0": {"values": [0, 1, 2, 3, 4]}},
+        },
     }
 
 
