@@ -15,8 +15,8 @@
 
 # Load the data accessor
 # Register the BART term serializer
-import pymc_marketing.bart  # noqa: E402
-import pymc_marketing.data.fivetran  # noqa: E402
+import pymc_marketing.bart
+import pymc_marketing.data.fivetran
 
 # Register R2D2 deserializers
 import pymc_marketing.r2d2

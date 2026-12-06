@@ -79,6 +79,7 @@ from sklearn.preprocessing import LabelEncoder
 
 from pymc_marketing.model_builder import RegressionModelBuilder
 from pymc_marketing.model_config import parse_model_config
+from pymc_marketing.names import Key
 from pymc_marketing.serialization import serialization
 from pymc_marketing.terms import (
     ModelTerm,
@@ -442,7 +443,7 @@ class PIEModel(RegressionModelBuilder):
             recipe = config["mu"]
             if isinstance(recipe, ModelTerm):
                 return recipe
-            if isinstance(recipe, dict) and "__type__" in recipe:
+            if isinstance(recipe, dict) and Key.TYPE in recipe:
                 return serialization.deserialize(recipe)
             raise ValueError(
                 "model_config['mu'] must be a ModelTerm or a serialized term "
