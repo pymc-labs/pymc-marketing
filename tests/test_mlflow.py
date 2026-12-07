@@ -495,6 +495,27 @@ def test_log_metadata_direct_tree() -> None:
     }
 
 
+def test_log_metadata_groups_parameter() -> None:
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    tree["prior_predictive"] = xr.DataTree.from_dict(
+        {"/": xr.Dataset({"obs": (("chain", "draw", "obs_dim"), np.zeros((1, 7, 15)))})}
+    )
+
+    mlflow.set_experiment("pymc-marketing-test-suite-groups")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(
+            model=None,
+            idata=tree,
+            groups=("observed_data", "prior_predictive"),
+        )
+
+    profile = json.loads(get_run_data(run.info.run_id).inputs[0].dataset.profile)
+    assert profile["vars"] == {
+        "observed_data": {"obs": [15]},
+        "prior_predictive": {"obs": [1, 7, 15]},
+    }
+
+
 def test_log_metadata_skips_when_no_data() -> None:
     tree = make_model_data_tree()
 

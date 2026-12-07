@@ -229,7 +229,7 @@ import time
 import traceback
 import warnings
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from importlib import metadata
 from pathlib import Path
@@ -1129,6 +1129,10 @@ def _coord_value(value: Any) -> Any:
     return value
 
 
+DEFAULT_DATA_GROUPS = ("constant_data", "observed_data")
+"""The ``idata`` groups that describe the data a model was fit with."""
+
+
 def _schema_dtype(dtype: np.dtype) -> np.dtype:
     """Map an array dtype to a dtype ``TensorSpec`` accepts.
 
@@ -1158,7 +1162,7 @@ class DataTreeDataset(Dataset):
         self,
         name: str,
         tree: xr.DataTree,
-        groups: tuple[str, ...] = ("constant_data", "observed_data"),
+        groups: Sequence[str] = DEFAULT_DATA_GROUPS,
     ) -> None:
         self._tree = tree
         self._groups = tuple(group for group in groups if group in tree)
@@ -1223,12 +1227,15 @@ class DataTreeDataset(Dataset):
         }
 
 
-def log_metadata(model: Model, idata: xr.DataTree) -> None:
+def log_metadata(
+    model: Model,
+    idata: xr.DataTree,
+    groups: Sequence[str] = DEFAULT_DATA_GROUPS,
+) -> None:
     """Log the metadata of the data used in the model to MLflow.
 
-    The constant and observed data of ``idata`` are logged as a single
-    :class:`DataTreeDataset` with an explicit schema of the original shapes, so
-    scalars stay 0-d.
+    The given ``idata`` groups are logged as a single :class:`DataTreeDataset`
+    with an explicit schema of the original shapes, so scalars stay 0-d.
 
     Parameters
     ----------
@@ -1236,13 +1243,18 @@ def log_metadata(model: Model, idata: xr.DataTree) -> None:
         The PyMC model object.
     idata : xr.DataTree
         The DataTree object returned by the sampling method.
+    groups : Sequence[str]
+        The ``idata`` groups to include in the dataset record. Defaults to the
+        data groups; predictive groups such as ``prior_predictive`` or
+        ``posterior_predictive`` can be added. Keep ``posterior`` out of the
+        default use, since the digest would then fingerprint the fit instead
+        of the data.
 
     """
-    data_groups = ("constant_data", "observed_data")
-    if not any(group in idata and len(idata[group].data_vars) for group in data_groups):
+    if not any(group in idata and len(idata[group].data_vars) for group in groups):
         return
 
-    mlflow.log_input(DataTreeDataset("inference_data", idata), context="sample")
+    mlflow.log_input(DataTreeDataset("inference_data", idata, groups), context="sample")
 
 
 def log_model_graph(model: Model, path: str | Path) -> None:
