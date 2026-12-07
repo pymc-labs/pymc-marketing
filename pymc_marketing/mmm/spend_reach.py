@@ -677,7 +677,10 @@ class SpendReach:
 
 
 def unattributed_path_error(
-    accounted: Sequence[str], gap: float
+    accounted: Sequence[str],
+    gap: float,
+    *,
+    float_rounding_hint: bool = False,
 ) -> NotImplementedError:
     """Build the refusal for accounted nodes that do not reproduce the predictor's move.
 
@@ -687,13 +690,16 @@ def unattributed_path_error(
         The nodes the increment is assembled from.
     gap : float
         What :meth:`ProbeStatistics.accounting_gap` returned.
+    float_rounding_hint : bool, default=False
+        Whether to note that float32 rounding of large cancelling unaccounted
+        terms inside ``mu`` can also trigger an apparent gap.
 
     Returns
     -------
     NotImplementedError
         The error to raise.
     """
-    return NotImplementedError(
+    message = (
         "Perturbing channel spend moved the linear predictor by more than "
         f"the variables incrementality is evaluating "
         f"({', '.join(accounted)}) "
@@ -704,6 +710,13 @@ def unattributed_path_error(
         "the linear predictor as a Deterministic, return that name from "
         "'contribution_var_name', and opt in through 'incrementality_spec'."
     )
+    if float_rounding_hint:
+        message += (
+            "  If this model runs in float32 and large unaccounted terms "
+            "(such as an intercept and controls) cancel inside mu, float32 "
+            "rounding at their scale may exceed the rounding floor."
+        )
+    return NotImplementedError(message)
 
 
 def completeness_tolerance(
@@ -1024,7 +1037,9 @@ class ProbeStatistics:
         the predictor's dtype gives one from every node's magnitude: every
         term reaches the predictor in its dtype, so a float32 predictor rounds
         each float64 term on float32's grid at that term's size.  The largest
-        floor wins.
+        floor wins.  Unaccounted terms that cancel inside ``mu`` (such as a
+        large intercept and a large negative control) are not evaluated by the
+        probe and therefore do not enter the magnitude floor.
 
         Returns
         -------
@@ -1996,5 +2011,9 @@ class SpendProbe:
         for stats in self.probes.values():
             gap = stats.accounting_gap()
             if gap is not None:
-                raise unattributed_path_error(accounted_names, gap)
+                raise unattributed_path_error(
+                    accounted_names,
+                    gap,
+                    float_rounding_hint=stats.expected_dtype == np.dtype(np.float32),
+                )
         return True

@@ -2200,3 +2200,17 @@ class TestCompletenessReport:
     def test_statistics_with_nothing_folded_report_no_gap(self):
         """Nothing was compared, so nothing can be missing."""
         assert ProbeStatistics().accounting_gap() is None
+
+    def test_unattributed_path_error_mentions_float32_rounding_when_flagged(self):
+        """Float32 rounding hint is appended without altering the core message."""
+        from pymc_marketing.mmm.spend_reach import unattributed_path_error
+
+        plain = str(unattributed_path_error((CHANNEL_CONTRIBUTION,), 0.1))
+        hinted = str(
+            unattributed_path_error(
+                (CHANNEL_CONTRIBUTION,), 0.1, float_rounding_hint=True
+            )
+        )
+        assert "Some path from spend" in hinted
+        assert "float32 rounding" in hinted
+        assert "float32 rounding" not in plain
