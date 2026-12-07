@@ -1228,7 +1228,7 @@ class DataTreeDataset(Dataset):
 
 
 def log_metadata(
-    model: Model,
+    model: Model | None,
     idata: xr.DataTree,
     groups: Sequence[str] = DEFAULT_DATA_GROUPS,
 ) -> None:
@@ -1239,8 +1239,8 @@ def log_metadata(
 
     Parameters
     ----------
-    model : Model
-        The PyMC model object.
+    model : Model, optional
+        The PyMC model object. Unused; kept for call-site compatibility.
     idata : xr.DataTree
         The DataTree object returned by the sampling method.
     groups : Sequence[str]
@@ -1265,8 +1265,8 @@ def log_model_graph(model: Model, path: str | Path) -> None:
 
     Parameters
     ----------
-    model : Model
-        The PyMC model object.
+    model : Model, optional
+        The PyMC model object. Unused; kept for call-site compatibility.
     path : str | Path
         Name of the logged artifact without the ``.pdf`` extension, which Graphviz
         appends: ``"model_graph"`` is logged as ``model_graph.pdf``. Any directory
@@ -1333,8 +1333,8 @@ def log_types_of_parameters(model: Model) -> None:
 
     Parameters
     ----------
-    model : Model
-        The PyMC model object.
+    model : Model, optional
+        The PyMC model object. Unused; kept for call-site compatibility.
 
     """
     mlflow.log_param("n_free_RVs", len(model.free_RVs))
@@ -1348,8 +1348,8 @@ def log_likelihood_type(model: Model) -> None:
 
     Parameters
     ----------
-    model : Model
-        The PyMC model object.
+    model : Model, optional
+        The PyMC model object. Unused; kept for call-site compatibility.
 
     """
     observed_RVs_types = [_get_random_variable_name(rv) for rv in model.observed_RVs]
@@ -1371,8 +1371,8 @@ def log_model_derived_info(model: Model) -> None:
 
     Parameters
     ----------
-    model : Model
-        The PyMC model object.
+    model : Model, optional
+        The PyMC model object. Unused; kept for call-site compatibility.
 
     """
     log_types_of_parameters(model)
