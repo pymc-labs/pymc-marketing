@@ -161,11 +161,6 @@ def make_split_rules(
         )
     from pymc_bart.split_rules import ContinuousSplitRule, OneHotSplitRule
 
-    if categorical_split not in ("onehot", "continuous"):
-        raise ValueError(
-            f"categorical_split must be 'onehot' or 'continuous', "
-            f"got {categorical_split!r}."
-        )
     if categorical_split == "onehot":
         encoders = encoders or {}
         return [
@@ -227,7 +222,9 @@ class PIEModel(RegressionModelBuilder):
           :mod:`pymc_marketing.terms.bart` for the swappable BART term. A recipe
           that returns a plain tensor (the usual output of non-dims-native
           ops) is lifted into the observation dims automatically via
-          ``pmd.as_xtensor``, so custom terms need no dims plumbing.
+          ``pmd.as_xtensor``, so custom terms need no dims plumbing. When
+          ``"mu"`` is set, the ``"bart"`` and ``"categorical_split"`` keys are
+          ignored: the recipe fully specifies the mean function.
     sampler_config : dict, optional
         Passed to :func:`pymc.sample`. Defaults to ``{}``.
 
@@ -652,9 +649,11 @@ class PIEModel(RegressionModelBuilder):
         """
         self._data_setter(X)
 
-        sample_vars = list(
-            dict.fromkeys([*self._recipe_sample_vars, "mu", self.output_var])
-        )
+        # ``mu`` is a deterministic already stored in the posterior; excluding
+        # it here keeps a default BART recipe from writing a third identical
+        # copy of the ensemble output into ``posterior_predictive``. The
+        # recipe's own variables (e.g. ``bart``) still recompute on new data.
+        sample_vars = list(dict.fromkeys([*self._recipe_sample_vars, self.output_var]))
         with self.model:
             post_pred = pm.sample_posterior_predictive(
                 self.idata,
@@ -668,8 +667,6 @@ class PIEModel(RegressionModelBuilder):
         group = post_pred[variable_name]
         if self.output_var in group:
             group[self.output_var] = group[self.output_var] * self._target_scale
-        if "mu" in group:
-            group["mu"] = group["mu"] * self._target_scale
 
         if extend_idata:
             self.idata.update(post_pred)  # type: ignore[union-attr]
