@@ -217,7 +217,6 @@ Autologging for a PyMC-Marketing Bass model:
 
 """
 
-import datetime
 import hashlib
 import inspect
 import json
@@ -269,8 +268,10 @@ from pymc_marketing.data.idata.io import (
     remove_idata,
     save_idata,
 )
+from pymc_marketing.data.idata.profile import summarize_coords, summarize_values
 from pymc_marketing.mmm import MMM
 from pymc_marketing.mmm.evaluation import compute_summary_metrics
+from pymc_marketing.names import DEFAULT_DATA_GROUPS
 from pymc_marketing.names.mmm import Attr
 from pymc_marketing.version import __version__
 
@@ -1028,7 +1029,7 @@ def log_arviz_summary(
         mlflow.log_artifact(str(tmp_path))
 
 
-class _PyMCDataDatasetSource(DatasetSource):
+class PyMCDataDatasetSource(DatasetSource):
     """Marker source for datasets holding data from a PyMC model's ``idata``."""
 
     @staticmethod
@@ -1036,6 +1037,7 @@ class _PyMCDataDatasetSource(DatasetSource):
         return "pymc"
 
     def load(self) -> None:
+        """Return nothing: the underlying data is logged in the dataset itself."""
         return None
 
     @staticmethod
@@ -1043,94 +1045,19 @@ class _PyMCDataDatasetSource(DatasetSource):
         return False
 
     @classmethod
-    def _resolve(cls, raw_source: Any) -> "_PyMCDataDatasetSource":
+    def _resolve(cls, raw_source: Any) -> "PyMCDataDatasetSource":
         raise NotImplementedError(
-            "_PyMCDataDatasetSource cannot be resolved from a raw source"
+            "PyMCDataDatasetSource cannot be resolved from a raw source"
         )
 
     def to_dict(self) -> dict[str, str]:
+        """Serialize the source, which carries no fields."""
         return {}
 
     @staticmethod
-    def from_dict(source_dict: dict[str, str]) -> "_PyMCDataDatasetSource":
-        return _PyMCDataDatasetSource()
-
-
-MAX_COORD_LABELS = 64
-"""Max number of coordinate labels to log in full before summarizing to a count."""
-
-
-def _summarize_coords(dataset: xr.Dataset) -> dict[str, Any]:
-    """Summarize the coordinates of a dataset, bounded to stay small.
-
-    Ordered (numeric, datetime) dimensions become ``min``/``max``/``n``; small
-    categoricals become the full label list; anything bigger or higher-dimensional
-    becomes just ``n``.
-    """
-    summaries: dict[str, Any] = {}
-    for name, coord in dataset.coords.items():
-        values = coord.to_numpy()
-        if values.ndim != 1 or values.size == 0:
-            summaries[name] = {"n": int(values.size)}
-        elif values.dtype.kind in ("M", "m", "biuf"):
-            summaries[name] = {
-                "min": _coord_value(values.min()),
-                "max": _coord_value(values.max()),
-                "n": int(values.size),
-            }
-        elif values.size <= MAX_COORD_LABELS:
-            summaries[name] = {"values": [_coord_value(v) for v in values.tolist()]}
-        else:
-            summaries[name] = {"n": int(values.size)}
-    return summaries
-
-
-def _summarize_values(dataset: xr.Dataset) -> dict[str, dict[str, Any]]:
-    """Summarize numeric ranges of each variable, e.g. the scale of the data.
-
-    Only numeric variables are summarized; string and object arrays are
-    skipped. Non-finite values are excluded from the range and reported
-    through ``n_nan``.
-    """
-    summaries: dict[str, dict[str, Any]] = {}
-    for name, variable in dataset.data_vars.items():
-        values = variable.to_numpy()
-        if values.size == 0 or values.dtype.kind not in "biufM":
-            continue
-        finite = values[np.isfinite(values)] if values.dtype.kind == "f" else values
-        entry: dict[str, Any] = {}
-        if finite.size:
-            entry["min"] = _coord_value(finite.min())
-            entry["max"] = _coord_value(finite.max())
-        if values.dtype.kind == "f":
-            n_nan = int(np.isnan(values).sum())
-            if n_nan:
-                entry["n_nan"] = n_nan
-        summaries[name] = entry
-    return summaries
-
-
-def _coord_value(value: Any) -> Any:
-    """Convert a scalar into a JSON-serializable value.
-
-    Handles numpy scalars, pandas timestamps, and datetime objects, which all
-    appear depending on how the coordinates were constructed.
-    """
-    if isinstance(value, np.datetime64):
-        return pd.Timestamp(value).isoformat()
-    if isinstance(value, np.timedelta64):
-        return str(value)
-    if isinstance(value, datetime.timedelta):
-        return str(value)
-    if isinstance(value, datetime.datetime | datetime.date):
-        return value.isoformat()
-    if isinstance(value, np.generic):
-        return value.item()
-    return value
-
-
-DEFAULT_DATA_GROUPS = ("constant_data", "observed_data")
-"""The ``idata`` groups that describe the data a model was fit with."""
+    def from_dict(source_dict: dict[str, str]) -> "PyMCDataDatasetSource":
+        """Rebuild the source, which carries no fields."""
+        return PyMCDataDatasetSource()
 
 
 def _schema_dtype(dtype: np.dtype) -> np.dtype:
@@ -1175,7 +1102,7 @@ class DataTreeDataset(Dataset):
             msg = f"No variables found in the selected groups: {groups}"
             raise ValueError(msg)
         self._schema = Schema(specs)
-        super().__init__(source=_PyMCDataDatasetSource(), name=name)
+        super().__init__(source=PyMCDataDatasetSource(), name=name)
 
     def _compute_digest(self) -> str:
         hasher = hashlib.sha256()
@@ -1215,14 +1142,14 @@ class DataTreeDataset(Dataset):
                 for group in self._groups
             },
             "coords": {
-                group: _summarize_coords(self._tree[group])
+                group: summarize_coords(self._tree[group])
                 for group in self._groups
                 if self._tree[group].coords
             },
             "stats": {
-                group: _summarize_values(self._tree[group])
+                group: summarize_values(self._tree[group])
                 for group in self._groups
-                if _summarize_values(self._tree[group])
+                if summarize_values(self._tree[group])
             },
         }
 

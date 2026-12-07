@@ -45,6 +45,7 @@ from pymc_marketing.bass import BassModel
 from pymc_marketing.clv import BetaGeoModel
 from pymc_marketing.clv.models.basic import CLVModel
 from pymc_marketing.data.idata.io import load_idata
+from pymc_marketing.data.idata.profile import MAX_COORD_LABELS
 from pymc_marketing.mlflow import (
     _idata_artifact_name,
     autolog,
@@ -351,7 +352,7 @@ def test_datatree_dataset_coords_variants() -> None:
                 ],
                 dtype=object,
             ),
-            "big": [f"geo_{i}" for i in range(pmm_mlflow.MAX_COORD_LABELS + 1)],
+            "big": [f"geo_{i}" for i in range(MAX_COORD_LABELS + 1)],
         },
     )
     tree = xr.DataTree.from_dict({"constant_data": ds, "observed_data": xr.Dataset()})
@@ -369,7 +370,7 @@ def test_datatree_dataset_coords_variants() -> None:
         "max": "2023-01-03T00:00:00",
         "n": 3,
     }
-    assert coords["big"] == {"n": pmm_mlflow.MAX_COORD_LABELS + 1}
+    assert coords["big"] == {"n": MAX_COORD_LABELS + 1}
     assert profile["stats"]["constant_data"] == {"x": {"min": 1.0, "max": 1.0}}
 
 

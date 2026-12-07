@@ -30,7 +30,7 @@ MODULES = [names, mmm, clv, customer_choice, bass]
 
 # Public module-level names that are not classes.
 MODULE_LEVEL = {
-    names: set(),
+    names: {"DEFAULT_DATA_GROUPS"},
     mmm: {
         "RESERVED_DIMS",
         "ORIGINAL_SCALE_SUFFIX",
@@ -55,6 +55,12 @@ SHARED_ATTR = {
     "SERIALIZATION_VERSION": "__serialization_version__",
 }
 SHARED_GROUP = {"FIT_DATA": "fit_data"}
+
+
+def test_default_data_groups() -> None:
+    """The standard PyMC data groups, for e.g. MLflow dataset profiles."""
+    assert names.DEFAULT_DATA_GROUPS == ("constant_data", "observed_data")
+
 
 EXPECTED = {
     (names, "Group"): SHARED_GROUP,

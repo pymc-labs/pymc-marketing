@@ -20,6 +20,12 @@ from pymc_marketing.data.idata.io import (
     save_idata,
 )
 from pymc_marketing.data.idata.mmm_wrapper import MMMIDataWrapper
+from pymc_marketing.data.idata.profile import (
+    MAX_COORD_LABELS,
+    scalar_to_json,
+    summarize_coords,
+    summarize_values,
+)
 from pymc_marketing.data.idata.schema import (
     InferenceDataGroupSchema,
     MMMIdataSchema,
@@ -39,6 +45,7 @@ from pymc_marketing.data.idata.utils import (
 )
 
 __all__ = [
+    "MAX_COORD_LABELS",
     "IdataFormat",
     "InferenceDataGroupSchema",
     "MMMIDataWrapper",
@@ -55,6 +62,9 @@ __all__ = [
     "load_idata",
     "remove_idata",
     "save_idata",
+    "scalar_to_json",
     "subsample_draws",
     "sum_contributions_over_time",
+    "summarize_coords",
+    "summarize_values",
 ]
