@@ -11,6 +11,7 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+import datetime
 import functools
 import json
 import logging
@@ -397,6 +398,39 @@ def test_datatree_dataset_stats() -> None:
         "observed_data": {"obs": {"min": 0.0, "max": 0.0}},
     }
     json.dumps(profile)  # the profile must stay JSON-serializable
+
+
+def test_datatree_dataset_source_protocol() -> None:
+    observed = xr.Dataset(
+        {"obs": ("obs_dim", np.zeros(3))},
+        coords={
+            "lag": np.array([np.timedelta64(1, "D")]),
+            "when": np.array([datetime.date(2023, 1, 1)], dtype=object),
+        },
+    )
+    tree = xr.DataTree.from_dict(
+        {"/": xr.Dataset(), "constant_data": xr.Dataset(), "observed_data": observed}
+    )
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+    profile = dataset.profile
+    json.dumps(profile)  # timedelta and date coords must stay JSON-serializable
+    assert profile["coords"]["observed_data"]["lag"] == {
+        "min": "86400 seconds",
+        "max": "86400 seconds",
+        "n": 1,
+    }
+    assert profile["coords"]["observed_data"]["when"] == {"values": ["2023-01-01"]}
+
+    source = dataset.source
+    assert source._get_source_type() == "pymc"
+    assert source.to_dict() == {}
+    assert source.from_dict({}) is not None
+    assert source.load() is None
+    assert source._can_resolve("x") is False
+    with pytest.raises(NotImplementedError):
+        source._resolve("x")
+    with pytest.raises(NotImplementedError):
+        pmm_mlflow.DataTreeDataset.from_dict({})
 
 
 def test_datatree_dataset_string_dtype() -> None:
