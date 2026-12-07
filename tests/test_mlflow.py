@@ -266,7 +266,6 @@ def make_model_data_tree(
 
     return xr.DataTree.from_dict(
         {
-            "/": xr.Dataset(),
             "constant_data": to_dataset(constant_data or {}),
             "observed_data": to_dataset(observed_data or {}),
         }
@@ -317,9 +316,7 @@ def test_datatree_dataset_coords_summary() -> None:
             "channel": ["tv", "radio"],
         },
     )
-    tree = xr.DataTree.from_dict(
-        {"/": xr.Dataset(), "constant_data": ds, "observed_data": xr.Dataset()}
-    )
+    tree = xr.DataTree.from_dict({"constant_data": ds, "observed_data": xr.Dataset()})
 
     dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
 
@@ -357,9 +354,7 @@ def test_datatree_dataset_coords_variants() -> None:
             "big": [f"geo_{i}" for i in range(pmm_mlflow.MAX_COORD_LABELS + 1)],
         },
     )
-    tree = xr.DataTree.from_dict(
-        {"/": xr.Dataset(), "constant_data": ds, "observed_data": xr.Dataset()}
-    )
+    tree = xr.DataTree.from_dict({"constant_data": ds, "observed_data": xr.Dataset()})
 
     profile = pmm_mlflow.DataTreeDataset("inference_data", tree).profile
     coords = profile["coords"]["constant_data"]
@@ -409,7 +404,7 @@ def test_datatree_dataset_source_protocol() -> None:
         },
     )
     tree = xr.DataTree.from_dict(
-        {"/": xr.Dataset(), "constant_data": xr.Dataset(), "observed_data": observed}
+        {"constant_data": xr.Dataset(), "observed_data": observed}
     )
     dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
     profile = dataset.profile
