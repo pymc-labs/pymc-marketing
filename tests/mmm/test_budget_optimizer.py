@@ -33,7 +33,7 @@ from xarray import DataArray
 
 import pymc_marketing.mmm.budget_optimizer as budget_optimizer_module
 import pymc_marketing.mmm.price_schedule as price_schedule_module
-from pymc_marketing.mmm import MMM
+from pymc_marketing.mmm import MMM, WindowLayout
 from pymc_marketing.mmm.additive_effect import MuEffect
 from pymc_marketing.mmm.budget_optimizer import (
     BudgetOptimizationResult,
@@ -2107,6 +2107,127 @@ class TestDateAxisMustMatchTheBlocks:
             assert block in message
         assert f"adstock_periods ({lags})" in message
         assert "create_optimization_model" in message
+        assert "mmm.window_layout(" in message
+
+    def test_window_layout_counts_the_history_the_model_has(
+        self, funnel_identity_fitted_mmm
+    ):
+        """A window that opens near the start of training has a short carry-in.
+
+        ``create_optimization_model`` can only prepend the history the training
+        data holds, so taking ``effective_carryover_lags()`` for the carry-in
+        miscounts it. ``window_layout`` reads it off the model's date axis, and
+        the optimizer accepts the three blocks it returns.
+        """
+        mmm = funnel_identity_fitted_mmm
+        dates = pd.DatetimeIndex(mmm.xarray_dataset.coords["date"].values)
+        lags = mmm.effective_carryover_lags()
+        # Two weeks of history before the window, fewer than a full carry-in.
+        assert lags > 2
+        start = dates[2]
+        model = mmm.create_optimization_model(start, dates[-(lags + 1)])
+
+        layout = mmm.window_layout(model, start)
+
+        assert layout == WindowLayout(
+            carry_in=2, decisions=len(dates) - 2 - lags, carry_over=lags
+        )
+        optimizer = BudgetOptimizer(
+            model=model,
+            idata=mmm.idata,
+            num_periods=layout.decisions,
+            carry_in_periods=layout.carry_in,
+            adstock_periods=layout.carry_over,
+            frozen_deterministics=mmm.frozen_deterministics,
+            response_variable="total_media_contribution_original_scale",
+        )
+        assert optimizer.num_periods == layout.decisions
+
+    def test_window_layout_counts_no_history_after_a_gap(
+        self, funnel_identity_fitted_mmm
+    ):
+        """A window that does not follow the training dates gets no carry-in.
+
+        The last training dates are not the spend just before such a window, so
+        ``create_optimization_model`` prepends none and the adstock starts cold.
+        ``window_layout`` counts a carry-in of 0 where taking
+        ``effective_carryover_lags()`` would count a full one. A later
+        *start_date* then counts a planned date as carry-in, and only that date
+        coming after the training data reveals it.
+        """
+        mmm = funnel_identity_fitted_mmm
+        lags = mmm.effective_carryover_lags()
+        training_end = pd.Timestamp(mmm.xarray_dataset.coords["date"].values[-1])
+        # Three weeks between the last training date and the window.
+        start = training_end + pd.Timedelta(weeks=3)
+        with pytest.warns(UserWarning, match="not contiguous"):
+            model = mmm.create_optimization_model(
+                start, start + pd.Timedelta(weeks=self.N_PERIODS - 1)
+            )
+
+        layout = mmm.window_layout(model, start)
+
+        assert layout == WindowLayout(
+            carry_in=0, decisions=self.N_PERIODS, carry_over=lags
+        )
+        optimizer = BudgetOptimizer(
+            model=model,
+            idata=mmm.idata,
+            num_periods=layout.decisions,
+            carry_in_periods=layout.carry_in,
+            adstock_periods=layout.carry_over,
+            frozen_deterministics=mmm.frozen_deterministics,
+            response_variable="total_media_contribution_original_scale",
+        )
+        assert optimizer.num_periods == layout.decisions
+
+        with pytest.raises(
+            ValueError, match="later than the one this model was built with"
+        ):
+            mmm.window_layout(model, start + pd.Timedelta(weeks=1))
+
+    @pytest.mark.parametrize(
+        "weeks_after_training", [1, -13], ids=["after_training", "inside_training"]
+    )
+    def test_window_layout_refuses_a_later_start_date(
+        self, funnel_identity_fitted_mmm, weeks_after_training
+    ):
+        """A start_date later than the model's would turn decisions into carry-in.
+
+        The three blocks would still add up to the date axis, so
+        ``BudgetOptimizer`` could not catch it (#3491). With a full carry-in, the
+        model has more dates before the later start_date than
+        ``create_optimization_model`` prepends, whether the window opens after
+        training or inside it.
+        """
+        mmm = funnel_identity_fitted_mmm
+        lags = mmm.effective_carryover_lags()
+        training_end = pd.Timestamp(mmm.xarray_dataset.coords["date"].values[-1])
+        start = training_end + pd.Timedelta(weeks=weeks_after_training)
+        model = mmm.create_optimization_model(
+            start, start + pd.Timedelta(weeks=self.N_PERIODS - 1)
+        )
+
+        assert mmm.window_layout(model, start) == WindowLayout(
+            carry_in=lags, decisions=self.N_PERIODS, carry_over=lags
+        )
+        with pytest.raises(
+            ValueError, match="later than the one this model was built with"
+        ):
+            mmm.window_layout(model, start + pd.Timedelta(weeks=2))
+
+    def test_the_private_window_layout_name_warns(self, funnel_identity_fitted_mmm):
+        """The private name released up to 1.5.0 still works, with a warning."""
+        mmm = funnel_identity_fitted_mmm
+        dates = pd.DatetimeIndex(mmm.xarray_dataset.coords["date"].values)
+        start = dates[2]
+        model = mmm.create_optimization_model(
+            start, dates[-(mmm.effective_carryover_lags() + 1)]
+        )
+
+        with pytest.warns(FutureWarning, match=r"MMM\.window_layout"):
+            layout = mmm._window_layout(model, start)
+        assert layout == mmm.window_layout(model, start)
 
     def test_a_model_with_no_coordinate_values_is_measured_from_the_tensor(self):
         """Dims declared without coords leave ``model.coords[date]`` as ``None``.
@@ -2297,6 +2418,105 @@ def test_objective_reaching_a_frozen_path_over_date_raises():
         r"'total_media_contribution_original_scale', does not include it\.$",
     ):
         _frozen_path_optimizer("total_response_original_scale")
+
+
+def _renamed_path_optimizer(
+    *,
+    path_renames_walk: bool = False,
+    objective_reads_path: bool = False,
+    frozen: tuple[str, ...] = ("path",),
+    do_copy: bool = False,
+) -> BudgetOptimizer:
+    """An optimizer on a model where ``path`` is a Deterministic that only renames another variable.
+
+    ``path`` renames the free ``steps``, or with *path_renames_walk* the Deterministic
+    ``walk`` of their cumulative sum.  ``report`` reads ``path``; the objective
+    reads ``steps`` directly, or through ``path`` with *objective_reads_path*.  The
+    media response saturates, so the allocation is interior.  *frozen* is
+    ``frozen_deterministics``.  With *do_copy* the optimizer is built on
+    ``pm.do(model, {})``.
+    """
+    channels, n_dates = ["a", "b"], 6
+    with pm.Model(coords={"channel": channels}) as model:
+        model.add_coord("date", length=n_dates)
+        channel_data = pmd.Data(
+            "channel_data", np.ones((n_dates, len(channels))), dims=("date", "channel")
+        )
+        beta = pmd.Normal("beta", 1.0, 0.1, dims="channel")
+        media = pmd.Deterministic(
+            "total_media_contribution_original_scale",
+            pmd.math.log1p(channel_data * beta).sum(),
+        )
+        steps = pmd.Normal("steps", sigma=0.1, dims="date")
+        inner = (
+            pmd.Deterministic("walk", steps.cumsum("date"))
+            if path_renames_walk
+            else steps
+        )
+        path = pmd.Deterministic("path", inner)
+        pmd.Deterministic("report", path * 2)
+        read = path if objective_reads_path else steps
+        pmd.Deterministic("total_response_original_scale", media + read.sum("date"))
+    prior = pm.sample_prior_predictive(draws=4, model=model, random_seed=1).prior
+    return BudgetOptimizer(
+        model=pm.do(model, {}) if do_copy else model,
+        idata=xr.DataTree.from_dict({"posterior": prior}),
+        num_periods=4,
+        adstock_periods=2,
+        frozen_deterministics=list(frozen),
+        response_variable="total_response_original_scale",
+    )
+
+
+@pytest.mark.parametrize(
+    "objective_reads_path", [False, True], ids=["steps", "through-path"]
+)
+def test_objective_on_a_frozen_rename_of_a_free_variable_is_optimized(
+    objective_reads_path,
+):
+    """``path`` only renames ``steps``, and the objective reads ``steps`` with or without it.
+
+    Freezing ``path`` holds ``steps`` at its posterior draws, which conditioning
+    does anyway, so the allocation is the one without it, even though ``path`` is
+    over ``date``.
+    """
+    frozen = _renamed_path_optimizer(objective_reads_path=objective_reads_path)
+    unfrozen = _renamed_path_optimizer(
+        objective_reads_path=objective_reads_path, frozen=()
+    )
+
+    result = frozen.allocate_budget(total_budget=10.0)
+    expected = unfrozen.allocate_budget(total_budget=10.0)
+
+    np.testing.assert_allclose(result.budgets.sum(), 10.0)
+    np.testing.assert_allclose(result.budgets, expected.budgets)
+
+
+@pytest.mark.parametrize(
+    "frozen", [pytest.param((), id="unfrozen"), pytest.param(("path",), id="frozen")]
+)
+def test_a_rename_of_a_deterministic_is_refused_before_cloning(frozen):
+    """Cloning registers ``path`` and ``walk`` on one variable, frozen or not."""
+    with pytest.raises(
+        ValueError,
+        # BudgetOptimizer is a pydantic model, so the error arrives as a ValidationError.
+        match=r"The model has Deterministics where one only renames the other: "
+        r"'path' and 'walk'\.",
+    ):
+        _renamed_path_optimizer(path_renames_walk=True, frozen=frozen)
+
+
+def test_a_rename_on_a_do_copy_is_refused_without_a_direction():
+    """``pm.do`` registers the pair under ``path``'s name, so the listing is reversed.
+
+    The message lists the two names without saying which one renames the other.
+    """
+    with pytest.raises(
+        ValueError,
+        match=r"The model has Deterministics where one only renames the other: "
+        r"'walk' and 'path'\.",
+    ):
+        _renamed_path_optimizer(path_renames_walk=True, frozen=(), do_copy=True)
 
 
 @pytest.mark.parametrize(

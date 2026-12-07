@@ -14,7 +14,7 @@
 
 """Gaussian process model terms.
 
-``pymc_marketing.terms_gp`` exposes the Hilbert Space Gaussian Process (HSGP)
+``pymc_marketing.terms.gp`` exposes the Hilbert Space Gaussian Process (HSGP)
 components from :mod:`pymc_marketing.mmm.hsgp` as composable
 :class:`~pymc_marketing.terms.ModelTerm` pieces: :class:`HSGPTerm`,
 :class:`HSGPPeriodicTerm`, and :class:`SoftPlusHSGPTerm`. They subclass the
@@ -67,7 +67,9 @@ Rules
   ``{name}_ls``, ``{name}_hsgp_coefs``) and the basis coordinate is
   ``{name}_m``. Each term in an expression tree needs a unique ``name``;
   two no-argument terms collide on every variable.
-- ``eta`` / ``ls`` priors must be scalar. Higher-dimensional coefficients
+- ``ls`` priors must be scalar. ``eta`` (:class:`HSGPTerm`) and ``scale``
+  (:class:`HSGPPeriodicTerm`) priors may vary over the extra ``dims``, giving
+  one amplitude per group. Higher-dimensional coefficients
   (e.g. one GP curve per group) are configured with ``dims``, whose
   coordinates are collected from the dataset like
   :class:`~pymc_marketing.terms.Parameter` does, and recorded on first
@@ -101,7 +103,7 @@ HSGP term with deferred defaults, composed into an outcome equation:
         register_data,
         build_param,
     )
-    from pymc_marketing.terms_gp import HSGPTerm
+    from pymc_marketing.terms.gp import HSGPTerm
 
     trend = HSGPTerm(var_name="time", name="trend")
     mu = (
@@ -120,7 +122,7 @@ coordinate, then multiplied by a media term (dims ``(date, channel)``):
 
 .. code-block:: python
 
-    from pymc_marketing.terms_gp import SoftPlusHSGPTerm
+    from pymc_marketing.terms.gp import SoftPlusHSGPTerm
 
     tvp_media = SoftPlusHSGPTerm() * media
 
@@ -128,7 +130,7 @@ Higher-dimensional coefficients, one GP curve per channel:
 
 .. code-block:: python
 
-    from pymc_marketing.terms_gp import HSGPTerm
+    from pymc_marketing.terms.gp import HSGPTerm
 
     trend = HSGPTerm(var_name="time", name="trend", dims="channel")
 
@@ -137,7 +139,7 @@ Periodic seasonality term:
 .. code-block:: python
 
     from pymc_extras.prior import Prior
-    from pymc_marketing.terms_gp import HSGPPeriodicTerm
+    from pymc_marketing.terms.gp import HSGPPeriodicTerm
 
     seasonality = HSGPPeriodicTerm(
         var_name="time",
@@ -622,7 +624,8 @@ class HSGPTerm(GPDataTerm):
         Prefix for the variables and the output deterministic. Defaults to
         ``"hsgp"``.
     eta : VariableFactory or float, optional
-        Prior for the GP variance. Defaults to the Exponential prior from
+        Prior for the GP amplitude (standard deviation). It can vary over the
+        extra ``dims``. Defaults to the Exponential prior from
         :func:`pymc_marketing.mmm.hsgp.create_eta_prior`.
     ls : VariableFactory or float, optional
         Prior for the lengthscale. Defaults to the complexity-penalizing
@@ -675,7 +678,7 @@ class HSGPTerm(GPDataTerm):
             register_data,
             build_param,
         )
-        from pymc_marketing.terms_gp import HSGPTerm
+        from pymc_marketing.terms.gp import HSGPTerm
 
         trend = HSGPTerm(var_name="time", name="trend")
         mu = (
@@ -694,7 +697,7 @@ class HSGPTerm(GPDataTerm):
     .. code-block:: python
 
         from pymc_extras.prior import Prior
-        from pymc_marketing.terms_gp import HSGPTerm
+        from pymc_marketing.terms.gp import HSGPTerm
 
         trend = HSGPTerm(
             var_name="time",
@@ -796,7 +799,6 @@ class HSGPTerm(GPDataTerm):
     def _spec(self) -> HSGPBase:
         """Build the wrapped :class:`~pymc_marketing.mmm.hsgp.HSGP` spec."""
         resolved = cast("ResolvedGPState", self.resolved)
-        _check_scalar("eta", resolved.eta)
         _check_scalar("ls", resolved.ls)
         return HSGP(**self._spec_kwargs())
 
@@ -961,7 +963,8 @@ class HSGPPeriodicTerm(GPDataTerm):
         Prefix for the variables and the output deterministic. Defaults to
         ``"hsgp_periodic"``.
     scale : VariableFactory or float
-        Prior for the scale of the periodic GP.
+        Prior for the scale of the periodic GP. It can vary over the extra
+        ``dims``.
     ls : VariableFactory or float
         Prior for the lengthscale of the periodic GP.
     period : float
@@ -978,7 +981,7 @@ class HSGPPeriodicTerm(GPDataTerm):
     .. code-block:: python
 
         from pymc_extras.prior import Prior
-        from pymc_marketing.terms_gp import HSGPPeriodicTerm
+        from pymc_marketing.terms.gp import HSGPPeriodicTerm
 
         seasonality = HSGPPeriodicTerm(
             var_name="time",
@@ -1009,7 +1012,6 @@ class HSGPPeriodicTerm(GPDataTerm):
 
     def _spec(self) -> HSGPBase:
         """Build the wrapped :class:`~pymc_marketing.mmm.hsgp.HSGPPeriodic`."""
-        _check_scalar("scale", self.scale)
         _check_scalar("ls", self.ls)
         dims = (cast("str", self.time_dim), *self.extra_dims)
         return HSGPPeriodic(

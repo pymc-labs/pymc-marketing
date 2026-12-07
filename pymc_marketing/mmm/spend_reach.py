@@ -724,7 +724,9 @@ def completeness_tolerance(
     *scale* cannot absorb that, and under float32 (``eps`` around 1.2e-7, a
     supported pytensor config) it does not have to be small before the
     accumulated rounding exceeds it.  The dtype is the one the compared arrays
-    produced, so a float64 model is not loosened by a float32-sized floor.
+    carry, so a float64 model is not loosened by a float32-sized floor; when
+    they carry several, :meth:`ProbeStatistics.tolerance` combines a floor per
+    dtype with one from the predictor's dtype over every compared node.
 
     The tradeoff cannot be avoided: under float32 a real discrepancy smaller
     than roughly ``COMPLETENESS_ACCUMULATION_SAFETY_FACTOR * eps * |node| /
@@ -738,18 +740,24 @@ def completeness_tolerance(
     magnitude : float
         The largest absolute value of any compared node, on either side.
     dtype : dtype
-        The result type of the compared arrays.  A dtype that is not inexact
-        is taken as float64.
+        The dtype of the compared arrays.  A dtype that is not inexact is
+        taken as float64.
 
     Returns
     -------
     float
-        ``max(COMPLETENESS_TOLERANCE * scale, safety * eps * magnitude)``.
+        ``max(COMPLETENESS_TOLERANCE * scale, safety * eps * magnitude)``, as a
+        Python float: :func:`numpy.allclose` rounds it to the dtype of its
+        second argument, the predictor, as
+        :meth:`ProbeStatistics.residual_within` does, and would not round a
+        ``np.float64`` to a float32 predictor.
     """
     eps = np.finfo(dtype if np.issubdtype(dtype, np.inexact) else np.float64).eps
-    return max(
-        SpendProbe.COMPLETENESS_TOLERANCE * scale,
-        COMPLETENESS_ACCUMULATION_SAFETY_FACTOR * eps * magnitude,
+    return float(
+        max(
+            SpendProbe.COMPLETENESS_TOLERANCE * scale,
+            COMPLETENESS_ACCUMULATION_SAFETY_FACTOR * eps * magnitude,
+        )
     )
 
 
@@ -809,17 +817,26 @@ class ProbeStatistics:
         move's, made inexact.  ``None`` until a slice with a predictor is
         folded.
     node_magnitude : float
-        Largest ``|value|`` of any compared node, baseline or probed.
+        Largest ``|value|`` of any compared node, baseline or probed.  Sets
+        the rounding floor of the predictor's dtype.
     dtype : np.dtype or None
-        The result type of the compared arrays, which sets the rounding floor.
+        The result type of the compared arrays.  Kept for compatibility: the
+        tolerance does not read it, and takes its floor per dtype instead; see
+        :meth:`tolerance`.
+    magnitude_by_dtype : dict
+        Per dtype, the largest ``|value|`` of any compared node of that dtype,
+        baseline or probed.  Each dtype sets its own rounding floor: a float32
+        predictor rounds on float32's grid even when float64 nodes feed it.
     """
 
     FOLD_ELEMENTS: ClassVar[int] = 4_000_000
     """Elements one slice of the largest node may hold while it is folded.
 
-    Smaller than :attr:`CounterfactualEvaluator.MAX_BATCH_ELEMENTS`, which sizes
-    a compiled call's output: here the evaluation already exists, and the slice
-    only bounds the temporaries the fold builds from it.
+    Also sizes the slices :meth:`SpendProbe.mixes_channels` folds its probes
+    over.  Smaller than
+    :attr:`~pymc_marketing.mmm.counterfactual.CounterfactualEvaluator.MAX_BATCH_ELEMENTS`,
+    which sizes a compiled call's output: here the evaluation already exists,
+    and the slice only bounds the temporaries the fold builds from it.
     """
 
     accounted: tuple[str, ...] = ()
@@ -831,6 +848,7 @@ class ProbeStatistics:
     expected_dtype: np.dtype | None = None
     node_magnitude: float = 0.0
     dtype: np.dtype | None = None
+    magnitude_by_dtype: dict[np.dtype, float] = field(default_factory=dict)
 
     @classmethod
     def fold(
@@ -957,18 +975,26 @@ class ProbeStatistics:
             for name in (Var.MU, *self.accounted)
             for array in (baseline[name], probed[name])
         ]
+        magnitudes = [(array.dtype, float(np.abs(array).max())) for array in compared]
         self.node_magnitude = max(
-            self.node_magnitude, *(float(np.abs(array).max()) for array in compared)
+            self.node_magnitude, *(magnitude for _, magnitude in magnitudes)
         )
         self.dtype = np.result_type(*compared)
+        for dtype, magnitude in magnitudes:
+            self.magnitude_by_dtype[dtype] = max(
+                self.magnitude_by_dtype.get(dtype, 0.0), magnitude
+            )
 
     def residual_within(self, atol: float) -> bool:
         """Whether the largest residual is within *atol*, as :func:`numpy.allclose` decides it.
 
         ``np.allclose(accounted, expected, rtol=0.0, atol=atol)`` compares each
-        ``|accounted - expected|`` against ``atol`` cast to the predictor's dtype,
-        so *atol* is rounded to that dtype first.  Both sides are then exact in
-        float64, so comparing them there decides it the same way.
+        ``|accounted - expected|`` against *atol* rounded to the predictor's
+        dtype when *atol* is a Python float or int, or a NumPy floating scalar
+        no wider than that dtype.  Both sides are then exact in float64, so
+        comparing them there decides it the same way.  A ``np.float64`` *atol*
+        against a float32 predictor is not rounded, which is why
+        :meth:`tolerance` returns a Python float.
 
         Parameters
         ----------
@@ -993,17 +1019,28 @@ class ProbeStatistics:
         misattribution vacuously.  The magnitude is the largest baseline or
         probed value of every node the identity compares, which is where
         cancellation inside the accounted sum sets the true floor when large
-        terms offset; the predictor alone would understate it.
+        terms offset; the predictor alone would understate it.  Each dtype
+        gives a floor from its own ``eps`` and its own nodes' magnitude, and
+        the predictor's dtype gives one from every node's magnitude: every
+        term reaches the predictor in its dtype, so a float32 predictor rounds
+        each float64 term on float32's grid at that term's size.  The largest
+        floor wins.
 
         Returns
         -------
         float
             The tolerance, or ``0.0`` when nothing was folded to compare.
         """
-        return completeness_tolerance(
-            scale=max(self.max_expected, self.max_accounted),
-            magnitude=self.node_magnitude,
-            dtype=np.float64 if self.dtype is None else self.dtype,
+        scale = max(self.max_expected, self.max_accounted)
+        floors = list(self.magnitude_by_dtype.items())
+        if self.expected_dtype is not None:
+            floors.append((self.expected_dtype, self.node_magnitude))
+        return max(
+            (
+                completeness_tolerance(scale=scale, magnitude=magnitude, dtype=dtype)
+                for dtype, magnitude in floors
+            ),
+            default=0.0,
         )
 
     def accounting_gap(self) -> float | None:
@@ -1909,7 +1946,10 @@ class SpendProbe:
         Parameters
         ----------
         effects : sequence of ChannelDependentEffect
-            The effects being evaluated alongside ``channel_contribution``.
+            The effects being evaluated alongside ``channel_contribution``,
+            whose ``contribution_var`` names are the nodes of the baseline
+            other than ``channel_contribution``, the predictor and the
+            mediators, in the baseline's order.
         non_date_dims : mapping
             Per node, the dimensions its evaluation carries after ``sample`` and
             ``date``.  The terms are added by name: an effect may legitimately

@@ -116,7 +116,7 @@ def _extract_matplotlib_result(
     """
     if return_as_pc:
         return pc
-    fig = pc.viz.ds["figure"].item()
+    fig = pc.viz.dataset["figure"].item()
     axes = np.atleast_1d(np.array(fig.get_axes()))
     return fig, axes
 
