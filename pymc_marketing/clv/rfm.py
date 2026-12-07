@@ -24,8 +24,10 @@ from narwhals.stable.v2.typing import IntoFrameT
 from numpy import datetime64
 
 from pymc_marketing.clv._narwhals_utils import (
+    TempCol,
     TimeSpec,
     _coerce_period_end,
+    _collect_small,
     _finalize,
     _prepare_transactions,
     _resolve_time_spec,
@@ -111,8 +113,8 @@ def _with_study_end(
     single task.
     """
     if end_period is not None:
-        return frame.with_columns(nw.lit(end_period, dtype=nw.Int64).alias("_end"))
-    study_end = transactions.select(nw.col("_period").max().alias("_end"))
+        return frame.with_columns(nw.lit(end_period, dtype=nw.Int64).alias(TempCol.END))
+    study_end = transactions.select(nw.col(TempCol.PERIOD).max().alias(TempCol.END))
     return frame.join(study_end, how="cross")
 
 
@@ -130,24 +132,24 @@ def _customer_periods(
     first period when ``include_first_transaction`` is False.
     """
     aggs = [
-        nw.col("_period").min().alias("_first"),
-        nw.col("_period").max().alias("_last"),
-        nw.col("_period").n_unique().alias("_n_periods"),
+        nw.col(TempCol.PERIOD).min().alias(TempCol.FIRST),
+        nw.col(TempCol.PERIOD).max().alias(TempCol.LAST),
+        nw.col(TempCol.PERIOD).n_unique().alias(TempCol.N_PERIODS),
     ]
     if monetary_value_col:
         spend = nw.col(monetary_value_col)
         if not include_first_transaction:
             # A window function isolates the repeat spend, so that neither a join
             # nor a subtraction is needed.
-            first_period = nw.col("_period").min().over(customer_id_col)
+            first_period = nw.col(TempCol.PERIOD).min().over(customer_id_col)
             frame = frame.with_columns(
-                nw.when(nw.col("_period") != first_period)
+                nw.when(nw.col(TempCol.PERIOD) != first_period)
                 .then(spend)
                 .otherwise(nw.lit(0.0))
-                .alias("_repeat_monetary")
+                .alias(TempCol.REPEAT_MONETARY)
             )
-            spend = nw.col("_repeat_monetary")
-        aggs.append(spend.sum().alias("_monetary_sum"))
+            spend = nw.col(TempCol.REPEAT_MONETARY)
+        aggs.append(spend.sum().alias(TempCol.MONETARY_SUM))
     return frame.group_by(customer_id_col).agg(*aggs)
 
 
@@ -161,10 +163,14 @@ def _summary_columns(
     ``include_first_transaction``, the segmentation definition applies: every
     period counts, *recency* is the time since the last purchase and there is no *T*.
     """
-    n_periods = nw.col("_n_periods").cast(nw.Float64)
-    recency = spec.elapsed((nw.col("_last") - nw.col("_first")).cast(nw.Float64))
-    t_value = spec.elapsed((nw.col("_end") - nw.col("_first")).cast(nw.Float64))
-    monetary_sum = nw.col("_monetary_sum")
+    n_periods = nw.col(TempCol.N_PERIODS).cast(nw.Float64)
+    recency = spec.elapsed(
+        (nw.col(TempCol.LAST) - nw.col(TempCol.FIRST)).cast(nw.Float64)
+    )
+    t_value = spec.elapsed(
+        (nw.col(TempCol.END) - nw.col(TempCol.FIRST)).cast(nw.Float64)
+    )
+    monetary_sum = nw.col(TempCol.MONETARY_SUM)
 
     if include_first_transaction:
         columns = [
@@ -179,7 +185,7 @@ def _summary_columns(
             t_value.alias(Col.T),
         ]
         monetary = (
-            nw.when(nw.col("_n_periods") > 1)
+            nw.when(nw.col(TempCol.N_PERIODS) > 1)
             .then(monetary_sum / (n_periods - 1))
             .otherwise(nw.lit(0.0))
         )
@@ -202,7 +208,7 @@ def _rfm_summary_frame(
     study ends in; ``None`` means the last period that holds a transaction.
     """
     if end_period is not None:
-        frame = frame.filter(nw.col("_period") <= end_period)
+        frame = frame.filter(nw.col(TempCol.PERIOD) <= end_period)
     customers = _customer_periods(
         frame, customer_id_col, monetary_value_col, include_first_transaction
     )
@@ -220,7 +226,7 @@ def _test_period_summary(
     *test_frequency* counts the periods with a purchase and *test_monetary_value*
     is the mean spend per such period.
     """
-    aggs = [nw.col("_period").n_unique().alias(Col.TEST_FREQUENCY)]
+    aggs = [nw.col(TempCol.PERIOD).n_unique().alias(Col.TEST_FREQUENCY)]
     if monetary_value_col:
         aggs.append(nw.col(monetary_value_col).sum().alias(Col.TEST_MONETARY_VALUE))
     summary = test_rows.group_by(customer_id_col).agg(*aggs)
@@ -288,14 +294,14 @@ def rfm_summary(
         Set to *True* if performing RFM segmentation.
     granularity : string, optional
         Calendar bucket that collapses repeat purchases into one transaction:
-        ``"1d"``, ``"1w"``, ``"1mo"``, ``"1q"`` or ``"1y"``. Defaults to the bucket of
+        ``"day"``, ``"week"``, ``"month"``, ``"quarter"`` or ``"year"``. Defaults to the bucket of
         ``time_unit``.
 
         When the bucket and ``time_unit`` name the same period, *recency* and *T*
         are whole period counts. Otherwise they are the days between the starts of
         the first, last and final periods divided by a fixed length: 7 days per
         week, 30.4375 per month, 91.3125 per quarter and 365.25 per year. For
-        example ``granularity="1d", time_unit="week"`` gives fractional weeks.
+        example ``granularity="day", time_unit="week"`` gives fractional weeks.
     time_unit : {"day", "week", "month", "quarter", "year"}, optional
         Unit of *recency* and *T*. Default ``"day"``. Without ``granularity`` it also
         sets the calendar bucket, so ``time_unit="week"`` counts whole weeks.
@@ -349,7 +355,7 @@ def rfm_summary(
     .. code-block:: python
 
         rfm = rfm_summary(
-            transactions, "customer_id", "date", granularity="1mo", time_unit="day"
+            transactions, "customer_id", "date", granularity="month", time_unit="day"
         )
 
     """
@@ -423,7 +429,7 @@ def rfm_train_test_split(
         For predictive CLV modeling, this should be *False*.
         Set to *True* if performing RFM segmentation.
     granularity : string, optional
-        Calendar bucket, ``"1d"`` to ``"1y"``; see :func:`rfm_summary`.
+        Calendar bucket, ``"day"`` to ``"year"``; see :func:`rfm_summary`.
     time_unit : {"day", "week", "month", "quarter", "year"}, optional
         Unit of *recency*, *T* and *test_T*; see :func:`rfm_summary`. Default ``"day"``.
     week_start : string, optional
@@ -474,7 +480,7 @@ def rfm_train_test_split(
 
     # One row per period is enough to tell; a lazy input runs two small queries.
     for rows in (train_rows, test_rows):
-        if rows.head(1).collect().is_empty():
+        if _collect_small(rows.head(1)).is_empty():
             raise ValueError(
                 "No data available. Check `train_period_end` and `test_period_end` "
                 "and confirm `transactions` holds purchases on both sides of the "
@@ -499,7 +505,7 @@ def rfm_train_test_split(
     # Without ``test_period_end`` the study ends at the last transaction of the
     # whole log, whoever made it: customers who first buy in the test window count
     # here even though they have no row in the result.
-    test_days = (nw.col("_end") - train_end_period).cast(nw.Float64)
+    test_days = (nw.col(TempCol.END) - train_end_period).cast(nw.Float64)
     result = _with_study_end(result, test_rows, test_end_period).with_columns(
         spec.elapsed(test_days).alias(Col.TEST_T)
     )
@@ -564,21 +570,18 @@ def _quartile_edges(summary: nw.LazyFrame[Any]) -> dict[str, list[float]]:
     computes every quantile exactly, which is far more work.
     """
     metrics = [metric for _, metric in _SCORED_METRICS]
-    row = (
-        summary.select(
-            *[nw.col(metric).min().alias(f"{metric}_0") for metric in metrics],
-            *[
-                nw.col(metric)
-                .quantile(probability, interpolation="linear")
-                .alias(f"{metric}_{position}")
-                for metric in metrics
-                for position, probability in enumerate((0.25, 0.5, 0.75), start=1)
-            ],
-            *[nw.col(metric).max().alias(f"{metric}_4") for metric in metrics],
-        )
-        .collect()
-        .rows(named=True)[0]
+    edges = summary.select(
+        *[nw.col(metric).min().alias(f"{metric}_0") for metric in metrics],
+        *[
+            nw.col(metric)
+            .quantile(probability, interpolation="linear")
+            .alias(f"{metric}_{position}")
+            for metric in metrics
+            for position, probability in enumerate((0.25, 0.5, 0.75), start=1)
+        ],
+        *[nw.col(metric).max().alias(f"{metric}_4") for metric in metrics],
     )
+    row = _collect_small(edges).rows(named=True)[0]
     # An empty summary has no edges: None, or NaN on pandas.
     if any(edge is None or edge != edge for edge in row.values()):
         raise ValueError("No transactions to segment. Check `transactions`.")
@@ -663,7 +666,7 @@ def rfm_segments(
         A string or datetime to denote the final date of the study.
         Events after this date are truncated. If not given, defaults to the max of *datetime_col*.
     granularity : string, optional
-        Calendar bucket, ``"1d"`` to ``"1y"``; see :func:`rfm_summary`.
+        Calendar bucket, ``"day"`` to ``"year"``; see :func:`rfm_summary`.
     time_unit : {"day", "week", "month", "quarter", "year"}, optional
         Unit of *recency*; see :func:`rfm_summary`. Default ``"day"``.
     week_start : string, optional

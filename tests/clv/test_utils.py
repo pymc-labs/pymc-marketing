@@ -12,6 +12,8 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
+import sys
+
 import numpy as np
 import pandas as pd
 import pymc as pm
@@ -162,7 +164,7 @@ def df_cum_transactions(cdnow_trans):
         customer_id_col="id",
         datetime_col="date",
         observation_period_end="1997-09-30",
-        granularity="1d",
+        granularity="day",
         time_unit="week",
     )
 
@@ -182,7 +184,7 @@ def df_cum_transactions(cdnow_trans):
         customer_id_col="id",
         datetime_col="date",
         t=25 * 7,
-        granularity="1d",
+        granularity="day",
         time_unit="week",
     )
     return df_cum
@@ -206,10 +208,12 @@ class TestCustomerLifetimeValue:
             ("M", 12.0),
             ("W", 365.25 / 7),
             ("D", 365.25),
-            # The names the RFM functions take.
+            # The units the RFM functions take.
             ("month", 12.0),
             ("week", 365.25 / 7),
             ("day", 365.25),
+            ("quarter", 4.0),
+            ("year", 1.0),
         ],
     )
     def test_time_unit_scaling(self, time_unit, expected_periods):
@@ -238,6 +242,15 @@ class TestCustomerLifetimeValue:
         )
 
         assert recorded == [pytest.approx(expected_periods)]
+
+    @pytest.mark.parametrize("time_unit", ["H", "h", "fortnight"])
+    def test_unknown_time_unit_raises(self, time_unit):
+        with pytest.raises(ValueError, match=f"Unsupported time_unit '{time_unit}'"):
+            customer_lifetime_value(
+                transaction_model=None,
+                data=pd.DataFrame({"customer_id": [1], "future_spend": [1.0]}),
+                time_unit=time_unit,
+            )
 
     @pytest.mark.parametrize(
         "t, discount_rate, expected_change",
@@ -412,6 +425,22 @@ def test_expected_cumulative_transactions_does_not_depend_on_row_order(
     assert_frame_equal(actual, expected)
 
 
+def test_expected_cumulative_transactions_on_duckdb_without_pyarrow(
+    fitted_bg, cdnow_trans, monkeypatch
+):
+    """PyArrow is no runtime dependency, but Narwhals collects SQL frames into it."""
+    duckdb = pytest.importorskip("duckdb")
+    expected = _expected_cumulative_transactions(
+        fitted_bg, cdnow_trans, "id", "date", 12, time_unit="week"
+    )
+    relation = duckdb.from_df(cdnow_trans)
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    actual = _expected_cumulative_transactions(
+        fitted_bg, relation, "id", "date", 12, time_unit="week"
+    )
+    assert_frame_equal(actual, expected)
+
+
 def test_expected_cumulative_transactions_on_other_dataframes(fitted_bg, cdnow_trans):
     pl = pytest.importorskip("polars")
     expected = _expected_cumulative_transactions(
@@ -434,7 +463,7 @@ def test_expected_cumulative_transactions_rejects_a_fractional_step(
             "id",
             "date",
             10,
-            granularity="1w",
+            granularity="week",
             time_unit="month",
         )
 
@@ -486,7 +515,7 @@ def test_expected_cumulative_incremental_transactions_equals_r_btyd_walkthrough(
         customer_id_col="id",
         datetime_col="date",
         t=25 * 7,
-        granularity="1d",
+        granularity="day",
         time_unit="week",
     )
 

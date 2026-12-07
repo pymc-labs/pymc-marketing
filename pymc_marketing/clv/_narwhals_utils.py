@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
-from typing import Any
+from typing import Any, Final
 from zoneinfo import ZoneInfo
 
 import narwhals.stable.v2 as nw
@@ -43,26 +43,25 @@ TIME_UNIT_DAYS: dict[str, float] = {
     "quarter": 91.3125,  # 365.25 / 4
     "year": 365.25,
 }
-# The period each ``granularity`` buckets by. Multiples such as "2w" are left out:
-# each dataframe backend anchors a multi-period bucket differently.
-GRANULARITY_UNIT: dict[str, str] = {
-    "1d": "day",
-    "1w": "week",
-    "1mo": "month",
-    "1q": "quarter",
-    "1y": "year",
-}
-# Names of the temporary columns the RFM pipeline adds to the transactions.
+# Calendar units, whose length in days varies from one period to the next.
+_CALENDAR_UNITS = ("month", "quarter", "year")
+
+
+class TempCol:
+    """Temporary columns the RFM pipeline adds to the transactions."""
+
+    PERIOD: Final = "_period"
+    END: Final = "_end"
+    FIRST: Final = "_first"
+    LAST: Final = "_last"
+    N_PERIODS: Final = "_n_periods"
+    MONETARY_SUM: Final = "_monetary_sum"
+    REPEAT_MONETARY: Final = "_repeat_monetary"
+
+
+# A transactions column with one of these names would be overwritten.
 RESERVED_COLUMNS = frozenset(
-    {
-        "_period",
-        "_end",
-        "_first",
-        "_last",
-        "_n_periods",
-        "_monetary_sum",
-        "_repeat_monetary",
-    }
+    value for name, value in vars(TempCol).items() if not name.startswith("_")
 )
 WEEKDAYS = (
     "monday",
@@ -164,14 +163,19 @@ class TimeSpec:
     def elapsed[FloatOrExpr: (float, nw.Expr)](self, days: FloatOrExpr) -> FloatOrExpr:
         """Express a day count between two period starts in ``time_unit``.
 
-        ``days`` is a Narwhals expression or a plain number. When ``time_unit`` is
-        the period itself the result is a whole number of periods, which
-        discrete-time models such as BG/BB need.
+        ``days`` is a Narwhals expression or a plain number. When the period is a
+        whole number of calendar ``time_unit`` (quarters in months, say) the result
+        is a whole number, which discrete-time models such as BG/BB need.
         """
         elapsed = days / TIME_UNIT_DAYS[self.time_unit]
-        if self.unit == self.time_unit and self.unit in ("month", "quarter", "year"):
-            # Starts of n calendar periods are within a few days of n times the mean
-            # period length, far less than half a period, so rounding is exact.
+        if (
+            self.unit in _CALENDAR_UNITS
+            and self.time_unit in _CALENDAR_UNITS
+            and TIME_UNIT_DAYS[self.unit] >= TIME_UNIT_DAYS[self.time_unit]
+        ):
+            # The period is a whole number of time units, and starts of n calendar
+            # periods are within a few days of n times the mean length, far less
+            # than half a time unit, so rounding is exact.
             elapsed = (
                 elapsed.round()
                 if isinstance(elapsed, nw.Expr)
@@ -193,22 +197,21 @@ def _resolve_time_spec(
             f"Unsupported time_unit {time_unit!r}. Expected one of "
             f"{sorted(TIME_UNIT_DAYS)}."
         )
-    if granularity is None:
-        unit = time_unit
-    elif granularity in GRANULARITY_UNIT:
-        unit = GRANULARITY_UNIT[granularity]
-    else:
+    # Multiples such as two weeks are left out: each backend anchors them
+    # differently.
+    if granularity is not None and granularity not in TIME_UNIT_DAYS:
         raise ValueError(
             f"Unsupported granularity {granularity!r}. Expected one of "
-            f"{sorted(GRANULARITY_UNIT)}."
+            f"{sorted(TIME_UNIT_DAYS)}."
         )
+    unit = time_unit if granularity is None else granularity
 
     offset = 0
     if week_start is not None:
         if unit != "week":
             raise ValueError(
                 "week_start only applies to weekly granularity; pass "
-                "granularity='1w' or drop week_start."
+                "granularity='week' or drop week_start."
             )
         if not isinstance(week_start, str) or week_start.lower() not in WEEKDAYS:
             raise ValueError(
@@ -258,8 +261,8 @@ def _prepare_transactions(
 ) -> tuple[nw.LazyFrame[Any], str | None]:
     """Validate the transactions and tag each one with its period.
 
-    Returns a lazy frame of the columns in use plus ``_period``, and the time zone
-    of ``datetime_col``.
+    Returns a lazy frame of the columns in use plus ``TempCol.PERIOD``, and the time
+    zone of ``datetime_col``.
 
     A time-zone-aware column keeps its wall-clock time: periods are calendar
     buckets in the column's own zone. For DuckDB ``TIMESTAMPTZ`` columns that zone
@@ -275,8 +278,14 @@ def _prepare_transactions(
     # Polars keeps NaN apart from null; it is a missing value here as well.
     if schema[customer_id_col].is_float():
         frame = frame.filter(~nw.col(customer_id_col).is_nan())
-    if monetary_value_col and schema[monetary_value_col].is_float():
-        frame = frame.with_columns(nw.col(monetary_value_col).fill_nan(None))
+    if monetary_value_col:
+        spend_dtype = schema[monetary_value_col]
+        # A pandas object column (decimals from a database driver, say) cannot be
+        # added to the float zero of the repeat spend.
+        if isinstance(spend_dtype, nw.Object):
+            frame = frame.with_columns(nw.col(monetary_value_col).cast(nw.Float64))
+        if spend_dtype.is_float() or isinstance(spend_dtype, nw.Object):
+            frame = frame.with_columns(nw.col(monetary_value_col).fill_nan(None))
 
     dtype = schema[datetime_col]
     time_zone = getattr(dtype, "time_zone", None)
@@ -285,7 +294,7 @@ def _prepare_transactions(
     elif time_zone is not None:
         frame = frame.with_columns(nw.col(datetime_col).dt.replace_time_zone(None))
     period = spec.period(nw.col(datetime_col))
-    return frame.with_columns(period.alias("_period")), time_zone
+    return frame.with_columns(period.alias(TempCol.PERIOD)), time_zone
 
 
 _FIXED_OFFSET_RE = re.compile(r"^(?:UTC)?([+-])(\d{2}):?(\d{2})$")
@@ -311,11 +320,21 @@ def _coerce_period_end(
     """Turn a user-supplied period boundary into a naive ``datetime``.
 
     Accepts ``datetime``, ``date``, ISO-8601 strings, ``numpy.datetime64``,
-    ``pandas.Timestamp`` and ``pandas.Period``. The time-zone awareness must match
-    the column's: an aware value is converted to the column's zone and stripped, so
-    it lines up with the wall-clock buckets of :func:`_prepare_transactions`.
+    ``pandas.Timestamp`` and a ``pandas.Period`` of a day or less. Values line up
+    with the wall-clock buckets of :func:`_prepare_transactions`: an aware value is
+    converted to the column's zone and stripped, and a naive value is read as
+    wall-clock time in that zone.
     """
+    if value is pandas.NaT or (isinstance(value, np.datetime64) and np.isnat(value)):
+        raise ValueError(f"{name} is missing ({value!r}); pass a date or datetime.")
     if isinstance(value, pandas.Period):
+        if value.end_time - value.start_time > pandas.Timedelta(days=1):
+            # Its start would cut the period in two: a monthly period end would put
+            # most of that month on the other side of the split.
+            raise ValueError(
+                f"{name} is the period {value}, which is longer than a day; pass "
+                "its last day as a date instead."
+            )
         value = value.to_timestamp()
     if isinstance(value, np.datetime64):
         value = pandas.Timestamp(value)
@@ -345,14 +364,19 @@ def _coerce_period_end(
             f"{name} is time-zone aware but the datetime column is naive; pass a "
             "naive value or localise the column."
         )
-    if not value_is_aware and column_time_zone is not None:
-        raise ValueError(
-            f"{name} is naive but the datetime column is time-zone aware "
-            f"({column_time_zone}); pass a value with tzinfo."
-        )
     if value_is_aware:
         value = value.astimezone(_zone(str(column_time_zone))).replace(tzinfo=None)
     return value
+
+
+def _collect_small(frame: nw.LazyFrame[Any]) -> nw.DataFrame[Any]:
+    """Collect a frame of a few rows without needing PyArrow.
+
+    Narwhals collects SQL frames (DuckDB, PySpark, ...) into PyArrow by default,
+    which is no dependency here; pandas always is. Polars keeps its own frames,
+    since its conversion to pandas needs PyArrow too.
+    """
+    return frame.collect(backend=None if frame.implementation.is_polars() else "pandas")
 
 
 def _finalize(frame: nw.LazyFrame[Any], transactions: IntoFrameT) -> IntoFrameT:

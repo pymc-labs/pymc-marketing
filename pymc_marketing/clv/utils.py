@@ -30,14 +30,20 @@ from pymc_marketing.names.clv import Col, Dim
 
 __all__ = ["customer_lifetime_value", "to_xarray"]
 
-# ``customer_lifetime_value`` computes with the letters; the names are the ones the
-# RFM functions take, so that one spelling works through a whole analysis.
-_PERIOD_ALIASES = {"day": "D", "week": "W", "month": "M"}
-
-
-def _normalize_time_unit(time_unit: str) -> str:
-    """Return the pandas period alias for a public ``time_unit`` value."""
-    return _PERIOD_ALIASES.get(time_unit, time_unit)
+# Periods of each ``time_unit`` in a month. DAYS_IN_MONTH is the average calendar
+# month (365.25 / 12): a flat 30 days understates a year by 5.25 days and inflates
+# CLV for daily and weekly units. The names are the ones the RFM functions take, the
+# letters the older pandas aliases.
+_PERIODS_PER_MONTH = {
+    "day": DAYS_IN_MONTH,
+    "week": DAYS_IN_MONTH / DAYS_IN_WEEK,
+    "month": 1.0,
+    "quarter": 1 / 3,
+    "year": 1 / 12,
+    "D": DAYS_IN_MONTH,
+    "W": DAYS_IN_MONTH / DAYS_IN_WEEK,
+    "M": 1.0,
+}
 
 
 def _resolve_dims(ndim: int, dims: tuple[str, ...]) -> tuple[str, ...]:
@@ -193,7 +199,7 @@ def customer_lifetime_value(
     time_unit : string, optional
         Unit of time of the purchase history. Defaults to "D" for daily.
         Other options are "W" (weekly) and "M" (monthly).
-        The names the RFM functions take, "day", "week" and "month", work too.
+        The units the RFM functions take, "day" to "year", work too.
         Example: If your dataset contains information about weekly purchases,
         you should use "W".
 
@@ -203,7 +209,11 @@ def customer_lifetime_value(
         DataArray containing estimated customer lifetime values
 
     """
-    time_unit = _normalize_time_unit(time_unit)
+    if time_unit not in _PERIODS_PER_MONTH:
+        raise ValueError(
+            f"Unsupported time_unit {time_unit!r}. Expected one of "
+            f"{list(_PERIODS_PER_MONTH)}."
+        )
     if Col.FUTURE_SPEND not in data.columns:
         raise ValueError("Required column future_spend missing")
 
@@ -237,13 +247,7 @@ def customer_lifetime_value(
     else:
         steps = np.arange(1, future_t + 1)
 
-    # DAYS_IN_MONTH is the average calendar month (365.25 / 12). A flat 30 days
-    # understates a year by 5.25 days and inflates CLV for the "D" and "W" units.
-    factor = {
-        "W": DAYS_IN_MONTH / DAYS_IN_WEEK,
-        "M": 1.0,
-        "D": DAYS_IN_MONTH,
-    }[time_unit]
+    factor = _PERIODS_PER_MONTH[time_unit]
 
     monetary_value = to_xarray(data[Col.CUSTOMER_ID], data[Col.FUTURE_SPEND])
 

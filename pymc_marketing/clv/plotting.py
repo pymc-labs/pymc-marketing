@@ -31,6 +31,8 @@ from matplotlib.lines import Line2D
 from pymc_marketing.clv import BetaGeoModel, ParetoNBDModel
 from pymc_marketing.clv._narwhals_utils import (
     TIME_UNIT_DAYS,
+    TempCol,
+    _collect_small,
     _prepare_transactions,
     _resolve_time_spec,
 )
@@ -410,7 +412,7 @@ def _expected_cumulative_transactions(
         we want to aggregate cumulative transactions.
     granularity : string, optional
         Calendar period in which a customer's purchases count as one transaction:
-        ``"1d"``, ``"1w"``, ``"1mo"``, ``"1q"`` or ``"1y"``. Defaults to the period
+        ``"day"``, ``"week"``, ``"month"``, ``"quarter"`` or ``"year"``. Defaults to the period
         of ``time_unit``.
     time_unit : {"day", "week", "month", "quarter", "year"}, optional
         Unit the model was fitted in. Default ``"day"``. It must be the period of
@@ -446,23 +448,22 @@ def _expected_cumulative_transactions(
     )
     # Two small tables, one row per period: the customers who buy in it, and those
     # among them who buy for the first time.
-    active = (
-        frame.group_by("_period")
-        .agg(nw.col(customer_id_col).n_unique().alias("n"))
-        .collect()
+    active = _collect_small(
+        frame.group_by(TempCol.PERIOD).agg(
+            nw.col(customer_id_col).n_unique().alias("n")
+        )
     )
-    first = (
+    first = _collect_small(
         frame.group_by(customer_id_col)
-        .agg(nw.col("_period").min())
-        .group_by("_period")
+        .agg(nw.col(TempCol.PERIOD).min())
+        .group_by(TempCol.PERIOD)
         .agg(nw.len().alias("n"))
-        .collect()
     )
-    start = int(first["_period"].min())
+    start = int(first[TempCol.PERIOD].min())
 
     def per_period(counts: nw.DataFrame) -> np.ndarray:
         """Return the counts of periods 0 to ``t`` after the log's first purchase."""
-        days = counts["_period"].to_numpy() - start
+        days = counts[TempCol.PERIOD].to_numpy() - start
         # Whole periods: starts of n calendar periods are within a few days of n
         # times the mean period length.
         index = np.rint(days / period_days).astype(int)
@@ -553,13 +554,14 @@ def plot_expected_purchases_over_time(
         the start of the testing period.
     granularity : string, optional
         Calendar period in which a customer's purchases count as one transaction:
-        ``"1d"``, ``"1w"``, ``"1mo"``, ``"1q"`` or ``"1y"``. Defaults to the period
+        ``"day"``, ``"week"``, ``"month"``, ``"quarter"`` or ``"year"``. Defaults to the period
         of ``time_unit``. Use the values the model's data was summarized with in
         :func:`~pymc_marketing.clv.rfm.rfm_summary`.
     time_unit : {"day", "week", "month", "quarter", "year"}, optional
         Unit the model was fitted in. Default ``"day"``. It must be the period of
         ``granularity`` or a whole number of them; the plot then has one point per
-        ``time_unit``.
+        ``time_unit``. Daily periods with a model in weeks work; daily periods with
+        a model in months do not, because a month is no whole number of days.
     set_index_date : bool, optional
         Set to True to plot against calendar periods instead of period numbers.
     title : str, optional

@@ -18,7 +18,9 @@ that every supported backend gives the expected results, and the ``granularity``
 ``time_unit`` API.
 """
 
+import sys
 from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
 
 import narwhals.stable.v2 as nw
 import numpy as np
@@ -55,26 +57,26 @@ def test_resolve_time_spec_period_follows_time_unit():
     assert _resolve_time_spec(None, "day", None) == TimeSpec("day", "day", 0)
     assert _resolve_time_spec(None, "quarter", None) == TimeSpec("quarter", "quarter")
     # An explicit granularity wins over the one the time unit implies.
-    assert _resolve_time_spec("1mo", "day", None) == TimeSpec("month", "day")
+    assert _resolve_time_spec("month", "day", None) == TimeSpec("month", "day")
 
 
 def test_resolve_time_spec_week_start_offsets():
     for offset, weekday in enumerate(WEEKDAYS):
-        assert _resolve_time_spec("1w", "week", weekday).week_start_offset == offset
+        assert _resolve_time_spec("week", "week", weekday).week_start_offset == offset
     assert _resolve_time_spec(None, "week", "Wednesday").week_start_offset == 2
 
 
 @pytest.mark.parametrize(
     "granularity, time_unit, week_start, match",
     [
-        ("1d", "day", "monday", "week_start only applies to weekly"),
-        ("1w", "week", "someday", "Unsupported week_start"),
-        ("1d", "D", None, "Unsupported time_unit"),
-        ("1d", "weeks", None, "Unsupported time_unit"),
+        ("day", "day", "monday", "week_start only applies to weekly"),
+        ("week", "week", "someday", "Unsupported week_start"),
+        ("day", "D", None, "Unsupported time_unit"),
+        ("day", "weeks", None, "Unsupported time_unit"),
         # Multiples are anchored differently by each backend, so none is accepted.
         ("2w", "week", None, "Unsupported granularity"),
         ("1h", "day", None, "Unsupported granularity"),
-        ("week", "week", None, "Unsupported granularity"),
+        ("1w", "week", None, "Unsupported granularity"),
         (7, "day", None, "Unsupported granularity"),
     ],
 )
@@ -329,6 +331,22 @@ def test_coerce_period_end_rejects_bad_values():
         _coerce_period_end("02/07/2015", None, "x")
     with pytest.raises(TypeError, match="must be a str, date, datetime"):
         _coerce_period_end(42, None, "x")
+    for missing in (pd.NaT, np.datetime64("NaT")):
+        with pytest.raises(ValueError, match="x is missing"):
+            _coerce_period_end(missing, None, "x")
+
+
+@pytest.mark.parametrize("freq", ["M", "Q", "Y", "W"])
+def test_coerce_period_end_rejects_periods_longer_than_a_day(freq):
+    """Their start would cut the period in two."""
+    with pytest.raises(ValueError, match="longer than a day; pass its last day"):
+        _coerce_period_end(pd.Period("2015-01", freq), None, "train_period_end")
+
+
+def test_coerce_period_end_reads_naive_values_as_wall_clock_time():
+    """The column is bucketed by its wall-clock time, so a naive end is too."""
+    value = _coerce_period_end("2015-02-28", "Asia/Tokyo", "observation_period_end")
+    assert value == datetime(2015, 2, 28)
 
 
 def test_coerce_period_end_negative_fixed_offset_column():
@@ -459,7 +477,7 @@ class TestCrossBackendSummary:
             "identifier",
             "date",
             observation_period_end=today,
-            granularity="1d",
+            granularity="day",
             time_unit="day",
         )
         assert_frame_equal(collect_sorted(actual), EXPECTED_DAILY)
@@ -470,7 +488,7 @@ class TestCrossBackendSummary:
             "identifier",
             "date",
             observation_period_end="2015-02-07",
-            granularity="1w",
+            granularity="week",
             time_unit="week",
         )
         assert_frame_equal(collect_sorted(actual), EXPECTED_WEEKLY)
@@ -483,7 +501,7 @@ class TestCrossBackendSummary:
             "date",
             monetary_value_col="monetary_value",
             observation_period_end="2015-02-07",
-            granularity="1d",
+            granularity="day",
         )
         assert_frame_equal(collect_sorted(actual), EXPECTED_MONETARY)
 
@@ -494,7 +512,7 @@ class TestCrossBackendSummary:
             monetary_value_col="monetary_value",
             observation_period_end="2015-02-07",
             include_first_transaction=True,
-            granularity="1d",
+            granularity="day",
         )
         assert_frame_equal(collect_sorted(actual_first), EXPECTED_FIRST_TRANSACTION)
 
@@ -503,7 +521,7 @@ class TestCrossBackendSummary:
     ):
         actual = collect_sorted(
             rfm_summary(
-                to_backend(transaction_data), "identifier", "date", granularity="1d"
+                to_backend(transaction_data), "identifier", "date", granularity="day"
             )
         )
         # The last transaction is on 2015-02-06, one day before the fixed end above.
@@ -527,7 +545,7 @@ class TestCrossBackendSummary:
             }
         )
         actual = collect_sorted(
-            rfm_summary(to_backend(df), "identifier", "date", granularity="1d")
+            rfm_summary(to_backend(df), "identifier", "date", granularity="day")
         )
         assert actual["customer_id"].tolist() == ["X", "Y"]
         assert actual["frequency"].tolist() == [1.0, 2.0]
@@ -543,7 +561,9 @@ class TestCrossBackendSummary:
             }
         )
         actual = collect_sorted(
-            rfm_summary(to_backend(df), "identifier", "date", "sales", granularity="1d")
+            rfm_summary(
+                to_backend(df), "identifier", "date", "sales", granularity="day"
+            )
         )
         assert actual.loc[0, "monetary_value"] == 22.5
 
@@ -555,7 +575,7 @@ class TestCrossBackendSummary:
                 "date",
                 "spent",
                 observation_period_end="1997-10-01",
-                granularity="1d",
+                granularity="day",
             )
         )
         results = summary[summary["frequency"] > 0]["monetary_value"].describe()
@@ -569,8 +589,8 @@ class TestCrossBackendSummary:
     @pytest.mark.parametrize(
         "granularity, time_unit, expected_recency, expected_T",
         [
-            ("1d", "day", [65, 103, 0], [118, 103, 81]),
-            ("1w", "week", [9, 15, 0], [17, 15, 12]),
+            ("day", "day", [65, 103, 0], [118, 103, 81]),
+            ("week", "week", [9, 15, 0], [17, 15, 12]),
         ],
     )
     def test_sparse_monthly_fixture(
@@ -613,7 +633,7 @@ class TestCrossBackendTrainTestSplit:
                 "identifier",
                 "date",
                 "2015-02-01",
-                granularity="1d",
+                granularity="day",
             )
         ).set_index("customer_id")
         assert actual.loc[1, "test_frequency"] == 1
@@ -630,7 +650,7 @@ class TestCrossBackendTrainTestSplit:
                 "date",
                 "2015-02-01",
                 test_period_end="2015-02-07",
-                granularity="1w",
+                granularity="week",
                 time_unit="week",
             )
         )
@@ -661,7 +681,7 @@ class TestCrossBackendTrainTestSplit:
                 "date",
                 train_period_end="2015-02-01",
                 test_period_end="2015-02-04",
-                granularity="1d",
+                granularity="day",
             )
         ).set_index("customer_id")
         assert actual.loc[2, "test_frequency"] == 0
@@ -677,7 +697,7 @@ class TestCrossBackendTrainTestSplit:
                 "2015-02-01",
                 test_period_end="2015-02-07",
                 monetary_value_col="monetary_value",
-                granularity="1d",
+                granularity="day",
             )
         )
         assert actual["monetary_value"].tolist() == [0, 0, 3, 0, 4.5]
@@ -701,7 +721,7 @@ class TestCrossBackendTrainTestSplit:
                 "date",
                 "2015-02-01",
                 include_first_transaction=True,
-                granularity="1d",
+                granularity="day",
             )
         )
         assert list(actual.columns) == [
@@ -716,7 +736,7 @@ class TestCrossBackendTrainTestSplit:
         native = to_backend(transaction_data)
         with pytest.raises(ValueError, match="No data available"):
             rfm_train_test_split(
-                native, "identifier", "date", "2014-02-07", granularity="1d"
+                native, "identifier", "date", "2014-02-07", granularity="day"
             )
 
     def test_no_transactions_after_training_period_raises(
@@ -728,7 +748,7 @@ class TestCrossBackendTrainTestSplit:
                 "identifier",
                 "date",
                 "2015-02-08",
-                granularity="1d",
+                granularity="day",
             )
 
     def test_empty_test_period_raises(self, to_backend, transaction_data):
@@ -740,7 +760,7 @@ class TestCrossBackendTrainTestSplit:
                 "date",
                 "2015-02-08",
                 test_period_end="2014-02-07",
-                granularity="1d",
+                granularity="day",
             )
 
 
@@ -766,7 +786,7 @@ class TestCrossBackendSegments:
                 "date",
                 "monetary_value",
                 segment_config=config,
-                granularity="1d",
+                granularity="day",
             )
         )
         assert actual["segment"].tolist() == expected
@@ -798,7 +818,11 @@ class TestCrossBackendSegments:
             UserWarning, match="RFM score will not exceed 2 for f_quartile"
         ):
             rfm_segments(
-                to_backend(repetitive), "id", "date", "monetary_value", granularity="1d"
+                to_backend(repetitive),
+                "id",
+                "date",
+                "monetary_value",
+                granularity="day",
             )
 
     def test_single_bin_raises_like_pandas_qcut(self, to_backend):
@@ -810,7 +834,7 @@ class TestCrossBackendSegments:
             }
         )
         with pytest.raises(ValueError, match="Bin labels must be one fewer"):
-            rfm_segments(to_backend(df), "id", "date", "spend", granularity="1d")
+            rfm_segments(to_backend(df), "id", "date", "spend", granularity="day")
 
 
 PARITY_CASES = [
@@ -828,7 +852,7 @@ class TestReturnTypes:
     @pytest.mark.parametrize("function", [rfm_summary, rfm_segments])
     def test_native_in_native_out(self, to_backend, transaction_data, function):
         native = to_backend(transaction_data)
-        kwargs = {"granularity": "1d"}
+        kwargs = {"granularity": "day"}
         if function is rfm_segments:
             result = function(native, "identifier", "date", "monetary_value", **kwargs)
         else:
@@ -838,7 +862,7 @@ class TestReturnTypes:
     def test_train_test_split_native_in_native_out(self, to_backend, transaction_data):
         native = to_backend(transaction_data)
         result = rfm_train_test_split(
-            native, "identifier", "date", "2015-02-01", granularity="1d"
+            native, "identifier", "date", "2015-02-01", granularity="day"
         )
         assert type(result) is type(native)
 
@@ -850,7 +874,7 @@ class TestReturnTypes:
 
     def test_pandas_output_dtypes(self, transaction_data):
         actual = rfm_summary(
-            transaction_data, "identifier", "date", "monetary_value", granularity="1d"
+            transaction_data, "identifier", "date", "monetary_value", granularity="day"
         )
         assert actual["customer_id"].dtype == "int64"
         assert all(
@@ -883,17 +907,17 @@ def test_warehouse_pushdown(backend, function, args, transaction_data):
     cross-backend matrix above stays on the fast in-process backends.
     """
     native = _warehouse_frame(backend, transaction_data)
-    result = function(native, *args, granularity="1d")
+    result = function(native, *args, granularity="day")
     # Still a lazy query: no row left the engine before the caller collects.
     assert type(result) is type(native)
-    expected = function(transaction_data, *args, granularity="1d")
+    expected = function(transaction_data, *args, granularity="day")
     assert_frame_equal(
         collect_sorted(result), collect_sorted(expected), check_dtype=False
     )
 
 
 class TestNewApi:
-    @pytest.mark.parametrize("granularity", [None, "1mo"])
+    @pytest.mark.parametrize("granularity", [None, "month"])
     def test_monthly_time_unit_counts_whole_months(self, to_backend, granularity):
         df = pd.DataFrame(
             {
@@ -927,7 +951,7 @@ class TestNewApi:
                 "id",
                 "date",
                 observation_period_end="2015-03-15",
-                granularity="1mo",
+                granularity="month",
                 time_unit="day",
             )
         )
@@ -957,7 +981,7 @@ class TestNewApi:
                 "id",
                 "date",
                 observation_period_end="2015-12-31",
-                granularity="1q",
+                granularity="quarter",
                 time_unit="quarter",
             )
         )
@@ -974,7 +998,7 @@ class TestNewApi:
         )
         actual = collect_sorted(
             rfm_summary(
-                to_backend(df), "id", "date", granularity="1y", time_unit="year"
+                to_backend(df), "id", "date", granularity="year", time_unit="year"
             )
         )
         assert actual["frequency"].tolist() == [1.0]
@@ -988,14 +1012,14 @@ class TestNewApi:
         )
         native = to_backend(df)
         monday = collect_sorted(
-            rfm_summary(native, "id", "date", granularity="1w", time_unit="day")
+            rfm_summary(native, "id", "date", granularity="week", time_unit="day")
         )
         wednesday = collect_sorted(
             rfm_summary(
                 native,
                 "id",
                 "date",
-                granularity="1w",
+                granularity="week",
                 time_unit="day",
                 week_start="wednesday",
             )
@@ -1026,7 +1050,7 @@ class TestNewApi:
                 "id",
                 "date",
                 observation_period_end="2016-07-01",
-                granularity="1d",
+                granularity="day",
                 time_unit=time_unit,
             )
         )
@@ -1044,7 +1068,7 @@ class TestNewApi:
             }
         )
         actual = collect_sorted(
-            rfm_summary(to_backend(df), "id", "date", "spend", granularity="1d")
+            rfm_summary(to_backend(df), "id", "date", "spend", granularity="day")
         )
         assert actual["frequency"].tolist() == [1.0]
         assert actual["recency"].tolist() == [2.0]
@@ -1071,7 +1095,7 @@ class TestNewApi:
                 "id",
                 "date",
                 observation_period_end="2015-01-10",
-                granularity="1d",
+                granularity="day",
             )
         )
         # The purchase on the final day counts; later ones (and customer 2) are dropped.
@@ -1095,7 +1119,7 @@ class TestNewApi:
                 "id",
                 "date",
                 observation_period_end="2015-01-14",
-                granularity="1w",
+                granularity="week",
                 time_unit="week",
             )
         )
@@ -1121,47 +1145,60 @@ class TestNewApi:
         end = datetime(2015, 1, 10, 12, 0, tzinfo=UTC)
         actual = collect_sorted(
             rfm_summary(
-                native, "id", "date", observation_period_end=end, granularity="1d"
+                native, "id", "date", observation_period_end=end, granularity="day"
             )
         )
         # Wall-clock days in Tokyo: Jan 1, Jan 5 and (Jan 10 21:00 Tokyo) Jan 10.
         assert actual["recency"].tolist() == [4.0]
         assert actual["T"].tolist() == [9.0]
 
-    def test_time_zone_mismatch_raises(self, to_backend):
-        aware = pd.DataFrame(
-            {"id": [1], "date": pd.to_datetime(["2015-01-01"]).tz_localize("UTC")}
+    def test_naive_period_end_on_an_aware_column(self, to_backend):
+        """A naive end is wall-clock time in the column's zone, as on main."""
+        if to_backend.backend_name == "duckdb":
+            pytest.skip("DuckDB reports the column in the session zone, not UTC")
+        df = pd.DataFrame(
+            {
+                "id": [1, 1, 1, 2, 2, 3],
+                "date": pd.to_datetime(
+                    [
+                        "2015-01-01",
+                        "2015-01-05",
+                        "2015-02-10",
+                        "2015-01-03",
+                        "2015-03-01",
+                        "2015-02-20",
+                    ]
+                ).tz_localize("UTC"),
+            }
         )
-        naive = pd.DataFrame({"id": [1], "date": pd.to_datetime(["2015-01-01"])})
-        with pytest.raises(
-            ValueError, match="naive but the datetime column is time-zone aware"
-        ):
+        actual = collect_sorted(
             rfm_summary(
-                to_backend(aware),
-                "id",
-                "date",
-                observation_period_end="2015-01-02",
-                granularity="1d",
+                to_backend(df), "id", "date", observation_period_end="2015-02-28"
             )
+        )
+        assert actual["T"].tolist() == [58.0, 56.0, 8.0]
+
+    def test_time_zone_mismatch_raises(self, to_backend):
+        naive = pd.DataFrame({"id": [1], "date": pd.to_datetime(["2015-01-01"])})
         with pytest.raises(ValueError, match="aware but the datetime column is naive"):
             rfm_summary(
                 to_backend(naive),
                 "id",
                 "date",
                 observation_period_end=datetime(2015, 1, 2, tzinfo=UTC),
-                granularity="1d",
+                granularity="day",
             )
 
     def test_date_column(self):
         df = pl.DataFrame({"id": [1, 1], "date": [date(2015, 1, 1), date(2015, 1, 8)]})
-        actual = rfm_summary(df, "id", "date", granularity="1w", time_unit="week")
+        actual = rfm_summary(df, "id", "date", granularity="week", time_unit="week")
         assert actual["frequency"].to_list() == [1.0]
         assert actual["recency"].to_list() == [1.0]
 
     def test_string_datetime_column_raises_with_cast_hint(self, to_backend):
         df = pd.DataFrame({"id": [1], "date": ["2015-01-01"]})
         with pytest.raises(TypeError, match=r"pl\.col\(col\)\.str\.to_datetime"):
-            rfm_summary(to_backend(df), "id", "date", granularity="1d")
+            rfm_summary(to_backend(df), "id", "date", granularity="day")
 
     def test_missing_column_raises(self, to_backend, transaction_data):
         with pytest.raises(KeyError, match="spend"):
@@ -1170,7 +1207,7 @@ class TestNewApi:
                 "identifier",
                 "date",
                 "spend",
-                granularity="1d",
+                granularity="day",
             )
 
     def test_multi_period_granularity_raises(self, transaction_data):
@@ -1183,7 +1220,7 @@ class TestNewApi:
                 transaction_data,
                 "identifier",
                 "date",
-                granularity="1d",
+                granularity="day",
                 week_start="monday",
             )
 
@@ -1194,7 +1231,7 @@ class TestNewApi:
                 "identifier",
                 "date",
                 observation_period_end="02/07/2015",
-                granularity="1d",
+                granularity="day",
             )
 
 
@@ -1221,7 +1258,7 @@ def random_transactions(seed: int) -> pd.DataFrame:
 
 
 # pandas period alias of each time unit the reference implementation covers.
-REFERENCE_FREQ = {"day": "D", "week": "W", "month": "M"}
+REFERENCE_FREQ = {"day": "D", "week": "W", "month": "M", "quarter": "Q", "year": "Y"}
 
 
 def n_periods(difference: pd.Series) -> pd.Series:
@@ -1384,7 +1421,7 @@ class TestTimeUnit:
             "identifier",
             "date",
             observation_period_end="2015-02-07",
-            granularity="1d",
+            granularity="day",
             time_unit="week",
         )
         # Daily periods, measured in weeks.
@@ -1424,6 +1461,27 @@ class TestTimeUnit:
 
 
 class TestRegressions:
+    def test_lazy_sql_input_does_not_need_pyarrow(self, monkeypatch, transaction_data):
+        """PyArrow is no runtime dependency, but Narwhals collects SQL frames into it.
+
+        The few rows the functions collect themselves must come back without it.
+        """
+        duckdb = pytest.importorskip("duckdb")
+        relation = duckdb.from_df(transaction_data)
+        monkeypatch.setitem(sys.modules, "pyarrow", None)
+        split = rfm_train_test_split(
+            relation,
+            "identifier",
+            "date",
+            "2015-02-01",
+            monetary_value_col="monetary_value",
+        )
+        segments = rfm_segments(relation, "identifier", "date", "monetary_value")
+        # The results are still lazy; collect them the way a user without PyArrow would.
+        # Customer 6 first buys after the training period.
+        assert len(split.df()) == 5
+        assert len(segments.df()) == 6
+
     def test_default_period_end_adds_no_global_window(self, transaction_data):
         """A max over all transactions is a window without a partition.
 
@@ -1451,6 +1509,32 @@ class TestRegressions:
         sql = str(ibis.to_sql(function(ibis.memtable(transaction_data), *args)))
         assert sql.count("ORDER BY") == 1
         assert "ORDER BY" in sql.rsplit(")", 1)[-1]
+
+    def test_decimal_spend(self):
+        """A pandas object column of decimals, as a database driver returns it."""
+        df = pd.DataFrame(
+            {
+                "id": [1, 1, 1, 2],
+                "date": pd.to_datetime(
+                    ["2015-01-01", "2015-01-02", "2015-01-03", "2015-01-01"]
+                ),
+                "spend": [Decimal("1.50"), Decimal("2.25"), Decimal("0.75"), None],
+            }
+        )
+        actual = rfm_summary(df, "id", "date", "spend")
+        assert actual["monetary_value"].tolist() == [1.5, 0.0]
+
+    def test_quarters_in_months_are_whole_numbers(self, to_backend):
+        """A quarter is three months, so quarterly buckets count whole months."""
+        df = pd.DataFrame(
+            {"id": [1, 1], "date": pd.to_datetime(["2015-01-15", "2015-10-02"])}
+        )
+        actual = collect_sorted(
+            rfm_summary(
+                to_backend(df), "id", "date", granularity="quarter", time_unit="month"
+            )
+        )
+        assert actual["recency"].tolist() == [9.0]
 
     def test_split_accepts_pandas_periods(self, to_backend, transaction_data):
         native = to_backend(transaction_data)
@@ -1518,7 +1602,7 @@ class TestRegressions:
         )
         actual = collect_sorted(
             rfm_train_test_split(
-                to_backend(df), "id", "date", "2015-01-10", granularity="1d"
+                to_backend(df), "id", "date", "2015-01-10", granularity="day"
             )
         )
         assert actual["customer_id"].tolist() == [1, 2]
@@ -1533,7 +1617,7 @@ class TestRegressions:
         )
         actual = collect_sorted(
             rfm_train_test_split(
-                to_backend(df), "id", "date", "2015-01-10", granularity="1d"
+                to_backend(df), "id", "date", "2015-01-10", granularity="day"
             )
         )
         assert actual["test_frequency"].tolist() == [0.0, 0.0]
@@ -1551,7 +1635,7 @@ class TestRegressions:
         )
         native = to_backend(df)
         summary = collect_sorted(
-            rfm_summary(native, "id", "date", "spend", granularity="1d")
+            rfm_summary(native, "id", "date", "spend", granularity="day")
         )
         assert summary["customer_id"].tolist() == ["a", "b"]
         assert summary["frequency"].tolist() == [1.0, 0.0]
@@ -1560,7 +1644,7 @@ class TestRegressions:
         assert summary["monetary_value"].tolist() == [2.0, 0.0]
 
         split = collect_sorted(
-            rfm_train_test_split(native, "id", "date", "2015-01-04", granularity="1d")
+            rfm_train_test_split(native, "id", "date", "2015-01-04", granularity="day")
         )
         assert split["customer_id"].tolist() == ["a", "b"]
         assert split["test_frequency"].tolist() == [1.0, 0.0]
@@ -1576,8 +1660,8 @@ class TestRegressions:
             }
         )
         results = [
-            rfm_summary(df, "id", "date", granularity="1d"),
-            rfm_train_test_split(df, "id", "date", "2015-01-05", granularity="1d"),
+            rfm_summary(df, "id", "date", granularity="day"),
+            rfm_train_test_split(df, "id", "date", "2015-01-05", granularity="day"),
             rfm_summary(pl.from_pandas(df), "id", "date").to_pandas(),
         ]
         for result in results:
@@ -1653,7 +1737,7 @@ class TestRegressions:
             }
         )
         actual = collect_sorted(
-            rfm_summary(to_backend(df), "id", "date", "spend", granularity="1d")
+            rfm_summary(to_backend(df), "id", "date", "spend", granularity="day")
         )
         assert actual["monetary_value"].tolist() == [2.0]
 
@@ -1665,7 +1749,7 @@ class TestRegressions:
             "date",
             np.datetime64("2015-02-01"),
             test_period_end=transaction_data["date"].to_numpy().max(),
-            granularity="1d",
+            granularity="day",
         )
         expected = rfm_train_test_split(
             native,
@@ -1673,7 +1757,7 @@ class TestRegressions:
             "date",
             "2015-02-01",
             test_period_end="2015-02-06",
-            granularity="1d",
+            granularity="day",
         )
         assert_frame_equal(collect_sorted(actual), collect_sorted(expected))
 
@@ -1686,7 +1770,7 @@ class TestRegressions:
             "identifier",
             "date",
             observation_period_end=datetime(2015, 2, 6, 22, tzinfo=UTC),
-            granularity="1d",
+            granularity="day",
         )
         # 22:00 UTC on February 6 is already February 7 in the column's zone.
         assert_frame_equal(actual, EXPECTED_DAILY)
@@ -1694,4 +1778,4 @@ class TestRegressions:
     def test_reserved_column_name_raises(self, transaction_data):
         df = transaction_data.rename(columns={"date": "_period"})
         with pytest.raises(ValueError, match="reserved for internal use"):
-            rfm_summary(df, "identifier", "_period", granularity="1d")
+            rfm_summary(df, "identifier", "_period", granularity="day")
