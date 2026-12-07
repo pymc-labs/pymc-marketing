@@ -1129,6 +1129,17 @@ def _coord_value(value: Any) -> Any:
     return value
 
 
+def _schema_dtype(dtype: np.dtype) -> np.dtype:
+    """Map an array dtype to a dtype ``TensorSpec`` accepts.
+
+    ``TensorSpec`` rejects sized flexible string and bytes dtypes (``<U``, ``S``),
+    so they are logged as ``object`` instead.
+    """
+    if dtype.char in "US":
+        return np.dtype(object)
+    return dtype
+
+
 class DataTreeDataset(Dataset):
     """A dataset wrapping an ``xr.DataTree`` of PyMC model data.
 
@@ -1152,7 +1163,7 @@ class DataTreeDataset(Dataset):
         self._tree = tree
         self._groups = tuple(group for group in groups if group in tree)
         specs = [
-            TensorSpec(np.dtype(array.dtype), array.shape, f"{group}/{var_name}")
+            TensorSpec(_schema_dtype(array.dtype), array.shape, f"{group}/{var_name}")
             for group in self._groups
             for var_name, array in tree[group].data_vars.items()
         ]

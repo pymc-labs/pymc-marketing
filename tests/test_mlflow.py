@@ -399,6 +399,20 @@ def test_datatree_dataset_stats() -> None:
     json.dumps(profile)  # the profile must stay JSON-serializable
 
 
+def test_datatree_dataset_string_dtype() -> None:
+    """Sized string dtypes are logged as object in the schema."""
+    tree = make_model_data_tree(
+        constant_data={"labels": np.array(["tv", "radio"], dtype="<U8")}
+    )
+
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    assert [str(spec) for spec in dataset.schema.inputs] == [
+        "'constant_data/labels': Tensor('object', (2,))"
+    ]
+    assert dataset.profile["stats"] == {}
+
+
 def test_datatree_dataset_groups_selection() -> None:
     tree = make_model_data_tree(constant_data={"n_obs": np.array(5.0)})
     tree["posterior"] = xr.DataTree.from_dict(
