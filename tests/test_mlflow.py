@@ -334,7 +334,7 @@ def test_datatree_dataset_coords_summary() -> None:
         },
         "stats": {"constant_data": {"channel_data": {"min": 1.0, "max": 1.0}}},
     }
-    json.dumps(dataset.profile)  # the profile must stay JSON-serializable
+    assert json.loads(json.dumps(dataset.profile)) == dataset.profile
 
 
 def test_datatree_dataset_coords_variants() -> None:
@@ -392,7 +392,7 @@ def test_datatree_dataset_stats() -> None:
         },
         "observed_data": {"obs": {"min": 0.0, "max": 0.0}},
     }
-    json.dumps(profile)  # the profile must stay JSON-serializable
+    assert json.loads(json.dumps(profile)) == profile
 
 
 def test_datatree_dataset_source_protocol() -> None:
@@ -408,7 +408,7 @@ def test_datatree_dataset_source_protocol() -> None:
     )
     dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
     profile = dataset.profile
-    json.dumps(profile)  # timedelta and date coords must stay JSON-serializable
+    assert json.loads(json.dumps(profile)) == profile
     assert profile["coords"]["observed_data"]["lag"] == {
         "min": "86400 seconds",
         "max": "86400 seconds",
