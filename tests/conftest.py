@@ -12,9 +12,12 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 import inspect
+import json
+import os
 import re
 from contextlib import contextmanager
 from functools import partial
+from pathlib import Path
 from unittest.mock import patch
 
 import cloudpickle
@@ -150,3 +153,32 @@ def mock_pymc_sample_diverging():
             partial(mock_sample, sample_stats={"diverging": np.zeros}),
         ):
             yield
+
+
+_durations: dict[str, float] = {}
+_ran: set[str] = set()
+
+
+def pytest_runtest_logreport(report):
+    """Sum each test's setup, call and teardown time as pytest-split's --store-durations does.
+
+    Under pytest-xdist the controller receives every worker's reports.
+    """
+    _durations[report.nodeid] = _durations.get(report.nodeid, 0.0) + report.duration
+    # Only a test whose body ran has a duration: not a skipped one, nor one cut short in setup or by a cancel.
+    if report.when == "call" and (not report.skipped or hasattr(report, "wasxfail")):
+        _ran.add(report.nodeid)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Write the durations to ``$PYTEST_DURATIONS_OUT``, for scripts/merge_test_durations.py."""
+    out = os.environ.get("PYTEST_DURATIONS_OUT")
+    # Only the controller writes, or the single process of a run without xdist.
+    # An interrupted run writes nothing: pm.sample swallows the interrupt, so the test it stopped looks finished.
+    if (
+        out
+        and exitstatus != pytest.ExitCode.INTERRUPTED
+        and not hasattr(session.config, "workerinput")
+    ):
+        ran = {test: _durations[test] for test in sorted(_ran)}
+        Path(out).write_text(json.dumps(ran, indent=2) + "\n")

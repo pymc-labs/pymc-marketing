@@ -8,13 +8,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
-
-# Same portable targeting as test.yml: without it the restore lands in
-# the default ~/.pytensor compiledir and numba keys on the host CPU, so
-# the restored cache is dead weight and durations are measured cold
-env:
-  NUMBA_CPU_NAME: generic
-  PYTENSOR_FLAGS: base_compiledir=${{ github.workspace }}/.pytensor
+  actions: read  # download artifacts of other runs
 
 jobs:
   generate-durations:
@@ -23,50 +17,26 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
-      - name: Set up Python
-        run: uv python install 3.14
-      - name: Set up environment
-        run: uv venv --python 3.14
-      - name: Install dependencies
+      - name: Download the durations recorded by recent main runs
+        # The Test workflow uploads one durations-latest-* artifact per job on main (tests/conftest.py).
+        # Runs that were cancelled, ran no tests, or whose artifacts expired are skipped, up to 5 runs with artifacts.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sudo apt-get install graphviz graphviz-dev
-          uv pip install -e .[test]
-      # Read-only consumer of the same cache the test jobs maintain:
-      # restores only, never saves or deletes, so the single-writer
-      # property is untouched
-      - name: Restore PyTensor compile cache
-        id: pytensor-cache
-        uses: $/.github/actions/pytensor-cache/restore
-        with:
-          python-version: "3.14"
-      - name: Run all tests with duration tracking
-        # --no-sync: the venv must stay exactly what `uv pip install`
-        # resolved, which is the toolchain the cache was keyed on
-        # --run-slow: record real timings for slow-marked tests instead of
-        # their skip times (test_slow groups balance on this file)
-        # --clean-durations: replace the whole file each run instead of
-        # merging, so deleted tests cannot persist as phantom entries
-        run: |
-          uv run --no-sync pytest --store-durations --durations-path .test_durations --clean-durations --run-slow -v
-        continue-on-error: true  # Generate durations even if some tests fail
-      - name: Guard against truncated durations file
-        # continue-on-error is intentional above, but a hard pytest crash
-        # (segfault/OOM) would skip sessionfinish and leave a partial file;
-        # refuse to open the PR if that happened
-        run: |
-          collected=$(uv run --no-sync pytest --collect-only -q 2>/dev/null | grep -o "[0-9]* tests collected" | cut -d' ' -f1)
-          stored=$(python -c "import json; print(len(json.load(open('.test_durations'))))")
-          echo "collected=${collected} stored=${stored}"
-          if [ -z "${collected}" ] || [ "${stored}" -lt "${collected}" ]; then
-            echo "::error::Durations file is truncated (${stored} stored < ${collected} collected); not opening PR"
-            exit 1
-          fi
-      - name: Ensure newline at end of durations file
-        run: |
-          # Add newline if missing (pre-commit requirement)
-          [ -n "$(tail -c1 .test_durations)" ] && echo >> .test_durations || true
+          found=0
+          for id in $(gh run list --workflow test.yml --branch main --event push --status completed --limit 20 \
+                        --json databaseId,conclusion --jq '.[] | select(.conclusion != "cancelled") | .databaseId'); do
+            if gh run download "$id" --pattern 'durations-latest-*' --dir "runs/$id"; then
+              found=$((found + 1))
+            fi
+            [ "$found" -ge 5 ] && break
+          done
+          echo "runs with durations: $found"
+      - name: Merge them into .test_durations
+        # The median per measured test over the runs; the script needs only the standard library.
+        # It refuses to write when fewer than half as many tests as before were measured.
+        run: python3 scripts/merge_test_durations.py .test_durations runs/*
       - name: Create Pull Request
         id: cpr
         uses: peter-evans/create-pull-request@v8.1.3
