@@ -28,6 +28,13 @@ on:
      - "!docs/source/notebooks/*/dev/**.ipynb"
      - "docs/source/guide/**.ipynb"
 
+# Same portable PyTensor compilation targeting as test.yml: the numba
+# cache keys embed the host CPU model and the compiledir default is
+# per-machine, so without these the restored compile cache lands unused.
+env:
+  NUMBA_CPU_NAME: generic
+  PYTENSOR_FLAGS: base_compiledir=${{ github.workspace }}/.pytensor
+
 permissions:
   contents: read
   # actions: write: the cache-reservation backend only grants a cache
@@ -112,5 +119,31 @@ jobs:
         uv pip install -e ".[docs,test,dag]"
         uv pip list
 
+    # Read-only consumer of the PyTensor compile cache the Test workflow
+    # maintains (single-writer union published on main, #3530): restore
+    # only, never save or delete. The restore action computes the
+    # toolchain hash from the environment just installed above, so the
+    # key matches the entry test.yml published for the same
+    # pytensor/numba/llvmlite/numpy versions.
+    - name: Restore PyTensor compile cache
+      id: pytensor-cache
+      uses: $/.github/actions/pytensor-cache/restore
+      with:
+        python-version: "3.14"
+
     - name: Run notebooks
       run: uv run scripts/run_notebooks/runner.py ${{ matrix.split }}
+
+    # Measurement only: counts how many numba objects this job compiled
+    # beyond the restored cache. A large fresh-compile delta in the MMM
+    # splits would justify a notebook-owned cache namespace; a small one
+    # means the shared cache alone carries the speedup.
+    - name: Report PyTensor compile delta
+      if: always()
+      env:
+        RESTORED: ${{ steps.pytensor-cache.outputs.restored }}
+      run: |
+        after=$(ls .pytensor/numba/*.nbc 2>/dev/null | wc -l | tr -d ' ')
+        before=${RESTORED:-0}
+        echo "restored numba objects: $before"
+        echo "fresh numba compiles:   $((after - before))"
