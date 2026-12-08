@@ -57,19 +57,36 @@ jobs:
         # `lfs: true` marks splits that run notebooks loading files stored in
         # Git LFS. All three MMM splits set it because the index ranges shift
         # as notebooks are added.
+        # `cache: false` marks the MMM splits: with the restored PyTensor
+        # compile cache, the runner dies at the two memory-heaviest cells
+        # (mmm_case_study3 cross-validation, mmm_gam_options prior
+        # predictive) in every run, with or without --no-sync, while the
+        # same cells pass every time without the restore. The restore is
+        # also slower there: start-idx 30 took 31 min with it vs 24 min
+        # without, because ~43% of the MMM graphs are notebook-only and
+        # miss the test suite's cache anyway. The fast splits keep it:
+        # clv drops from 181 compiles to 44 (review of #3549).
         include:
           # MMM runs in three splits to stay under the 60 min timeout (#3179)
           - split: "--notebooks mmm --end-idx 10"
             lfs: true
+            cache: false
           - split: "--notebooks mmm --start-idx 10 --end-idx 30"
             lfs: true
+            cache: false
           - split: "--notebooks mmm --start-idx 30"
             lfs: true
+            cache: false
           - split: "--notebooks clv"
+            cache: true
           - split: "--notebooks bass"
+            cache: true
           - split: "--notebooks customer_choice"
+            cache: true
           - split: "--notebooks general"
+            cache: true
           - split: "--exclude-dirs mmm clv bass customer_choice general"
+            cache: true
     steps:
     - uses: actions/checkout@v7.0.1
       with:
@@ -125,11 +142,8 @@ jobs:
     # toolchain hash from the environment just installed above, so the
     # key matches the entry test.yml published for the same
     # pytensor/numba/llvmlite/numpy versions.
-    # Attribution experiment, step 2 of #3549: the crash-free experiment
-    # run had no restore plus --no-sync, so re-enable the restore with
-    # --no-sync held constant. If the two MMM splits crash again in the
-    # same cells, the cache load is the cost and MMM skips the restore.
     - name: Restore PyTensor compile cache
+      if: matrix.cache
       id: pytensor-cache
       uses: $/.github/actions/pytensor-cache/restore
       with:
