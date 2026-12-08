@@ -250,9 +250,11 @@ except ImportError:  # pragma: no cover
     msg = "This module requires mlflow. Install using `pip install mlflow`"
     raise ImportError(msg)
 
+from mlflow.data.code_dataset_source import CodeDatasetSource
 from mlflow.data.dataset import Dataset
-from mlflow.data.dataset_source import DatasetSource
+from mlflow.data.schema import TensorDatasetSchema
 from mlflow.entities import Metric
+from mlflow.tracking.context.registry import resolve_tags
 from mlflow.types.schema import Schema, TensorSpec
 from mlflow.utils.autologging_utils import (
     autologging_integration,
@@ -268,10 +270,8 @@ from pymc_marketing.data.idata.io import (
     remove_idata,
     save_idata,
 )
-from pymc_marketing.data.idata.profile import summarize_coords, summarize_values
 from pymc_marketing.mmm import MMM
 from pymc_marketing.mmm.evaluation import compute_summary_metrics
-from pymc_marketing.names import DEFAULT_DATA_GROUPS
 from pymc_marketing.names.mmm import Attr
 from pymc_marketing.version import __version__
 
@@ -1029,37 +1029,6 @@ def log_arviz_summary(
         mlflow.log_artifact(str(tmp_path))
 
 
-class PyMCDataDatasetSource(DatasetSource):
-    """Marker source for datasets holding data from a PyMC model's ``idata``."""
-
-    @staticmethod
-    def _get_source_type() -> str:
-        return "pymc"
-
-    def load(self) -> None:
-        """Return nothing: the underlying data is logged in the dataset itself."""
-        return None
-
-    @staticmethod
-    def _can_resolve(raw_source: Any) -> bool:
-        return False
-
-    @classmethod
-    def _resolve(cls, raw_source: Any) -> "PyMCDataDatasetSource":
-        raise NotImplementedError(
-            "PyMCDataDatasetSource cannot be resolved from a raw source"
-        )
-
-    def to_dict(self) -> dict[str, str]:
-        """Serialize the source, which carries no fields."""
-        return {}
-
-    @staticmethod
-    def from_dict(source_dict: dict[str, str]) -> "PyMCDataDatasetSource":
-        """Rebuild the source, which carries no fields."""
-        return PyMCDataDatasetSource()
-
-
 def _schema_dtype(dtype: np.dtype) -> np.dtype:
     """Map an array dtype to a dtype ``TensorSpec`` accepts.
 
@@ -1077,20 +1046,19 @@ class DataTreeDataset(Dataset):
     Unlike ``mlflow.data.from_numpy``, the schema is built explicitly, so scalars
     (0-d arrays) are represented truthfully and no inference is attempted. One
     tensor spec is created per variable of the selected groups, named
-    ``"<group>/<var>"`` with the variable's original shape.
-
-    The profile carries the variables' shapes (``vars``), a bounded summary of
-    each group's coordinates (``coords``), e.g. the date range and channel
-    labels of MMM data, and numeric ranges of the variables (``stats``), e.g.
-    the scale of the target and channels.
+    ``"<group>/<var>"`` with the variable's original shape. The profile carries
+    the variables' shapes (``vars``); the coordinates and values themselves are
+    in the logged ``idata`` artifact.
     """
 
     def __init__(
         self,
         name: str,
         tree: xr.DataTree,
-        groups: Sequence[str] = DEFAULT_DATA_GROUPS,
+        groups: Sequence[str] = ("constant_data", "observed_data"),
     ) -> None:
+        if isinstance(groups, str):
+            groups = (groups,)
         self._tree = tree
         self._groups = tuple(group for group in groups if group in tree)
         specs = [
@@ -1102,22 +1070,29 @@ class DataTreeDataset(Dataset):
             msg = f"No variables found in the selected groups: {groups}"
             raise ValueError(msg)
         self._schema = Schema(specs)
-        super().__init__(source=PyMCDataDatasetSource(), name=name)
+        super().__init__(source=CodeDatasetSource(tags=resolve_tags()), name=name)
 
     def _compute_digest(self) -> str:
         hasher = hashlib.sha256()
+        hasher.update(str(self._schema).encode())
+        hasher.update(json.dumps(self.profile, default=str).encode())
         for group in self._groups:
             for var_name, array in self._tree[group].data_vars.items():
                 hasher.update(f"{group}/{var_name}".encode())
-                hasher.update(np.ascontiguousarray(array.to_numpy()).tobytes())
+                values = array.to_numpy()
+                if values.dtype.kind in "OSU":
+                    # Object arrays hash memory addresses; hash their strings.
+                    values = values.astype(str)
+                hasher.update(np.ascontiguousarray(values))
         return hasher.hexdigest()[:8]
 
     def to_dict(self) -> dict[str, str]:
         """Serialize the dataset, including its schema and profile."""
+        tensor_schema = TensorDatasetSchema(features=self._schema)
         return {
             **super().to_dict(),
-            "schema": str(self._schema),
-            "profile": json.dumps(self.profile),
+            "schema": json.dumps(tensor_schema.to_dict()),
+            "profile": json.dumps(self.profile, default=str),
         }
 
     @staticmethod
@@ -1132,7 +1107,7 @@ class DataTreeDataset(Dataset):
 
     @property
     def profile(self) -> dict[str, Any]:
-        """Variable shapes, coordinate summaries, and numeric ranges, keyed by group."""
+        """The variables' shapes, keyed by group."""
         return {
             "vars": {
                 group: {
@@ -1141,23 +1116,13 @@ class DataTreeDataset(Dataset):
                 }
                 for group in self._groups
             },
-            "coords": {
-                group: summarize_coords(self._tree[group])
-                for group in self._groups
-                if self._tree[group].coords
-            },
-            "stats": {
-                group: summarize_values(self._tree[group])
-                for group in self._groups
-                if summarize_values(self._tree[group])
-            },
         }
 
 
 def log_metadata(
     model: Model | None,
     idata: xr.DataTree,
-    groups: Sequence[str] = DEFAULT_DATA_GROUPS,
+    groups: Sequence[str] = ("constant_data", "observed_data"),
 ) -> None:
     """Log the metadata of the data used in the model to MLflow.
 
@@ -1178,6 +1143,8 @@ def log_metadata(
         of the data.
 
     """
+    if isinstance(groups, str):
+        groups = (groups,)
     if not any(group in idata and len(idata[group].data_vars) for group in groups):
         return
 
@@ -1192,8 +1159,8 @@ def log_model_graph(model: Model, path: str | Path) -> None:
 
     Parameters
     ----------
-    model : Model, optional
-        The PyMC model object. Unused; kept for call-site compatibility.
+    model : Model
+        The PyMC model object.
     path : str | Path
         Name of the logged artifact without the ``.pdf`` extension, which Graphviz
         appends: ``"model_graph"`` is logged as ``model_graph.pdf``. Any directory
@@ -1260,8 +1227,8 @@ def log_types_of_parameters(model: Model) -> None:
 
     Parameters
     ----------
-    model : Model, optional
-        The PyMC model object. Unused; kept for call-site compatibility.
+    model : Model
+        The PyMC model object.
 
     """
     mlflow.log_param("n_free_RVs", len(model.free_RVs))
@@ -1275,8 +1242,8 @@ def log_likelihood_type(model: Model) -> None:
 
     Parameters
     ----------
-    model : Model, optional
-        The PyMC model object. Unused; kept for call-site compatibility.
+    model : Model
+        The PyMC model object.
 
     """
     observed_RVs_types = [_get_random_variable_name(rv) for rv in model.observed_RVs]
@@ -1298,8 +1265,8 @@ def log_model_derived_info(model: Model) -> None:
 
     Parameters
     ----------
-    model : Model, optional
-        The PyMC model object. Unused; kept for call-site compatibility.
+    model : Model
+        The PyMC model object.
 
     """
     log_types_of_parameters(model)

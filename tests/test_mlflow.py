@@ -11,7 +11,6 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-import datetime
 import functools
 import json
 import logging
@@ -36,6 +35,7 @@ import pymc.dims as pmd
 import pytest
 import xarray as xr
 from mlflow.client import MlflowClient
+from mlflow.data.schema import TensorDatasetSchema
 from pymc.backends.base import IBaseTrace
 from pymc.exceptions import SamplingError
 from pymc_extras.prior import Prior
@@ -45,7 +45,6 @@ from pymc_marketing.bass import BassModel
 from pymc_marketing.clv import BetaGeoModel
 from pymc_marketing.clv.models.basic import CLVModel
 from pymc_marketing.data.idata.io import load_idata
-from pymc_marketing.data.idata.profile import MAX_COORD_LABELS
 from pymc_marketing.mlflow import (
     _idata_artifact_name,
     autolog,
@@ -69,6 +68,12 @@ from pymc_marketing.version import __version__
 
 seed = sum(map(ord, "mlflow-with-pymc"))
 rng = np.random.default_rng(seed)
+
+
+def parsed_schema_names(dataset) -> list[str]:
+    """The schema as MLflow stores it, i.e. through JSON and back."""
+    schema = TensorDatasetSchema.from_dict(json.loads(dataset.schema))
+    return [spec.name for spec in schema.features.inputs]
 
 
 def _unwrap_autolog() -> None:
@@ -231,15 +236,13 @@ def test_log_with_data_in_likelihood(model_with_data_in_likelihood) -> None:
     profile = json.loads(inputs[0].dataset.profile)
 
     assert inputs[0].dataset.name == "inference_data"
-    assert inputs[0].dataset.schema
-    assert profile["vars"] == {
-        "constant_data": {},
-        "observed_data": {"obs": [15]},
+    assert parsed_schema_names(inputs[0].dataset) == ["observed_data/obs"]
+    assert profile == {
+        "vars": {
+            "constant_data": {},
+            "observed_data": {"obs": [15]},
+        },
     }
-    assert profile["coords"] == {
-        "observed_data": {"obs_id": {"values": list(range(15))}},
-    }
-    assert set(profile["stats"]["observed_data"]) == {"obs"}
 
     assert run_data.params["likelihood"] == "Normal"
     assert run_data.params["n_free_RVs"] == "2"
@@ -302,6 +305,43 @@ def test_datatree_dataset_digest() -> None:
     assert pmm_mlflow.DataTreeDataset("a", tree).digest != changed.digest
 
 
+def test_datatree_dataset_digest_object_arrays() -> None:
+    """Object arrays hash their values, not memory addresses."""
+    first = pmm_mlflow.DataTreeDataset(
+        "a",
+        make_model_data_tree(
+            constant_data={"labels": np.array(["tv", "radio"], dtype=object)}
+        ),
+    )
+    second = pmm_mlflow.DataTreeDataset(
+        "a",
+        make_model_data_tree(
+            constant_data={"labels": np.array(["tv", "radio"], dtype=object)}
+        ),
+    )
+    changed = pmm_mlflow.DataTreeDataset(
+        "a",
+        make_model_data_tree(
+            constant_data={"labels": np.array(["tv", "press"], dtype=object)}
+        ),
+    )
+
+    assert first.digest == second.digest
+    assert first.digest != changed.digest
+
+
+def test_datatree_dataset_digest_schema() -> None:
+    """The digest changes when the schema changes, e.g. renamed coordinates."""
+    same = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    )
+    renamed = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs_renamed": np.zeros(15)})
+    )
+
+    assert same.digest != renamed.digest
+
+
 def test_datatree_dataset_no_variables_raises() -> None:
     tree = make_model_data_tree()
 
@@ -309,7 +349,8 @@ def test_datatree_dataset_no_variables_raises() -> None:
         pmm_mlflow.DataTreeDataset("inference_data", tree)
 
 
-def test_datatree_dataset_coords_summary() -> None:
+def test_datatree_dataset_profile() -> None:
+    """The profile carries the variables' shapes, keyed by group."""
     ds = xr.Dataset(
         {"channel_data": (("date", "channel"), np.ones((4, 2)))},
         coords={
@@ -323,108 +364,21 @@ def test_datatree_dataset_coords_summary() -> None:
 
     assert dataset.profile == {
         "vars": {"constant_data": {"channel_data": [4, 2]}, "observed_data": {}},
-        "coords": {
-            "constant_data": {
-                "date": {
-                    "min": "2023-01-01T00:00:00",
-                    "max": "2023-01-04T00:00:00",
-                    "n": 4,
-                },
-                "channel": {"values": ["tv", "radio"]},
-            }
-        },
-        "stats": {"constant_data": {"channel_data": {"min": 1.0, "max": 1.0}}},
     }
     assert json.loads(json.dumps(dataset.profile)) == dataset.profile
 
 
-def test_datatree_dataset_coords_variants() -> None:
-    """Datetime64 arrays, timestamp objects, and over-limit categoricals."""
-    ds = xr.Dataset(
-        {"x": (("d", "t"), np.ones((2, 3)))},
-        coords={
-            "d": np.array(["2023-01-01", "2023-01-02"], dtype="datetime64[ns]"),
-            "t": np.array(
-                [
-                    pd.Timestamp("2023-01-01"),
-                    pd.Timestamp("2023-01-02"),
-                    pd.Timestamp("2023-01-03"),
-                ],
-                dtype=object,
-            ),
-            "big": [f"geo_{i}" for i in range(MAX_COORD_LABELS + 1)],
-        },
-    )
-    tree = xr.DataTree.from_dict({"constant_data": ds, "observed_data": xr.Dataset()})
-
-    profile = pmm_mlflow.DataTreeDataset("inference_data", tree).profile
-    coords = profile["coords"]["constant_data"]
-
-    assert coords["d"] == {
-        "min": "2023-01-01T00:00:00",
-        "max": "2023-01-02T00:00:00",
-        "n": 2,
-    }
-    assert coords["t"] == {
-        "min": "2023-01-01T00:00:00",
-        "max": "2023-01-03T00:00:00",
-        "n": 3,
-    }
-    assert coords["big"] == {"n": MAX_COORD_LABELS + 1}
-    assert profile["stats"]["constant_data"] == {"x": {"min": 1.0, "max": 1.0}}
-
-
-def test_datatree_dataset_stats() -> None:
-    tree = make_model_data_tree(
-        constant_data={
-            "scale": np.array(2.5),
-            "spend": np.array([1.0, np.nan, 3.0]),
-            "labels": np.array(["a", "b"], dtype=object),
-        },
-        observed_data={"obs": np.zeros(4)},
-    )
-
-    profile = pmm_mlflow.DataTreeDataset("inference_data", tree).profile
-
-    assert profile["stats"] == {
-        "constant_data": {
-            "scale": {"min": 2.5, "max": 2.5},
-            "spend": {"min": 1.0, "max": 3.0, "n_nan": 1},
-        },
-        "observed_data": {"obs": {"min": 0.0, "max": 0.0}},
-    }
-    assert json.loads(json.dumps(profile)) == profile
-
-
-def test_datatree_dataset_source_protocol() -> None:
-    observed = xr.Dataset(
-        {"obs": ("obs_dim", np.zeros(3))},
-        coords={
-            "lag": np.array([np.timedelta64(1, "D")]),
-            "when": np.array([datetime.date(2023, 1, 1)], dtype=object),
-        },
-    )
-    tree = xr.DataTree.from_dict(
-        {"constant_data": xr.Dataset(), "observed_data": observed}
-    )
+def test_datatree_dataset_source() -> None:
+    """The source records the code lineage, like ``from_numpy`` does."""
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(3)})
     dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
-    profile = dataset.profile
-    assert json.loads(json.dumps(profile)) == profile
-    assert profile["coords"]["observed_data"]["lag"] == {
-        "min": "86400 seconds",
-        "max": "86400 seconds",
-        "n": 1,
-    }
-    assert profile["coords"]["observed_data"]["when"] == {"values": ["2023-01-01"]}
 
     source = dataset.source
-    assert source._get_source_type() == "pymc"
-    assert source.to_dict() == {}
-    assert source.from_dict({}) is not None
-    assert source.load() is None
-    assert source._can_resolve("x") is False
-    with pytest.raises(NotImplementedError):
-        source._resolve("x")
+    assert source._get_source_type() == "code"
+    tags = source.to_dict()["tags"]
+    assert "mlflow.source.name" in tags
+    assert "mlflow.source.type" in tags
+
     with pytest.raises(NotImplementedError):
         pmm_mlflow.DataTreeDataset.from_dict({})
 
@@ -440,7 +394,6 @@ def test_datatree_dataset_string_dtype() -> None:
     assert [str(spec) for spec in dataset.schema.inputs] == [
         "'constant_data/labels': Tensor('object', (2,))"
     ]
-    assert dataset.profile["stats"] == {}
 
 
 def test_datatree_dataset_groups_selection() -> None:
@@ -458,13 +411,20 @@ def test_datatree_dataset_groups_selection() -> None:
             "constant_data": {"n_obs": []},
             "posterior": {"mu": [1]},
         },
-        "coords": {},
-        "stats": {
-            "constant_data": {"n_obs": {"min": 5.0, "max": 5.0}},
-            "posterior": {"mu": {"min": 0.0, "max": 0.0}},
-        },
     }
     assert "posterior/mu" in str(dataset.schema)
+
+
+def test_log_metadata_string_groups() -> None:
+    """A single group passed as a string selects that group, not nothing."""
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(15)})
+
+    mlflow.set_experiment("pymc-marketing-test-suite-string-groups")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(model=None, idata=tree, groups="observed_data")
+
+    profile = json.loads(get_run_data(run.info.run_id).inputs[0].dataset.profile)
+    assert profile == {"vars": {"observed_data": {"obs": [15]}}}
 
 
 def test_log_metadata_direct_tree() -> None:
@@ -482,16 +442,14 @@ def test_log_metadata_direct_tree() -> None:
     assert len(inputs) == 1
     dataset = inputs[0].dataset
     assert dataset.name == "inference_data"
-    assert dataset.schema
+    assert parsed_schema_names(dataset) == [
+        "constant_data/n_obs",
+        "observed_data/obs",
+    ]
     assert json.loads(dataset.profile) == {
         "vars": {
             "constant_data": {"n_obs": []},
             "observed_data": {"obs": [15]},
-        },
-        "coords": {},
-        "stats": {
-            "constant_data": {"n_obs": {"min": 5.0, "max": 5.0}},
-            "observed_data": {"obs": {"min": 0.0, "max": 0.0}},
         },
     }
 
@@ -925,14 +883,12 @@ def test_autolog_mmm(idata_format, mmm, toy_X, toy_y) -> None:
     if "channel_scale" in idata.constant_data:
         expected_constant_data["channel_scale"] = [2]
 
-    assert profile["vars"] == {
-        "constant_data": expected_constant_data,
-        "observed_data": {"y": [135]},
+    assert profile == {
+        "vars": {
+            "constant_data": expected_constant_data,
+            "observed_data": {"y": [135]},
+        },
     }
-    # A datetime coordinate is summarized, e.g. the training window
-    assert any(
-        "min" in summary for summary in profile["coords"]["constant_data"].values()
-    )
 
 
 def test_log_with_scalar_data() -> None:
@@ -949,17 +905,17 @@ def test_log_with_scalar_data() -> None:
 
     assert len(inputs) == 1
     assert inputs[0].dataset.name == "inference_data"
-    assert inputs[0].dataset.schema
+    assert parsed_schema_names(inputs[0].dataset) == [
+        "constant_data/n_obs",
+        "observed_data/obs",
+    ]
     profile = json.loads(inputs[0].dataset.profile)
-    assert profile["vars"] == {
-        "constant_data": {"n_obs": []},
-        "observed_data": {"obs": [5]},
+    assert profile == {
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "observed_data": {"obs": [5]},
+        },
     }
-    assert profile["coords"] == {
-        "observed_data": {"obs_dim_0": {"values": [0, 1, 2, 3, 4]}},
-    }
-    assert profile["stats"]["constant_data"] == {"n_obs": {"min": 5.0, "max": 5.0}}
-    assert set(profile["stats"]["observed_data"]) == {"obs"}
 
 
 def test_log_mmm_configuration_keeps_large_lift_metadata_as_artifact(mmm, mocker):

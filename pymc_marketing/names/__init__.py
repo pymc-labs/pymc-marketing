@@ -33,16 +33,10 @@ class Group:
     """InferenceData groups that more than one model writes.
 
     :class:`~pymc_marketing.model_builder.ModelBuilder` and the experimental
-    ``SCM`` both store their training data in ``FIT_DATA``. The standard PyMC
-    groups that describe the data a model was fit with are collected in
-    :data:`DEFAULT_DATA_GROUPS`.
+    ``SCM`` both store their training data in ``FIT_DATA``.
     """
 
     FIT_DATA: Final = "fit_data"
-
-
-DEFAULT_DATA_GROUPS: Final = ("constant_data", "observed_data")
-"""The ``idata`` groups that describe the data a model was fit with."""
 
 
 class Attr:
