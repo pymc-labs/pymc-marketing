@@ -125,15 +125,15 @@ jobs:
     # toolchain hash from the environment just installed above, so the
     # key matches the entry test.yml published for the same
     # pytensor/numba/llvmlite/numpy versions.
-    # TEMPORARY: restore disabled for the isolation experiment in #3549
-    # (review feedback): the two crashing MMM splits died 9/9 in the same
-    # two cells with the restore in place, so run without it to split the
-    # generic-CPU env from the cache load as the cause.
-    # - name: Restore PyTensor compile cache
-    #   id: pytensor-cache
-    #   uses: $/.github/actions/pytensor-cache/restore
-    #   with:
-    #     python-version: "3.14"
+    # Attribution experiment, step 2 of #3549: the crash-free experiment
+    # run had no restore plus --no-sync, so re-enable the restore with
+    # --no-sync held constant. If the two MMM splits crash again in the
+    # same cells, the cache load is the cost and MMM skips the restore.
+    - name: Restore PyTensor compile cache
+      id: pytensor-cache
+      uses: $/.github/actions/pytensor-cache/restore
+      with:
+        python-version: "3.14"
 
     - name: Run notebooks
       run: uv run --no-sync scripts/run_notebooks/runner.py ${{ matrix.split }}
