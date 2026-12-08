@@ -43,6 +43,12 @@ Run notebooks from index 2 to 5 (3rd to 5th notebook) in notebooks/mmm directory
 ```terminal
 python scripts/run_notebooks/runner.py --notebooks mmm --start-idx 2 --end-idx 5
 ```
+
+Print the notebooks a selection resolves to, without running them:
+
+```terminal
+python scripts/run_notebooks/runner.py --notebooks mmm --list
+```
 """
 
 # Monkey-patch nbclient to handle display_id=None for widget updates.
@@ -82,9 +88,12 @@ HERE = Path(__file__).parent
 KERNEL_NAME: str = "python3"
 DOC_SOURCE = Path("docs/source")
 NOTEBOOKS_PATH = DOC_SOURCE / "notebooks"
-_NOTEBOOKS: list[Path] = list(NOTEBOOKS_PATH.glob("*/*.ipynb"))
-_NOTEBOOKS.append(DOC_SOURCE / "guide" / "benefits" / "model_deployment.ipynb")
-_NOTEBOOKS.append(DOC_SOURCE / "guide" / "mmm" / "mmm_learning_path.ipynb")
+
+# Guide notebooks live outside `notebooks/` but are rendered on the website
+GUIDE_NOTEBOOKS: list[Path] = [
+    DOC_SOURCE / "guide" / "benefits" / "model_deployment.ipynb",
+    DOC_SOURCE / "guide" / "mmm" / "mmm_learning_path.ipynb",
+]
 
 # Notebooks to exclude from testing (relative to repo root)
 BLACKLIST: set[str] = {
@@ -102,7 +111,25 @@ def filter_blacklist(notebooks: list[Path]) -> list[Path]:
     return [nb for nb in notebooks if str(nb) not in BLACKLIST]
 
 
-NOTEBOOKS: list[Path] = filter_blacklist(_NOTEBOOKS)
+def filter_dev_notebooks(notebooks: list[Path]) -> list[Path]:
+    """Remove dev drafts, which are not part of the rendered website."""
+    return [nb for nb in notebooks if "dev" not in nb.parts[:-1]]
+
+
+def discover_notebooks() -> list[Path]:
+    """All website notebooks the runner could test, before exclusions.
+
+    Searches recursively so notebooks in new subdirectories are picked up,
+    unlike the previous one-level glob that silently skipped `dev/`.
+    """
+    notebooks = [
+        nb
+        for nb in NOTEBOOKS_PATH.rglob("*.ipynb")
+        if ".ipynb_checkpoints" not in nb.parts
+    ]
+    notebooks.extend(GUIDE_NOTEBOOKS)
+    return filter_dev_notebooks(sorted(notebooks))
+
 
 INJECTED_CODE_FILE = HERE / "injected.py"
 INJECTED_CODE = INJECTED_CODE_FILE.read_text()
@@ -200,7 +227,7 @@ def run_parameters(
     return [to_mock(notebook_path) for notebook_path in notebook_paths]
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description="Run notebooks.")
     parser.add_argument(
         "--notebooks",
@@ -233,12 +260,17 @@ def parse_args():
         help=f"Jupyter kernel name to use (default: {KERNEL_NAME}).",
     )
     parser.add_argument(
+        "--list",
+        action="store_true",
+        help="Print the resolved notebooks, one per line, and exit.",
+    )
+    parser.add_argument(
         "--parallel/no-parallel",
         dest="parallel",
         action="store_true",
         default=False,
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def expand_directories(notebooks):
@@ -257,25 +289,36 @@ def expand_directories(notebooks):
     return expanded
 
 
+def select_notebooks(
+    notebooks: list[str | Path] | None = None,
+    exclude_dirs: list[str] | None = None,
+    start_idx: int = 0,
+    end_idx: int | None = None,
+) -> list[Path]:
+    """Resolve a CLI-style selection to the final list of notebooks to run."""
+    to_run = [Path(nb) for nb in notebooks] if notebooks else discover_notebooks()
+    to_run = expand_directories(to_run)
+    to_run = filter_blacklist(to_run)
+    to_run = filter_dev_notebooks(to_run)
+    if exclude_dirs:
+        excluded_paths = {NOTEBOOKS_PATH / directory for directory in exclude_dirs}
+        to_run = [nb for nb in to_run if nb.parent not in excluded_paths]
+    return sorted(to_run)[start_idx:end_idx]
+
+
 if __name__ == "__main__":
-    notebooks_to_run = NOTEBOOKS
-
     args = parse_args()
-    if args.notebooks:
-        notebooks_to_run = [Path(notebook) for notebook in args.notebooks]
+    notebooks_to_run = select_notebooks(
+        notebooks=args.notebooks,
+        exclude_dirs=args.exclude_dirs,
+        start_idx=args.start_idx,
+        end_idx=args.end_idx,
+    )
 
-    notebooks_to_run = expand_directories(notebooks_to_run)
-    notebooks_to_run = filter_blacklist(notebooks_to_run)
-
-    if args.exclude_dirs:
-        excluded_paths = {NOTEBOOKS_PATH / directory for directory in args.exclude_dirs}
-        notebooks_to_run = [
-            nb for nb in notebooks_to_run if nb.parent not in excluded_paths
-        ]
-
-    notebooks_to_run = sorted(notebooks_to_run)
-
-    notebooks_to_run = notebooks_to_run[args.start_idx : args.end_idx]
+    if args.list:
+        for notebook in notebooks_to_run:
+            print(notebook)
+        raise SystemExit(0)
 
     def parallel_run():
         return Parallel(n_jobs=-1)(
