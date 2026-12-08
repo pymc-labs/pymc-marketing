@@ -19,6 +19,8 @@ import numpy as np
 import pandas
 import xarray
 
+from pymc_marketing.clv._narwhals_utils import TIME_UNIT_DAYS
+
 # Re-exported: the RFM functions lived in this module before they moved to ``rfm``.
 from pymc_marketing.clv.rfm import (  # noqa: F401
     rfm_segments,
@@ -30,20 +32,13 @@ from pymc_marketing.names.clv import Col, Dim
 
 __all__ = ["customer_lifetime_value", "to_xarray"]
 
-# Periods of each ``time_unit`` in a month. DAYS_IN_MONTH is the average calendar
-# month (365.25 / 12): a flat 30 days understates a year by 5.25 days and inflates
-# CLV for daily and weekly units. The names are the ones the RFM functions take, the
-# letters the older pandas aliases.
+# Periods of each ``time_unit`` in a month, from the unit lengths the RFM functions
+# use: the average calendar month (365.25 / 12), since a flat 30 days understates a
+# year by 5.25 days and inflates CLV for daily and weekly units. The letters are the
+# older pandas aliases.
 _PERIODS_PER_MONTH = {
-    "day": DAYS_IN_MONTH,
-    "week": DAYS_IN_MONTH / DAYS_IN_WEEK,
-    "month": 1.0,
-    "quarter": 1 / 3,
-    "year": 1 / 12,
-    "D": DAYS_IN_MONTH,
-    "W": DAYS_IN_MONTH / DAYS_IN_WEEK,
-    "M": 1.0,
-}
+    unit: DAYS_IN_MONTH / days for unit, days in TIME_UNIT_DAYS.items()
+} | {"D": DAYS_IN_MONTH, "W": DAYS_IN_MONTH / DAYS_IN_WEEK, "M": 1.0}
 
 
 def _resolve_dims(ndim: int, dims: tuple[str, ...]) -> tuple[str, ...]:

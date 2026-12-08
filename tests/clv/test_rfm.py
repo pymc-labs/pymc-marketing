@@ -343,10 +343,13 @@ def test_coerce_period_end_rejects_periods_longer_than_a_day(freq):
         _coerce_period_end(pd.Period("2015-01", freq), None, "train_period_end")
 
 
-def test_coerce_period_end_reads_naive_values_as_wall_clock_time():
+def test_coerce_period_end_reads_values_as_wall_clock_time():
     """The column is bucketed by its wall-clock time, so a naive end is too."""
     value = _coerce_period_end("2015-02-28", "Asia/Tokyo", "observation_period_end")
     assert value == datetime(2015, 2, 28)
+    # An aware value on a naive column keeps the time it shows.
+    aware = datetime(2015, 2, 28, 23, 0, tzinfo=UTC)
+    assert _coerce_period_end(aware, None, "x") == datetime(2015, 2, 28, 23, 0)
 
 
 def test_coerce_period_end_negative_fixed_offset_column():
@@ -825,7 +828,7 @@ class TestCrossBackendSegments:
                 granularity="day",
             )
 
-    def test_single_bin_raises_like_pandas_qcut(self, to_backend):
+    def test_single_bin_raises(self, to_backend):
         df = pd.DataFrame(
             {
                 "id": [1, 2, 3, 4],
@@ -833,7 +836,7 @@ class TestCrossBackendSegments:
                 "spend": [1.0, 1.0, 1.0, 1.0],
             }
         )
-        with pytest.raises(ValueError, match="Bin labels must be one fewer"):
+        with pytest.raises(ValueError, match="recency has a single distinct value"):
             rfm_segments(to_backend(df), "id", "date", "spend", granularity="day")
 
 
@@ -1178,16 +1181,58 @@ class TestNewApi:
         )
         assert actual["T"].tolist() == [58.0, 56.0, 8.0]
 
-    def test_time_zone_mismatch_raises(self, to_backend):
-        naive = pd.DataFrame({"id": [1], "date": pd.to_datetime(["2015-01-01"])})
-        with pytest.raises(ValueError, match="aware but the datetime column is naive"):
+    def test_aware_period_end_on_a_naive_column(self, to_backend):
+        """The value's own wall-clock time counts, as on main."""
+        df = pd.DataFrame(
+            {
+                "id": [1, 1, 2],
+                "date": pd.to_datetime(["2015-01-01", "2015-01-09", "2015-01-12"]),
+            }
+        )
+        actual = collect_sorted(
             rfm_summary(
-                to_backend(naive),
+                to_backend(df),
                 "id",
                 "date",
-                observation_period_end=datetime(2015, 1, 2, tzinfo=UTC),
-                granularity="day",
+                observation_period_end=pd.Timestamp("2015-02-01 23:00", tz="UTC"),
             )
+        )
+        assert actual["T"].tolist() == [31.0, 20.0]
+
+    @pytest.mark.parametrize(
+        "granularity, train_end",
+        [
+            # T and test_T count February as training, so its purchases are too.
+            ("month", "2015-02-15"),
+            # A purchase later on the training end's day is still a training one.
+            ("day", "2015-02-20 08:00"),
+        ],
+    )
+    def test_the_split_is_between_whole_periods(
+        self, to_backend, granularity, train_end
+    ):
+        """Customer 1 buys on 20 February, after the training end but in its period."""
+        df = pd.DataFrame(
+            {
+                "id": [1, 1, 2, 2],
+                "date": pd.to_datetime(
+                    [
+                        "2015-01-10",
+                        "2015-02-20 12:00",
+                        "2015-01-05",
+                        "2015-04-02",
+                    ],
+                    format="ISO8601",
+                ),
+            }
+        )
+        actual = collect_sorted(
+            rfm_train_test_split(
+                to_backend(df), "id", "date", train_end, granularity=granularity
+            )
+        )
+        assert actual["frequency"].tolist() == [1.0, 0.0]
+        assert actual["test_frequency"].tolist() == [0.0, 1.0]
 
     def test_date_column(self):
         df = pl.DataFrame({"id": [1, 1], "date": [date(2015, 1, 1), date(2015, 1, 8)]})
@@ -1309,12 +1354,17 @@ def reference_split(
     df: pd.DataFrame, time_unit: str, train_end: str, test_end: str | None
 ) -> pd.DataFrame:
     freq = REFERENCE_FREQ[time_unit]
-    in_test = df["date"] > pd.Timestamp(train_end)
+    # The split is between whole periods.
+    df = df.assign(period=df["date"].dt.to_period(freq))
+    train_period = pd.Timestamp(train_end).to_period(freq)
+    in_test = df["period"] > train_period
     if test_end is not None:
-        in_test &= df["date"] <= pd.Timestamp(test_end)
-    test = df[in_test].assign(period=df["date"].dt.to_period(freq))
+        in_test &= df["period"] <= pd.Timestamp(test_end).to_period(freq)
+    test = df[in_test]
     result = reference_summary(
-        df[df["date"] <= pd.Timestamp(train_end)], time_unit, end=train_end
+        df[df["period"] <= train_period].drop(columns="period"),
+        time_unit,
+        end=train_end,
     ).set_index("customer_id")
     test_frequency = test.groupby("id")["period"].nunique()
     result["test_frequency"] = (

@@ -33,15 +33,16 @@ import numpy as np
 import pandas
 from narwhals.stable.v2.typing import IntoFrameT
 
+from pymc_marketing.constants import DAYS_IN_MONTH, DAYS_IN_WEEK, DAYS_IN_YEAR
 from pymc_marketing.names.clv import Col
 
 # Mean length in days of each time unit.
 TIME_UNIT_DAYS: dict[str, float] = {
     "day": 1.0,
-    "week": 7.0,
-    "month": 30.4375,  # 365.25 / 12
-    "quarter": 91.3125,  # 365.25 / 4
-    "year": 365.25,
+    "week": float(DAYS_IN_WEEK),
+    "month": DAYS_IN_MONTH,
+    "quarter": DAYS_IN_YEAR / 4,
+    "year": DAYS_IN_YEAR,
 }
 # Calendar units, whose length in days varies from one period to the next.
 _CALENDAR_UNITS = ("month", "quarter", "year")
@@ -321,9 +322,9 @@ def _coerce_period_end(
 
     Accepts ``datetime``, ``date``, ISO-8601 strings, ``numpy.datetime64``,
     ``pandas.Timestamp`` and a ``pandas.Period`` of a day or less. Values line up
-    with the wall-clock buckets of :func:`_prepare_transactions`: an aware value is
-    converted to the column's zone and stripped, and a naive value is read as
-    wall-clock time in that zone.
+    with the wall-clock buckets of :func:`_prepare_transactions`: on an aware column
+    an aware value is converted to the column's zone, and otherwise a value is read
+    as the wall-clock time it shows.
     """
     if value is pandas.NaT or (isinstance(value, np.datetime64) and np.isnat(value)):
         raise ValueError(f"{name} is missing ({value!r}); pass a date or datetime.")
@@ -358,15 +359,9 @@ def _coerce_period_end(
             f"pandas.Timestamp or pandas.Period, got {type(value).__name__}."
         )
 
-    value_is_aware = value.tzinfo is not None
-    if value_is_aware and column_time_zone is None:
-        raise ValueError(
-            f"{name} is time-zone aware but the datetime column is naive; pass a "
-            "naive value or localise the column."
-        )
-    if value_is_aware:
-        value = value.astimezone(_zone(str(column_time_zone))).replace(tzinfo=None)
-    return value
+    if value.tzinfo is not None and column_time_zone is not None:
+        value = value.astimezone(_zone(column_time_zone))
+    return value.replace(tzinfo=None)
 
 
 def _collect_small(frame: nw.LazyFrame[Any]) -> nw.DataFrame[Any]:

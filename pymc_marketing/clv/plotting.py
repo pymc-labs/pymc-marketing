@@ -27,6 +27,7 @@ from arviz_stats.ecdf_utils import (
     simulate_confidence_bands,
 )
 from matplotlib.lines import Line2D
+from narwhals.stable.v2.typing import IntoFrame
 
 from pymc_marketing.clv import BetaGeoModel, ParetoNBDModel
 from pymc_marketing.clv._narwhals_utils import (
@@ -373,17 +374,20 @@ def plot_probability_alive_matrix(
 
 
 # pandas period alias of each time unit, for the optional date index.
-_PERIOD_ALIASES = {"day": "D", "week": "W", "month": "M", "quarter": "Q", "year": "Y"}
+_PERIOD_ALIASES = {"day": "D", "month": "M", "quarter": "Q", "year": "Y"}
+# pandas names a week by its last day, the day before ``week_start``.
+_WEEK_ENDS = ("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")
 
 
 def _expected_cumulative_transactions(
-    model,
-    transactions,
+    model: BetaGeoModel | ParetoNBDModel,
+    transactions: IntoFrame,
     customer_id_col: str,
     datetime_col: str,
     t: int,
     granularity: str | None = None,
     time_unit: str = "day",
+    week_start: str | None = None,
     set_index_date: bool = False,
 ) -> pd.DataFrame:
     """
@@ -418,6 +422,9 @@ def _expected_cumulative_transactions(
         Unit the model was fitted in. Default ``"day"``. It must be the period of
         ``granularity`` or a whole number of them, as with daily periods and a
         model in weeks; the result then has one row per ``time_unit``.
+    week_start : string, optional
+        First day of the week for weekly periods, e.g. ``"sunday"``. Default
+        ``"monday"``.
     set_index_date: bool, optional
         Set to True to return a dataframe with a period index.
 
@@ -433,7 +440,7 @@ def _expected_cumulative_transactions(
     A Note on Implementing the Pareto/NBD Model in MATLAB.
     http://brucehardie.com/notes/008/
     """
-    spec = _resolve_time_spec(granularity, time_unit, None)
+    spec = _resolve_time_spec(granularity, time_unit, week_start)
     period_days = TIME_UNIT_DAYS[spec.unit]
     step = TIME_UNIT_DAYS[spec.time_unit] / period_days
     if not step.is_integer():
@@ -493,10 +500,13 @@ def _expected_cumulative_transactions(
     # One row per time unit: the last period of each.
     index: pd.Index | range = range(t // step)
     if set_index_date:
+        freq = (
+            f"W-{_WEEK_ENDS[spec.week_start_offset]}"
+            if spec.unit == "week"
+            else _PERIOD_ALIASES[spec.unit]
+        )
         index = pd.period_range(
-            pd.Timestamp("1970-01-01") + pd.Timedelta(days=start),
-            periods=t,
-            freq=_PERIOD_ALIASES[spec.unit],
+            pd.Timestamp("1970-01-01") + pd.Timedelta(days=start), periods=t, freq=freq
         )[step - 1 :: step]
     return pd.DataFrame(
         {"actual": actual[step - 1 :: step], "predicted": predicted[step - 1 :: step]},
@@ -505,8 +515,8 @@ def _expected_cumulative_transactions(
 
 
 def plot_expected_purchases_over_time(
-    model,
-    purchase_history,
+    model: BetaGeoModel | ParetoNBDModel,
+    purchase_history: IntoFrame,
     customer_id_col: str,
     datetime_col: str,
     t: int,
@@ -515,6 +525,7 @@ def plot_expected_purchases_over_time(
     *,
     granularity: str | None = None,
     time_unit: str = "day",
+    week_start: str | None = None,
     set_index_date: bool = False,
     title: str | None = None,
     xlabel: str = "Time Periods",
@@ -562,6 +573,9 @@ def plot_expected_purchases_over_time(
         ``granularity`` or a whole number of them; the plot then has one point per
         ``time_unit``. Daily periods with a model in weeks work; daily periods with
         a model in months do not, because a month is no whole number of days.
+    week_start : string, optional
+        First day of the week for weekly periods, e.g. ``"sunday"``. Default
+        ``"monday"``. Use the value the model's data was summarized with.
     set_index_date : bool, optional
         Set to True to plot against calendar periods instead of period numbers.
     title : str, optional
@@ -596,6 +610,7 @@ def plot_expected_purchases_over_time(
         t=t,
         granularity=granularity,
         time_unit=time_unit,
+        week_start=week_start,
         set_index_date=set_index_date,
     )
 

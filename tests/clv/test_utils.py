@@ -441,6 +441,26 @@ def test_expected_cumulative_transactions_on_duckdb_without_pyarrow(
     assert_frame_equal(actual, expected)
 
 
+def test_expected_cumulative_transactions_week_start(fitted_bg, cdnow_trans):
+    """Weeks start on the day the model's data was summarized with."""
+    sunday = _expected_cumulative_transactions(
+        fitted_bg,
+        cdnow_trans,
+        "id",
+        "date",
+        12,
+        time_unit="week",
+        week_start="sunday",
+        set_index_date=True,
+    )
+    monday = _expected_cumulative_transactions(
+        fitted_bg, cdnow_trans, "id", "date", 12, time_unit="week"
+    )
+    assert sunday.index.freqstr == "W-SAT"
+    assert sunday.index[0].start_time.day_name() == "Sunday"
+    assert not np.array_equal(sunday["actual"], monday["actual"])
+
+
 def test_expected_cumulative_transactions_on_other_dataframes(fitted_bg, cdnow_trans):
     pl = pytest.importorskip("polars")
     expected = _expected_cumulative_transactions(

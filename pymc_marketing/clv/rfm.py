@@ -284,10 +284,12 @@ def rfm_summary(
     monetary_value_col : string, optional
         Column in the transactions DataFrame denoting the monetary value of the transaction.
         Optional; only needed for RFM segmentation and spend estimation models like the Gamma-Gamma model.
-    observation_period_end : Union[str, date, datetime, numpy.datetime64, pandas.Period], optional
+    observation_period_end : Union[str, date, datetime, numpy.datetime64, pandas.Timestamp, pandas.Period], optional
         A string or datetime to denote the final date of the study.
-        Events after this date are truncated. If not given, defaults to the max 'datetime_col'.
-        Strings must be ISO-8601 and the time-zone awareness must match the column's.
+        Events after the period it falls in are truncated. If not given, defaults to the max 'datetime_col'.
+        Strings must be ISO-8601, and a ``pandas.Period`` may be at most a day long.
+        On a time-zone-aware column an aware value is converted to the column's
+        zone; otherwise the value is read as the wall-clock time it shows.
     include_first_transaction : bool, optional
         Default: *False*
         For predictive CLV modeling, this should be *False*.
@@ -297,11 +299,13 @@ def rfm_summary(
         ``"day"``, ``"week"``, ``"month"``, ``"quarter"`` or ``"year"``. Defaults to the bucket of
         ``time_unit``.
 
-        When the bucket and ``time_unit`` name the same period, *recency* and *T*
-        are whole period counts. Otherwise they are the days between the starts of
-        the first, last and final periods divided by a fixed length: 7 days per
-        week, 30.4375 per month, 91.3125 per quarter and 365.25 per year. For
-        example ``granularity="day", time_unit="week"`` gives fractional weeks.
+        *recency* and *T* are the days between the starts of the first, last and
+        final periods divided by a fixed length: 7 days per week, 30.4375 per
+        month, 91.3125 per quarter and 365.25 per year. They are whole numbers when
+        the bucket and ``time_unit`` name the same period, and when a calendar
+        bucket holds a whole number of calendar units (quarters or years in months,
+        years in quarters). Otherwise they can be fractional: for example
+        ``granularity="day", time_unit="week"`` gives fractional weeks.
     time_unit : {"day", "week", "month", "quarter", "year"}, optional
         Unit of *recency* and *T*. Default ``"day"``. Without ``granularity`` it also
         sets the calendar bucket, so ``time_unit="week"`` counts whole weeks.
@@ -415,12 +419,14 @@ def rfm_train_test_split(
         Column in the *transactions* DataFrame denoting the customer_id.
     datetime_col :  string
         Column in the *transactions* DataFrame denoting datetimes purchases were made.
-    train_period_end : Union[str, date, datetime, numpy.datetime64, pandas.Period]
-        A string or datetime to denote the final time period for the training data.
-        Events after this time period are used for the test data.
-    test_period_end : Union[str, date, datetime, numpy.datetime64, pandas.Period], optional
-        A string or datetime to denote the final time period of the study.
-        Events after this date are truncated. If not given, defaults to the max of *datetime_col*.
+    train_period_end : Union[str, date, datetime, numpy.datetime64, pandas.Timestamp, pandas.Period]
+        A string or datetime in the last period of the training data. Events in
+        later periods are used for the test data, so the whole period that holds
+        this value is training, whatever its time of day.
+        Accepts the same values as ``observation_period_end`` in :func:`rfm_summary`.
+    test_period_end : Union[str, date, datetime, numpy.datetime64, pandas.Timestamp, pandas.Period], optional
+        A string or datetime in the last period of the study. Events in later periods
+        are truncated. If not given, defaults to the max of *datetime_col*.
     monetary_value_col : string, optional
         Column in the *transactions* DataFrame that denotes the monetary value of the transaction.
         Optional; only needed for spend estimation models like the Gamma-Gamma model.
@@ -468,15 +474,17 @@ def rfm_train_test_split(
         transactions, customer_id_col, datetime_col, monetary_value_col, spec
     )
 
-    train_end = _coerce_period_end(train_period_end, time_zone, "train_period_end")
-    train_end_period = spec.period_of(train_end)
-    train_rows = frame.filter(nw.col(datetime_col) <= nw.lit(train_end))
-    test_rows = frame.filter(nw.col(datetime_col) > nw.lit(train_end))
-    test_end_period = None
-    if test_period_end is not None:
-        test_end = _coerce_period_end(test_period_end, time_zone, "test_period_end")
-        test_end_period = spec.period_of(test_end)
-        test_rows = test_rows.filter(nw.col(datetime_col) <= nw.lit(test_end))
+    # The split is between periods, as T and test_T count them: the period that
+    # holds the training end is the last training period, whatever its time of day.
+    train_end_period = spec.period_of(
+        _coerce_period_end(train_period_end, time_zone, "train_period_end")
+    )
+    test_end_period = _end_period(test_period_end, time_zone, "test_period_end", spec)
+    period = nw.col(TempCol.PERIOD)
+    train_rows = frame.filter(period <= train_end_period)
+    test_rows = frame.filter(period > train_end_period)
+    if test_end_period is not None:
+        test_rows = test_rows.filter(period <= test_end_period)
 
     # One row per period is enough to tell; a lazy input runs two small queries.
     for rows in (train_rows, test_rows):
@@ -545,7 +553,11 @@ def _quartile_score(score_name: str, metric: str, bounds: list[float]) -> nw.Exp
     """
     n_bins = len(bounds) - 1
     if n_bins < 2:
-        raise ValueError("Bin labels must be one fewer than the number of bin edges")
+        raise ValueError(
+            f"{metric} has a single distinct value; quartile scores need at least "
+            "two. Pass more varied transactions or score them yourself from "
+            "rfm_summary(include_first_transaction=True)."
+        )
     if n_bins == 2:
         warnings.warn(
             f"RFM score will not exceed 2 for {score_name}. Specify a custom segment_config",
@@ -662,9 +674,10 @@ def rfm_segments(
         Dictionary containing segment names and list of RFM score assignments;
         key/value pairs should be formatted as `{"segment": ['111', '123', '321'], ...}`.
         If not provided, default segment names and definitions are applied.
-    observation_period_end : Union[str, date, datetime, numpy.datetime64, pandas.Period], optional
+    observation_period_end : Union[str, date, datetime, numpy.datetime64, pandas.Timestamp, pandas.Period], optional
         A string or datetime to denote the final date of the study.
-        Events after this date are truncated. If not given, defaults to the max of *datetime_col*.
+        Events after the period it falls in are truncated. If not given, defaults to the max of *datetime_col*.
+        Accepts the same values as in :func:`rfm_summary`.
     granularity : string, optional
         Calendar bucket, ``"day"`` to ``"year"``; see :func:`rfm_summary`.
     time_unit : {"day", "week", "month", "quarter", "year"}, optional
