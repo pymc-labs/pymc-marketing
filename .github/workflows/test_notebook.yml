@@ -147,3 +147,11 @@ jobs:
         before=${RESTORED:-0}
         echo "restored numba objects: $before"
         echo "fresh numba compiles:   $((after - before))"
+        # Step summary: with 8 matrix jobs the per-job log lines are hard
+        # to compare; the run summary page shows all splits side by side
+        {
+          echo "### PyTensor compile delta"
+          echo "- split: \`${{ matrix.split }}\`"
+          echo "- restored numba objects: $before"
+          echo "- fresh numba compiles:   $((after - before))"
+        } >> "$GITHUB_STEP_SUMMARY"
