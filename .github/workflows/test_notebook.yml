@@ -28,11 +28,13 @@ on:
      - "!docs/source/notebooks/*/dev/**.ipynb"
      - "docs/source/guide/**.ipynb"
 
-# Same portable PyTensor compilation targeting as test.yml: the numba
-# cache keys embed the host CPU model and the compiledir default is
-# per-machine, so without these the restored compile cache lands unused.
+# Compiledir pointed at the workspace so a restored cache and fresh
+# compiles share one location. NUMBA_CPU_NAME is set per split below:
+# the generic target is what makes restored numba objects match, but
+# the MMM splits run with the default native target like main, which
+# keeps them clear of the runner kills seen under the generic target at
+# the two memory-heaviest cells (review of #3549).
 env:
-  NUMBA_CPU_NAME: generic
   PYTENSOR_FLAGS: base_compiledir=${{ github.workspace }}/.pytensor
 
 permissions:
@@ -148,6 +150,14 @@ jobs:
       uses: $/.github/actions/pytensor-cache/restore
       with:
         python-version: "3.14"
+
+    # Only the splits that consume the restored cache compile under the
+    # generic CPU target; exported via GITHUB_ENV so the Run notebooks
+    # step below picks it up while the MMM splits stay on the native
+    # target they always used.
+    - name: Target generic CPU where the cache is restored
+      if: matrix.cache
+      run: echo "NUMBA_CPU_NAME=generic" >> "$GITHUB_ENV"
 
     - name: Run notebooks
       run: uv run --no-sync scripts/run_notebooks/runner.py ${{ matrix.split }}
