@@ -28,15 +28,6 @@ on:
      - "!docs/source/notebooks/*/dev/**.ipynb"
      - "docs/source/guide/**.ipynb"
 
-# Compiledir pointed at the workspace so a restored cache and fresh
-# compiles share one location. NUMBA_CPU_NAME is set per split below:
-# the generic target is what makes restored numba objects match, but
-# the MMM splits run with the default native target like main, which
-# keeps them clear of the runner kills seen under the generic target at
-# the two memory-heaviest cells (review of #3549).
-env:
-  PYTENSOR_FLAGS: base_compiledir=${{ github.workspace }}/.pytensor
-
 permissions:
   contents: read
   # actions: write: the cache-reservation backend only grants a cache
@@ -151,16 +142,31 @@ jobs:
       with:
         python-version: "3.14"
 
-    # Only the splits that consume the restored cache compile under the
-    # generic CPU target; exported via GITHUB_ENV so the Run notebooks
-    # step below picks it up while the MMM splits stay on the native
-    # target they always used.
-    - name: Target generic CPU where the cache is restored
+    # The cache-restoring splits compile into a shared workspace
+    # compiledir under the generic CPU target, the only combination that
+    # makes restored numba objects match. The MMM splits set no PyTensor
+    # or numba env at all and run the lock-resolved environment, exactly
+    # like main: with the restored cache or the generic target, the
+    # runner died at the two memory-heaviest cells in nearly every run
+    # while identical cells on other branches passed at the same time
+    # (review of #3549).
+    - name: Configure compile targeting for cache reuse
       if: matrix.cache
-      run: echo "NUMBA_CPU_NAME=generic" >> "$GITHUB_ENV"
+      run: |
+        {
+          echo "PYTENSOR_FLAGS=base_compiledir=${{ github.workspace }}/.pytensor"
+          echo "NUMBA_CPU_NAME=generic"
+        } >> "$GITHUB_ENV"
 
     - name: Run notebooks
-      run: uv run --no-sync scripts/run_notebooks/runner.py ${{ matrix.split }}
+      run: |
+        # --no-sync keeps the runtime toolchain equal to what the hash key
+        # was computed from; only meaningful where the cache is consumed
+        if [ "${{ matrix.cache }}" = "true" ]; then
+          uv run --no-sync scripts/run_notebooks/runner.py ${{ matrix.split }}
+        else
+          uv run scripts/run_notebooks/runner.py ${{ matrix.split }}
+        fi
 
     # Measurement only: counts how many numba objects this job compiled.
     # A large fresh-compile delta in the MMM splits would justify a
