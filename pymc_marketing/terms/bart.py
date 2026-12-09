@@ -115,38 +115,6 @@ _DEFAULT_BETA: float = 2.0
 _DEFAULT_RESPONSE: str = "constant"
 
 
-def _serialize_split_rules(rules: list[Any] | None) -> list[str] | None:
-    """Serialize split rule instances to class names."""
-    if rules is None:
-        return None
-    return [
-        rule.__name__ if isinstance(rule, type) else rule.__class__.__name__
-        for rule in rules
-    ]
-
-
-def _load_split_rules(names: list[str] | None) -> list[Any] | None:
-    """Rebuild split rule instances from serialized class names."""
-    if names is None:
-        return None
-    if pmb is None:
-        raise ImportError(
-            "pymc-bart is required to rebuild split rules for a serialized "
-            "Bart term. Install it with: pip install 'pymc-marketing[pie]'"
-        )
-    from pymc_bart import split_rules
-
-    rules = []
-    for name in names:
-        if not hasattr(split_rules, name):
-            raise ValueError(
-                f"Unknown serialized split rule {name!r}. Split rules are "
-                "resolved by class name against pymc_bart.split_rules."
-            )
-        rules.append(getattr(split_rules, name)())
-    return rules
-
-
 @serialization.register
 @dataclass(kw_only=True)
 class Bart(ModelTerm):
@@ -180,8 +148,9 @@ class Bart(ModelTerm):
     response : str, optional
         Leaf response form, one of ``"constant"``, ``"linear"``, or ``"mix"``.
         Defaults to ``"constant"``.
-    split_rules : list, optional
-        Split rules, one per feature column. Defaults to ``None``.
+    split_rules : list of str, optional
+        Split rules for :class:`pymc_bart.BART`, one per feature column,
+        e.g. ``["OneHotSplit", "ContinuousSplit"]``. Defaults to ``None``.
     name : str, optional
         Name for the PyMC variable. Defaults to ``"bart"``.
 
@@ -206,7 +175,7 @@ class Bart(ModelTerm):
     alpha: float = _DEFAULT_ALPHA
     beta: float = _DEFAULT_BETA
     response: str = _DEFAULT_RESPONSE
-    split_rules: list[Any] | None = None
+    split_rules: list[str] | None = None
     name: str = "bart"
 
     def __post_init__(self) -> None:
@@ -222,12 +191,11 @@ class Bart(ModelTerm):
             raise ValueError(f"Bart alpha must be in (0, 1), got {self.alpha}.")
         if self.beta <= 0:
             raise ValueError(f"Bart beta must be > 0, got {self.beta}.")
-        # Normalize to instances so ``get_coords``/``create_variable`` and
-        # ``to_dict`` see one canonical form; pymc-bart itself accepts both.
-        self.split_rules = [
-            rule() if isinstance(rule, type) else rule
-            for rule in (self.split_rules or [])
-        ] or None
+
+    @property
+    def data_vars(self) -> tuple[str, ...]:
+        """The feature and target data variables the term reads."""
+        return (self.var_name, self.y_name)
 
     def get_coords(self, ds: xr.Dataset) -> dict[str, Any]:
         """Extract coordinates from the feature data variable."""
@@ -281,7 +249,10 @@ class Bart(ModelTerm):
         mu_plain = pmb.BART(
             self.name,
             X=X_ordered.values,
-            Y=model[self.y_name].values,
+            # PGBART's step reads ``self.bart.Y`` and calls ``float`` on
+            # derived statistics, so the training target must be concrete
+            # numbers, not the shared data variable itself.
+            Y=model[self.y_name].values.eval(),
             m=self.m,
             alpha=self.alpha,
             beta=self.beta,
@@ -303,14 +274,14 @@ class Bart(ModelTerm):
             pm.set_data({self.y_name: da.values}, model=model, coords=coords)
 
     @property
-    def sample_vars(self) -> list[str]:
+    def sample_vars(self) -> tuple[str, ...]:
         """Unobserved variables that must be re-sampled in predictive mode.
 
         The BART ensemble is conditioned on registered data, so when the data
         are swapped for out-of-sample prediction the likelihood contribution
         has to be recomputed rather than frozen from the trace.
         """
-        return [self.name]
+        return (self.name,)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the term configuration.
@@ -318,7 +289,7 @@ class Bart(ModelTerm):
         Returns
         -------
         dict[str, Any]
-            JSON-safe configuration. ``split_rules`` serialize as class names.
+            JSON-safe configuration.
         """
         return {
             "var_name": self.var_name,
@@ -327,7 +298,7 @@ class Bart(ModelTerm):
             "alpha": self.alpha,
             "beta": self.beta,
             "response": self.response,
-            "split_rules": _serialize_split_rules(self.split_rules),
+            "split_rules": self.split_rules,
             "name": self.name,
         }
 
@@ -341,6 +312,6 @@ class Bart(ModelTerm):
             alpha=data.get("alpha", _DEFAULT_ALPHA),
             beta=data.get("beta", _DEFAULT_BETA),
             response=data.get("response", _DEFAULT_RESPONSE),
-            split_rules=_load_split_rules(data.get("split_rules")),
+            split_rules=data.get("split_rules"),
             name=data.get("name", "bart"),
         )

@@ -19,7 +19,6 @@ from typing import Any
 import numpy as np
 import pytest
 import xarray as xr
-from pymc_bart.split_rules import ContinuousSplitRule, OneHotSplitRule
 from pymc_extras.prior import Prior
 
 from pymc_marketing.serialization import serialization
@@ -27,10 +26,12 @@ from pymc_marketing.terms import (
     Bart,
     Dot,
     Intercept,
+    Named,
     build_param,
     collect_coords,
     collect_terms,
     register_data,
+    sample_vars,
 )
 
 
@@ -50,7 +51,7 @@ def make_term(**kwargs: Any) -> Bart:
         "var_name": "X",
         "y_name": "y_obs",
         "m": 20,
-        "split_rules": [ContinuousSplitRule()] * 3,
+        "split_rules": ["ContinuousSplit"] * 3,
         "name": "bart",
     }
     defaults.update(kwargs)
@@ -106,7 +107,18 @@ def test_set_data_resizes_obs_and_target(ds: xr.Dataset) -> None:
 
 
 def test_sample_vars() -> None:
-    assert make_term().sample_vars == ["bart"]
+    assert make_term().sample_vars == ("bart",)
+
+
+def test_sample_vars_walks_wrappers(ds: xr.Dataset) -> None:
+    """The sample_vars walker finds a Bart nested in Named or Transform."""
+    inner = make_term()
+    assert sample_vars(Named("f", inner)) == ["bart"]
+    assert sample_vars(inner) == ["bart"]
+
+
+def test_data_vars() -> None:
+    assert make_term().data_vars == ("X", "y_obs")
 
 
 def test_compose_with_intercept(ds: xr.Dataset) -> None:
@@ -138,7 +150,7 @@ def test_collect_terms_finds_bart(ds: xr.Dataset) -> None:
 
 
 def test_serialization_roundtrip() -> None:
-    term = make_term(split_rules=[OneHotSplitRule(), ContinuousSplitRule()])
+    term = make_term(split_rules=["OneHotSplit", "ContinuousSplit"])
     data = serialization.serialize(term)
     assert data["__type__"] == "pymc_marketing.terms.bart.Bart"
     rebuilt = serialization.deserialize(data)
@@ -150,15 +162,7 @@ def test_serialization_roundtrip() -> None:
     assert rebuilt.name == term.name
     assert rebuilt.var_name == term.var_name
     assert rebuilt.y_name == term.y_name
-    rule_types = [type(rule) for rule in rebuilt.split_rules]
-    assert rule_types == [OneHotSplitRule, ContinuousSplitRule]
-
-
-def test_deserialize_unknown_split_rule_raises() -> None:
-    data = make_term().to_dict()
-    data["split_rules"] = ["NotASplitRule"]
-    with pytest.raises(ValueError, match="NotASplitRule"):
-        Bart.from_dict(data)
+    assert rebuilt.split_rules == ["OneHotSplit", "ContinuousSplit"]
 
 
 def test_create_variable_without_pymc_bart_raises(ds: xr.Dataset, monkeypatch) -> None:
@@ -210,16 +214,3 @@ def test_transposed_data_var_is_ordered_before_bart(ds: xr.Dataset) -> None:
         contribution = build_param(term)
 
     assert contribution.eval().shape == (40,)
-
-
-def test_split_rules_as_classes_roundtrip() -> None:
-    """The pymc-bart spelling (classes) normalizes to instances."""
-    import pymc_bart
-
-    from pymc_marketing.serialization import serialization
-
-    rule_types = (pymc_bart.split_rules.ContinuousSplitRule,)
-    term = make_term(split_rules=list(rule_types))
-    assert isinstance(term.split_rules[0], rule_types[0])
-    rebuilt = serialization.deserialize(serialization.serialize(term))
-    assert [type(rule) for rule in rebuilt.split_rules] == list(rule_types)

@@ -320,6 +320,7 @@ __all__ = [
     "frozen_deterministics",
     "get_coords",
     "register_data",
+    "sample_vars",
     "set_data",
 ]
 
@@ -591,17 +592,17 @@ class ModelTerm(_TermOps):
         """
 
     @property
-    def sample_vars(self) -> list[str]:
+    def sample_vars(self) -> tuple[str, ...]:
         """Names of unobserved variables re-sampled in predictive mode.
 
         Members of the sixth lifecycle step. When the registered data are
         swapped for out-of-sample prediction, variables listed here are
         re-sampled rather than frozen from the trace, so the term's
         out-of-sample contribution stays conditioned on the new data. The
-        default of ``[]`` (nothing re-sampled) is correct for terms that
+        default of ``()`` (nothing re-sampled) is correct for terms that
         depend only on free parameters.
         """
-        return []
+        return ()
 
 
 @serialization.register
@@ -1361,10 +1362,8 @@ def collect_terms(params: list[Any]) -> list[ModelTerm]:
     """
     result: list[ModelTerm] = []
     for p in params:
-        if isinstance(p, ModelTerm) and not isinstance(p, Transform):
+        if isinstance(p, ModelTerm):
             result.append(p)
-        elif isinstance(p, Transform):
-            result.extend(collect_terms([p.inner]))
         elif isinstance(p, Sum):
             result.extend(collect_terms(p.terms))
         elif isinstance(p, Product):
@@ -1453,6 +1452,55 @@ def frozen_deterministics(param: Any) -> list[str]:
 
     def walk(node: Any) -> None:
         for name in getattr(node, "frozen_deterministics", ()):
+            if name not in found:
+                found.append(name)
+        if isinstance(node, Sum):
+            for term in node.terms:
+                walk(term)
+        elif isinstance(node, Product):
+            walk(node.left)
+            walk(node.right)
+        elif isinstance(node, ModelTerm):
+            # wrappers (Named.expr, Transform.inner) hold the real recipe
+            for inner in _inner_specs(node):
+                walk(inner)
+
+    walk(param)
+    return found
+
+
+def sample_vars(param: Any) -> list[str]:
+    """Collect the re-sampled variable names a term tree declares, at any depth.
+
+    A term whose contribution must be recomputed on out-of-sample data
+    declares it through :attr:`ModelTerm.sample_vars` (the ``Bart`` term
+    declares its ensemble variable). This walks compositions and term
+    wrappers such as ``Named`` and ``Transform``, so a nested term's
+    variables are found in a whole recipe. Order is first-seen and names
+    are unique.
+
+    Parameters
+    ----------
+    param : ModelTerm, Sum, Product, int, or float
+        The term tree to inspect.
+
+    Returns
+    -------
+    list[str]
+        Names of the unobserved variables to re-sample in predictive mode.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        recipe = Named("f", Bart(var_name="X"))
+        sample_vars(recipe)
+        # ['bart']
+    """
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        for name in getattr(node, "sample_vars", ()):
             if name not in found:
                 found.append(name)
         if isinstance(node, Sum):

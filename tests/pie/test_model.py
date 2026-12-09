@@ -20,13 +20,12 @@ import pymc as pm
 import pymc.dims as pmd
 import pytensor.tensor as pt
 import pytest
-from pymc_bart.split_rules import ContinuousSplitRule, OneHotSplitRule
 from pymc_extras.prior import Prior
 from scipy.stats import pearsonr
 
 from pymc_marketing.pie import PIEModel
 from pymc_marketing.serialization import serialization
-from pymc_marketing.terms import Bart, Dot, ModelTerm, Transform
+from pymc_marketing.terms import Bart, Dot, Intercept, ModelTerm, Named, Transform
 
 EXPECTED_COLUMNS = [
     "campaign_id",
@@ -702,7 +701,7 @@ def test_custom_bart_recipe(small_corpus):
                 var_name="X",
                 y_name="y_obs",
                 m=10,
-                split_rules=[ContinuousSplitRule() for _ in PRE + POST],
+                split_rules=["ContinuousSplit"] * len(PRE + POST),
                 name="bart",
             ),
         },
@@ -721,8 +720,7 @@ def test_mu_recipe_serialized_dict(small_corpus):
         y_name="y_obs",
         m=10,
         split_rules=[
-            OneHotSplitRule() if col in PRE else ContinuousSplitRule()
-            for col in PRE + POST
+            "OneHotSplit" if col in PRE else "ContinuousSplit" for col in PRE + POST
         ],
         name="bart",
     )
@@ -746,7 +744,7 @@ def test_mu_recipe_dict_without_type_raises(small_corpus):
         post_determined_features=POST,
         model_config={"sigma": Prior("HalfNormal", sigma=1.0), "mu": {"m": 10}},
     )
-    with pytest.raises(ValueError, match="ModelTerm or a serialized term dict"):
+    with pytest.raises(ValueError, match="serialized term dict"):
         model.build_model(X, y)
 
 
@@ -835,38 +833,6 @@ def test_plain_tensor_recipe_fit_and_predict(small_corpus):
     assert not np.isnan(preds).any()
 
 
-def test_make_split_rules_onehot_mode():
-    """The module helper maps encoders to OneHotSplitRule per column."""
-    from pymc_bart.split_rules import ContinuousSplitRule, OneHotSplitRule
-    from sklearn.preprocessing import LabelEncoder
-
-    import pymc_marketing.pie.model as pie_module
-
-    encoders = {"objective": LabelEncoder()}
-    rules = pie_module.make_split_rules("onehot", ["objective", "budget"], encoders)
-    assert isinstance(rules[0], OneHotSplitRule)
-    assert isinstance(rules[1], ContinuousSplitRule)
-
-
-def test_make_split_rules_continuous_mode():
-    """The module helper returns all-continuous rules in 'continuous' mode."""
-    from pymc_bart.split_rules import ContinuousSplitRule
-
-    import pymc_marketing.pie.model as pie_module
-
-    rules = pie_module.make_split_rules("continuous", ["a", "b"], {})
-    assert all(isinstance(rule, ContinuousSplitRule) for rule in rules)
-    assert len(rules) == 2
-
-
-def test_make_split_rules_invalid_mode_raises():
-    """The module helper validates the split mode."""
-    import pymc_marketing.pie.model as pie_module
-
-    with pytest.raises(ValueError, match="categorical_split"):
-        pie_module.make_split_rules("nope", ["a"], None)
-
-
 def test_dimensional_sigma_prior_builds_on_default_path(small_corpus):
     """A sigma prior carrying dims builds again on the default BART path."""
     X, y = small_corpus
@@ -903,24 +869,47 @@ def test_mu_recipe_key_is_ignored_without_warning(small_corpus):
         model.build_model(X, y)
 
 
-def test_save_unregistered_recipe_raises():
-    """Saving with an unregistered 'mu' recipe fails loudly on the write side."""
+def test_unregistered_recipe_rejected_at_construction():
+    """An unregistered 'mu' recipe fails at __init__, not after sampling."""
     from pymc_marketing.terms import ModelTerm
 
     class Unregistered(ModelTerm):
         def get_coords(self, ds):
             return {}
 
+    with pytest.raises(KeyError, match="Unregistered"):
+        PIEModel(
+            pre_determined_features=PRE,
+            post_determined_features=POST,
+            model_config={
+                "sigma": Prior("HalfNormal", sigma=1.0),
+                "mu": Unregistered(),
+            },
+        )
+
+
+def test_sum_composition_recipe(small_corpus):
+    """A Sum composition (Intercept + Bart) is accepted as the mean."""
+    X, y = small_corpus
     model = PIEModel(
         pre_determined_features=PRE,
         post_determined_features=POST,
         model_config={
             "sigma": Prior("HalfNormal", sigma=1.0),
-            "mu": Unregistered(),
+            "mu": Intercept(name="intercept")
+            + Bart(
+                var_name="X",
+                y_name="y_obs",
+                m=10,
+                split_rules=["ContinuousSplit"] * len(PRE + POST),
+                name="bart",
+            ),
         },
     )
-    with pytest.raises(NotImplementedError, match="Unregistered"):
-        model._serializable_model_config
+    model.build_model(X, y)
+    assert "intercept" in model.model.named_vars
+    assert "bart" in model.model.named_vars
+    assert model._recipe_sample_vars == ["bart"]
 
 
 def test_registered_bart_recipe_is_serializable(small_corpus):
@@ -937,7 +926,7 @@ def test_registered_bart_recipe_is_serializable(small_corpus):
                 y_name="y_obs",
                 m=10,
                 split_rules=[
-                    OneHotSplitRule() if col in PRE else ContinuousSplitRule()
+                    "OneHotSplit" if col in PRE else "ContinuousSplit"
                     for col in PRE + POST
                 ],
                 name="bart",
@@ -989,10 +978,34 @@ def test_transform_wrapped_bart_recipe_keeps_sample_vars(small_corpus):
                     var_name="X",
                     y_name="y_obs",
                     m=10,
-                    split_rules=[ContinuousSplitRule() for _ in PRE + POST],
+                    split_rules=["ContinuousSplit"] * len(PRE + POST),
                     name="bart",
                 ),
                 func=ptx.math.exp,
+            ),
+        },
+    )
+    model.build_model(X, y)
+    assert model._recipe_sample_vars == ["bart"]
+
+
+def test_named_wrapped_bart_recipe_keeps_sample_vars(small_corpus):
+    """sample_vars survive a Named-wrapped recipe."""
+    X, y = small_corpus
+    model = PIEModel(
+        pre_determined_features=PRE,
+        post_determined_features=POST,
+        model_config={
+            "sigma": Prior("HalfNormal", sigma=1.0),
+            "mu": Named(
+                "f",
+                Bart(
+                    var_name="X",
+                    y_name="y_obs",
+                    m=10,
+                    split_rules=["ContinuousSplit"] * len(PRE + POST),
+                    name="bart",
+                ),
             ),
         },
     )

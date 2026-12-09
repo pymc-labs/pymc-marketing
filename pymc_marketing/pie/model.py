@@ -85,17 +85,14 @@ from pymc_marketing.names import Key
 from pymc_marketing.serialization import serialization
 from pymc_marketing.terms import (
     ModelTerm,
+    Product,
+    Sum,
     build_param,
     collect_coords,
-    collect_terms,
     register_data,
+    sample_vars,
 )
 from pymc_marketing.terms import set_data as set_term_data
-
-try:
-    import pymc_bart as pmb
-except ImportError:  # pragma: no cover
-    pmb = None  # type: ignore[assignment]
 
 
 def _is_categorical(series: pd.Series) -> bool:
@@ -108,66 +105,6 @@ def _is_categorical(series: pd.Series) -> bool:
     backend without first casting to ``object``/``category``.
     """
     return not pd.api.types.is_numeric_dtype(series)
-
-
-def make_split_rules(
-    categorical_split: str,
-    column_names: list[str],
-    encoders: dict[str, LabelEncoder] | None = None,
-) -> list[Any]:
-    """Build BART split rules matching the training column order.
-
-    Parameters
-    ----------
-    categorical_split : str
-        Split rule mode: ``"onehot"`` assigns
-        :class:`~pymc_bart.split_rules.OneHotSplitRule` to label-encoded
-        categorical columns so splits are "level X vs not-X" rather than
-        "encoded value < c", or ``"continuous"`` to use ordered splits
-        everywhere.
-    column_names : list[str]
-        Feature columns, in the order they are fed to BART.
-    encoders : dict, optional
-        Label encoders keyed by column name; the keys determine which
-        columns are categorical in the ``"onehot"`` mode.
-
-    Returns
-    -------
-    list
-        One split rule per column, in order.
-
-    Raises
-    ------
-    ValueError
-        If ``categorical_split`` is not ``"onehot"`` or ``"continuous"``.
-
-    Examples
-    --------
-    .. code-block:: python
-
-        from pymc_bart.split_rules import OneHotSplitRule
-        from sklearn.preprocessing import LabelEncoder
-
-        from pymc_marketing.pie.model import make_split_rules
-
-        encoders = {"objective": LabelEncoder()}
-        rules = make_split_rules("onehot", ["objective", "budget"], encoders)
-        assert isinstance(rules[0], OneHotSplitRule)
-    """
-    if categorical_split not in ("onehot", "continuous"):
-        raise ValueError(
-            f"categorical_split must be 'onehot' or 'continuous', "
-            f"got {categorical_split!r}."
-        )
-    from pymc_bart.split_rules import ContinuousSplitRule, OneHotSplitRule
-
-    if categorical_split == "onehot":
-        encoders = encoders or {}
-        return [
-            OneHotSplitRule() if col in encoders else ContinuousSplitRule()
-            for col in column_names
-        ]
-    return [ContinuousSplitRule() for _ in column_names]
 
 
 class PIEModel(RegressionModelBuilder):
@@ -336,8 +273,14 @@ class PIEModel(RegressionModelBuilder):
         self._encoders: dict[str, LabelEncoder] = {}
         self._feature_columns: list[str] = []
         self._target_scale: float = 1.0
-        self._mu_recipe: ModelTerm | None = None
+        self._mu_recipe: ModelTerm | Sum | Product | None = None
         self._recipe_sample_vars: list[str] = []
+        # Fail here, not after sampling: a recipe whose class is not
+        # registered for serialization would only be caught by
+        # ``set_idata_attrs`` once a full sampling run had completed.
+        recipe = self.model_config.get("mu")
+        if isinstance(recipe, (ModelTerm, Sum, Product)):
+            serialization.serialize(cast("Any", recipe))
 
     @property
     def default_model_config(self) -> dict:
@@ -366,24 +309,7 @@ class PIEModel(RegressionModelBuilder):
         # downstream mutation of the result cannot leak back into the model,
         # and tolerate a partial override that dropped a top-level key.
         keys = ("bart", "sigma", "categorical_split", "mu")
-        config = {
-            key: self.model_config[key] for key in keys if key in self.model_config
-        }
-        recipe = config.get("mu")
-        if isinstance(recipe, ModelTerm):
-            try:
-                serialization.serialize(cast("Any", recipe))
-            except KeyError as err:
-                # Not registered: falling back to a bare __dict__ dump would
-                # write an artifact that cannot be loaded back, so refuse
-                # here instead.
-                raise NotImplementedError(
-                    f"{type(recipe).__name__} is not registered for "
-                    "serialization, so a PIEModel with this 'mu' recipe "
-                    "cannot be saved. Register the term with "
-                    "@serialization.register."
-                ) from err
-        return config
+        return {key: self.model_config[key] for key in keys if key in self.model_config}
 
     def _default_bart_recipe(self) -> ModelTerm:
         """Build the default BART recipe from the ``"bart"`` config keys."""
@@ -413,6 +339,14 @@ class PIEModel(RegressionModelBuilder):
 
         from pymc_marketing.terms import Bart
 
+        if self.model_config.get("categorical_split", "onehot") == "onehot":
+            split_rules = [
+                "OneHotSplit" if col in self._encoders else "ContinuousSplit"
+                for col in self._feature_columns
+            ]
+        else:
+            split_rules = ["ContinuousSplit"] * len(self._feature_columns)
+
         return Bart(
             var_name="X",
             y_name="y_obs",
@@ -420,15 +354,11 @@ class PIEModel(RegressionModelBuilder):
             alpha=bart_cfg["alpha"],
             beta=bart_cfg["beta"],
             response=response,
-            split_rules=make_split_rules(
-                self.model_config.get("categorical_split", "onehot"),
-                self._feature_columns,
-                self._encoders,
-            ),
+            split_rules=split_rules,
             name="bart",
         )
 
-    def _resolve_mu_recipe(self) -> ModelTerm:
+    def _resolve_mu_recipe(self) -> ModelTerm | Sum | Product:
         """Resolve the likelihood mean recipe from the model configuration.
 
         ``model_config["mu"]`` (a live term or serialized dict) takes
@@ -437,20 +367,20 @@ class PIEModel(RegressionModelBuilder):
 
         Returns
         -------
-        ModelTerm
+        ModelTerm | Sum | Product
             Recipe for the likelihood mean over the observation dimension.
         """
         config = self.model_config
         if "mu" in config:
             recipe = config["mu"]
-            if isinstance(recipe, ModelTerm):
+            if isinstance(recipe, (ModelTerm, Sum, Product)):
                 return recipe
             if isinstance(recipe, dict) and Key.TYPE in recipe:
                 return serialization.deserialize(recipe)
             raise ValueError(
-                "model_config['mu'] must be a ModelTerm or a serialized term "
-                "dict with a '__type__' key, got "
-                f"{type(recipe).__name__}."
+                "model_config['mu'] must be a term recipe (ModelTerm, Sum, "
+                "or Product) or a serialized term dict with a '__type__' "
+                f"key, got {type(recipe).__name__}."
             )
         return self._default_bart_recipe()
 
@@ -508,11 +438,7 @@ class PIEModel(RegressionModelBuilder):
 
         recipe = self._resolve_mu_recipe()
         self._mu_recipe = recipe
-        self._recipe_sample_vars = [
-            sample_var
-            for term in collect_terms([recipe])
-            for sample_var in term.sample_vars
-        ]
+        self._recipe_sample_vars = sample_vars(recipe)
 
         ds = xr.Dataset(
             {

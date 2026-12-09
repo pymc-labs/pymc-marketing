@@ -14,7 +14,6 @@
 """PyMC-Marketing."""
 
 # Load the data accessor
-# The BART term serializer registers as a side effect of importing terms
 import pymc_marketing.data.fivetran
 
 # Register R2D2 deserializers
@@ -35,7 +34,6 @@ from pymc_marketing.version import __version__
 
 __all__ = [
     "__version__",
-    "bart",
     "bass",
     "clv",
     "customer_choice",
