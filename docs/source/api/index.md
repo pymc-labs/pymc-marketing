@@ -44,6 +44,7 @@ or forecast it through `pymc_marketing.experimental.terms.SCM`.
 .. autosummary::
   :toctree: generated/
 
+  Bart
   Data
   Equation
   Observed
