@@ -300,6 +300,7 @@ class TestPriorPredictive:
 
 
 class TestFitSmoke:
+    @pytest.mark.slow
     def test_fit_runs_without_divergences(self, fitted_blp):
         model, _ = fitted_blp
         n_div = int(model.idata.sample_stats["diverging"].values.sum())
@@ -307,6 +308,7 @@ class TestFitSmoke:
 
 
 class TestCounterfactual:
+    @pytest.mark.slow
     def test_no_op_canary_reproduces_fitted_shares(self, fitted_blp):
         """The strongest correctness check: passing no price change must
         yield shares identical (up to MC noise) to the model's own
@@ -327,12 +329,13 @@ class TestCounterfactual:
         np.testing.assert_allclose(cf_inside_mean, post_inside_mean, atol=5e-3)
         np.testing.assert_allclose(cf_outside_mean, post_outside_mean, atol=5e-3)
 
-    def test_empty_dict_is_no_op(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_empty_dict_is_no_op(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         cf = model.counterfactual_shares(price_change={})
         assert cf["s_inside"].shape[1:] == (model._M, model._J)
         assert cf["s_outside"].shape[1:] == (model._M,)
 
+    @pytest.mark.slow
     def test_price_increase_reduces_own_share(self, fitted_blp):
         """Raising one product's price should lower its average share and
         raise the outside-good share — the most basic structural check.
@@ -348,24 +351,24 @@ class TestCounterfactual:
         shocked_outside = shocked["s_outside"].mean(dim="sample").values.mean()
         assert shocked_outside > baseline_outside
 
-    def test_array_price_change_accepted(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_array_price_change_accepted(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         new_price = model._price * 1.05
         cf = model.counterfactual_shares(price_change=new_price, n_samples=20)
         assert cf["s_inside"].shape == (20, model._M, model._J)
 
-    def test_unknown_product_in_price_change_raises(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_unknown_product_in_price_change_raises(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         with pytest.raises(ValueError, match="Unknown product"):
             model.counterfactual_shares(price_change={"sku_xyz": 0.1})
 
-    def test_wrong_array_shape_raises(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_wrong_array_shape_raises(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         with pytest.raises(ValueError, match="shape"):
             model.counterfactual_shares(price_change=np.zeros((3, 3)))
 
-    def test_invalid_price_change_type_raises(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_invalid_price_change_type_raises(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         with pytest.raises(TypeError, match="price_change must be"):
             model.counterfactual_shares(price_change="0.10")  # type: ignore[arg-type]
 
@@ -383,19 +386,20 @@ class TestCounterfactual:
 
 
 class TestElasticities:
-    def test_mean_shape_and_dims(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_mean_shape_and_dims(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         e = model.elasticities()
         assert isinstance(e, xr.DataArray)
         assert e.dims == ("market", "share", "price")
         assert e.shape == (model._M, model._J, model._J)
 
-    def test_samples_shape_and_dims(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_samples_shape_and_dims(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         e = model.elasticities(at="samples", n_samples=30)
         assert e.dims == ("sample", "market", "share", "price")
         assert e.shape == (30, model._M, model._J, model._J)
 
+    @pytest.mark.slow
     def test_own_price_negative_on_average(self, fitted_blp):
         """For each inside product, the diagonal elasticity averaged across
         markets should be negative (price up → own share down).
@@ -406,6 +410,7 @@ class TestElasticities:
             own = e.values[:, j, j].mean()
             assert own < 0, f"product {j} own elasticity {own} is not negative"
 
+    @pytest.mark.slow
     def test_cross_price_non_negative_on_average(self, fitted_blp):
         """Cross-price elasticities should be non-negative on average for
         substitutes (which is the case under the basic mixed logit).
@@ -421,8 +426,8 @@ class TestElasticities:
                     f"cross elasticity ({j}, {k}) = {cross} is meaningfully negative"
                 )
 
-    def test_invalid_at_raises(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_invalid_at_raises(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         with pytest.raises(ValueError, match="at"):
             model.elasticities(at="bogus")
 
@@ -731,67 +736,40 @@ class TestTimeCol:
         np.testing.assert_array_equal(new, m._price)
 
 
-@pytest.fixture(scope="session")
-def fitted_blp_time(blp_panel_multi_region):
-    """A multi-region BayesianBLP with time_col set, for period/region tests."""
-    df, truth = blp_panel_multi_region
-    model = BayesianBLP(
-        market_data=df,
-        characteristics=truth["characteristic_cols"],
-        instruments=truth["instrument_cols"],
-        region_col="region",
-        time_col="period",
-        random_coef_on=["price"],
-        n_mc_draws=50,
-        random_seed=0,
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        model.fit(
-            nuts_sampler="numpyro",
-            draws=100,
-            tune=100,
-            chains=2,
-            progressbar=False,
-            random_seed=0,
-        )
-    return model, truth
-
-
 class TestElasticitiesFiltering:
-    def test_period_filter_reduces_markets(self, fitted_blp_time):
-        model, _ = fitted_blp_time
+    def test_period_filter_reduces_markets(self, mock_fitted_blp_time):
+        model, _ = mock_fitted_blp_time
         e_all = model.elasticities(n_samples=30)
         e_sub = model.elasticities(periods=[0, 1], n_samples=30)
         assert e_sub.sizes["market"] < e_all.sizes["market"]
 
-    def test_region_filter_reduces_markets(self, fitted_blp_time):
-        model, _ = fitted_blp_time
+    def test_region_filter_reduces_markets(self, mock_fitted_blp_time):
+        model, _ = mock_fitted_blp_time
         e_all = model.elasticities(n_samples=30)
         e_sub = model.elasticities(regions=["r0"], n_samples=30)
         assert e_sub.sizes["market"] < e_all.sizes["market"]
 
-    def test_period_and_region_filter_combined(self, fitted_blp_time):
-        model, _ = fitted_blp_time
+    def test_period_and_region_filter_combined(self, mock_fitted_blp_time):
+        model, _ = mock_fitted_blp_time
         e = model.elasticities(periods=[0], regions=["r0"], n_samples=30)
         assert e.sizes["market"] == 1
 
-    def test_filtered_elasticities_have_correct_coords(self, fitted_blp_time):
-        model, _ = fitted_blp_time
+    def test_filtered_elasticities_have_correct_coords(self, mock_fitted_blp_time):
+        model, _ = mock_fitted_blp_time
         e = model.elasticities(periods=[0, 1], n_samples=30)
         period_vals = e.coords["period"].values
         assert all(p in [0, 1] for p in period_vals)
 
-    def test_samples_mode_with_filter(self, fitted_blp_time):
-        model, _ = fitted_blp_time
+    def test_samples_mode_with_filter(self, mock_fitted_blp_time):
+        model, _ = mock_fitted_blp_time
         e = model.elasticities(at="samples", periods=[0], n_samples=20)
         assert e.dims == ("sample", "market", "share", "price")
         assert e.sizes["sample"] == 20
 
 
 class TestCounterfactualFiltering:
-    def test_period_scoped_counterfactual(self, fitted_blp_time):
-        model, _ = fitted_blp_time
+    def test_period_scoped_counterfactual(self, mock_fitted_blp_time):
+        model, _ = mock_fitted_blp_time
         target = model._inside_products[0]
         baseline = model.counterfactual_shares(price_change=None, n_samples=30)
         shocked = model.counterfactual_shares(
@@ -805,8 +783,8 @@ class TestCounterfactualFiltering:
         assert np.abs(delta[period_mask, 0]).max() > 0
         np.testing.assert_allclose(delta[~period_mask, 0], 0.0, atol=1e-12)
 
-    def test_region_scoped_counterfactual(self, fitted_blp_time):
-        model, _ = fitted_blp_time
+    def test_region_scoped_counterfactual(self, mock_fitted_blp_time):
+        model, _ = mock_fitted_blp_time
         target = model._inside_products[0]
         baseline = model.counterfactual_shares(price_change=None, n_samples=30)
         shocked = model.counterfactual_shares(
@@ -819,8 +797,8 @@ class TestCounterfactualFiltering:
         assert np.abs(delta[r0_mask, 0]).max() > 0
         np.testing.assert_allclose(delta[~r0_mask, 0], 0.0, atol=1e-12)
 
-    def test_no_change_reproduces_baseline(self, fitted_blp_time):
-        model, _ = fitted_blp_time
+    def test_no_change_reproduces_baseline(self, mock_fitted_blp_time):
+        model, _ = mock_fitted_blp_time
         cf = model.counterfactual_shares(price_change=None, n_samples=30)
         assert "s_inside" in cf
         assert "s_outside" in cf
@@ -928,8 +906,8 @@ class TestXiAsGrid:
     shape and the round-trip back to the flat axis.
     """
 
-    def test_shape_and_round_trip(self, fitted_blp_time):
-        model, _ = fitted_blp_time
+    def test_shape_and_round_trip(self, mock_fitted_blp_time):
+        model, _ = mock_fitted_blp_time
         grid = model.xi_as_grid()
         assert grid.dims == ("chain", "draw", "region", "period", "inside_product")
         R = len(model._regions)
@@ -956,8 +934,8 @@ class TestXiAsGrid:
         with pytest.raises(RuntimeError, match="fit"):
             m.xi_as_grid()
 
-    def test_raises_without_time_col(self, fitted_blp):
-        model, _ = fitted_blp  # fitted_blp has no time_col
+    def test_raises_without_time_col(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp  # no time_col on this fixture
         with pytest.raises(RuntimeError, match="time_col"):
             model.xi_as_grid()
 

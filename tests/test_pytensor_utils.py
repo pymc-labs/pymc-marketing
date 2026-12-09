@@ -355,6 +355,9 @@ def test_extract_response_distribution_vs_sample_response(
     print("\n✓ Both methods produce consistent results!")
 
 
+@pytest.mark.slow
+# Runs a short real sampling pass only to measure the clock, ~30s on warm runs;
+# timing benchmarks belong in the slow tier, not on every PR
 def test_model_sampler_estimator_eval_time_multidim_model(fitted_multidim_mmm):
     """Measure eval time for a fitted multidimensional MMM's PyMC model."""
     pm_model = fitted_multidim_mmm.model

@@ -303,6 +303,9 @@ __all__ = [
     "Data",
     "Dot",
     "Equation",
+    "GPDataTerm",
+    "HSGPPeriodicTerm",
+    "HSGPTerm",
     "Intercept",
     "ModelTerm",
     "Named",
@@ -310,6 +313,7 @@ __all__ = [
     "Parameter",
     "Product",
     "Ref",
+    "SoftPlusHSGPTerm",
     "Sum",
     "SumOver",
     "Transform",
@@ -1581,3 +1585,13 @@ from pymc_marketing.terms._observed import Observed  # noqa: E402
 # (not from the package root) keeps `import pymc_marketing` working without
 # pymc-bart installed and registers its serializer as a side effect.
 from pymc_marketing.terms.bart import Bart  # noqa: E402
+
+# Gaussian process terms: importing them last resolves their recipe
+# vocabulary from this (partially initialized) module, and registering their
+# deserializers as a side effect of the import.
+from pymc_marketing.terms.gp import (  # noqa: E402
+    GPDataTerm,
+    HSGPPeriodicTerm,
+    HSGPTerm,
+    SoftPlusHSGPTerm,
+)
