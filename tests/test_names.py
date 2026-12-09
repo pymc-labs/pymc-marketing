@@ -56,7 +56,6 @@ SHARED_ATTR = {
 }
 SHARED_GROUP = {"FIT_DATA": "fit_data"}
 
-
 EXPECTED = {
     (names, "Group"): SHARED_GROUP,
     (names, "Attr"): SHARED_ATTR,

@@ -289,6 +289,11 @@ _MLFLOW_PROXY_DROPS_ZARR_CHUNKS = version.parse(mlflow.__version__) < version.pa
 )
 _PROXIED_ARTIFACT_SCHEMES = frozenset({"mlflow-artifacts", "http", "https"})
 
+# ``DataTreeDataset`` records its schema and profile by overriding ``Dataset.to_dict``,
+# which only became the hook ``log_input`` reads in mlflow 2.11.0.
+if version.parse(mlflow.__version__) < version.parse("2.11.0"):
+    raise ImportError("pymc_marketing.mlflow requires mlflow>=2.11.0")
+
 FLAVOR_NAME = "pymc"
 
 # Wrappers installed by autolog, so a later call can strip them and leave other wrappers alone.
@@ -1075,12 +1080,11 @@ class DataTreeDataset(Dataset):
     def _compute_digest(self) -> str:
         hasher = hashlib.sha256()
         hasher.update(str(self._schema).encode())
-        hasher.update(json.dumps(self.profile, default=str).encode())
         for group in self._groups:
             for var_name, array in self._tree[group].data_vars.items():
                 hasher.update(f"{group}/{var_name}".encode())
                 values = array.to_numpy()
-                if values.dtype.kind in "OSU":
+                if values.dtype.kind == "O":
                     # Object arrays hash memory addresses; hash their strings.
                     values = values.astype(str)
                 hasher.update(np.ascontiguousarray(values))
@@ -1092,13 +1096,8 @@ class DataTreeDataset(Dataset):
         return {
             **super().to_dict(),
             "schema": json.dumps(tensor_schema.to_dict()),
-            "profile": json.dumps(self.profile, default=str),
+            "profile": json.dumps(self.profile),
         }
-
-    @staticmethod
-    def from_dict(dataset_dict: dict[str, str]) -> "DataTreeDataset":
-        """Raise, since reconstruction from a dict is not supported."""
-        raise NotImplementedError("DataTreeDataset cannot be reconstructed from a dict")
 
     @property
     def schema(self) -> Schema:

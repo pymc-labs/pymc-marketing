@@ -70,10 +70,10 @@ seed = sum(map(ord, "mlflow-with-pymc"))
 rng = np.random.default_rng(seed)
 
 
-def parsed_schema_names(dataset) -> list[str]:
+def parsed_schema(dataset) -> list[tuple[str, tuple[int, ...]]]:
     """The schema as MLflow stores it, i.e. through JSON and back."""
     schema = TensorDatasetSchema.from_dict(json.loads(dataset.schema))
-    return [spec.name for spec in schema.features.inputs]
+    return [(spec.name, spec.shape) for spec in schema.features.inputs]
 
 
 def _unwrap_autolog() -> None:
@@ -236,7 +236,7 @@ def test_log_with_data_in_likelihood(model_with_data_in_likelihood) -> None:
     profile = json.loads(inputs[0].dataset.profile)
 
     assert inputs[0].dataset.name == "inference_data"
-    assert parsed_schema_names(inputs[0].dataset) == ["observed_data/obs"]
+    assert parsed_schema(inputs[0].dataset) == [("observed_data/obs", (15,))]
     assert profile == {
         "vars": {
             "constant_data": {},
@@ -331,7 +331,7 @@ def test_datatree_dataset_digest_object_arrays() -> None:
 
 
 def test_datatree_dataset_digest_schema() -> None:
-    """The digest changes when the schema changes, e.g. renamed coordinates."""
+    """The digest changes when the schema changes, e.g. a renamed variable."""
     same = pmm_mlflow.DataTreeDataset(
         "a", make_model_data_tree(observed_data={"obs": np.zeros(15)})
     )
@@ -378,9 +378,6 @@ def test_datatree_dataset_source() -> None:
     tags = source.to_dict()["tags"]
     assert "mlflow.source.name" in tags
     assert "mlflow.source.type" in tags
-
-    with pytest.raises(NotImplementedError):
-        pmm_mlflow.DataTreeDataset.from_dict({})
 
 
 def test_datatree_dataset_string_dtype() -> None:
@@ -442,9 +439,9 @@ def test_log_metadata_direct_tree() -> None:
     assert len(inputs) == 1
     dataset = inputs[0].dataset
     assert dataset.name == "inference_data"
-    assert parsed_schema_names(dataset) == [
-        "constant_data/n_obs",
-        "observed_data/obs",
+    assert parsed_schema(dataset) == [
+        ("constant_data/n_obs", ()),
+        ("observed_data/obs", (15,)),
     ]
     assert json.loads(dataset.profile) == {
         "vars": {
@@ -905,9 +902,9 @@ def test_log_with_scalar_data() -> None:
 
     assert len(inputs) == 1
     assert inputs[0].dataset.name == "inference_data"
-    assert parsed_schema_names(inputs[0].dataset) == [
-        "constant_data/n_obs",
-        "observed_data/obs",
+    assert parsed_schema(inputs[0].dataset) == [
+        ("constant_data/n_obs", ()),
+        ("observed_data/obs", (5,)),
     ]
     profile = json.loads(inputs[0].dataset.profile)
     assert profile == {
