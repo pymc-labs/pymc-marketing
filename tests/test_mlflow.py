@@ -35,6 +35,7 @@ import pymc.dims as pmd
 import pytest
 import xarray as xr
 from mlflow.client import MlflowClient
+from mlflow.data.schema import TensorDatasetSchema
 from pymc.backends.base import IBaseTrace
 from pymc.exceptions import SamplingError
 from pymc_extras.prior import Prior
@@ -67,6 +68,12 @@ from pymc_marketing.version import __version__
 
 seed = sum(map(ord, "mlflow-with-pymc"))
 rng = np.random.default_rng(seed)
+
+
+def parsed_schema(dataset) -> list[tuple[str, tuple[int, ...]]]:
+    """The schema as MLflow stores it, i.e. through JSON and back."""
+    schema = TensorDatasetSchema.from_dict(json.loads(dataset.schema))
+    return [(spec.name, spec.shape) for spec in schema.features.inputs]
 
 
 def _unwrap_autolog() -> None:
@@ -228,17 +235,251 @@ def test_log_with_data_in_likelihood(model_with_data_in_likelihood) -> None:
     assert len(inputs) == 1
     profile = json.loads(inputs[0].dataset.profile)
 
-    expected_feature_shape = {}
-    expected_target_shape = {"obs": [15]}
-
-    assert profile["features_shape"] == expected_feature_shape
-    assert profile["targets_shape"] == expected_target_shape
+    assert inputs[0].dataset.name == "inference_data"
+    assert parsed_schema(inputs[0].dataset) == [("observed_data/obs", (15,))]
+    assert profile == {
+        "vars": {
+            "constant_data": {},
+            "observed_data": {"obs": [15]},
+        },
+    }
 
     assert run_data.params["likelihood"] == "Normal"
     assert run_data.params["n_free_RVs"] == "2"
     assert run_data.params["n_observed_RVs"] == "1"
     assert run_data.params["n_deterministics"] == "0"
     assert run_data.params["n_potentials"] == "0"
+
+
+def make_model_data_tree(
+    constant_data: dict[str, np.ndarray] | None = None,
+    observed_data: dict[str, np.ndarray] | None = None,
+) -> xr.DataTree:
+    """Build a DataTree of model data without sampling, for direct tests."""
+
+    def to_dataset(arrays: dict[str, np.ndarray]) -> xr.Dataset:
+        return xr.Dataset(
+            {
+                name: (
+                    tuple(f"{name}_dim_{i}" for i in range(values.ndim)),
+                    values,
+                )
+                for name, values in arrays.items()
+            }
+        )
+
+    return xr.DataTree.from_dict(
+        {
+            "constant_data": to_dataset(constant_data or {}),
+            "observed_data": to_dataset(observed_data or {}),
+        }
+    )
+
+
+def test_datatree_dataset_schema() -> None:
+    tree = make_model_data_tree(
+        constant_data={"n_obs": np.array(5.0), "channel_data": np.ones((4, 2))},
+        observed_data={"obs": np.zeros(15)},
+    )
+
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    assert dataset.name == "inference_data"
+    assert [(spec.name, spec.shape) for spec in dataset.schema.inputs] == [
+        ("constant_data/n_obs", ()),
+        ("constant_data/channel_data", (4, 2)),
+        ("observed_data/obs", (15,)),
+    ]
+
+
+def test_datatree_dataset_digest() -> None:
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    same = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    )
+    changed = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs": np.ones(15)})
+    )
+
+    assert pmm_mlflow.DataTreeDataset("a", tree).digest == same.digest
+    assert pmm_mlflow.DataTreeDataset("a", tree).digest != changed.digest
+
+
+def test_datatree_dataset_digest_object_arrays() -> None:
+    """Object arrays hash their values, not memory addresses."""
+    first = pmm_mlflow.DataTreeDataset(
+        "a",
+        make_model_data_tree(
+            constant_data={"labels": np.array(["tv", "radio"], dtype=object)}
+        ),
+    )
+    second = pmm_mlflow.DataTreeDataset(
+        "a",
+        make_model_data_tree(
+            constant_data={"labels": np.array(["tv", "radio"], dtype=object)}
+        ),
+    )
+    changed = pmm_mlflow.DataTreeDataset(
+        "a",
+        make_model_data_tree(
+            constant_data={"labels": np.array(["tv", "press"], dtype=object)}
+        ),
+    )
+
+    assert first.digest == second.digest
+    assert first.digest != changed.digest
+
+
+def test_datatree_dataset_digest_schema() -> None:
+    """The digest changes when the schema changes, e.g. a renamed variable."""
+    same = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    )
+    renamed = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs_renamed": np.zeros(15)})
+    )
+
+    assert same.digest != renamed.digest
+
+
+def test_datatree_dataset_no_variables_raises() -> None:
+    tree = make_model_data_tree()
+
+    with pytest.raises(ValueError, match="No variables found"):
+        pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+
+def test_datatree_dataset_profile() -> None:
+    """The profile carries the variables' shapes, keyed by group."""
+    ds = xr.Dataset(
+        {"channel_data": (("date", "channel"), np.ones((4, 2)))},
+        coords={
+            "date": pd.date_range("2023-01-01", periods=4),
+            "channel": ["tv", "radio"],
+        },
+    )
+    tree = xr.DataTree.from_dict({"constant_data": ds, "observed_data": xr.Dataset()})
+
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    assert dataset.profile == {
+        "vars": {"constant_data": {"channel_data": [4, 2]}, "observed_data": {}},
+    }
+    assert json.loads(json.dumps(dataset.profile)) == dataset.profile
+
+
+def test_datatree_dataset_source() -> None:
+    """The source records the code lineage, like ``from_numpy`` does."""
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(3)})
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    source = dataset.source
+    assert source._get_source_type() == "code"
+    tags = source.to_dict()["tags"]
+    assert "mlflow.source.name" in tags
+    assert "mlflow.source.type" in tags
+
+
+def test_datatree_dataset_string_dtype() -> None:
+    """Sized string dtypes are logged as object in the schema."""
+    tree = make_model_data_tree(
+        constant_data={"labels": np.array(["tv", "radio"], dtype="<U8")}
+    )
+
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    assert [str(spec) for spec in dataset.schema.inputs] == [
+        "'constant_data/labels': Tensor('object', (2,))"
+    ]
+
+
+def test_datatree_dataset_groups_selection() -> None:
+    tree = make_model_data_tree(constant_data={"n_obs": np.array(5.0)})
+    tree["posterior"] = xr.DataTree.from_dict(
+        {"/": xr.Dataset({"mu": ("chain", [0.0])})}
+    )
+
+    dataset = pmm_mlflow.DataTreeDataset(
+        "inference_data", tree, groups=("constant_data", "posterior")
+    )
+
+    assert dataset.profile == {
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "posterior": {"mu": [1]},
+        },
+    }
+    assert "posterior/mu" in str(dataset.schema)
+
+
+def test_log_metadata_string_groups() -> None:
+    """A single group passed as a string selects that group, not nothing."""
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(15)})
+
+    mlflow.set_experiment("pymc-marketing-test-suite-string-groups")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(model=None, idata=tree, groups="observed_data")
+
+    profile = json.loads(get_run_data(run.info.run_id).inputs[0].dataset.profile)
+    assert profile == {"vars": {"observed_data": {"obs": [15]}}}
+
+
+def test_log_metadata_direct_tree() -> None:
+    tree = make_model_data_tree(
+        constant_data={"n_obs": np.array(5.0)},
+        observed_data={"obs": np.zeros(15)},
+    )
+
+    mlflow.set_experiment("pymc-marketing-test-suite-direct-tree")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(model=None, idata=tree)
+
+    inputs = get_run_data(run.info.run_id).inputs
+
+    assert len(inputs) == 1
+    dataset = inputs[0].dataset
+    assert dataset.name == "inference_data"
+    assert parsed_schema(dataset) == [
+        ("constant_data/n_obs", ()),
+        ("observed_data/obs", (15,)),
+    ]
+    assert json.loads(dataset.profile) == {
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "observed_data": {"obs": [15]},
+        },
+    }
+
+
+def test_log_metadata_groups_parameter() -> None:
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    tree["prior_predictive"] = xr.DataTree.from_dict(
+        {"/": xr.Dataset({"obs": (("chain", "draw", "obs_dim"), np.zeros((1, 7, 15)))})}
+    )
+
+    mlflow.set_experiment("pymc-marketing-test-suite-groups")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(
+            model=None,
+            idata=tree,
+            groups=("observed_data", "prior_predictive"),
+        )
+
+    profile = json.loads(get_run_data(run.info.run_id).inputs[0].dataset.profile)
+    assert profile["vars"] == {
+        "observed_data": {"obs": [15]},
+        "prior_predictive": {"obs": [1, 7, 15]},
+    }
+
+
+def test_log_metadata_skips_when_no_data() -> None:
+    tree = make_model_data_tree()
+
+    mlflow.set_experiment("pymc-marketing-test-suite-direct-tree-empty")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(model=None, idata=tree)
+
+    assert get_run_data(run.info.run_id).inputs == []
 
 
 def no_input_model_checks(run_data: RunData) -> None:
@@ -620,9 +861,9 @@ def test_autolog_mmm(idata_format, mmm, toy_X, toy_y) -> None:
     assert tags == {}
 
     assert len(inputs) == 1
-    parsed_inputs = json.loads(inputs[0].dataset.profile)
+    profile = json.loads(inputs[0].dataset.profile)
 
-    expected_features_shape = {
+    expected_constant_data = {
         "channel_data": [135, 2],
         "control_data": [135, 2],
         "dayofyear": [135],
@@ -630,18 +871,47 @@ def test_autolog_mmm(idata_format, mmm, toy_X, toy_y) -> None:
 
     # Handle both old and new scaling approaches
     if "target" in idata.constant_data:
-        expected_features_shape["target"] = [135]
+        expected_constant_data["target"] = [135]
     elif "target_data" in idata.constant_data:
-        expected_features_shape["target_data"] = [135]
-        expected_features_shape["target_scale"] = []
+        expected_constant_data["target_data"] = [135]
+        expected_constant_data["target_scale"] = []
 
     # Include channel scaling variables if present (new scaling approach)
     if "channel_scale" in idata.constant_data:
-        expected_features_shape["channel_scale"] = [2]
+        expected_constant_data["channel_scale"] = [2]
 
-    assert parsed_inputs["features_shape"] == expected_features_shape
-    assert parsed_inputs["targets_shape"] == {
-        "y": [135],
+    assert profile == {
+        "vars": {
+            "constant_data": expected_constant_data,
+            "observed_data": {"y": [135]},
+        },
+    }
+
+
+def test_log_with_scalar_data() -> None:
+    with pm.Model() as model:
+        pm.Data("n_obs", 5)
+        mean = pm.Normal("mean", 0, 1)
+        pm.Normal("obs", mean, 1, observed=rng.normal(size=5))
+
+    mlflow.set_experiment("pymc-marketing-test-suite-scalar-data")
+    with mlflow.start_run() as run:
+        pm.sample(model=model, chains=1, draws=25, tune=10)
+
+    inputs = get_run_data(run.info.run_id).inputs
+
+    assert len(inputs) == 1
+    assert inputs[0].dataset.name == "inference_data"
+    assert parsed_schema(inputs[0].dataset) == [
+        ("constant_data/n_obs", ()),
+        ("observed_data/obs", (5,)),
+    ]
+    profile = json.loads(inputs[0].dataset.profile)
+    assert profile == {
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "observed_data": {"obs": [5]},
+        },
     }
 
 
