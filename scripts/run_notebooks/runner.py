@@ -45,37 +45,18 @@ python scripts/run_notebooks/runner.py --notebooks mmm --start-idx 2 --end-idx 5
 ```
 """
 
-# Monkey-patch nbclient to handle display_id=None for widget updates.
-# This fixes an issue where ipywidgets/tqdm progress bars cause
-# "assert display_id is not None" errors in nbclient.
-import nbclient.client
-
-_original_output = nbclient.client.NotebookClient.output
-
-
-def _patched_output(self, outs, msg, display_id, cell_index):
-    """Patched output method that catches assertion errors from widget updates."""
-    try:
-        return _original_output(self, outs, msg, display_id, cell_index)
-    except AssertionError:
-        # Silently skip messages that cause display_id assertion errors
-        # (typically from ipywidgets/tqdm progress bar updates)
-        return None
-
-
-nbclient.client.NotebookClient.output = _patched_output
-
 import argparse
 import logging
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import gettempdir
 from typing import TypedDict
 from uuid import uuid4
 
-import papermill
+import nbclient
+import nbformat
 from joblib import Parallel, delayed
+from nbclient.exceptions import CellExecutionError
 from nbformat.notebooknode import NotebookNode
-from papermill.iorw import load_notebook_node, write_ipynb
 
 HERE = Path(__file__).parent
 
@@ -120,7 +101,7 @@ def generate_random_id() -> str:
 
 
 def clear_cell_outputs(cells: list) -> None:
-    """Clear all outputs from cells to avoid widget state issues with nbclient."""
+    """Clear saved outputs from cells so stale widget state is not replayed."""
     for cell in cells:
         if cell.get("cell_type") == "code":
             cell["outputs"] = []
@@ -128,8 +109,8 @@ def clear_cell_outputs(cells: list) -> None:
 
 
 def inject_pymc_sample_mock_code(cells: list) -> None:
-    # Clear outputs first to avoid nbclient display_id assertion errors
-    # caused by saved widget state from ipywidgets/tqdm progress bars
+    # Clear outputs first so saved widget state from ipywidgets/tqdm
+    # progress bars is not replayed
     clear_cell_outputs(cells)
 
     cells.insert(
@@ -145,29 +126,44 @@ def inject_pymc_sample_mock_code(cells: list) -> None:
     )
 
 
+# Per-cell execution cap in seconds. Bounds a hung kernel instead of
+# letting it stall the job until CI reaps it. Generous against the
+# slowest legit cells (the mocked MMM cross-validation loops run a few
+# minutes per cell).
+CELL_TIMEOUT_SECONDS: int = 900
+
+
+def execute_notebook(nb, notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
+    """Execute an in-memory notebook with nbclient, in the notebook's directory."""
+    # store_widget_state stays at its default (True): setting it to False
+    # crashes nbclient 0.11 on widget updates (KeyError in the widget
+    # output hook, which assumes widget_state was populated)
+    client = nbclient.NotebookClient(
+        nb,
+        kernel_name=kernel_name,
+        timeout=CELL_TIMEOUT_SECONDS,
+        resources={"metadata": {"path": str(notebook_path.parent)}},
+    )
+    try:
+        client.execute()
+    except CellExecutionError:
+        # Keep the partially executed notebook (outputs up to the failing
+        # cell) for debugging; nbclient mutates the node in place
+        failed_path = gettempdir() / f"failed-{notebook_path.name}"
+        nbformat.write(nb, failed_path)
+        logging.error(f"Partially executed notebook written to {failed_path}")
+        raise
+
+
 def mock_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
-    nb = load_notebook_node(str(notebook_path))
+    nb = nbformat.read(notebook_path, as_version=4)
     inject_pymc_sample_mock_code(nb.cells)
-    with NamedTemporaryFile(suffix=".ipynb") as f:
-        write_ipynb(nb, f.name)
-        desc = f"Mocked {notebook_path.name}"
-        papermill.execute_notebook(
-            input_path=f.name,
-            output_path=None,
-            progress_bar=dict(desc=desc),
-            kernel_name=kernel_name,
-            cwd=notebook_path.parent,
-        )
+    execute_notebook(nb, notebook_path, kernel_name=kernel_name)
 
 
 def actual_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
-    papermill.execute_notebook(
-        input_path=notebook_path,
-        output_path=None,
-        kernel_name=kernel_name,
-        progress_bar={"desc": f"Running {notebook_path.name}"},
-        cwd=notebook_path.parent,
-    )
+    nb = nbformat.read(notebook_path, as_version=4)
+    execute_notebook(nb, notebook_path, kernel_name=kernel_name)
 
 
 def run_notebook(
