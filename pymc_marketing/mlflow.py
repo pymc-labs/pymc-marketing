@@ -217,7 +217,9 @@ Autologging for a PyMC-Marketing Bass model:
 
 """
 
+import hashlib
 import inspect
+import json
 import logging
 import os
 import tempfile
@@ -226,7 +228,7 @@ import time
 import traceback
 import warnings
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from importlib import metadata
 from pathlib import Path
@@ -234,13 +236,13 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import arviz as az
+import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import pymc as pm
 import pytensor.scalar as ps
 import xarray as xr
 from pymc.model.core import Model
-from pytensor.tensor import TensorVariable
 
 try:
     import mlflow
@@ -248,7 +250,12 @@ except ImportError:  # pragma: no cover
     msg = "This module requires mlflow. Install using `pip install mlflow`"
     raise ImportError(msg)
 
+from mlflow.data.code_dataset_source import CodeDatasetSource
+from mlflow.data.dataset import Dataset
+from mlflow.data.schema import TensorDatasetSchema
 from mlflow.entities import Metric
+from mlflow.tracking.context.registry import resolve_tags
+from mlflow.types.schema import Schema, TensorSpec
 from mlflow.utils.autologging_utils import (
     autologging_integration,
     autologging_is_disabled,
@@ -281,6 +288,11 @@ _MLFLOW_PROXY_DROPS_ZARR_CHUNKS = version.parse(mlflow.__version__) < version.pa
     "3.18.0"
 )
 _PROXIED_ARTIFACT_SCHEMES = frozenset({"mlflow-artifacts", "http", "https"})
+
+# ``DataTreeDataset`` records its schema and profile by overriding ``Dataset.to_dict``,
+# which only became the hook ``log_input`` reads in mlflow 2.11.0.
+if version.parse(mlflow.__version__) < version.parse("2.11.0"):
+    raise ImportError("pymc_marketing.mlflow requires mlflow>=2.11.0")
 
 FLAVOR_NAME = "pymc"
 
@@ -1022,42 +1034,120 @@ def log_arviz_summary(
         mlflow.log_artifact(str(tmp_path))
 
 
-def log_metadata(model: Model, idata: xr.DataTree) -> None:
+def _schema_dtype(dtype: np.dtype) -> np.dtype:
+    """Map an array dtype to a dtype ``TensorSpec`` accepts.
+
+    ``TensorSpec`` rejects sized flexible string and bytes dtypes (``<U``, ``S``),
+    so they are logged as ``object`` instead.
+    """
+    if dtype.char in "US":
+        return np.dtype(object)
+    return dtype
+
+
+class DataTreeDataset(Dataset):
+    """A dataset wrapping an ``xr.DataTree`` of PyMC model data.
+
+    Unlike ``mlflow.data.from_numpy``, the schema is built explicitly, so scalars
+    (0-d arrays) are represented truthfully and no inference is attempted. One
+    tensor spec is created per variable of the selected groups, named
+    ``"<group>/<var>"`` with the variable's original shape. The profile carries
+    the variables' shapes (``vars``); the coordinates and values themselves are
+    in the logged ``idata`` artifact.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        tree: xr.DataTree,
+        groups: Sequence[str] = ("constant_data", "observed_data"),
+    ) -> None:
+        if isinstance(groups, str):
+            groups = (groups,)
+        self._tree = tree
+        self._groups = tuple(group for group in groups if group in tree)
+        specs = [
+            TensorSpec(_schema_dtype(array.dtype), array.shape, f"{group}/{var_name}")
+            for group in self._groups
+            for var_name, array in tree[group].data_vars.items()
+        ]
+        if not specs:
+            msg = f"No variables found in the selected groups: {groups}"
+            raise ValueError(msg)
+        self._schema = Schema(specs)
+        super().__init__(source=CodeDatasetSource(tags=resolve_tags()), name=name)
+
+    def _compute_digest(self) -> str:
+        hasher = hashlib.sha256()
+        hasher.update(str(self._schema).encode())
+        for group in self._groups:
+            for var_name, array in self._tree[group].data_vars.items():
+                hasher.update(f"{group}/{var_name}".encode())
+                values = array.to_numpy()
+                if values.dtype.kind == "O":
+                    # Object arrays hash memory addresses; hash their strings.
+                    values = values.astype(str)
+                hasher.update(np.ascontiguousarray(values))
+        return hasher.hexdigest()[:8]
+
+    def to_dict(self) -> dict[str, str]:
+        """Serialize the dataset, including its schema and profile."""
+        tensor_schema = TensorDatasetSchema(features=self._schema)
+        return {
+            **super().to_dict(),
+            "schema": json.dumps(tensor_schema.to_dict()),
+            "profile": json.dumps(self.profile),
+        }
+
+    @property
+    def schema(self) -> Schema:
+        """The explicit schema, one tensor spec per model-data variable."""
+        return self._schema
+
+    @property
+    def profile(self) -> dict[str, Any]:
+        """The variables' shapes, keyed by group."""
+        return {
+            "vars": {
+                group: {
+                    var_name: list(array.shape)
+                    for var_name, array in self._tree[group].data_vars.items()
+                }
+                for group in self._groups
+            },
+        }
+
+
+def log_metadata(
+    model: Model | None,
+    idata: xr.DataTree,
+    groups: Sequence[str] = ("constant_data", "observed_data"),
+) -> None:
     """Log the metadata of the data used in the model to MLflow.
 
-    Saved in the form of numpy arrays based on all the constant and observed data
-    in the model.
+    The given ``idata`` groups are logged as a single :class:`DataTreeDataset`
+    with an explicit schema of the original shapes, so scalars stay 0-d.
 
     Parameters
     ----------
-    model : Model
-        The PyMC model object.
+    model : Model, optional
+        The PyMC model object. Unused; kept for call-site compatibility.
     idata : xr.DataTree
         The DataTree object returned by the sampling method.
+    groups : Sequence[str]
+        The ``idata`` groups to include in the dataset record. Defaults to the
+        data groups; predictive groups such as ``prior_predictive`` or
+        ``posterior_predictive`` can be added. Keep ``posterior`` out of the
+        default use, since the digest would then fingerprint the fit instead
+        of the data.
 
     """
-    data_vars: list[TensorVariable] = model.data_vars
-
-    if "constant_data" in idata:
-        features = {
-            var.name: idata.constant_data[var.name].to_numpy()
-            for var in data_vars
-            if var.name in idata.constant_data
-        }
-    else:
-        features = {}
-
-    targets = {
-        var.name: idata.observed_data[var.name].to_numpy()
-        for var in model.observed_RVs
-        if var.name in idata.observed_data
-    }
-
-    if not features and not targets:
+    if isinstance(groups, str):
+        groups = (groups,)
+    if not any(group in idata and len(idata[group].data_vars) for group in groups):
         return
 
-    data = mlflow.data.from_numpy(features=features, targets=targets)
-    mlflow.log_input(data, context="sample")
+    mlflow.log_input(DataTreeDataset("inference_data", idata, groups), context="sample")
 
 
 def log_model_graph(model: Model, path: str | Path) -> None:
