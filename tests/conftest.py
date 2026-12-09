@@ -106,6 +106,11 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "requires_pyspark: mark test as requiring pyspark library"
     )
+    config.addinivalue_line(
+        "markers",
+        "narwhals: exercises narwhals-backed data paths, applied with "
+        "pytestmark in the test module (deselect with '-m \"not narwhals\"')",
+    )
 
 
 def pytest_collection_modifyitems(config, items):
