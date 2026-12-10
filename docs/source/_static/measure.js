@@ -135,4 +135,95 @@
     window.gtag("js", new Date());
     window.gtag("config", GA_MEASUREMENT_ID, { send_page_view: false });
   }
+
+  // --- consent ---------------------------------------------------------
+  // The theme sets consent mode to analytics_storage: denied and ships no
+  // UI to grant it, so without this the docs would only ever send
+  // cookieless pings. Ask once, remember the choice, and tell GA4. The
+  // theme keeps ad_storage/ad_user_data/ad_personalization denied at all
+  // times, so granting analytics never enables ad tracking.
+  var CONSENT_KEY = "pmm_docs_ga_consent";
+
+  function consentGranted() {
+    try {
+      return localStorage.getItem(CONSENT_KEY) === "granted";
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function consentDenied() {
+    try {
+      return localStorage.getItem(CONSENT_KEY) === "denied";
+    } catch (err) {
+      return true;
+    }
+  }
+
+  function setConsent(granted) {
+    window.gtag("consent", "update", {
+      ad_storage: "denied",
+      ad_user_data: "denied",
+      ad_personalization: "denied",
+      analytics_storage: granted ? "granted" : "denied",
+    });
+  }
+
+  function showConsentBanner() {
+    var bar = document.createElement("div");
+    bar.setAttribute("role", "dialog");
+    bar.setAttribute("aria-label", "Analytics consent");
+    bar.style.cssText =
+      "position:fixed;left:16px;right:16px;bottom:16px;z-index:9999;" +
+      "max-width:520px;margin:0 auto;padding:16px 20px;background:#1a1a1a;" +
+      "color:#f5f1e8;border-radius:8px;font-size:14px;line-height:1.5;" +
+      "box-shadow:0 4px 16px rgba(0,0,0,.25);";
+    bar.innerHTML =
+      '<p style="margin:0 0 12px;">We use Google Analytics to see which ' +
+      "docs pages are useful and where people get stuck. No ad tracking, " +
+      "nothing is sold or shared. May we measure your visit?</p>";
+    var row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:8px;justify-content:flex-end;";
+    var decline = document.createElement("button");
+    decline.textContent = "No thanks";
+    decline.style.cssText = "padding:6px 14px;border-radius:6px;" +
+      "border:1px solid #666;background:transparent;color:#f5f1e8;" +
+      "cursor:pointer;";
+    var accept = document.createElement("button");
+    accept.textContent = "OK";
+    accept.style.cssText = "padding:6px 14px;border-radius:6px;" +
+      "border:1px solid #4c8bcc;background:#4c8bcc;color:#fff;" +
+      "cursor:pointer;";
+    decline.addEventListener("click", function () {
+      try {
+        localStorage.setItem(CONSENT_KEY, "denied");
+      } catch (err) {
+        // no-op: consent stays denied for this visit
+      }
+      bar.remove();
+    });
+    accept.addEventListener("click", function () {
+      try {
+        localStorage.setItem(CONSENT_KEY, "granted");
+      } catch (err) {
+        // no-op: consent stays denied for this visit
+      }
+      setConsent(true);
+      bar.remove();
+    });
+    row.appendChild(decline);
+    row.appendChild(accept);
+    bar.appendChild(row);
+    document.body.appendChild(bar);
+  }
+
+  if (consentGranted()) {
+    setConsent(true);
+  } else if (!consentDenied() && navigator.doNotTrack !== "1") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", showConsentBanner);
+    } else {
+      showConsentBanner();
+    }
+  }
 })();
