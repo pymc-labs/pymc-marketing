@@ -1518,5 +1518,5 @@ def test_instrumented_file_reports_missing_arrays_before_id_check(
         idata.attrs["id"] = "0" * 16
         idata.to_netcdf(str(released_path))
 
-    with pytest.raises(ValueError, match=r"X_instruments.*y_price.*diagonal"):
+    with pytest.raises(ValueError, match="no complete _instruments node"):
         MixedLogit.load(str(released_path))

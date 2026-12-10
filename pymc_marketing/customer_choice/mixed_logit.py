@@ -56,30 +56,22 @@ def _copy_instrumental_vars(
 def _instrumental_vars_from_idata(idata: xr.DataTree) -> dict[str, Any]:
     """Restore instrument arrays from their own child node under ``fit_data``."""
     instruments_node = idata[Group.FIT_DATA].children.get(Group.INSTRUMENTS)
-    if instruments_node is None:
-        missing = [Var.X_INSTRUMENTS, Var.Y_PRICE, "diagonal"]
-    else:
-        stored = instruments_node.dataset
-        missing = [
-            name for name in (Var.X_INSTRUMENTS, Var.Y_PRICE) if name not in stored
-        ]
-        if "diagonal" not in stored.attrs:
-            missing.append("diagonal")
-    if instruments_node is None or missing:
+    stored = instruments_node.dataset if instruments_node is not None else None
+    if (
+        stored is None
+        or Var.X_INSTRUMENTS not in stored
+        or Var.Y_PRICE not in stored
+        or "diagonal" not in stored.attrs
+    ):
         raise ValueError(
-            "Cannot load the model with instrumental_vars because fit_data is "
-            f"missing required instrument data: {', '.join(missing)}."
+            "Cannot load the model with instrumental_vars because fit_data has no "
+            f"complete {Group.INSTRUMENTS} node."
         )
     return {
         Var.X_INSTRUMENTS: np.array(stored[Var.X_INSTRUMENTS].values, copy=True),
         Var.Y_PRICE: np.array(stored[Var.Y_PRICE].values, copy=True),
         "diagonal": json.loads(stored.attrs["diagonal"]),
     }
-
-
-def _drop_legacy_alt_encoded(choice_df: pd.DataFrame) -> pd.DataFrame:
-    """Remove MixedLogit's derived outcome column without mutating the caller."""
-    return choice_df.drop(columns="alt_encoded", errors="ignore")
 
 
 def _choice_df_from_idata(idata: xr.DataTree) -> pd.DataFrame:
@@ -91,7 +83,7 @@ def _choice_df_from_idata(idata: xr.DataTree) -> pd.DataFrame:
     fit_data = idata[Group.FIT_DATA].dataset
     choice_df = dataset_to_choice_df(fit_data)
     if Attr.CHOICE_DATA_COLUMNS not in fit_data.attrs:
-        choice_df = _drop_legacy_alt_encoded(choice_df)
+        choice_df = choice_df.drop(columns="alt_encoded", errors="ignore")
     return choice_df
 
 
@@ -324,8 +316,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
             "likelihood": self.model_config["likelihood"].to_dict(),
         }
 
-        instrumental_vars = self.instrumental_vars
-        if instrumental_vars is not None:
+        if self.instrumental_vars is not None:
             result["gamma"] = self.model_config["gamma"].to_dict()
             result["lambda_cf"] = self.model_config["lambda_cf"].to_dict()
             result["sigma_eta"] = self.model_config["sigma_eta"].to_dict()
@@ -1100,10 +1091,9 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         attrs["choice_df"] = json.dumps(None)
         attrs[Attr.UTILITY_EQUATIONS] = json.dumps(self.utility_equations)
         attrs["group_id"] = json.dumps(self.group_id)
-        instrumental_vars = self.instrumental_vars
         attrs["instrumental_vars"] = json.dumps(
             "Placeholder for instrumental_vars"
-            if instrumental_vars is not None
+            if self.instrumental_vars is not None
             else None
         )
         attrs["non_centered"] = json.dumps(self.non_centered)
@@ -1125,13 +1115,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
             Constructor keyword arguments restored from the attributes.
         """
         return {
-            "utility_equations": json.loads(attrs[Attr.UTILITY_EQUATIONS]),
-            "depvar": json.loads(attrs[Attr.DEPVAR]),
-            "covariates": json.loads(attrs[Attr.COVARIATES]),
-            "model_config": cls._model_config_formatting(
-                json.loads(attrs[Attr.MODEL_CONFIG])
-            ),
-            "sampler_config": json.loads(attrs[Attr.SAMPLER_CONFIG]),
+            **super().attrs_to_init_kwargs(attrs),
             "group_id": json.loads(attrs["group_id"]),
             "non_centered": json.loads(attrs["non_centered"]),
         }
@@ -1250,9 +1234,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
                 ),
             }
         )
-        instruments.attrs["diagonal"] = json.dumps(
-            self.instrumental_vars.get("diagonal", True)
-        )
+        instruments.attrs["diagonal"] = json.dumps(self.instrumental_vars["diagonal"])
         return xr.DataTree(
             dataset=fit_data,
             children={Group.INSTRUMENTS: xr.DataTree(dataset=instruments)},
