@@ -82,16 +82,38 @@
   // performSearch with the q URL parameter, so both paths produce one
   // event per settled query. Disable the enhanced-measurement "site
   // search" toggle in the GA4 Admin to avoid double counting.
+  // Volume control: distinct terms fire at most once per browsing session
+  // (sessionStorage survives page navigation), with a per-session cap so a
+  // heavy user cannot flood the stream.
+  var SEARCH_SEEN_KEY = "pmm_docs_search_sent";
+  var SEARCH_MAX_PER_SESSION = 20;
+
+  function searchSentSession() {
+    try {
+      var seen = JSON.parse(sessionStorage.getItem(SEARCH_SEEN_KEY) || "[]");
+      return Array.isArray(seen) ? seen : [];
+    } catch (err) {
+      return [];
+    }
+  }
+
   function wrapSearch() {
-    if (!window.Search || typeof window.Search.performSearch !== "function") {
+    if (!window.Search || typeof window.Search.performSearch !== "function" ||
+        window.Search.performSearch.__pmm_wrapped) {
       return;
     }
     var original = window.Search.performSearch;
-    var lastSent = null;
     window.Search.performSearch = function (query) {
       var term = String(query || "").trim().slice(0, 100);
-      if (term.length >= 2 && term !== lastSent) {
-        lastSent = term;
+      var seen = searchSentSession();
+      if (term.length >= 2 && seen.indexOf(term) === -1 &&
+          seen.length < SEARCH_MAX_PER_SESSION) {
+        seen.push(term);
+        try {
+          sessionStorage.setItem(SEARCH_SEEN_KEY, JSON.stringify(seen));
+        } catch (err) {
+          // no-op: this session stops deduping, the cap still applies
+        }
         send("search", {
           search_term: term,
           page_path: window.location.pathname,
@@ -99,13 +121,14 @@
       }
       return original.apply(this, arguments);
     };
+    window.Search.performSearch.__pmm_wrapped = true;
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", wrapSearch);
-  } else {
-    wrapSearch();
-  }
+  // searchtools.js loads in the head before this deferred script, but try
+  // again on load anyway so a late-loading Search still gets wrapped.
+  wrapSearch();
+  document.addEventListener("DOMContentLoaded", wrapSearch);
+  window.addEventListener("load", wrapSearch);
 
   // --- outbound link tracking ------------------------------------------
   document.addEventListener(
