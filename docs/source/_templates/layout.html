@@ -70,6 +70,22 @@
     } else {
       docVer = parts[0] || '';
     }
+    // Returning users who granted analytics consent get their choice
+    // re-applied HERE, before the theme's gtag('config') below sends the
+    // automatic page_view. measure.js (deferred) would apply it too late
+    // for that first page_view.
+    var granted = false;
+    try {
+      granted = localStorage.getItem('pmm_docs_ga_consent') === 'granted';
+    } catch (e) {}
+    if (granted) {
+      gtag('consent', 'update', {
+        ad_storage: 'denied',
+        ad_user_data: 'denied',
+        ad_personalization: 'denied',
+        analytics_storage: 'granted'
+      });
+    }
     gtag('set', {
       content_group: '{{ ns.group | e }}',
       doc_language: docLang,
