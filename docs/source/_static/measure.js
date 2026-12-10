@@ -227,30 +227,35 @@
   }
 
   function showConsentBanner() {
+    // Palette and wording follow the docs theme (see custom.css):
+    // surface/ink/border variables adapt to light and dark mode, and the
+    // accept button uses the lime accent the CTA buttons use.
     var bar = document.createElement("div");
     bar.setAttribute("role", "dialog");
     bar.setAttribute("aria-label", "Analytics consent");
     bar.style.cssText =
       "position:fixed;left:16px;right:16px;bottom:16px;z-index:9999;" +
-      "max-width:520px;margin:0 auto;padding:16px 20px;background:#1a1a1a;" +
-      "color:#f5f1e8;border-radius:8px;font-size:14px;line-height:1.5;" +
-      "box-shadow:0 4px 16px rgba(0,0,0,.25);";
+      "max-width:520px;margin:0 auto;padding:16px 20px;" +
+      "background:var(--pm-surface,#edf4f5);color:var(--pm-ink,#102f43);" +
+      "border:1px solid var(--pm-border,#cbdadf);border-radius:8px;" +
+      "font-size:14px;line-height:1.5;box-shadow:0 4px 16px rgba(0,0,0,.25);";
     bar.innerHTML =
-      '<p style="margin:0 0 12px;">We use Google Analytics to see which ' +
-      "docs pages are useful and where people get stuck. No ad tracking, " +
-      "nothing is sold or shared. May we measure your visit?</p>";
+      '<p style="margin:0 0 12px;">We use Google Analytics cookies to see ' +
+      "which docs pages are useful and where people get stuck. No ad " +
+      "tracking, and nothing is sold or shared. You can change your " +
+      "choice anytime.</p>";
     var row = document.createElement("div");
     row.style.cssText = "display:flex;gap:8px;justify-content:flex-end;";
     var decline = document.createElement("button");
-    decline.textContent = "No thanks";
+    decline.textContent = "Decline";
     decline.style.cssText = "padding:6px 14px;border-radius:6px;" +
-      "border:1px solid #666;background:transparent;color:#f5f1e8;" +
-      "cursor:pointer;";
+      "border:1px solid var(--pm-muted,#526570);background:transparent;" +
+      "color:var(--pm-ink,#102f43);cursor:pointer;";
     var accept = document.createElement("button");
-    accept.textContent = "OK";
+    accept.textContent = "Accept";
     accept.style.cssText = "padding:6px 14px;border-radius:6px;" +
-      "border:1px solid #4c8bcc;background:#4c8bcc;color:#fff;" +
-      "cursor:pointer;";
+      "border:1px solid #a9e34b;background:#a9e34b;color:#102c1d;" +
+      "cursor:pointer;font-weight:600;";
     decline.addEventListener("click", function () {
       try {
         localStorage.setItem(CONSENT_KEY, "denied");
@@ -274,9 +279,43 @@
     document.body.appendChild(bar);
   }
 
-  if (consentGranted()) {
-    setConsent(true);
-  } else if (!consentDenied() && navigator.doNotTrack !== "1") {
+  // The banner says the choice can be changed anytime, so once a choice
+  // is stored, expose a small revisit link in the footer.
+  function addCookieSettingsLink() {
+    var slot =
+      document.querySelector("footer.bd-footer-content") ||
+      document.querySelector("footer .bd-footer-content");
+    if (!slot || slot.querySelector(".pm-cookie-settings")) {
+      return;
+    }
+    var link = document.createElement("a");
+    link.href = "#";
+    link.className = "pm-cookie-settings";
+    link.textContent = "Cookie settings";
+    link.style.cssText =
+      "font-size:12px;opacity:.7;color:var(--pm-muted,#526570);";
+    link.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      try {
+        localStorage.removeItem(CONSENT_KEY);
+      } catch (err) {
+        // no-op: banner will still show for this visit
+      }
+      showConsentBanner();
+    });
+    slot.appendChild(link);
+  }
+
+  if (consentGranted() || consentDenied()) {
+    if (consentGranted()) {
+      setConsent(true);
+    }
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", addCookieSettingsLink);
+    } else {
+      addCookieSettingsLink();
+    }
+  } else if (navigator.doNotTrack !== "1") {
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", showConsentBanner);
     } else {
