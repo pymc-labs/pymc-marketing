@@ -205,7 +205,7 @@ jobs:
       with:
         persist-credentials: false
 
-    - uses: astral-sh/setup-uv@v10.4.0
+    - uses: astral-sh/setup-uv@v10.4.2
 
     - name: Verify CI splits cover all website notebooks
       run: uv run --extra test pytest tests/scripts/test_runner.py
