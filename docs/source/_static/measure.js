@@ -90,6 +90,7 @@
       var cta = link.closest(".pm-cta-button, .pm-navbar-contact");
       if (cta) {
         send("cta_click", {
+          page_path: window.location.pathname,
           cta_location: cta.classList.contains("pm-navbar-contact")
             ? "navbar"
             : "body",
