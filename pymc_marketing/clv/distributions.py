@@ -15,11 +15,11 @@
 
 import numpy as np
 import pytensor.tensor as pt
-from pymc.distributions.continuous import PositiveContinuous
+from pymc.distributions.continuous import Continuous, PositiveContinuous
 from pymc.distributions.dist_math import betaln, check_parameters
 from pymc.distributions.distribution import Discrete
 from pymc.distributions.shape_utils import rv_size_is_none
-from pytensor import scan
+from pytensor import config, scan
 from pytensor.graph import vectorize_graph
 from pytensor.tensor.random.op import RandomVariable
 from scipy.special import gammainc, gammaincinv
@@ -28,6 +28,7 @@ __all__ = [
     "BetaGeoBetaBinom",
     "BetaGeoNBD",
     "ModifiedBetaGeoNBD",
+    "ParetoGGG",
     "ParetoNBD",
 ]
 
@@ -792,3 +793,162 @@ class ShiftedBetaGeometric(Discrete):
         if not rv_size_is_none(size):
             geo_mean = pt.full(size, geo_mean)
         return geo_mean
+
+
+class ParetoGGGRV(RandomVariable):
+    name = "pareto_ggg"
+    signature = "(),(),(),()->(3)"
+    dtype = "floatX"
+    _print_name = ("ParetoGGG", "\\operatorname{ParetoGGG}")
+
+    def __call__(self, k, lam, mu, T, size=None, **kwargs):
+        return super().__call__(k, lam, mu, T, size=size, **kwargs)
+
+    @classmethod
+    def rng_fn(cls, rng, k, lam, mu, T, size):
+        if size is None:
+            size = np.broadcast_shapes(k.shape, lam.shape, mu.shape, T.shape)
+
+        k = np.broadcast_to(k, size)
+        lam = np.broadcast_to(lam, size)
+        mu = np.broadcast_to(mu, size)
+        T = np.broadcast_to(T, size)
+
+        output = np.zeros(shape=size + (3,))  # noqa:RUF005
+
+        def sim_data(k, lam, mu, T):
+            t = 0.0
+            n = 0
+            litt = 0.0
+
+            final_t = min(rng.exponential(scale=1 / mu), T)
+            wait = rng.gamma(shape=k, scale=1 / (k * lam))
+            while (t + wait) < final_t:
+                t += wait
+                n += 1
+                litt += np.log(wait)
+                wait = rng.gamma(shape=k, scale=1 / (k * lam))
+
+            return np.array([t, n, litt])
+
+        for index in np.ndindex(*size):
+            output[index] = sim_data(k[index], lam[index], mu[index], T[index])
+
+        return output
+
+
+pareto_ggg = ParetoGGGRV()
+
+
+class ParetoGGG(Continuous):
+    r"""Individual-level distribution class for a continuous, non-contractual, Pareto/GGG process.
+
+    It is based on Platzer and Reutterer in [1]_. While alive, a customer's
+    intertransaction times are :math:`\text{Gamma}(k, k\lambda)` distributed, with
+    mean :math:`1/\lambda` and regularity :math:`k`. The customer's lifetime is
+    :math:`\text{Exponential}(\mu)` distributed. For :math:`k = 1` this is the
+    individual-level Pareto/NBD process.
+
+    The value has three entries: the time of the last purchase :math:`t_x`, the number
+    of repeat purchases :math:`x`, and the sum of the logarithms of the :math:`x`
+    intertransaction times, :math:`\ell = \sum_{j=1}^{x} \log \Delta t_j`.
+
+    Integrating over the unobserved lifetime gives the likelihood in closed form.
+    With :math:`c = k\lambda / (k\lambda + \mu)` and :math:`Q` the regularized upper
+    incomplete gamma function:
+
+    .. math::
+
+        \begin{aligned}
+        \mathbb{L}(k, \lambda, \mu \mid x, t_x, \ell, T) &=
+        \frac{(k\lambda)^{kx}}{\Gamma(k)^x} e^{(k-1)\ell - (k\lambda + \mu) t_x} \\
+        &\quad \times \left[ 1 - c^k + c^k \, Q\left(k, (k\lambda + \mu)(T - t_x)\right) \right]
+        \end{aligned}
+
+    ========  ===============================================
+    Support   :math:`0 \leq t_x \leq T`, :math:`x \in \mathbb{N}_0`, :math:`\ell \in \mathbb{R}`
+    ========  ===============================================
+
+    Parameters
+    ----------
+    k : tensor_like of float
+        Regularity of the purchase process (:math:`k > 0`).
+    lam : tensor_like of float
+        Purchase rate while alive (:math:`\lambda > 0`).
+    mu : tensor_like of float
+        Dropout rate (:math:`\mu > 0`).
+    T : tensor_like of float
+        Length of the observation period.
+
+    References
+    ----------
+    .. [1] Platzer, Michael, and Thomas Reutterer (2016).
+           "Ticking Away the Moments: Timing Regularity Helps to Better Predict
+           Customer Activity." Marketing Science, 35(5), 779-799.
+           https://doi.org/10.1287/mksc.2015.0963
+
+    """
+
+    rv_op = pareto_ggg
+
+    @classmethod
+    def dist(cls, k, lam, mu, T, **kwargs):
+        """Get the distribution from the parameters."""
+        # Python scalars become float32 constants when they fit, and gammaln and
+        # gammaincc would then be evaluated in single precision.
+        k, lam, mu, T = (
+            pt.cast(pt.as_tensor_variable(param), config.floatX)
+            for param in (k, lam, mu, T)
+        )
+        return super().dist([k, lam, mu, T], **kwargs)
+
+    def logp(value, k, lam, mu, T):
+        """Log-likelihood of the distribution."""
+        t_x = value[..., 0]
+        x = value[..., 1]
+        litt = value[..., 2]
+
+        a = T - t_x
+        kl = k * lam
+
+        log_itt = (
+            k * x * pt.log(kl) - x * pt.gammaln(k) + (k - 1) * litt - (kl + mu) * t_x
+        )
+
+        log_c = -pt.log1p(mu / kl)
+        log_1m_ck = pt.log1mexp(k * log_c)
+
+        # Q(k, z) underflows for z >> k, and so does its gradient with respect to k.
+        # Where a Chernoff bound puts log Q below -600, drop the term and evaluate
+        # gammaincc at a harmless point; the same goes for the removable case a = 0.
+        zero = pt.le(a, 0)
+        z = pt.switch(zero, 1.0, (kl + mu) * a)
+        tiny = pt.gt(z, k) & pt.gt(z - k - k * pt.log(z / k), 600.0)
+        log_q = pt.log(pt.gammaincc(k, pt.switch(tiny, k, z)))
+        log_bracket = pt.switch(
+            zero,
+            0.0,
+            pt.switch(tiny, log_1m_ck, pt.logaddexp(log_1m_ck, k * log_c + log_q)),
+        )
+
+        logp = log_itt + log_bracket
+
+        logp = pt.switch(
+            pt.or_(
+                pt.or_(
+                    pt.lt(t_x, 0),
+                    pt.lt(x, 0),
+                ),
+                pt.gt(t_x, T),
+            ),
+            -np.inf,
+            logp,
+        )
+
+        return check_parameters(
+            logp,
+            k > 0,
+            lam > 0,
+            mu > 0,
+            msg="k > 0, lam > 0, mu > 0",
+        )

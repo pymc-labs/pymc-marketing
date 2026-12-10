@@ -123,19 +123,46 @@ def _customer_periods(
     customer_id_col: str,
     monetary_value_col: str | None,
     include_first_transaction: bool,
+    spec: TimeSpec | None = None,
 ) -> nw.LazyFrame[Any]:
     """Aggregate prepared transactions into one row per customer.
 
     The row holds the customer's first and last period, the number of periods with
     a purchase (purchases inside one period count as a single transaction) and,
     with ``monetary_value_col``, the spend: all of it, or only what follows the
-    first period when ``include_first_transaction`` is False.
+    first period when ``include_first_transaction`` is False. With ``spec`` it also
+    holds the sum of the logarithms of the times between consecutive periods, in
+    the time unit of ``spec``.
     """
     aggs = [
         nw.col(TempCol.PERIOD).min().alias(TempCol.FIRST),
         nw.col(TempCol.PERIOD).max().alias(TempCol.LAST),
         nw.col(TempCol.PERIOD).n_unique().alias(TempCol.N_PERIODS),
     ]
+    if spec is not None:
+        # Time since the customer's previous transaction. It is zero for further
+        # purchases inside one period and missing for the first purchase; both
+        # become a gap of one, which adds nothing to the sum of logarithms.
+        period = nw.col(TempCol.PERIOD)
+        if frame.implementation.is_pyarrow():
+            # PyArrow has no ordered window per customer. It is in memory, so one
+            # window over all rows, cut where the customer changes, costs little.
+            order = [customer_id_col, TempCol.PERIOD]
+            customer = nw.col(customer_id_col)
+            days = nw.when(customer == customer.shift(1).over(order_by=order)).then(
+                period - period.shift(1).over(order_by=order)
+            )
+        else:
+            days = period.diff().over(customer_id_col, order_by=TempCol.PERIOD)
+        gap = spec.elapsed(days.cast(nw.Float64))
+        frame = frame.with_columns(
+            nw.when(gap > 0)
+            .then(gap)
+            .otherwise(nw.lit(1.0))
+            .log()
+            .alias(TempCol.LOG_GAP)
+        )
+        aggs.append(nw.col(TempCol.LOG_GAP).sum().alias(TempCol.LITT_SUM))
     if monetary_value_col:
         spend = nw.col(monetary_value_col)
         if not include_first_transaction:
@@ -154,7 +181,10 @@ def _customer_periods(
 
 
 def _summary_columns(
-    monetary_value: bool, include_first_transaction: bool, spec: TimeSpec
+    monetary_value: bool,
+    include_first_transaction: bool,
+    spec: TimeSpec,
+    include_litt: bool = False,
 ) -> list[nw.Expr]:
     """Build the RFM columns from the columns of :func:`_customer_periods` and ``_end``.
 
@@ -191,6 +221,8 @@ def _summary_columns(
         )
     if monetary_value:
         columns.append(monetary.cast(nw.Float64).alias(Col.MONETARY_VALUE))
+    if include_litt:
+        columns.append(nw.col(TempCol.LITT_SUM).cast(nw.Float64).alias(Col.LITT))
     return columns
 
 
@@ -201,6 +233,7 @@ def _rfm_summary_frame(
     end_period: int | None,
     include_first_transaction: bool,
     spec: TimeSpec,
+    include_litt: bool = False,
 ) -> nw.LazyFrame[Any]:
     """Summarise prepared transactions into one row per customer.
 
@@ -210,11 +243,17 @@ def _rfm_summary_frame(
     if end_period is not None:
         frame = frame.filter(nw.col(TempCol.PERIOD) <= end_period)
     customers = _customer_periods(
-        frame, customer_id_col, monetary_value_col, include_first_transaction
+        frame,
+        customer_id_col,
+        monetary_value_col,
+        include_first_transaction,
+        spec if include_litt else None,
     )
     return _with_study_end(customers, frame, end_period).select(
         nw.col(customer_id_col).alias(Col.CUSTOMER_ID),
-        *_summary_columns(bool(monetary_value_col), include_first_transaction, spec),
+        *_summary_columns(
+            bool(monetary_value_col), include_first_transaction, spec, include_litt
+        ),
     )
 
 
@@ -248,6 +287,7 @@ def rfm_summary(
     granularity: str | None = None,
     time_unit: str = "day",
     week_start: str | None = None,
+    include_litt: bool = False,
 ) -> IntoFrameT:
     """Summarize transaction data for use in CLV modeling or RFM segmentation.
 
@@ -312,6 +352,13 @@ def rfm_summary(
     week_start : string, optional
         First day of the week for weekly buckets, e.g. ``"wednesday"``.
         Default ``"monday"``.
+    include_litt : bool, optional
+        Default: *False*
+        Set to *True* to add the column *litt*, the sum of the logarithms of the times
+        between consecutive purchases of a customer, in the unit of *recency*. It is 0
+        for customers without repeat purchases. Required by the Pareto/GGG model, which
+        infers the regularity of a customer's purchase timing from it. Not available
+        with ``include_first_transaction=True``.
 
     Returns
     -------
@@ -363,6 +410,10 @@ def rfm_summary(
         )
 
     """
+    if include_litt and include_first_transaction:
+        raise ValueError(
+            "include_litt is not available with include_first_transaction=True"
+        )
     spec = _resolve_time_spec(granularity, time_unit, week_start)
     frame, time_zone = _prepare_transactions(
         transactions, customer_id_col, datetime_col, monetary_value_col, spec
@@ -377,6 +428,7 @@ def rfm_summary(
         end_period,
         include_first_transaction,
         spec,
+        include_litt,
     )
     return _finalize(summary, transactions)
 
