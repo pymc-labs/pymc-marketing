@@ -73,6 +73,40 @@
     true
   );
 
+  // --- docs search tracking ---------------------------------------------
+  // The pydata theme searches as-you-type via Search.performSearch
+  // (searchtools.js, debounced 300ms), so users rarely navigate to
+  // search.html?q=... and GA4's enhanced-measurement site search would
+  // miss nearly everything. Wrap the search entry point instead. The
+  // wrapper is also active on search.html itself, where Sphinx calls
+  // performSearch with the q URL parameter, so both paths produce one
+  // event per settled query. Disable the enhanced-measurement "site
+  // search" toggle in the GA4 Admin to avoid double counting.
+  function wrapSearch() {
+    if (!window.Search || typeof window.Search.performSearch !== "function") {
+      return;
+    }
+    var original = window.Search.performSearch;
+    var lastSent = null;
+    window.Search.performSearch = function (query) {
+      var term = String(query || "").trim().slice(0, 100);
+      if (term.length >= 2 && term !== lastSent) {
+        lastSent = term;
+        send("search", {
+          search_term: term,
+          page_path: window.location.pathname,
+        });
+      }
+      return original.apply(this, arguments);
+    };
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", wrapSearch);
+  } else {
+    wrapSearch();
+  }
+
   // --- outbound link tracking ------------------------------------------
   document.addEventListener(
     "click",
