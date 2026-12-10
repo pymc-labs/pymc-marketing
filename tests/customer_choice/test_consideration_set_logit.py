@@ -835,7 +835,6 @@ class TestConsiderationSetMixedLogitRoundTrip:
             "X_instruments",
             "y_price",
             "Z_tilde",
-            "z_tilde_rows",
             "instruments",
             "consideration",
         )

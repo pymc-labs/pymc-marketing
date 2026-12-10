@@ -15,7 +15,7 @@
 
 import json
 from collections.abc import Mapping
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -138,8 +138,9 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         {'X_instruments': np.ndarray, 'y_price': np.ndarray, 'diagonal': bool}
         ``diagonal`` defaults to ``True`` when omitted.
         If ``None``, no control function is used.
-        The arrays are copied and stored under the ``fit_data/instruments`` node,
-        so choice-data columns may use any name.
+        The arrays are copied and stored under the ``fit_data/_instruments``
+        node, so with instruments the choice-data columns may use any name
+        except ``_instruments``.
 
     non_centered : bool, optional
         Whether to use non-centered parameterization for random coefficients.
@@ -172,6 +173,10 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
     - Random coefficients: price varies across individuals
 
     """
+
+    #: Child nodes of ``fit_data`` that this class writes. A choice-data
+    #: column with one of these names would collide with the stored node.
+    _fit_data_nodes: ClassVar[frozenset[str]] = frozenset()
 
     #: Deterministics on these models span the full (obs, alts) panel, so the
     #: vectorized recompute would spike transient memory. Keep them streaming
@@ -206,6 +211,33 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         model_config = parse_model_config(model_config)
 
         super().__init__(model_config=model_config, sampler_config=sampler_config)
+
+    def _set_choice_inputs(
+        self,
+        choice_df: pd.DataFrame | None = None,
+        utility_equations: list[str] | None = None,
+    ) -> None:
+        """Store choice data and utility equations, rejecting reserved column names.
+
+        A choice-data column may not be named like a child node that
+        :meth:`create_fit_data_group` writes, because the column would be lost
+        when the node is restored on load.
+
+        Raises
+        ------
+        ValueError
+            If a choice-data column collides with a written ``fit_data`` child
+            node name.
+        """
+        reserved = type(self)._fit_data_nodes
+        if self.instrumental_vars is not None:
+            reserved = reserved | {Group.INSTRUMENTS}
+        if choice_df is not None and (clashes := reserved & set(choice_df.columns)):
+            raise ValueError(
+                f"Choice-data columns {sorted(clashes)} are reserved for "
+                "fit_data child nodes"
+            )
+        super()._set_choice_inputs(choice_df, utility_equations)
 
     @property
     def default_model_config(self) -> dict:
@@ -1200,7 +1232,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         xr.Dataset or xr.DataTree
             Choice data with an ``obs`` dimension. When instrumental variables
             are used, the instrument arrays and the diagonal setting live in a
-            separate ``instruments`` child node.
+            separate ``_instruments`` child node.
         """
         fit_data = choice_df_to_dataset(self._require_choice_df())
         if self.instrumental_vars is None:

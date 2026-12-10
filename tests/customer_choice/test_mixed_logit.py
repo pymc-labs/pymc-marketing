@@ -23,6 +23,9 @@ import pytensor.tensor as pt
 import pytest
 import xarray as xr
 
+from pymc_marketing.customer_choice.consideration_set_logit import (
+    ConsiderationSetMixedLogit,
+)
 from pymc_marketing.customer_choice.mixed_logit import MixedLogit
 
 seed = sum(map(ord, "MixedLogit"))
@@ -126,7 +129,6 @@ def instrument_storage_names():
         "X_instruments",
         "y_price",
         "Z_tilde",
-        "z_tilde_rows",
         "instruments",
         "consideration",
     )
@@ -1367,51 +1369,91 @@ def test_instrumental_vars_are_copied_when_stored(
     )
 
 
-def test_instrument_storage_names_do_not_overwrite_choice_columns(
+@pytest.mark.parametrize(
+    ("model_kind", "reserved_columns", "match"),
+    [
+        pytest.param(
+            "instrumented", ["_instruments"], "_instruments", id="instrumented"
+        ),
+        pytest.param(
+            "consideration", ["_consideration"], "_consideration", id="consideration"
+        ),
+        pytest.param(
+            "plain", ["_instruments", "_consideration"], None, id="plain-keeps-columns"
+        ),
+    ],
+)
+def test_only_written_fit_data_node_names_are_reserved(
+    model_kind,
+    reserved_columns,
+    match,
     sample_df,
     utility_eqs_basic,
     covariates_list,
     instrumental_vars,
-    instrument_storage_names,
-    tmp_path,
-    mock_pymc_sample,
 ):
     choice_df = sample_df.assign(
-        **{
-            name: np.arange(len(sample_df)) + i
-            for i, name in enumerate(instrument_storage_names)
-        }
+        **{name: np.arange(len(sample_df)) for name in reserved_columns}
     )
-    plain_model = MixedLogit(choice_df, utility_eqs_basic, "choice", covariates_list)
-    plain_model.fit(random_seed=42)
-    path = tmp_path / "plain-with-storage-names.nc"
-    plain_model.save(str(path))
-    plain_loaded = MixedLogit.load(str(path))
-    pd.testing.assert_frame_equal(
-        plain_loaded.choice_df, choice_df, check_dtype=False, check_names=False
-    )
+    model_class, extra_kwargs = {
+        "instrumented": (MixedLogit, {"instrumental_vars": instrumental_vars}),
+        "consideration": (
+            ConsiderationSetMixedLogit,
+            {
+                "consideration_instruments": {
+                    "Z_tilde": np.zeros((len(choice_df), len(utility_eqs_basic)))
+                }
+            },
+        ),
+        "plain": (MixedLogit, {}),
+    }[model_kind]
 
-    instrumented_model = MixedLogit(
-        choice_df,
+    def construct():
+        return model_class(
+            choice_df, utility_eqs_basic, "choice", covariates_list, **extra_kwargs
+        )
+
+    if match is None:
+        model = construct()
+        model.build_model()
+        assert set(reserved_columns) <= set(model.choice_df.columns)
+        return
+
+    with pytest.raises(ValueError, match=match):
+        construct()
+
+
+def test_fit_rejects_reserved_column_before_sampling(
+    sample_df, utility_eqs_basic, covariates_list, instrumental_vars
+):
+    model = MixedLogit(
+        sample_df,
         utility_eqs_basic,
         "choice",
         covariates_list,
         instrumental_vars=instrumental_vars,
     )
-    instrumented_model.fit(random_seed=42)
-    path = tmp_path / "instrumented-with-storage-names.nc"
-    instrumented_model.save(str(path))
-    instrumented_loaded = MixedLogit.load(str(path))
+    clashing_df = sample_df.assign(_instruments=0)
+
+    with pytest.raises(ValueError, match="_instruments"):
+        model.fit(clashing_df)
+
+
+def test_plain_model_round_trips_columns_named_like_fit_data_nodes(
+    sample_df, utility_eqs_basic, covariates_list, tmp_path, mock_pymc_sample
+):
+    choice_df = sample_df.assign(_instruments=0, _consideration=1)
+    model = MixedLogit(choice_df, utility_eqs_basic, "choice", covariates_list)
+    model.fit(random_seed=42)
+    path = tmp_path / "plain.nc"
+    model.save(str(path))
+
+    loaded = MixedLogit.load(str(path))
+
+    assert {"_instruments", "_consideration"} <= set(loaded.choice_df.columns)
     pd.testing.assert_frame_equal(
-        instrumented_loaded.choice_df,
-        choice_df,
-        check_dtype=False,
-        check_names=False,
+        loaded.choice_df, model.choice_df, check_dtype=False, check_names=False
     )
-    for name in ("X_instruments", "y_price"):
-        np.testing.assert_array_equal(
-            instrumented_loaded.instrumental_vars[name], instrumental_vars[name]
-        )
 
 
 def test_legacy_alt_encoded_column_is_dropped_on_load(

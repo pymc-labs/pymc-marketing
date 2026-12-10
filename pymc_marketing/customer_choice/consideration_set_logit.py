@@ -15,7 +15,7 @@
 
 import json
 from collections.abc import Mapping
-from typing import Any, TypedDict
+from typing import Any, ClassVar, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -84,7 +84,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
         caller's responsibility. At ``z_tilde = 0``, ``pi = sigmoid(0) = 0.5``.
         Optionally contains ``'z_instrument_names'``: list of str of
         length K_z for labelling the instrument dimensions.
-        The training instruments are saved under a ``consideration`` child node
+        The training instruments are saved under a ``_consideration`` child node
         of ``fit_data`` and restored automatically by :meth:`load`.
     consideration_intercept : bool, optional
         If True, adds alternative-specific intercepts gamma_0j to the
@@ -134,6 +134,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
     _model_type = "Consideration Set Mixed Logit"
     version = "0.1.0"
 
+    _fit_data_nodes: ClassVar[frozenset[str]] = frozenset({Group.CONSIDERATION})
     _multi_instrument: bool
     _n_z_instruments: int
     _z_instrument_names: list[str] | None
@@ -727,7 +728,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
         """Create attributes for the DataTree.
 
         ``Z_tilde`` is not serialized into the attrs dict because it is a large numeric array.
-        It is stored in the ``fit_data/consideration`` child node and restored
+        It is stored in the ``fit_data/_consideration`` child node and restored
         automatically by :meth:`load`. Shape and instrument-name metadata
         describe the training array.
         """
@@ -738,7 +739,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
         attrs["random_consideration"] = json.dumps(self.random_consideration)
         attrs["consideration_instruments"] = json.dumps(
             {
-                "note": "Z_tilde array stored under fit_data/consideration; restored automatically on load",
+                "note": f"Z_tilde array stored under fit_data/{Group.CONSIDERATION}; restored automatically on load",
                 "Z_tilde_shape": list(Z_tilde.shape),
                 "multi_instrument": Z_tilde.ndim == 3,
                 "z_instrument_names": instruments.get("z_instrument_names"),
