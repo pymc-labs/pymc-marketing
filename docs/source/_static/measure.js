@@ -11,6 +11,11 @@
 //   snippet is the closest analog to add-to-cart.
 // - outbound_click: user follows an external link (GitHub, PyPI,
 //   Discord, forum). These exits are the docs' conversion events.
+// - cta_click: user follows a call-to-action link. Same exit as
+//   outbound_click but reported separately so the persistent navbar
+//   "Contact us" button (.pm-navbar-contact) does not swamp the CTA
+//   buttons on the homepage (.pm-cta-button). doc_language and
+//   doc_version default parameters are set in layout.html.
 
 (function () {
   "use strict";
@@ -77,22 +82,44 @@
         return;
       }
       var href = link.getAttribute("href");
-      if (!href || href.indexOf("http") !== 0) {
+      if (!href) {
         return;
       }
-      var target;
-      try {
-        target = new URL(href);
-      } catch (err) {
-        return;
+      // CTAs are tracked no matter where they point: some lead off-site
+      // (contact, Calendly) and some to an internal page (RFP brief).
+      var cta = link.closest(".pm-cta-button, .pm-navbar-contact");
+      if (cta) {
+        send("cta_click", {
+          cta_location: cta.classList.contains("pm-navbar-contact")
+            ? "navbar"
+            : "body",
+          cta_id: (link.textContent || "")
+            .trim()
+            .toLowerCase()
+            .replace(/\s+/g, "_")
+            .slice(0, 40),
+          link_url: href,
+          link_text: (link.textContent || "").trim().slice(0, 80),
+        });
+      } else {
+        // Plain external links only; internal navigation is page views.
+        if (href.indexOf("http") !== 0) {
+          return;
+        }
+        var target;
+        try {
+          target = new URL(href);
+        } catch (err) {
+          return;
+        }
+        if (target.hostname === window.location.hostname) {
+          return;
+        }
+        send("outbound_click", {
+          link_url: href,
+          link_text: (link.textContent || "").trim().slice(0, 80),
+        });
       }
-      if (target.hostname === window.location.hostname) {
-        return;
-      }
-      send("outbound_click", {
-        link_url: href,
-        link_text: (link.textContent || "").trim().slice(0, 80),
-      });
     },
     true
   );

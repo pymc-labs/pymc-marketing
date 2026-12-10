@@ -41,42 +41,40 @@
     run gtag('set', ...) ahead of that block. gtag('set') registers a default
     event parameter for every event GA4 sends, including page_view. The
     parameter must also be registered in the GA4 Admin as an event-scoped
-    custom dimension named content_group, otherwise it is not reportable. #}
-{%- set ga_content_group = 'other' %}
-{%- if pagename == 'index' %}
-  {%- set ga_content_group = 'home' %}
-{%- elif pagename == '404' %}
-  {%- set ga_content_group = 'error' %}
-{%- elif pagename == 'search' %}
-  {%- set ga_content_group = 'search' %}
-{%- elif pagename.startswith('getting_started') %}
-  {%- set ga_content_group = 'getting-started' %}
-{%- elif pagename.startswith('guide/mmm') %}
-  {%- set ga_content_group = 'guide-mmm' %}
-{%- elif pagename.startswith('guide/clv') %}
-  {%- set ga_content_group = 'guide-clv' %}
-{%- elif pagename.startswith('guide/customer_choice') %}
-  {%- set ga_content_group = 'guide-customer-choice' %}
-{%- elif pagename.startswith('guide') %}
-  {%- set ga_content_group = 'guide' %}
-{%- elif pagename.startswith('notebooks/mmm') %}
-  {%- set ga_content_group = 'notebooks-mmm' %}
-{%- elif pagename.startswith('notebooks/clv') %}
-  {%- set ga_content_group = 'notebooks-clv' %}
-{%- elif pagename.startswith('notebooks') %}
-  {%- set ga_content_group = 'notebooks' %}
-{%- elif pagename.startswith('api') %}
-  {%- set ga_content_group = 'api' %}
-{%- elif pagename.startswith('gallery') %}
-  {%- set ga_content_group = 'gallery' %}
-{%- elif pagename.startswith('contributing') %}
-  {%- set ga_content_group = 'contributing' %}
-{%- endif %}
+    custom dimension named content_group, otherwise it is not reportable.
+
+    The prefix -> group mapping lives in conf.py (GA_CONTENT_GROUPS), exposed
+    to templates through html_context. The longest matching prefix wins, so
+    the dict order does not matter; pages outside any prefix fall back to
+    'other'. #}
+{%- set ns = namespace(group='other', len=-1) %}
+{%- for prefix, group in ga_content_groups.items() %}
+  {%- if pagename.startswith(prefix) and prefix | length > ns.len %}
+    {%- set ns.group = group %}
+    {%- set ns.len = prefix | length %}
+  {%- endif %}
+{%- endfor %}
 {%- block scripts %}
   <script>
     window.dataLayer = window.dataLayer || [];
     function gtag(){ dataLayer.push(arguments); }
-    gtag('set', 'content_group', '{{ ga_content_group | e }}');
+    // Served URL is the ground truth for which version people read on RTD,
+    // e.g. /en/stable/..., /en/latest/..., /en/1.4.0/... Local builds have
+    // no language segment.
+    var parts = location.pathname.split('/').filter(Boolean);
+    var docLang = '';
+    var docVer = '';
+    if (parts[0] && /^[a-z]{2}$/.test(parts[0])) {
+      docLang = parts[0];
+      docVer = parts[1] || '';
+    } else {
+      docVer = parts[0] || '';
+    }
+    gtag('set', {
+      content_group: '{{ ns.group | e }}',
+      doc_language: docLang,
+      doc_version: docVer
+    });
   </script>
   {{ super() }}
 {%- endblock %}

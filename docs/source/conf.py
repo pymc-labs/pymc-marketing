@@ -337,7 +337,31 @@ html_theme_options = {
     # took 54 s instead of 406 s locally and the HTML shrank from 1.4 GB to 398 MB.
     "collapse_navigation": True,
 }
+# GA4 content grouping: pagename prefix -> content_group. The template in
+# _templates/layout.html picks the group for the longest matching prefix,
+# so order does not matter and the same entry covers pages at any depth
+# ("guide" matches guide/index.html as well as guide/mmm/*).
+# Note: "index" only matches the built homepage, whose pagename is exactly
+# "index"; subdirectory home pages have pagenames like "guide/index".
+GA_CONTENT_GROUPS = {
+    "index": "home",
+    "404": "error",
+    "search": "search",
+    "getting_started": "getting-started",
+    "guide/mmm": "guide-mmm",
+    "guide/clv": "guide-clv",
+    "guide/customer_choice": "guide-customer-choice",
+    "guide": "guide",
+    "notebooks/mmm": "notebooks-mmm",
+    "notebooks/clv": "notebooks-clv",
+    "notebooks": "notebooks",
+    "api": "api",
+    "gallery": "gallery",
+    "contributing": "contributing",
+}
+
 html_context = {
+    "ga_content_groups": GA_CONTENT_GROUPS,
     "github_user": "pymc-labs",
     "github_repo": "pymc-marketing",
     "github_version": "main",
