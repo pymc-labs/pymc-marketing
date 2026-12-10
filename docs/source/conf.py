@@ -358,7 +358,21 @@ GA_CONTENT_GROUPS = {
     "api": "api",
     "gallery": "gallery",
     "contributing": "contributing",
+    "project-brief": "rfp",
 }
+
+# GA4 Admin setup required after deploying (once, click-through):
+# 1. Custom definitions (event scope, parameter name identical):
+#    content_group, doc_language, doc_version, copy_source,
+#    cta_location, cta_id, link_url, link_text. search_term is native.
+#    Unregistered event parameters are still collected but not reportable.
+# 2. Admin > Events: mark cta_click and copy_code as key events.
+# 3. Data settings > Data retention > Events: 14 months.
+# 4. Enhanced measurement: disable BOTH the "site search" toggle (the
+#    custom search event would double count on search.html) and the
+#    "clicks on outbound links" toggle (the custom outbound_click and
+#    cta_click events replace it).
+# See docs/source/_static/measure.js for the events themselves.
 
 html_context = {
     "ga_content_groups": GA_CONTENT_GROUPS,

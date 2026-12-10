@@ -20,7 +20,9 @@
 (function () {
   "use strict";
 
-  var GA_MEASUREMENT_ID = "G-DNPNG22HVY";
+  // The measurement ID lives only in conf.py
+  // (html_theme_options.analytics.google_analytics_id); this file never
+  // configures the tag itself, it only sends events through gtag.
 
   function send(event, params) {
     if (typeof window.gtag === "function") {
@@ -38,14 +40,11 @@
       if (!btn) {
         return;
       }
-      var block = btn.closest(".highlight") || btn.parentElement;
-      var lang = "";
-      var highlight = block && block.className.match(/highlight-([a-z0-9_-]+)/);
-      if (highlight) {
-        lang = highlight[1];
-      }
+      // Everything in these docs is Python, so the code block language
+      // would just be noise. The page the copy happened on is the useful
+      // part.
       send("copy_code", {
-        code_language: lang,
+        copy_source: "button",
         page_path: window.location.pathname,
       });
     },
@@ -65,7 +64,7 @@
       }
       if (node && node.closest && node.closest(".highlight")) {
         send("copy_code", {
-          code_language: "manual",
+          copy_source: "manual",
           page_path: window.location.pathname,
         });
       }
@@ -75,13 +74,14 @@
 
   // --- docs search tracking ---------------------------------------------
   // The pydata theme searches as-you-type via Search.performSearch
-  // (searchtools.js, debounced 300ms), so users rarely navigate to
-  // search.html?q=... and GA4's enhanced-measurement site search would
-  // miss nearly everything. Wrap the search entry point instead. The
-  // wrapper is also active on search.html itself, where Sphinx calls
-  // performSearch with the q URL parameter, so both paths produce one
-  // event per settled query. Disable the enhanced-measurement "site
-  // search" toggle in the GA4 Admin to avoid double counting.
+  // (searchtools.js; the 300ms debounce lives in pydata's
+  // pydata-sphinx-theme.js), so users rarely navigate to search.html?q=...
+  // and GA4's enhanced-measurement site search would miss nearly
+  // everything. Wrap the search entry point instead. The wrapper is also
+  // active on search.html itself, where Sphinx calls performSearch with
+  // the q URL parameter, so both paths produce one event per settled
+  // query. Disable the enhanced-measurement "site search" toggle in the
+  // GA4 Admin to avoid double counting.
   // Volume control: distinct terms fire at most once per browsing session
   // (sessionStorage survives page navigation), with a per-session cap so a
   // heavy user cannot flood the stream.
@@ -139,7 +139,16 @@
         return;
       }
       var href = link.getAttribute("href");
-      if (!href) {
+      // Protocol-agnostic: resolve against the current URL and decide by
+      // host, not by scheme. mailto:, tel:, javascript: have no host and
+      // are skipped.
+      var target;
+      try {
+        target = new URL(href, window.location.href);
+      } catch (err) {
+        return;
+      }
+      if (!target.hostname) {
         return;
       }
       // CTAs are tracked no matter where they point: some lead off-site
@@ -161,16 +170,11 @@
         });
       } else {
         // Plain external links only; internal navigation is page views.
-        if (href.indexOf("http") !== 0) {
-          return;
-        }
-        var target;
-        try {
-          target = new URL(href);
-        } catch (err) {
-          return;
-        }
-        if (target.hostname === window.location.hostname) {
+        // (The non-CTA target was already resolved above.)
+        var sameHost =
+          target.hostname.replace(/^www\./, "") ===
+          window.location.hostname.replace(/^www\./, "");
+        if (sameHost) {
           return;
         }
         send("outbound_click", {
@@ -182,15 +186,11 @@
     true
   );
 
-  // Safety net: if the theme has not initialized gtag by the time events
-  // fire, queue them so the measurement ID still gets configured.
-  window.dataLayer = window.dataLayer || [];
+  // gtag is defined by the theme's analytics bootstrap (see conf.py
+  // html_theme_options.analytics). Without it there is no stream, so
+  // there is nothing to fall back to.
   if (typeof window.gtag !== "function") {
-    window.gtag = function () {
-      window.dataLayer.push(arguments);
-    };
-    window.gtag("js", new Date());
-    window.gtag("config", GA_MEASUREMENT_ID, { send_page_view: false });
+    return;
   }
 
   // --- consent ---------------------------------------------------------
