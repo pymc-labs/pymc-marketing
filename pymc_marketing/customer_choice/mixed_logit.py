@@ -15,7 +15,7 @@
 
 import json
 from collections.abc import Mapping
-from typing import Any, Final, Self
+from typing import Any, Self
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -29,7 +29,6 @@ from pymc_extras.prior import Prior
 from pytensor.tensor.variable import TensorVariable
 
 from pymc_marketing.customer_choice._choice_data_mixin import (
-    CHOICE_DATA_COLUMNS,
     ChoiceDataMixin,
     choice_df_to_dataset,
     dataset_to_choice_df,
@@ -37,12 +36,8 @@ from pymc_marketing.customer_choice._choice_data_mixin import (
 from pymc_marketing.customer_choice._choice_helpers import stable_softmax
 from pymc_marketing.model_builder import ModelBuilder, SamplingMethod
 from pymc_marketing.model_config import parse_model_config
-from pymc_marketing.names import Group
-from pymc_marketing.names.customer_choice import Attr, Dim, Var
+from pymc_marketing.names.customer_choice import Attr, Dim, Group, Var
 from pymc_marketing.version import __version__
-
-INSTRUMENT_GROUP: Final = "_instruments"
-INSTRUMENT_COLUMNS_DIM: Final = "instrument_columns"
 
 
 def _copy_instrumental_vars(
@@ -60,7 +55,7 @@ def _copy_instrumental_vars(
 
 def _instrumental_vars_from_idata(idata: xr.DataTree) -> dict[str, Any]:
     """Restore instrument arrays from their own child node under ``fit_data``."""
-    instruments_node = idata[Group.FIT_DATA].children.get(INSTRUMENT_GROUP)
+    instruments_node = idata[Group.FIT_DATA].children.get(Group.INSTRUMENTS)
     if instruments_node is None:
         missing = [Var.X_INSTRUMENTS, Var.Y_PRICE, "diagonal"]
     else:
@@ -95,7 +90,7 @@ def _choice_df_from_idata(idata: xr.DataTree) -> pd.DataFrame:
     """
     fit_data = idata[Group.FIT_DATA].dataset
     choice_df = dataset_to_choice_df(fit_data)
-    if CHOICE_DATA_COLUMNS not in fit_data.attrs:
+    if Attr.CHOICE_DATA_COLUMNS not in fit_data.attrs:
         choice_df = _drop_legacy_alt_encoded(choice_df)
     return choice_df
 
@@ -1214,7 +1209,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         instruments = xr.Dataset(
             {
                 Var.X_INSTRUMENTS: (
-                    (Dim.OBS, INSTRUMENT_COLUMNS_DIM),
+                    (Dim.OBS, Dim.INSTRUMENT_COLUMNS),
                     self.instrumental_vars[Var.X_INSTRUMENTS],
                 ),
                 Var.Y_PRICE: (
@@ -1228,7 +1223,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         )
         return xr.DataTree(
             dataset=fit_data,
-            children={INSTRUMENT_GROUP: xr.DataTree(dataset=instruments)},
+            children={Group.INSTRUMENTS: xr.DataTree(dataset=instruments)},
         )
 
     def fit(  # type: ignore[override]

@@ -17,17 +17,14 @@ import json
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Final, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import numpy as np
 import pandas as pd
 import pymc as pm
 import xarray as xr
 
-from pymc_marketing.names import Group
-from pymc_marketing.names.customer_choice import Attr, Dim, Var
-
-CHOICE_DATA_COLUMNS: Final = "choice_data_columns"
+from pymc_marketing.names.customer_choice import Attr, Dim, Group, Var
 
 
 def choice_df_to_dataset(choice_df: pd.DataFrame) -> xr.Dataset:
@@ -62,7 +59,7 @@ def choice_df_to_dataset(choice_df: pd.DataFrame) -> xr.Dataset:
         encoded_df = choice_df
 
     dataset = encoded_df.rename_axis(Dim.OBS).to_xarray()
-    dataset.attrs[CHOICE_DATA_COLUMNS] = json.dumps(list(choice_df.columns))
+    dataset.attrs[Attr.CHOICE_DATA_COLUMNS] = json.dumps(list(choice_df.columns))
     for name, dtype in categorical_dtypes.items():
         dataset[name].attrs = {
             "categories": json.dumps(dtype.categories.tolist()),
@@ -94,7 +91,7 @@ def dataset_to_choice_df(dataset: xr.Dataset) -> pd.DataFrame:
             categories=json.loads(categories),
             ordered=bool(variable.attrs["ordered"]),
         )
-    if columns := dataset.attrs.get(CHOICE_DATA_COLUMNS):
+    if columns := dataset.attrs.get(Attr.CHOICE_DATA_COLUMNS):
         choice_df = choice_df.loc[:, json.loads(columns)]
     return choice_df
 

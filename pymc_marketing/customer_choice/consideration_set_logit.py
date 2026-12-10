@@ -15,7 +15,7 @@
 
 import json
 from collections.abc import Mapping
-from typing import Any, Final, TypedDict
+from typing import Any, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -26,11 +26,7 @@ from pymc_extras.prior import Prior
 from pytensor.tensor.variable import TensorVariable
 
 from pymc_marketing.customer_choice.mixed_logit import MixedLogit
-from pymc_marketing.names import Group
-from pymc_marketing.names.customer_choice import Dim, Var
-
-CONSIDERATION_GROUP: Final = "_consideration"
-Z_INSTRUMENTS_DIM: Final = "z_instruments"
+from pymc_marketing.names.customer_choice import Dim, Group, Var
 
 
 class _ConsiderationInstrumentsRequired(TypedDict):
@@ -196,7 +192,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
             # gamma_z: (alts, z_instruments) — each mode has its own
             # sensitivity to each instrument
             config["gamma_z"] = Prior(
-                "Normal", mu=0, sigma=2, dims=(Dim.ALTS, Z_INSTRUMENTS_DIM)
+                "Normal", mu=0, sigma=2, dims=(Dim.ALTS, Dim.Z_INSTRUMENTS)
             )
         else:
             # gamma_z: (alts,) — one slope per alternative
@@ -351,14 +347,14 @@ class ConsiderationSetMixedLogit(MixedLogit):
 
         # Ensure z_instruments coord is present for multi-instrument models
         if self._multi_instrument and self._z_instrument_names is not None:
-            self.coords[Z_INSTRUMENTS_DIM] = self._z_instrument_names
+            self.coords[Dim.Z_INSTRUMENTS] = self._z_instrument_names
 
         with pm.Model(coords=self.coords) as model:
             # --- Data ---
             X_data = pm.Data(Var.X, X, dims=(Dim.OBS, Dim.ALTS, Dim.COVARIATES))
             if self._multi_instrument:
                 Z_data = pm.Data(
-                    "Z", Z_tilde, dims=(Dim.OBS, Dim.ALTS, Z_INSTRUMENTS_DIM)
+                    "Z", Z_tilde, dims=(Dim.OBS, Dim.ALTS, Dim.Z_INSTRUMENTS)
                 )
             else:
                 Z_data = pm.Data("Z", Z_tilde, dims=(Dim.OBS, Dim.ALTS))
@@ -678,7 +674,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
         cls, idata: xr.DataTree
     ) -> ConsiderationInstruments:
         """Restore the stored training array and its instrument names."""
-        consideration_node = idata[Group.FIT_DATA].children.get(CONSIDERATION_GROUP)
+        consideration_node = idata[Group.FIT_DATA].children.get(Group.CONSIDERATION)
         if consideration_node is None or Var.Z_TILDE not in consideration_node.dataset:
             raise ValueError(
                 "Cannot load ConsiderationSetMixedLogit because fit_data is missing "
@@ -714,7 +710,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
         dims = (
             (Dim.OBS, Dim.ALTS)
             if Z_tilde.ndim == 2
-            else (Dim.OBS, Dim.ALTS, Z_INSTRUMENTS_DIM)
+            else (Dim.OBS, Dim.ALTS, Dim.Z_INSTRUMENTS)
         )
         consideration = xr.Dataset(
             {Var.Z_TILDE: (dims, Z_tilde)},
@@ -724,7 +720,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
             if isinstance(fit_data, xr.DataTree)
             else xr.DataTree(dataset=fit_data)
         )
-        node[CONSIDERATION_GROUP] = xr.DataTree(dataset=consideration)
+        node[Group.CONSIDERATION] = xr.DataTree(dataset=consideration)
         return node
 
     def create_idata_attrs(self) -> dict[str, str]:
