@@ -20,6 +20,7 @@ import pymc as pm
 import pytensor.tensor as pt
 import pytest
 import xarray as xr
+from pymc_extras.prior import Prior
 
 from pymc_marketing.customer_choice.mnl_logit import MNLogit
 
@@ -202,6 +203,61 @@ def test_make_change_plot_returns_figure(mnl, sample_change_df):
     fig = mnl.plot_change(sample_change_df, title="Test Intervention")
 
     assert isinstance(fig, plt.Figure)
+
+
+class _LegacyKeyMNLogit(MNLogit):
+    """Save the ``betas_fixed_`` prior under ``betas_fixed``, as releases before 1.3.0 did."""
+
+    @property
+    def _serializable_model_config(self) -> dict:
+        result = super()._serializable_model_config
+        result["betas_fixed"] = result.pop("betas_fixed_")
+        return result
+
+
+@pytest.fixture(
+    params=[
+        None,
+        {
+            "betas_fixed_": Prior(
+                "Normal", mu=0, sigma=0.1, dims=("alts", "fixed_covariates")
+            )
+        },
+    ],
+    ids=["default", "custom-betas-fixed"],
+)
+def legacy_model_config(request):
+    return request.param
+
+
+def test_load_legacy_betas_fixed_key(
+    legacy_model_config, utility_eqs, sample_df, tmp_path, mock_pymc_sample
+):
+    settings = {
+        "utility_equations": utility_eqs,
+        "depvar": "choice",
+        "covariates": ["X1", "X2"],
+        "model_config": legacy_model_config,
+    }
+    legacy = _LegacyKeyMNLogit(**settings)
+    legacy.fit(sample_df, random_seed=42)
+    path = tmp_path / "legacy.nc"
+    legacy.save(str(path))
+
+    with pytest.warns(DeprecationWarning, match="legacy key 'betas_fixed'") as record:
+        loaded = MNLogit.load(str(path))
+
+    # The saved prior is moved to `betas_fixed_`, so no key is reported as unused.
+    assert not [w for w in record if "not used by the model" in str(w.message)]
+    assert "betas_fixed" not in loaded.model_config
+    assert (
+        loaded.model_config["betas_fixed_"].to_dict()
+        == legacy.model_config["betas_fixed_"].to_dict()
+    )
+    # The id stored in the legacy file hashes the old key; load passes the id check
+    # because the id is computed again from the migrated config.
+    assert loaded.id == MNLogit(**settings).id
+    assert loaded.id != legacy.id
 
 
 class TestMakeIntercepts:
