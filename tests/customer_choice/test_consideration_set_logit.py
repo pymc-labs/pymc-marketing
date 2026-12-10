@@ -813,6 +813,48 @@ class TestConsiderationSetMixedLogitRoundTrip:
         prediction = loaded.sample_posterior_predictive(extend_idata=False)
         assert prediction["posterior_predictive"]["p"].sizes["obs"] == len(hiring_df)
 
+    def test_save_load_roundtrip_unnamed_multi_instrument(
+        self,
+        consideration_model_factory,
+        Z_tilde,
+        tmp_path,
+        mock_pymc_sample,
+    ):
+        Z_multi = np.stack((Z_tilde, -Z_tilde), axis=-1)
+        model = consideration_model_factory({"Z_tilde": Z_multi})
+        model.fit(random_seed=42)
+
+        path = tmp_path / "consideration-unnamed.nc"
+        model.save(str(path))
+        loaded = ConsiderationSetMixedLogit.load(str(path))
+
+        _assert_loaded_model_matches(model, loaded)
+        assert list(loaded.model.coords["z_instruments"]) == ["z_0", "z_1"]
+
+    def test_fit_data_keeps_training_z_when_inputs_change_after_fit(
+        self,
+        consideration_model_factory,
+        Z_tilde,
+        mock_pymc_sample,
+    ):
+        instruments = {"Z_tilde": Z_tilde.copy()}
+        model = consideration_model_factory(instruments)
+        model.fit(random_seed=42)
+
+        def fitted_Z():
+            dataset = model.idata["fit_data"]["_consideration"].dataset
+            return dataset["Z_tilde"].values
+
+        training_Z = fitted_Z().copy()
+        instruments["Z_tilde"][:] += 1
+        np.testing.assert_array_equal(fitted_Z(), training_Z)
+        np.testing.assert_array_equal(
+            model.consideration_instruments["Z_tilde"], Z_tilde
+        )
+
+        model.consideration_instruments["Z_tilde"][:] += 10
+        np.testing.assert_array_equal(fitted_Z(), training_Z)
+
     @pytest.mark.parametrize(
         ("storage", "groups"),
         [

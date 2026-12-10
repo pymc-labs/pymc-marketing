@@ -138,7 +138,6 @@ class ConsiderationSetMixedLogit(MixedLogit):
     _multi_instrument: bool
     _n_z_instruments: int
     _z_instrument_names: list[str] | None
-    _training_consideration_instruments: ConsiderationInstruments
 
     def __init__(
         self,
@@ -225,22 +224,6 @@ class ConsiderationSetMixedLogit(MixedLogit):
             result["z_consider_eta"] = self.model_config["z_consider_eta"].to_dict()
         return result
 
-    def _copy_consideration_instruments(self) -> ConsiderationInstruments:
-        """Copy the array and the instrument names used to build the model coords."""
-        copied: ConsiderationInstruments = {
-            Var.Z_TILDE: np.array(
-                self.consideration_instruments[Var.Z_TILDE], copy=True
-            )
-        }
-        if self._z_instrument_names is not None:
-            copied["z_instrument_names"] = list(self._z_instrument_names)
-        return copied
-
-    @property
-    def _build_consideration_instruments(self) -> ConsiderationInstruments:
-        """Return the consideration instruments captured when the model was built."""
-        return self._training_consideration_instruments
-
     def make_consideration_probs(
         self,
         Z_data: TensorVariable,
@@ -321,12 +304,6 @@ class ConsiderationSetMixedLogit(MixedLogit):
         log_pi = log_odds - pt.softplus(log_odds)
 
         return pi, log_pi
-
-    def build_model(self, **kwargs) -> None:
-        """Build the model with an immutable snapshot of consideration instruments."""
-        training_instruments = self._copy_consideration_instruments()
-        super().build_model(**kwargs)
-        self._training_consideration_instruments = training_instruments
 
     def make_model(
         self,
@@ -411,6 +388,10 @@ class ConsiderationSetMixedLogit(MixedLogit):
     ) -> None:
         """Update consideration instruments and refresh internal state.
 
+        The stored mapping is new: ``Z_tilde`` is copied and, for
+        multi-instrument arrays, the instrument names are normalised, so later
+        changes to the caller's array or names do not affect the model.
+
         Parameters
         ----------
         consideration_instruments : ConsiderationInstruments
@@ -468,17 +449,28 @@ class ConsiderationSetMixedLogit(MixedLogit):
                 "Rebuild the model with the new dimensionality."
             )
 
-        self.consideration_instruments = consideration_instruments
         self._multi_instrument = new_multi
         if new_multi:
             self._n_z_instruments = Z.shape[2]
-            self._z_instrument_names = consideration_instruments.get(
-                "z_instrument_names",
-                [f"z_{k}" for k in range(self._n_z_instruments)],
+            self._z_instrument_names = list(
+                consideration_instruments.get(
+                    "z_instrument_names",
+                    [f"z_{k}" for k in range(self._n_z_instruments)],
+                )
             )
         else:
             self._n_z_instruments = 1
             self._z_instrument_names = None
+
+        stored_instruments: ConsiderationInstruments = {
+            **consideration_instruments,
+            Var.Z_TILDE: np.array(Z, copy=True),
+        }
+        if self._z_instrument_names is not None:
+            stored_instruments["z_instrument_names"] = list(self._z_instrument_names)
+        else:
+            stored_instruments.pop("z_instrument_names", None)
+        self.consideration_instruments = stored_instruments
 
     def _build_prediction_data_dict(
         self,
@@ -707,7 +699,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
     def create_fit_data_group(self) -> xr.Dataset | xr.DataTree:
         """Add the training consideration array to the inherited ``fit_data``."""
         fit_data = super().create_fit_data_group()
-        Z_tilde = self._build_consideration_instruments[Var.Z_TILDE]
+        Z_tilde = np.array(self.consideration_instruments[Var.Z_TILDE], copy=True)
         dims = (
             (Dim.OBS, Dim.ALTS)
             if Z_tilde.ndim == 2
@@ -733,7 +725,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
         describe the training array.
         """
         attrs = super().create_idata_attrs()
-        instruments = self._build_consideration_instruments
+        instruments = self.consideration_instruments
         Z_tilde = instruments[Var.Z_TILDE]
         attrs["consideration_intercept"] = json.dumps(self.consideration_intercept)
         attrs["random_consideration"] = json.dumps(self.random_consideration)
