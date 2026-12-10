@@ -376,6 +376,9 @@ from pymc_marketing.mmm.transformers import ConvMode
 from pymc_marketing.mmm.utils import infer_frequency
 from pymc_marketing.names.mmm import Dim, IncrementalityResult, Var
 from pymc_marketing.pytensor_utils import (
+    _frozen_renames_read_elsewhere,
+    _reached_frozen_names,
+    _refuse_frozen_deterministic_renames,
     needed_posterior_names,
     reorder_to_model_coords,
     transpose_to_model_dims,
@@ -403,6 +406,7 @@ __all__ = [
     "Incrementality",
     "LogLinkReducer",
     "kernel_trailing_lags",
+    "subsample_draws_per_chain",
 ]
 
 CentralTendency = Literal["median", "mean"]
@@ -941,9 +945,9 @@ def _transformation_parameters(
     )
 
 
-# Differs from the public subsample_draws, which the MMM curve methods still use;
-# moving them to this scheme would leave one subsampler (#3305).
-def _subsample_draws_per_chain(
+# Differs from subsample_draws, which the MMM curve methods still use; moving
+# them to this scheme would leave one subsampler (#3305).
+def subsample_draws_per_chain(
     dataset: xr.Dataset,
     *,
     num_samples: int | None,
@@ -955,10 +959,19 @@ def _subsample_draws_per_chain(
     subsample is a block of *dataset* under its own ``chain`` and ``draw``
     labels: a result computed from it lines up with *dataset* by label.
 
+    The :class:`Incrementality` methods subsample the posterior with it.
+    Called on the model's posterior with the ``num_samples`` and integer
+    ``random_state`` passed to one of those methods, it returns the draws that
+    method computes from, so other readouts computed on it pair with that
+    method's result by ``chain`` and ``draw``.  A ``Generator`` advances each
+    time it draws, so pass the same integer seed to both calls rather than one
+    shared generator.
+
     Parameters
     ----------
     dataset : xr.Dataset
-        Dataset with ``chain`` and ``draw`` dimensions.
+        Dataset with ``chain`` and ``draw`` dimensions, such as
+        ``mmm.idata.posterior.dataset``.
     num_samples : int or None
         Total number of draws to keep, rounded up to a multiple of the number
         of chains.  If ``None``, or if that leaves no draw out, returns
@@ -981,6 +994,27 @@ def _subsample_draws_per_chain(
         If *num_samples* is less than 1, or if the ``chain`` or ``draw``
         labels repeat, so a draw cannot be found by label, as when two runs
         are concatenated along ``draw``.
+
+    See Also
+    --------
+    pymc_marketing.data.idata.utils.subsample_draws :
+        Returns the draws it picks as one chain without ``chain`` or ``draw``
+        labels, so its result cannot be matched to the posterior by label.
+        With more than one chain it also picks other draws for the same seed.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        from pymc_marketing.mmm.incrementality import subsample_draws_per_chain
+
+        increments = mmm.incrementality.compute_incremental_contribution(
+            frequency="all_time", num_samples=500, random_state=42
+        )
+        # The draws `increments` was computed from.
+        posterior = subsample_draws_per_chain(
+            mmm.idata.posterior.dataset, num_samples=500, random_state=42
+        )
     """
     # Checked on the whole posterior: a subsample rarely keeps a repeat.
     for dim in ("chain", "draw"):
@@ -1013,6 +1047,24 @@ def _subsample_draws_per_chain(
         }
     )
     return dataset.isel(draw=positions)
+
+
+def _subsample_draws_per_chain(
+    dataset: xr.Dataset,
+    *,
+    num_samples: int | None,
+    random_state: RandomState | Generator | None = None,
+) -> xr.Dataset:
+    """Warn that this name is deprecated, then call :func:`subsample_draws_per_chain`."""
+    warnings.warn(
+        f"{__name__}._subsample_draws_per_chain is deprecated and will be removed "
+        f"in a future release; use {__name__}.subsample_draws_per_chain.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    return subsample_draws_per_chain(
+        dataset, num_samples=num_samples, random_state=random_state
+    )
 
 
 def _missing_variables(
@@ -3481,7 +3533,7 @@ class Incrementality:
         # One subset for both computations below: drawing twice from a
         # Generator would give each a different one.
         posterior_sub = self._posterior_in_data_order(
-            _subsample_draws_per_chain(
+            subsample_draws_per_chain(
                 self.idata.posterior.dataset,
                 num_samples=num_samples,
                 random_state=random_state,
@@ -5448,8 +5500,64 @@ class Incrementality:
         """
         return constant_data_fingerprint(self.idata)
 
-    def _evaluator_cache_key(
+    def _evaluator_frozen(
         self, response_vars: Sequence[str | Variable]
+    ) -> tuple[str, ...]:
+        """Return the frozen deterministics the evaluator holds fixed.
+
+        An unread frozen name changes nothing in the graphs, except a Deterministic
+        that only renames a free random variable: on the evaluator's clone it would
+        hold every read of the variable.  See
+        ``pymc_marketing.pytensor_utils._reached_frozen_names``.  For the same
+        reason, a frozen rename of a free random variable over ``date`` that the
+        responses also read without going through the rename is left out with a
+        warning: on the clone, freezing it would cut every read of the variable to
+        the evaluation windows.
+
+        Parameters
+        ----------
+        response_vars : sequence of str or Variable
+            Responses the evaluator is built for.
+
+        Returns
+        -------
+        tuple of str
+            The names, in the order of the MMM's ``frozen_deterministics``.
+        """
+        model = self.model.model
+        resolved = [
+            model[var] if isinstance(var, str) else var for var in response_vars
+        ]
+        reached = _reached_frozen_names(
+            model, resolved, self.model.frozen_deterministics
+        )
+        shared = {
+            name: var
+            for name, var in _frozen_renames_read_elsewhere(
+                model, resolved, reached
+            ).items()
+            if Dim.DATE in (model.named_vars_to_dims.get(var) or ())
+        }
+        if shared:
+            listing = ", ".join(
+                f"{name!r} (a view of {var!r})" for name, var in shared.items()
+            )
+            warnings.warn(
+                f"frozen_deterministics includes {listing}, but the responses also "
+                "read the variable without going through the rename.  A "
+                "Deterministic that only renames a variable cannot be frozen apart "
+                "from it, so the rename is left out, as if it were not listed.  When "
+                "every read of the variable is date by date, freeze the variable "
+                "itself instead: "
+                f"{', '.join(map(repr, dict.fromkeys(shared.values())))}.  Otherwise, "
+                "see MuEffect.frozen_deterministics for the paths to freeze.",
+                UserWarning,
+                skip_file_prefixes=(_PKG_PREFIX,),
+            )
+        return tuple(name for name in reached if name not in shared)
+
+    def _evaluator_cache_key(
+        self, response_vars: Sequence[str | Variable], frozen: tuple[str, ...]
     ) -> EvaluatorCacheKey:
         """Return the cache identity of the evaluator :meth:`_compute_increments` needs.
 
@@ -5461,6 +5569,9 @@ class Incrementality:
         response_vars : sequence of str or Variable
             Responses in order.  A node is keyed by its name, which is how the
             evaluator resolves it against its intervened clone.
+        frozen : tuple of str
+            The frozen deterministics the evaluator holds fixed, from
+            :meth:`_evaluator_frozen`.
 
         Returns
         -------
@@ -5486,7 +5597,7 @@ class Incrementality:
             response_vars=cast(tuple[str, ...], names),
             intervention_target=Var.CHANNEL_DATA,
             intervention_mode="replace",
-            frozen_deterministics=tuple(self.model.frozen_deterministics),
+            frozen_deterministics=frozen,
             dates=tuple(self.data.dates),
             data_fingerprint=self._data_fingerprint,
         )
@@ -5567,7 +5678,7 @@ class Incrementality:
         posterior_sub = self._posterior_in_data_order(
             posterior
             if posterior is not None
-            else _subsample_draws_per_chain(
+            else subsample_draws_per_chain(
                 self.idata.posterior.dataset,
                 num_samples=num_samples,
                 random_state=random_state,
@@ -5663,7 +5774,10 @@ class Incrementality:
         )
 
     def _evaluator_posterior(
-        self, posterior: xr.Dataset, response_vars: Sequence[str | Variable]
+        self,
+        posterior: xr.Dataset,
+        response_vars: Sequence[str | Variable],
+        frozen: tuple[str, ...],
     ) -> xr.Dataset:
         """Return the posterior variables the evaluator's graphs read.
 
@@ -5682,6 +5796,9 @@ class Incrementality:
             Responses the evaluator is built for.  A response given as a raw node
             is resolved against the model for the traversal only; the evaluator
             still receives the node.
+        frozen : tuple of str
+            The frozen deterministics the evaluator holds fixed, from
+            :meth:`_evaluator_frozen`.
 
         Returns
         -------
@@ -5693,14 +5810,20 @@ class Incrementality:
             every channel parameter being fixed in the model config -- the result
             holds no variable, only the ``chain`` and ``draw`` coordinates the
             evaluator still broadcasts over; an empty selection would drop them.
+
+        Raises
+        ------
+        ValueError
+            If a frozen name the responses read only renames another
+            Deterministic, or is renamed by one: the clone the evaluator reads
+            keeps one of the two names.
         """
         model = self.model.model
+        _refuse_frozen_deterministic_renames(model, frozen)
         resolved = [
             model[var] if isinstance(var, str) else var for var in response_vars
         ]
-        read = set(
-            needed_posterior_names(model, resolved, self.model.frozen_deterministics)
-        )
+        read = set(needed_posterior_names(model, resolved, frozen))
         names = [name for name in posterior.data_vars if name in read]
         if names:
             return posterior[names]
@@ -5812,13 +5935,16 @@ class Incrementality:
         # evaluator is leased for the whole request: it leaves the cache here and
         # comes back below, so a concurrent call misses and compiles its own
         # rather than rebinding the draws under this one.
-        posterior_for_evaluator = self._evaluator_posterior(posterior, response_vars)
+        frozen = self._evaluator_frozen(response_vars)
+        posterior_for_evaluator = self._evaluator_posterior(
+            posterior, response_vars, frozen
+        )
         build_evaluator = partial(
             CounterfactualEvaluator,
             pymc_model=posterior_predictive_model,
             posterior=posterior_for_evaluator,
             response_vars=response_vars,
-            frozen_deterministics=self.model.frozen_deterministics,
+            frozen_deterministics=list(frozen),
             dates=dates,
             expected_aux_values=(
                 self.idata.constant_data
@@ -5827,7 +5953,9 @@ class Incrementality:
             ),
         )
         cache = self.model._incrementality_evaluator_cache()
-        lease = cache.lease(self._evaluator_cache_key(response_vars), build_evaluator)
+        lease = cache.lease(
+            self._evaluator_cache_key(response_vars, frozen), build_evaluator
+        )
         evaluator = lease.evaluator
         # A hit carries the draws of the request that built it; a miss was just
         # conditioned on this request's posterior, so rebinding it would copy the

@@ -17,6 +17,8 @@ import logging
 import os
 import sys
 import tempfile
+import threading
+import time
 from collections import namedtuple
 from collections.abc import Callable, Iterator
 from importlib import metadata
@@ -33,6 +35,7 @@ import pymc.dims as pmd
 import pytest
 import xarray as xr
 from mlflow.client import MlflowClient
+from mlflow.data.schema import TensorDatasetSchema
 from pymc.backends.base import IBaseTrace
 from pymc.exceptions import SamplingError
 from pymc_extras.prior import Prior
@@ -46,6 +49,7 @@ from pymc_marketing.mlflow import (
     _idata_artifact_name,
     autolog,
     create_log_callback,
+    create_nutpie_log_callback,
     load_mmm,
     load_mmm_from_run,
     log_arviz_summary,
@@ -64,6 +68,12 @@ from pymc_marketing.version import __version__
 
 seed = sum(map(ord, "mlflow-with-pymc"))
 rng = np.random.default_rng(seed)
+
+
+def parsed_schema(dataset) -> list[tuple[str, tuple[int, ...]]]:
+    """The schema as MLflow stores it, i.e. through JSON and back."""
+    schema = TensorDatasetSchema.from_dict(json.loads(dataset.schema))
+    return [(spec.name, spec.shape) for spec in schema.features.inputs]
 
 
 def _unwrap_autolog() -> None:
@@ -225,17 +235,251 @@ def test_log_with_data_in_likelihood(model_with_data_in_likelihood) -> None:
     assert len(inputs) == 1
     profile = json.loads(inputs[0].dataset.profile)
 
-    expected_feature_shape = {}
-    expected_target_shape = {"obs": [15]}
-
-    assert profile["features_shape"] == expected_feature_shape
-    assert profile["targets_shape"] == expected_target_shape
+    assert inputs[0].dataset.name == "inference_data"
+    assert parsed_schema(inputs[0].dataset) == [("observed_data/obs", (15,))]
+    assert profile == {
+        "vars": {
+            "constant_data": {},
+            "observed_data": {"obs": [15]},
+        },
+    }
 
     assert run_data.params["likelihood"] == "Normal"
     assert run_data.params["n_free_RVs"] == "2"
     assert run_data.params["n_observed_RVs"] == "1"
     assert run_data.params["n_deterministics"] == "0"
     assert run_data.params["n_potentials"] == "0"
+
+
+def make_model_data_tree(
+    constant_data: dict[str, np.ndarray] | None = None,
+    observed_data: dict[str, np.ndarray] | None = None,
+) -> xr.DataTree:
+    """Build a DataTree of model data without sampling, for direct tests."""
+
+    def to_dataset(arrays: dict[str, np.ndarray]) -> xr.Dataset:
+        return xr.Dataset(
+            {
+                name: (
+                    tuple(f"{name}_dim_{i}" for i in range(values.ndim)),
+                    values,
+                )
+                for name, values in arrays.items()
+            }
+        )
+
+    return xr.DataTree.from_dict(
+        {
+            "constant_data": to_dataset(constant_data or {}),
+            "observed_data": to_dataset(observed_data or {}),
+        }
+    )
+
+
+def test_datatree_dataset_schema() -> None:
+    tree = make_model_data_tree(
+        constant_data={"n_obs": np.array(5.0), "channel_data": np.ones((4, 2))},
+        observed_data={"obs": np.zeros(15)},
+    )
+
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    assert dataset.name == "inference_data"
+    assert [(spec.name, spec.shape) for spec in dataset.schema.inputs] == [
+        ("constant_data/n_obs", ()),
+        ("constant_data/channel_data", (4, 2)),
+        ("observed_data/obs", (15,)),
+    ]
+
+
+def test_datatree_dataset_digest() -> None:
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    same = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    )
+    changed = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs": np.ones(15)})
+    )
+
+    assert pmm_mlflow.DataTreeDataset("a", tree).digest == same.digest
+    assert pmm_mlflow.DataTreeDataset("a", tree).digest != changed.digest
+
+
+def test_datatree_dataset_digest_object_arrays() -> None:
+    """Object arrays hash their values, not memory addresses."""
+    first = pmm_mlflow.DataTreeDataset(
+        "a",
+        make_model_data_tree(
+            constant_data={"labels": np.array(["tv", "radio"], dtype=object)}
+        ),
+    )
+    second = pmm_mlflow.DataTreeDataset(
+        "a",
+        make_model_data_tree(
+            constant_data={"labels": np.array(["tv", "radio"], dtype=object)}
+        ),
+    )
+    changed = pmm_mlflow.DataTreeDataset(
+        "a",
+        make_model_data_tree(
+            constant_data={"labels": np.array(["tv", "press"], dtype=object)}
+        ),
+    )
+
+    assert first.digest == second.digest
+    assert first.digest != changed.digest
+
+
+def test_datatree_dataset_digest_schema() -> None:
+    """The digest changes when the schema changes, e.g. a renamed variable."""
+    same = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    )
+    renamed = pmm_mlflow.DataTreeDataset(
+        "a", make_model_data_tree(observed_data={"obs_renamed": np.zeros(15)})
+    )
+
+    assert same.digest != renamed.digest
+
+
+def test_datatree_dataset_no_variables_raises() -> None:
+    tree = make_model_data_tree()
+
+    with pytest.raises(ValueError, match="No variables found"):
+        pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+
+def test_datatree_dataset_profile() -> None:
+    """The profile carries the variables' shapes, keyed by group."""
+    ds = xr.Dataset(
+        {"channel_data": (("date", "channel"), np.ones((4, 2)))},
+        coords={
+            "date": pd.date_range("2023-01-01", periods=4),
+            "channel": ["tv", "radio"],
+        },
+    )
+    tree = xr.DataTree.from_dict({"constant_data": ds, "observed_data": xr.Dataset()})
+
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    assert dataset.profile == {
+        "vars": {"constant_data": {"channel_data": [4, 2]}, "observed_data": {}},
+    }
+    assert json.loads(json.dumps(dataset.profile)) == dataset.profile
+
+
+def test_datatree_dataset_source() -> None:
+    """The source records the code lineage, like ``from_numpy`` does."""
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(3)})
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    source = dataset.source
+    assert source._get_source_type() == "code"
+    tags = source.to_dict()["tags"]
+    assert "mlflow.source.name" in tags
+    assert "mlflow.source.type" in tags
+
+
+def test_datatree_dataset_string_dtype() -> None:
+    """Sized string dtypes are logged as object in the schema."""
+    tree = make_model_data_tree(
+        constant_data={"labels": np.array(["tv", "radio"], dtype="<U8")}
+    )
+
+    dataset = pmm_mlflow.DataTreeDataset("inference_data", tree)
+
+    assert [str(spec) for spec in dataset.schema.inputs] == [
+        "'constant_data/labels': Tensor('object', (2,))"
+    ]
+
+
+def test_datatree_dataset_groups_selection() -> None:
+    tree = make_model_data_tree(constant_data={"n_obs": np.array(5.0)})
+    tree["posterior"] = xr.DataTree.from_dict(
+        {"/": xr.Dataset({"mu": ("chain", [0.0])})}
+    )
+
+    dataset = pmm_mlflow.DataTreeDataset(
+        "inference_data", tree, groups=("constant_data", "posterior")
+    )
+
+    assert dataset.profile == {
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "posterior": {"mu": [1]},
+        },
+    }
+    assert "posterior/mu" in str(dataset.schema)
+
+
+def test_log_metadata_string_groups() -> None:
+    """A single group passed as a string selects that group, not nothing."""
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(15)})
+
+    mlflow.set_experiment("pymc-marketing-test-suite-string-groups")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(model=None, idata=tree, groups="observed_data")
+
+    profile = json.loads(get_run_data(run.info.run_id).inputs[0].dataset.profile)
+    assert profile == {"vars": {"observed_data": {"obs": [15]}}}
+
+
+def test_log_metadata_direct_tree() -> None:
+    tree = make_model_data_tree(
+        constant_data={"n_obs": np.array(5.0)},
+        observed_data={"obs": np.zeros(15)},
+    )
+
+    mlflow.set_experiment("pymc-marketing-test-suite-direct-tree")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(model=None, idata=tree)
+
+    inputs = get_run_data(run.info.run_id).inputs
+
+    assert len(inputs) == 1
+    dataset = inputs[0].dataset
+    assert dataset.name == "inference_data"
+    assert parsed_schema(dataset) == [
+        ("constant_data/n_obs", ()),
+        ("observed_data/obs", (15,)),
+    ]
+    assert json.loads(dataset.profile) == {
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "observed_data": {"obs": [15]},
+        },
+    }
+
+
+def test_log_metadata_groups_parameter() -> None:
+    tree = make_model_data_tree(observed_data={"obs": np.zeros(15)})
+    tree["prior_predictive"] = xr.DataTree.from_dict(
+        {"/": xr.Dataset({"obs": (("chain", "draw", "obs_dim"), np.zeros((1, 7, 15)))})}
+    )
+
+    mlflow.set_experiment("pymc-marketing-test-suite-groups")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(
+            model=None,
+            idata=tree,
+            groups=("observed_data", "prior_predictive"),
+        )
+
+    profile = json.loads(get_run_data(run.info.run_id).inputs[0].dataset.profile)
+    assert profile["vars"] == {
+        "observed_data": {"obs": [15]},
+        "prior_predictive": {"obs": [1, 7, 15]},
+    }
+
+
+def test_log_metadata_skips_when_no_data() -> None:
+    tree = make_model_data_tree()
+
+    mlflow.set_experiment("pymc-marketing-test-suite-direct-tree-empty")
+    with mlflow.start_run() as run:
+        pmm_mlflow.log_metadata(model=None, idata=tree)
+
+    assert get_run_data(run.info.run_id).inputs == []
 
 
 def no_input_model_checks(run_data: RunData) -> None:
@@ -392,7 +636,9 @@ def test_log_model_graph_no_graphviz(
 
 def metric_checks(metrics, nuts_sampler) -> None:
     assert metrics["total_divergences"] >= 0.0
-    if nuts_sampler not in ["numpyro", "nutpie", "blackjax"]:
+    # numpyro and blackjax do not report sampling time; nutpie does, on
+    # `posterior.attrs` rather than `sample_stats.attrs`.
+    if nuts_sampler not in ["numpyro", "blackjax"]:
         assert metrics["sampling_time"] >= 0.0
         assert metrics["time_per_draw"] >= 0.0
 
@@ -615,9 +861,9 @@ def test_autolog_mmm(idata_format, mmm, toy_X, toy_y) -> None:
     assert tags == {}
 
     assert len(inputs) == 1
-    parsed_inputs = json.loads(inputs[0].dataset.profile)
+    profile = json.loads(inputs[0].dataset.profile)
 
-    expected_features_shape = {
+    expected_constant_data = {
         "channel_data": [135, 2],
         "control_data": [135, 2],
         "dayofyear": [135],
@@ -625,18 +871,47 @@ def test_autolog_mmm(idata_format, mmm, toy_X, toy_y) -> None:
 
     # Handle both old and new scaling approaches
     if "target" in idata.constant_data:
-        expected_features_shape["target"] = [135]
+        expected_constant_data["target"] = [135]
     elif "target_data" in idata.constant_data:
-        expected_features_shape["target_data"] = [135]
-        expected_features_shape["target_scale"] = []
+        expected_constant_data["target_data"] = [135]
+        expected_constant_data["target_scale"] = []
 
     # Include channel scaling variables if present (new scaling approach)
     if "channel_scale" in idata.constant_data:
-        expected_features_shape["channel_scale"] = [2]
+        expected_constant_data["channel_scale"] = [2]
 
-    assert parsed_inputs["features_shape"] == expected_features_shape
-    assert parsed_inputs["targets_shape"] == {
-        "y": [135],
+    assert profile == {
+        "vars": {
+            "constant_data": expected_constant_data,
+            "observed_data": {"y": [135]},
+        },
+    }
+
+
+def test_log_with_scalar_data() -> None:
+    with pm.Model() as model:
+        pm.Data("n_obs", 5)
+        mean = pm.Normal("mean", 0, 1)
+        pm.Normal("obs", mean, 1, observed=rng.normal(size=5))
+
+    mlflow.set_experiment("pymc-marketing-test-suite-scalar-data")
+    with mlflow.start_run() as run:
+        pm.sample(model=model, chains=1, draws=25, tune=10)
+
+    inputs = get_run_data(run.info.run_id).inputs
+
+    assert len(inputs) == 1
+    assert inputs[0].dataset.name == "inference_data"
+    assert parsed_schema(inputs[0].dataset) == [
+        ("constant_data/n_obs", ()),
+        ("observed_data/obs", (5,)),
+    ]
+    profile = json.loads(inputs[0].dataset.profile)
+    assert profile == {
+        "vars": {
+            "constant_data": {"n_obs": []},
+            "observed_data": {"obs": [5]},
+        },
     }
 
 
@@ -1684,7 +1959,7 @@ class _TraceWithoutRecordedDraws(IBaseTrace):
 
 
 def test_logging_callback_falls_back_to_draw_point(mocker) -> None:
-    log_metric = mocker.patch.object(pmm_mlflow.mlflow, "log_metric")
+    log_metrics = mocker.patch.object(pmm_mlflow.mlflow, "log_metrics")
     callback = create_log_callback(parameters=["mu", "sigma_log__"], take_every=1)
     draw = SimpleNamespace(
         chain=0,
@@ -1696,16 +1971,13 @@ def test_logging_callback_falls_back_to_draw_point(mocker) -> None:
 
     callback(_TraceWithoutRecordedDraws(), draw)
 
-    log_metric.assert_has_calls(
-        [
-            mocker.call(key="chain_0/mu", value=0.5, step=3),
-            mocker.call(key="chain_0/sigma_log__", value=-1.0, step=3),
-        ]
+    log_metrics.assert_called_once_with(
+        {"chain_0/mu": 0.5, "chain_0/sigma_log__": -1.0}, step=3
     )
 
 
 def test_logging_callback_stats_only_does_not_read_trace(mocker) -> None:
-    log_metric = mocker.patch.object(pmm_mlflow.mlflow, "log_metric")
+    log_metrics = mocker.patch.object(pmm_mlflow.mlflow, "log_metrics")
     callback = create_log_callback(stats=["energy"], take_every=1)
     trace = mocker.MagicMock()
     draw = SimpleNamespace(
@@ -1718,7 +1990,7 @@ def test_logging_callback_stats_only_does_not_read_trace(mocker) -> None:
 
     callback(trace, draw)
 
-    log_metric.assert_called_once_with(key="chain_0/energy", value=1.5, step=2)
+    log_metrics.assert_called_once_with({"chain_0/energy": 1.5}, step=2)
     trace.point.assert_not_called()
 
 
@@ -1792,6 +2064,494 @@ def test_mlflow_docstrings_have_no_removed_methods(doc_source):
     """
     assert doc_source is not None
     assert "plot_components_contributions" not in doc_source
+
+
+def _draw(chain=0, draw_idx=0, tuning=False, stats=None, point=None):
+    return SimpleNamespace(
+        chain=chain,
+        draw_idx=draw_idx,
+        tuning=tuning,
+        stats=[stats or {}],
+        point=point or {},
+    )
+
+
+def test_logging_callback_logs_cumulative_divergences(mocker) -> None:
+    """`divergences` is passed through as-is: pymc already counts them."""
+    log_metrics = mocker.patch.object(pmm_mlflow.mlflow, "log_metrics")
+    callback = create_log_callback(stats=["divergences"], take_every=2)
+    trace = mocker.MagicMock()
+
+    for idx, divergences in enumerate([0.0, 0.0, 1.0, 2.0, 2.0, 3.0]):
+        callback(trace, _draw(draw_idx=idx, stats={"divergences": divergences}))
+
+    assert log_metrics.call_args_list == [
+        mocker.call({"chain_0/divergences": 0.0}, step=0),
+        mocker.call({"chain_0/divergences": 1.0}, step=2),
+        mocker.call({"chain_0/divergences": 2.0}, step=4),
+    ]
+
+
+def test_logging_callback_take_every_bounds_the_writes(mocker) -> None:
+    """The number of store writes follows `take_every`, not the draw count."""
+    log_metrics = mocker.patch.object(pmm_mlflow.mlflow, "log_metrics")
+    callback = create_log_callback(stats=["divergences", "step_size"], take_every=100)
+    trace = mocker.MagicMock()
+
+    for idx in range(1000):
+        callback(
+            trace,
+            _draw(draw_idx=idx, stats={"divergences": 1.0, "step_size": 0.1}),
+        )
+
+    # 10 draws on the grid, each one batched write of 2 metrics.
+    assert log_metrics.call_count == 10
+
+
+def test_logging_callback_rebase_steps(mocker) -> None:
+    """Post-tuning draws are logged starting at step 0."""
+    log_metrics = mocker.patch.object(pmm_mlflow.mlflow, "log_metrics")
+    callback = create_log_callback(
+        stats=["energy"],
+        rebase_steps=True,
+        take_every=2,
+    )
+    trace = mocker.MagicMock()
+
+    # Tuning draws are skipped, but still set each chain's offset.
+    for idx in range(3):
+        callback(trace, _draw(draw_idx=idx, tuning=True, stats={"energy": 9.0}))
+    for idx in range(3, 10):
+        callback(trace, _draw(draw_idx=idx, stats={"energy": 1.0}))
+
+    # The grid sits on the rebased axis: steps 0, 2, 4, 6.
+    assert log_metrics.call_args_list == [
+        mocker.call({"chain_0/energy": 1.0}, step=0),
+        mocker.call({"chain_0/energy": 1.0}, step=2),
+        mocker.call({"chain_0/energy": 1.0}, step=4),
+        mocker.call({"chain_0/energy": 1.0}, step=6),
+    ]
+
+
+def test_logging_callback_step_not_rebased_by_default(mocker) -> None:
+    """By default the raw draw_idx is kept, so the axis still counts tuning."""
+    log_metrics = mocker.patch.object(pmm_mlflow.mlflow, "log_metrics")
+    callback = create_log_callback(stats=["energy"], take_every=1)
+    trace = mocker.MagicMock()
+
+    for idx in range(3):
+        callback(trace, _draw(draw_idx=idx, tuning=True, stats={"energy": 9.0}))
+    callback(trace, _draw(draw_idx=3, stats={"energy": 1.0}))
+
+    log_metrics.assert_called_once_with({"chain_0/energy": 1.0}, step=3)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        (
+            {"stats": ["energy"], "rebase_steps": True, "exclude_tuning": False},
+            "requires `exclude_tuning=True`",
+        ),
+    ],
+)
+def test_logging_callback_invalid_arguments(kwargs, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        create_log_callback(**kwargs)
+
+
+class _Chain:
+    """Stand-in for `nutpie.ChainProgress`."""
+
+    def __init__(
+        self,
+        finished_draws=100,
+        total_draws=1000,
+        tuning=False,
+        divergences=0,
+        step_size=0.1,
+        latest_num_steps=7,
+        total_num_steps=70,
+        runtime_ms=1500.0,
+    ):
+        self.finished_draws = finished_draws
+        self.total_draws = total_draws
+        self.tuning = tuning
+        self.divergences = divergences
+        self.step_size = step_size
+        self.latest_num_steps = latest_num_steps
+        self.total_num_steps = total_num_steps
+        self.runtime_ms = runtime_ms
+
+
+def _nutpie_rows(client):
+    """Flatten the batched writes into (key, value, step) tuples."""
+    rows = []
+    for call in client.return_value.log_batch.call_args_list:
+        rows.extend((m.key, m.value, m.step) for m in call.kwargs["metrics"])
+    return rows
+
+
+def test_nutpie_callback_logs_chain_progress(mocker) -> None:
+    """Stats are logged per chain at `finished_draws`, keyed like the pymc path."""
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+
+    callback = create_nutpie_log_callback(
+        stats=["divergences", "step_size"],
+        run_id="run-1",
+        min_interval=0.0,
+    )
+    callback([_Chain(finished_draws=300, divergences=4), _Chain(finished_draws=250)])
+
+    assert _nutpie_rows(client) == [
+        ("chain_0/divergences", 4.0, 300),
+        ("chain_0/step_size", 0.1, 300),
+        ("chain_1/divergences", 0.0, 250),
+        ("chain_1/step_size", 0.1, 250),
+    ]
+
+
+def test_nutpie_callback_repeats_unchanged_values(mocker) -> None:
+    """Unchanged values are logged again: a counter that never moves until a
+    bust otherwise looks like a chain that stopped."""
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    callback = create_nutpie_log_callback(
+        stats=["divergences"], run_id="r", min_interval=0.0
+    )
+
+    callback([_Chain(divergences=2)])
+    callback([_Chain(divergences=2)])
+
+    assert len(_nutpie_rows(client)) == 2
+    assert client.return_value.log_batch.call_count == 2
+
+
+def test_nutpie_callback_throttles_by_min_interval(mocker) -> None:
+    """`min_interval` bounds the write rate; nutpie polls far more often."""
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    callback = create_nutpie_log_callback(
+        stats=["divergences"], run_id="r", min_interval=60000.0
+    )
+
+    for i in range(10):
+        callback([_Chain(finished_draws=i, divergences=i)])
+
+    assert client.return_value.log_batch.call_count == 1
+
+
+def test_nutpie_callback_final_poll_is_not_throttled(mocker) -> None:
+    """The poll that reports every chain finished is always logged.
+
+    Otherwise a coarse `min_interval` would drop each chain's end state.
+    """
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    callback = create_nutpie_log_callback(
+        stats=["divergences"], run_id="r", min_interval=60000.0
+    )
+
+    assert client.return_value.log_batch.call_count == 0
+    # First poll writes and starts the clock.
+    callback([_Chain(finished_draws=10, divergences=1)])
+    assert client.return_value.log_batch.call_count == 1
+    # Still inside the interval, and not finished: dropped.
+    callback([_Chain(finished_draws=500, divergences=2)])
+    assert client.return_value.log_batch.call_count == 1
+    # Final poll, inside the interval: logged.
+    callback([_Chain(finished_draws=1000, total_draws=1000, divergences=4)])
+
+    rows = _nutpie_rows(client)
+    assert rows == [
+        ("chain_0/divergences", 1.0, 10),
+        ("chain_0/divergences", 4.0, 1000),
+    ]
+
+
+def test_nutpie_callback_divergences_new_is_a_delta(mocker) -> None:
+    """`divergences_new` marks only the polls where a burst happened.
+
+    Repeated bursts of the same size each get their own point.
+    """
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    callback = create_nutpie_log_callback(
+        stats=["divergences_new"],
+        run_id="r",
+        min_interval=0.0,
+    )
+
+    # Running total 0 -> 1 -> 2: two bursts of one divergence each.
+    callback([_Chain(finished_draws=100, divergences=0)])
+    callback([_Chain(finished_draws=200, divergences=1)])
+    callback([_Chain(finished_draws=300, divergences=2)])
+
+    assert _nutpie_rows(client) == [
+        ("chain_0/divergences_new", 1.0, 200),
+        ("chain_0/divergences_new", 1.0, 300),
+    ]
+
+
+def test_nutpie_callback_excludes_tuning(mocker) -> None:
+    """Chains still tuning are skipped by default."""
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    callback = create_nutpie_log_callback(
+        stats=["divergences"], run_id="r", min_interval=0.0
+    )
+
+    callback([_Chain(tuning=True), _Chain(finished_draws=10)])
+
+    assert [key for key, _, _ in _nutpie_rows(client)] == ["chain_1/divergences"]
+
+
+def test_nutpie_callback_uses_active_run(mocker) -> None:
+    """Without an explicit `run_id`, the active run is captured up front."""
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    active_run = SimpleNamespace(info=SimpleNamespace(run_id="active-run"))
+    mocker.patch.object(pmm_mlflow.mlflow, "active_run", return_value=active_run)
+
+    callback = create_nutpie_log_callback(stats=["divergences"], min_interval=0.0)
+    callback([_Chain(divergences=1)])
+
+    assert client.return_value.log_batch.call_args.args[0] == "active-run"
+
+
+def test_nutpie_callback_requires_a_run(mocker) -> None:
+    mocker.patch.object(pmm_mlflow.mlflow, "active_run", return_value=None)
+
+    with pytest.raises(ValueError, match="No active run"):
+        create_nutpie_log_callback(stats=["divergences"])
+
+
+def test_nutpie_callback_rejects_unknown_stats() -> None:
+    with pytest.raises(ValueError, match="Unknown stats"):
+        create_nutpie_log_callback(stats=["not_a_stat"], run_id="r")
+
+
+def test_nutpie_callback_requires_a_stat() -> None:
+    with pytest.raises(ValueError, match="At least one stat"):
+        create_nutpie_log_callback(stats=[], run_id="r")
+
+
+def test_nutpie_callback_swallows_and_logs_errors(mocker, caplog) -> None:
+    """nutpie discards callback exceptions, so failures must be visible here.
+
+    A failed round spends the interval, and only the first failure logs a
+    full traceback.
+    """
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    client.return_value.log_batch.side_effect = RuntimeError("store is down")
+    callback = create_nutpie_log_callback(
+        stats=["divergences"], run_id="r", min_interval=0.0
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="pymc_marketing.mlflow"):
+        callback([_Chain(finished_draws=10, divergences=1)])
+        callback([_Chain(finished_draws=20, divergences=2)])
+        callback([_Chain(finished_draws=30, divergences=3)])
+
+    # One traceback, not one per poll.
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    debugs = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(errors) == 1
+    assert "store is down" in caplog.text
+    # The two retries, bounded to one per interval.
+    assert len(debugs) == 2
+
+
+def test_nutpie_callback_take_every_bounds_the_writes(mocker) -> None:
+    """`take_every` caps write rounds by draws, independently of poll rate."""
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    callback = create_nutpie_log_callback(
+        stats=["step_size"],
+        run_id="r",
+        min_interval=0.0,
+        take_every=100,
+    )
+
+    # 1000 draws polled every 10, with a value that changes every poll.
+    for idx in range(0, 1000, 10):
+        callback([_Chain(finished_draws=idx, step_size=idx / 1000)])
+
+    assert client.return_value.log_batch.call_count == 10
+
+
+def test_nutpie_callback_take_every_does_not_throttle_bursts(mocker) -> None:
+    """`divergences_new` is logged even between `take_every` marks."""
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    callback = create_nutpie_log_callback(
+        stats=["divergences_new"],
+        run_id="r",
+        min_interval=0.0,
+        take_every=1000,
+    )
+
+    callback([_Chain(finished_draws=10, divergences=0)])
+    callback([_Chain(finished_draws=20, divergences=3)])
+    callback([_Chain(finished_draws=30, divergences=3)])
+
+    assert _nutpie_rows(client) == [("chain_0/divergences_new", 3.0, 20)]
+
+
+def test_nutpie_callback_step_counts_tuning_draws(mocker) -> None:
+    """Steps are `finished_draws` counts: tuning included, 1-based side."""
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    callback = create_nutpie_log_callback(
+        stats=["divergences"], run_id="r", min_interval=0.0
+    )
+
+    callback([_Chain(finished_draws=1000, tuning=True, divergences=0)])
+    callback([_Chain(finished_draws=1200, divergences=1)])
+
+    assert _nutpie_rows(client) == [("chain_0/divergences", 1.0, 1200)]
+
+
+def test_nutpie_callback_is_thread_safe(mocker) -> None:
+    """nutpie calls the callback on a background thread; writes stay bounded.
+
+    The mocked store is slow, so a missing lock would double-write: the
+    rate check would pass in every thread before any of them commits.
+    """
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+
+    def slow_batch(run_id, metrics):
+        time.sleep(0.01)
+
+    client.return_value.log_batch.side_effect = slow_batch
+    callback = create_nutpie_log_callback(
+        stats=["divergences"],
+        run_id="r",
+        min_interval=60000.0,
+    )
+
+    # Four chains reporting at once, the way several callbacks can land.
+    barrier = threading.Barrier(4)
+
+    def poll(chain_id):
+        barrier.wait()
+        callback([_Chain(finished_draws=100 + chain_id, divergences=chain_id)])
+
+    threads = [threading.Thread(target=poll, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    # One round of writes only, not one round per thread.
+    assert client.return_value.log_batch.call_count == 1
+
+
+def test_nutpie_callback_against_a_real_sampler() -> None:
+    """Cross-check the logged numbers against the trace nutpie returns.
+
+    The callback reports what nuts-rs believes mid-run, the trace is written
+    at the end, so agreeing on the divergence total is a real check on the
+    progress contract rather than a restatement of the callback.
+    """
+    nutpie = pytest.importorskip("nutpie")
+
+    # A funnel: cheap to sample, but it does diverge.
+    model = pm.Model()
+    with model:
+        v = pm.Normal("v", 0, 3)
+        pm.Normal("x", v, pm.math.exp(v / 2), shape=10)
+
+    chains = 2
+    tune = draws = 200
+    client = mlflow.tracking.MlflowClient()
+
+    with mlflow.start_run() as run:
+        callback = create_nutpie_log_callback(
+            stats=["divergences"],
+            run_id=run.info.run_id,
+            min_interval=0.0,
+        )
+        with model:
+            compiled = nutpie.compile_pymc_model(model)
+            idata = nutpie.sample(
+                compiled,
+                draws=draws,
+                tune=tune,
+                chains=chains,
+                progress_bar=False,
+                progress_callback=callback,
+                progress_rate=1,
+            )
+
+    logged_totals = {}
+    for chain_id in range(chains):
+        history = client.get_metric_history(
+            run.info.run_id, f"chain_{chain_id}/divergences"
+        )
+        values = [point.value for point in history]
+        steps = [point.step for point in history]
+
+        assert values, f"chain {chain_id} logged nothing"
+        # Cumulative counters only ever go up, and steps never go back.
+        assert values == sorted(values)
+        assert steps == sorted(steps)
+        logged_totals[chain_id] = values[-1]
+
+    # nutpie's progress counter excludes warmup divergences, and nutpie keeps warmup in
+    # `warmup_sample_stats`, so `sample_stats` holds exactly the draws it counts.
+    # The final poll is always logged, so each chain's total matches exactly.
+    trace_totals = idata.sample_stats["diverging"].sum("draw").values.tolist()
+    assert [logged_totals[chain_id] for chain_id in range(chains)] == trace_totals
+
+
+def test_nutpie_callback_default_min_interval_reaches_the_end() -> None:
+    """With the default `min_interval`, the last step is tune + draws.
+
+    The final poll bypasses the throttle, so the run's end state is logged
+    even when no intermediate poll is.
+    """
+    nutpie = pytest.importorskip("nutpie")
+
+    model = pm.Model()
+    with model:
+        pm.Normal("x", 0, 1)
+
+    chains = 2
+    tune, draws = 200, 200
+    client = mlflow.tracking.MlflowClient()
+
+    with mlflow.start_run() as run:
+        callback = create_nutpie_log_callback(
+            stats=["divergences"],
+            run_id=run.info.run_id,
+        )
+        with model:
+            compiled = nutpie.compile_pymc_model(model)
+            nutpie.sample(
+                compiled,
+                draws=draws,
+                tune=tune,
+                chains=chains,
+                progress_bar=False,
+                progress_callback=callback,
+            )
+
+    for chain_id in range(chains):
+        history = client.get_metric_history(
+            run.info.run_id, f"chain_{chain_id}/divergences"
+        )
+        assert history, f"chain {chain_id} logged nothing"
+        assert max(point.step for point in history) == tune + draws
+
+
+def test_nutpie_callback_min_interval_starts_at_the_first_write(mocker) -> None:
+    """A poll that only sees warmup must not spend the whole interval.
+
+    Otherwise a long warmup swallows the budget and a run shorter than
+    `min_interval` logs nothing at all.
+    """
+    client = mocker.patch.object(pmm_mlflow.mlflow.tracking, "MlflowClient")
+    callback = create_nutpie_log_callback(
+        stats=["divergences"], run_id="r", min_interval=60000.0
+    )
+
+    callback([_Chain(tuning=True)])
+    callback([_Chain(tuning=True, divergences=0)])
+    callback([_Chain(finished_draws=1200)])
+
+    assert client.return_value.log_batch.call_count == 1
 
 
 # One record in the format `MMM.add_cost_per_target_calibration` writes; the

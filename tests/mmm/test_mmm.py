@@ -1748,6 +1748,185 @@ def test_save_load_roundtrip_with_unnamed_y_series(
     )
 
 
+def _labeled_y_with_shuffled_X(case):
+    """MMM, ``X`` in a different row order than ``y``, and ``y`` on ``date``."""
+    dates = pd.date_range("2024-01-01", periods=6, freq="W-MON")
+    if case == "no_dims":
+        date_column, dims = "date", ()
+        X = pd.DataFrame({date_column: dates})
+        y = xr.DataArray(np.arange(1.0, 7.0), coords={"date": dates}, dims="date")
+        X = X.iloc[::-1]
+    else:
+        date_column, dims = "date_week", ("geo",)
+        index = pd.MultiIndex.from_product([dates, ["A", "B"]])
+        X = pd.DataFrame(
+            {date_column: index.get_level_values(0), "geo": index.get_level_values(1)}
+        )
+        y = xr.DataArray(
+            np.arange(12.0).reshape(6, 2),
+            coords={"date": dates, "geo": ["A", "B"]},
+            dims=("date", "geo"),
+        )
+        X = X.sort_values(["geo", date_column])
+    X = X.reset_index(drop=True).assign(
+        C1=np.linspace(1, 2, len(X)), C2=np.linspace(2, 3, len(X))
+    )
+    mmm = MMM(
+        date_column=date_column,
+        channel_columns=["C1", "C2"],
+        target_column="y",
+        dims=dims,
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    return mmm, X, y
+
+
+@pytest.mark.parametrize(
+    "case, to_y",
+    [
+        ("no_dims", lambda y: y),
+        ("panel_date_week", lambda y: y),
+        ("panel_date_week", lambda y: y.to_series()),
+        ("panel_date_week", lambda y: y.rename("y").to_series().to_frame()),
+    ],
+    ids=[
+        "no_dims",
+        "panel_date_week",
+        "panel_date_week_multiindex_series",
+        "panel_date_week_multiindex_frame",
+    ],
+)
+def test_create_fit_data_joins_labeled_y_by_date(case, to_y):
+    """A ``y`` with ``date`` labels is stored by label, as ``build_model`` uses it."""
+    mmm, X, y = _labeled_y_with_shuffled_X(case)
+
+    fit_data = mmm.create_fit_data(X, to_y(y))
+
+    stored = fit_data["y"].rename({mmm.date_column: "date"})
+    xr.testing.assert_equal(stored, y.rename("y").transpose(*stored.dims))
+
+
+@pytest.mark.parametrize("case", ["no_dims", "panel_date_week"])
+def test_load_restores_labeled_y_with_shuffled_X(case, mock_pymc_sample, tmp_path):
+    """``MMM.load`` rebuilds the model on ``y``, not on ``y`` in the row order of X."""
+    mmm, X, y = _labeled_y_with_shuffled_X(case)
+    mmm.fit(X, y)
+    file = str(tmp_path / "model.nc")
+    mmm.save(file)
+
+    loaded = MMM.load(file)
+
+    np.testing.assert_array_equal(loaded.xarray_dataset["_target"].values, y.values)
+
+
+def test_create_fit_data_raises_when_labeled_y_misses_a_date_of_X():
+    mmm, X, y = _labeled_y_with_shuffled_X("no_dims")
+
+    with pytest.raises(ValueError, match="no label in y"):
+        mmm.create_fit_data(X, y.isel(date=slice(1, None)))
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["tz_aware_X_dates", "int_geo_in_y", "str_dates_in_y"]
+)
+def test_create_fit_data_names_the_join_when_label_types_differ(mismatch):
+    """Labels of different types in X and y raise a message about the join."""
+    case = "panel_date_week" if mismatch == "int_geo_in_y" else "no_dims"
+    mmm, X, y = _labeled_y_with_shuffled_X(case)
+    if mismatch == "tz_aware_X_dates":
+        X["date"] = X["date"].dt.tz_localize("UTC")
+    elif mismatch == "int_geo_in_y":
+        y = y.assign_coords(geo=[0, 1])
+    else:
+        y = y.assign_coords(date=y["date"].dt.strftime("%Y-%m-%d").values)
+
+    with pytest.raises(ValueError, match=r"Cannot join y to X on \["):
+        mmm.create_fit_data(X, y)
+
+
+@pytest.mark.parametrize(
+    "case, make_bad_y, match",
+    [
+        ("no_dims", lambda y: y.isel(date=slice(1, None)), "no label in y"),
+        (
+            "panel_date_week",
+            lambda y: y.expand_dims(extra=["e1", "e2"]),
+            "Provided dims",
+        ),
+    ],
+    ids=["create_fit_data_raises", "build_model_raises"],
+)
+def test_fit_after_failed_fit_builds_the_model_from_the_new_y(
+    case, make_bad_y, match, mock_pymc_sample
+):
+    """A fit that fails does not leave its model behind for the next fit."""
+    mmm, X, y = _labeled_y_with_shuffled_X(case)
+    with pytest.raises(ValueError, match=match):
+        mmm.fit(X, make_bad_y(y))
+
+    mmm.fit(X, y)
+
+    assert [rv.name for rv in mmm.model.observed_RVs] == ["y"]
+    np.testing.assert_array_equal(mmm.xarray_dataset["_target"].values, y.values)
+    np.testing.assert_array_equal(mmm.idata.fit_data["y"].values, y.values)
+
+
+def test_create_fit_data_raises_when_labeled_y_lacks_a_dim_of_X():
+    mmm, X, y = _labeled_y_with_shuffled_X("panel_date_week")
+
+    with pytest.raises(ValueError, match="Cannot align y with X"):
+        mmm.create_fit_data(X, y.isel(geo=0, drop=True))
+
+
+def test_create_fit_data_raises_when_labeled_y_has_a_dim_X_lacks():
+    mmm, X, y = _labeled_y_with_shuffled_X("panel_date_week")
+
+    with pytest.raises(ValueError, match="Cannot align y with X"):
+        mmm.create_fit_data(X, y.expand_dims(extra=["e1", "e2"]))
+
+
+@pytest.mark.parametrize(
+    "to_y",
+    [lambda y: y.rename(date="date_week"), lambda y: y.drop_vars(["date", "geo"])],
+    ids=["labels_on_date_column", "unlabeled"],
+)
+def test_create_fit_data_raises_when_y_has_several_dims_and_no_date_labels(to_y):
+    """``build_model`` cannot pair such a ``y`` with the rows of ``X`` either."""
+    mmm, X, y = _labeled_y_with_shuffled_X("panel_date_week")
+
+    with pytest.raises(ValueError, match="no 'date' labels"):
+        mmm.create_fit_data(X, to_y(y))
+
+
+@pytest.mark.parametrize("categorical_geo", [False, True], ids=["str", "categorical"])
+def test_create_fit_data_gives_unlabeled_dim_of_y_the_labels_of_X(categorical_geo):
+    """A dim of y without labels takes the labels of X in ``build_model``'s order."""
+    mmm, X, y = _labeled_y_with_shuffled_X("panel_date_week")
+    if categorical_geo:
+        # The category order differs from the sorted order of the labels.
+        X["geo"] = pd.Categorical(X["geo"], categories=["B", "A"])
+    y = y.drop_vars("geo")
+    mmm.build_model(X, y)
+
+    fit_data = mmm.create_fit_data(X, y)
+
+    built = mmm.xarray_dataset["_target"].transpose("date", "geo")
+    stored = fit_data["y"].rename({mmm.date_column: "date"}).transpose("date", "geo")
+    np.testing.assert_array_equal(stored.values, built.values)
+    np.testing.assert_array_equal(stored["geo"].values, built["geo"].values)
+
+
+def test_create_fit_data_joins_labeled_y_on_string_dates():
+    """String dates in X match the datetime labels of y, as in ``build_model``."""
+    mmm, X, y = _labeled_y_with_shuffled_X("no_dims")
+    X["date"] = X["date"].dt.strftime("%Y-%m-%d")
+
+    fit_data = mmm.create_fit_data(X, y)
+
+    np.testing.assert_array_equal(fit_data["y"].values, y.values)
+
+
 @pytest.mark.parametrize("path_factory", [str, Path], ids=["str", "path"])
 def test_save_load_zarr_roundtrip(fit_mmm: MMM, tmp_path, path_factory):
     """Roundtrip via MMM.save() / MMM.load() using a .zarr store.
@@ -1768,7 +1947,7 @@ def test_save_load_zarr_roundtrip(fit_mmm: MMM, tmp_path, path_factory):
     assert loaded == fit_mmm
 
 
-def test_save_load_equality(fit_mmm: MMM):
+def test_save_load_equality(fit_mmm: MMM, tmp_path):
     """Test that save/load produces an equivalent MMM instance.
 
     Tests the __eq__ method which validates ALL configuration aspects:
@@ -1779,7 +1958,7 @@ def test_save_load_equality(fit_mmm: MMM):
     - Causal graph configuration
     - Model and sampler configuration
     """
-    file = "test_equality.nc"
+    file = tmp_path / "test_equality.nc"
     original_mmm = fit_mmm
 
     # Save the model
@@ -1805,9 +1984,6 @@ def test_save_load_equality(fit_mmm: MMM):
     assert loaded_mmm.sampler_config == original_mmm.sampler_config
 
     # Clean up
-    import os
-
-    os.remove(file)
 
 
 def test_save_original_scale_vars_stored_in_attrs(fit_mmm: MMM, tmp_path):
@@ -2021,7 +2197,7 @@ def test_build_from_idata_fallback_infers_original_scale_from_posterior(
     assert "channel_contribution_original_scale" in loaded.model.named_vars
 
 
-def test_save_load_equality_with_all_effects(mock_pymc_sample):
+def test_save_load_equality_with_all_effects(mock_pymc_sample, tmp_path):
     """Test save/load roundtrip with all MuEffects and HSGP time-varying effects.
 
     This test ensures that an MMM with:
@@ -2078,7 +2254,7 @@ def test_save_load_equality_with_all_effects(mock_pymc_sample):
     mmm.fit(X, y)
 
     # Save the model
-    file = "test_all_effects_equality.nc"
+    file = tmp_path / "test_all_effects_equality.nc"
     mmm.save(file)
 
     # Load the model
@@ -2112,9 +2288,6 @@ def test_save_load_equality_with_all_effects(mock_pymc_sample):
     #     )
 
     # Clean up
-    import os
-
-    os.remove(file)
 
 
 def _make_minimal_mmm_idata():
@@ -2340,20 +2513,18 @@ class TestSerializationIntegration:
     def test_roundtrip_with_tvp(self, minimal_fit_data, tmp_path, mock_pymc_sample):
         """Save/load with time-varying parameters (HSGP) preserves HSGP config."""
         X, y = minimal_fit_data
-        mmm = self._base_mmm(time_varying_intercept=True)
+        hsgp = SoftPlusHSGP.parameterize_from_data(
+            X=np.arange(X.shape[0]), dims=("date",)
+        )
+        mmm = self._base_mmm(time_varying_intercept=hsgp)
         mmm.fit(X, y)
 
         fname = tmp_path / "tvp_model.nc"
         mmm.save(str(fname))
         loaded = MMM.load(str(fname))
 
-        assert loaded.time_varying_intercept is not None
-        assert loaded.time_varying_intercept is not False
-        if hasattr(loaded.time_varying_intercept, "to_dict"):
-            assert (
-                loaded.time_varying_intercept.to_dict()
-                == mmm.time_varying_intercept.to_dict()
-            )
+        assert isinstance(loaded.time_varying_intercept, SoftPlusHSGP)
+        assert loaded.time_varying_intercept.to_dict() == hsgp.to_dict()
 
     def test_roundtrip_with_mu_effects(
         self, minimal_fit_data, tmp_path, mock_pymc_sample
@@ -3046,14 +3217,14 @@ def _optimize_budget(
     if entry_point == "budget_optimizer":
         optimizer = mmm.budget_optimizer(start_date, end_date, **kwargs)
     elif entry_point == "create_optimization_model":
-        lags = mmm.effective_carryover_lags()
         model = mmm.create_optimization_model(start_date, end_date)
+        layout = mmm.window_layout(model, start_date)
         optimizer = BudgetOptimizer(
             model=model,
             idata=mmm.idata,
-            num_periods=len(model.coords["date"]) - 2 * lags,
-            carry_in_periods=lags,
-            adstock_periods=lags,
+            num_periods=layout.decisions,
+            carry_in_periods=layout.carry_in,
+            adstock_periods=layout.carry_over,
             frozen_deterministics=mmm.frozen_deterministics,
             **kwargs,
         )
@@ -3337,6 +3508,18 @@ def fit_mmm_with_effect(simple_mmm_data, mock_pymc_sample):
     return fit
 
 
+class _FrozenRenamedDateLevelEffect(_DateLevelEffect):
+    """``_DateLevelEffect`` with its contribution frozen.
+
+    The contribution is a Deterministic that only renames the free variable.
+    """
+
+    @property
+    def frozen_deterministics(self) -> list[str]:
+        """The contribution, a view of the free random variable."""
+        return [self.contribution_var_name]
+
+
 @pytest.mark.parametrize(
     "max_batch_elements",
     [
@@ -3345,9 +3528,18 @@ def fit_mmm_with_effect(simple_mmm_data, mock_pymc_sample):
         pytest.param(1, id="a-block-per-draw"),
     ],
 )
-@pytest.mark.parametrize("freeze", [False, True], ids=["unfrozen", "frozen"])
+@pytest.mark.parametrize(
+    "make_effect",
+    [
+        pytest.param(_DateLevelEffect, id="unfrozen"),
+        pytest.param(lambda: _DateLevelEffect(freeze=True), id="frozen"),
+        # A Deterministic that only renames the variable; PyMC drops the view when
+        # it clones the model, and freezing it used to raise ``KeyError``.
+        pytest.param(_FrozenRenamedDateLevelEffect, id="frozen-renamed"),
+    ],
+)
 def test_monthly_incrementality_on_a_date_variable(
-    fit_mmm_with_effect, monkeypatch, freeze, max_batch_elements
+    fit_mmm_with_effect, monkeypatch, make_effect, max_batch_elements
 ):
     """A free random variable over the dates gives each month's contribution.
 
@@ -3357,7 +3549,7 @@ def test_monthly_incrementality_on_a_date_variable(
     carryover, so each channel's increment on a month is its contribution summed
     over that month.
     """
-    mmm = fit_mmm_with_effect(_DateLevelEffect(freeze=freeze))
+    mmm = fit_mmm_with_effect(make_effect())
     if max_batch_elements is not None:
         monkeypatch.setattr(
             CounterfactualEvaluator, "MAX_BATCH_ELEMENTS", max_batch_elements
@@ -3409,12 +3601,30 @@ class _ScaledByDateLevelEffect(_ZeroEffect):
     """A free random variable over the dates that scales the channel contribution.
 
     With ``walk``, the variable holds the steps of a random walk, and the walk, their
-    cumulative sum over ``date``, is a Deterministic whether frozen or not.
+    cumulative sum over ``date``, is a Deterministic whether frozen or not.  With
+    ``renames``, the variable reaches spend through that many Deterministics that
+    only rename it, and the last of them is the one frozen.  With
+    ``second_reader``, the cumulative sum of the free variable reaches spend too,
+    without going through the renames.  With ``renames_unread``, only a
+    ``report`` Deterministic reads the renames, and spend reads the free variable
+    directly.  With ``classic``, the variable is declared with ``pymc`` and wrapped
+    with ``as_xtensor``, over ``dims="date"`` or, without ``classic_dims``, over a
+    bare ``shape``, and the renames are ``pm.Deterministic`` before ``as_xtensor``.
+    With ``classic_contribution``, the contribution is registered with
+    ``pm.Deterministic``.  With ``scalar``, the variable is one value for every date,
+    declared with ``pymc.dims`` or, with ``classic``, with ``pymc``.
     """
 
     prefix: str = "scaled"
     walk: bool = False
     freeze: bool = False
+    renames: int = 0
+    second_reader: bool = False
+    renames_unread: bool = False
+    classic: bool = False
+    classic_dims: bool = True
+    classic_contribution: bool = False
+    scalar: bool = False
 
     def incrementality_spec(self) -> IncrementalitySpec:
         """Opt in: the effect reads the channel contribution."""
@@ -3429,19 +3639,78 @@ class _ScaledByDateLevelEffect(_ZeroEffect):
         """
         if not self.freeze:
             return []
+        if self.renames:
+            return [f"{self.prefix}_rename_{self.renames}"]
         return [f"{self.prefix}_walk" if self.walk else f"{self.prefix}_level"]
 
     def create_effect(self, mmm):
-        """The channel contribution, times one free value per date or their walk."""
-        level = pmd.Normal(f"{self.prefix}_level", mu=1.0, sigma=0.5, dims="date")
+        """The channel contribution, times one free value per date or their walk.
+
+        With ``scalar``, times one free value for every date.
+        """
+        name = f"{self.prefix}_level"
+        if self.scalar:
+            level = (
+                as_xtensor(pm.Normal(name, mu=1.0, sigma=0.5), dims=())
+                if self.classic
+                else pmd.Normal(name, mu=1.0, sigma=0.5)
+            )
+        elif self.classic and self.classic_dims:
+            draws = pm.Normal(name, mu=1.0, sigma=0.5, dims="date")
+            for index in range(1, self.renames + 1):
+                draws = pm.Deterministic(
+                    f"{self.prefix}_rename_{index}", draws, dims="date"
+                )
+            level = as_xtensor(draws, dims=("date",))
+        elif self.classic:
+            n_dates = mmm.model.dim_lengths["date"]
+            draws = pm.Normal(name, mu=1.0, sigma=0.5, shape=n_dates)
+            level = as_xtensor(draws, dims=("date",))
+        else:
+            level = pmd.Normal(name, mu=1.0, sigma=0.5, dims="date")
+        free = level
         if self.walk:
             level = pmd.Deterministic(f"{self.prefix}_walk", level.cumsum("date"))
+        if not self.classic:
+            for index in range(1, self.renames + 1):
+                level = pmd.Deterministic(f"{self.prefix}_rename_{index}", level)
+        if self.renames_unread:
+            pmd.Deterministic(f"{self.prefix}_report", level * 2)
+            level = free
+        if self.second_reader:
+            level = level + free.cumsum("date")
         contribution = mmm.model["channel_contribution"].sum("channel")
+        if self.classic_contribution:
+            classic = pm.Deterministic(
+                self.contribution_var_name, (level * contribution).values, dims="date"
+            )
+            return as_xtensor(classic, dims=("date",))
         return pmd.Deterministic(self.contribution_var_name, level * contribution)
 
 
+def _scaled_mmm(**effect) -> MMM:
+    """The 18-month MMM the scaled-level tests share, carrying the effect asked for."""
+    return MMM(
+        date_column="date",
+        target_column="target",
+        channel_columns=["channel_1", "channel_2", "channel_3"],
+        adstock=GeometricAdstock(l_max=6),
+        saturation=LogisticSaturation(),
+    ).add_mu_effect(_ScaledByDateLevelEffect(**effect))
+
+
+@pytest.fixture
+def scaled_data():
+    """18 months of month-start data: one yearly window spans every date."""
+    from tests.mmm.conftest import _make_mmm_data
+
+    return _make_mmm_data(periods=18, freq="MS", n_channels=3, seed=99)
+
+
 @pytest.mark.parametrize("walk", [False, True], ids=["level", "random-walk"])
-def test_yearly_incrementality_on_a_variable_that_scales_spend(mock_pymc_sample, walk):
+def test_yearly_incrementality_on_a_variable_that_scales_spend(
+    mock_pymc_sample, scaled_data, walk
+):
     """Unfrozen, a variable that scales spend gives the increments of its frozen path.
 
     The first year's window spans every fitted date and the second is padded to the
@@ -3450,18 +3719,10 @@ def test_yearly_incrementality_on_a_variable_that_scales_spend(mock_pymc_sample,
     horizon the probe measured.  Frozen at the path where it meets spend, it is cut
     to each window.
     """
-    from tests.mmm.conftest import _make_mmm_data
-
-    data = _make_mmm_data(periods=18, freq="MS", n_channels=3, seed=99)
+    data = scaled_data
 
     def yearly(freeze: bool) -> tuple[xr.DataArray, xr.Dataset]:
-        mmm = MMM(
-            date_column="date",
-            target_column="target",
-            channel_columns=["channel_1", "channel_2", "channel_3"],
-            adstock=GeometricAdstock(l_max=6),
-            saturation=LogisticSaturation(),
-        ).add_mu_effect(_ScaledByDateLevelEffect(walk=walk, freeze=freeze))
+        mmm = _scaled_mmm(walk=walk, freeze=freeze)
         mmm.fit(data["X"], data["y"], draws=50, chains=1, random_seed=42)
         incrementality = mmm.incrementality
         return (
@@ -3483,6 +3744,267 @@ def test_yearly_incrementality_on_a_variable_that_scales_spend(mock_pymc_sample,
     )
     assert json.loads(unfrozen_split.attrs["assumptions"])["evaluation"] == "full_axis"
     assert "'scaled_level'" in unfrozen_split.attrs["warnings"]
+
+
+@pytest.mark.parametrize("renames", [1, 2], ids=["renamed", "chained"])
+def test_monthly_incrementality_on_a_frozen_renaming_deterministic_that_scales_spend(
+    fit_mmm_with_effect, renames
+):
+    """Freezing a Deterministic that renames the variable is freezing the variable.
+
+    The variable multiplies the channel contribution, so the increments read its
+    values on each window's own dates.  The months keep their windows.
+    """
+    frozen = fit_mmm_with_effect(_ScaledByDateLevelEffect(freeze=True))
+    renamed = fit_mmm_with_effect(
+        _ScaledByDateLevelEffect(freeze=True, renames=renames)
+    )
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error", message=".*full date axis", category=UserWarning
+        )
+        expected = frozen.incrementality.compute_incremental_contribution(
+            frequency="monthly"
+        )
+        actual = renamed.incrementality.compute_incremental_contribution(
+            frequency="monthly"
+        )
+        split = renamed.incrementality.split_incremental_contribution_over_time(
+            frequency="monthly"
+        )
+
+    np.testing.assert_allclose(actual, expected.transpose(*actual.dims))
+    assert json.loads(split.attrs["assumptions"])["evaluation"] == "window"
+
+
+def test_monthly_incrementality_leaves_out_a_frozen_rename_read_another_way(
+    fit_mmm_with_effect,
+):
+    """Freezing the rename would cut the cumulative sum's read of the variable too.
+
+    The rename is left out with a warning, so the increments are those of freezing
+    nothing.
+    """
+    unfrozen = fit_mmm_with_effect(
+        _ScaledByDateLevelEffect(renames=1, second_reader=True)
+    )
+    frozen = fit_mmm_with_effect(
+        _ScaledByDateLevelEffect(freeze=True, renames=1, second_reader=True)
+    )
+
+    with warnings.catch_warnings():
+        # Also silences the full-axis warning pytest.warns re-emits for the left-out
+        # variable.
+        warnings.simplefilter("ignore", UserWarning)
+        expected = unfrozen.incrementality.compute_incremental_contribution(
+            frequency="monthly"
+        )
+        with pytest.warns(
+            UserWarning,
+            match=r"^frozen_deterministics includes 'scaled_rename_1' \(a view of "
+            r"'scaled_level'\), but the responses also read the variable without "
+            r"going through the rename\..* freeze the variable itself instead: "
+            r"'scaled_level'\.  Otherwise, see MuEffect\.frozen_deterministics for "
+            r"the paths to freeze\.$",
+        ):
+            actual = frozen.incrementality.compute_incremental_contribution(
+                frequency="monthly"
+            )
+
+    np.testing.assert_allclose(actual, expected.transpose(*actual.dims))
+
+
+def test_monthly_incrementality_refuses_a_frozen_rename_of_a_deterministic(
+    fit_mmm_with_effect,
+):
+    """The rename only renames the walk, and a clone keeps one of the two names."""
+    mmm = fit_mmm_with_effect(
+        _ScaledByDateLevelEffect(freeze=True, walk=True, renames=1)
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"^frozen_deterministics includes 'scaled_rename_1' \(with "
+        r"'scaled_walk'\): one of each pair only renames the other Deterministic",
+    ):
+        mmm.incrementality.compute_incremental_contribution(frequency="monthly")
+
+
+@pytest.mark.parametrize("entry_point", BUDGET_ENTRY_POINTS)
+@pytest.mark.parametrize("freeze", [False, True], ids=["unfrozen", "frozen"])
+def test_budget_optimizer_refuses_a_rename_of_a_deterministic(
+    single_dim_data, mock_pymc_sample, entry_point, freeze
+):
+    """A rename of the walk is refused however the optimizer is built.
+
+    The MMM routes build it on a clone, where the two names share one variable.
+    """
+    X, y = single_dim_data
+    mmm = _mmm_with_effects(
+        _ScaledByDateLevelEffect(walk=True, renames=1, freeze=freeze)
+    )
+    mmm.fit(X.iloc[:9], y.iloc[:9], draws=50, chains=1, random_seed=42)
+
+    with pytest.raises(
+        ValueError,
+        # BudgetOptimizer is a pydantic model, so the error arrives as a ValidationError.
+        match=r"The model has Deterministics where one only renames the other: "
+        r"'scaled_rename_1' and 'scaled_walk'\.",
+    ):
+        _optimize_budget(entry_point, mmm, "2023-01-10", "2023-01-14")
+
+
+@pytest.mark.parametrize("walk", [False, True], ids=["level", "random-walk"])
+def test_monthly_incrementality_on_a_frozen_rename_no_response_reads(
+    fit_mmm_with_effect, walk
+):
+    """A frozen rename that only a report reads is left out of the evaluation.
+
+    On the evaluator's clone a rename of the variable would stand for every read
+    of it, so it would cut the read that scales spend to the windows.  A rename of
+    the walk is not refused either, although a clone keeps one of the two names.
+    """
+    unfrozen = fit_mmm_with_effect(
+        _ScaledByDateLevelEffect(walk=walk, renames=1, renames_unread=True)
+    )
+    frozen = fit_mmm_with_effect(
+        _ScaledByDateLevelEffect(walk=walk, freeze=True, renames=1, renames_unread=True)
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        expected = unfrozen.incrementality.compute_incremental_contribution(
+            frequency="monthly"
+        )
+        actual = frozen.incrementality.compute_incremental_contribution(
+            frequency="monthly"
+        )
+
+    np.testing.assert_allclose(actual, expected.transpose(*actual.dims))
+
+
+def test_monthly_incrementality_on_a_frozen_classic_rename(fit_mmm_with_effect):
+    """A ``pm.Deterministic`` renaming a ``pymc`` variable stands for that variable.
+
+    Frozen, it is cut to each window, and the increments are those of the variable
+    evaluated on the full date axis.
+    """
+    unfrozen = fit_mmm_with_effect(_ScaledByDateLevelEffect(classic=True, renames=1))
+    frozen = fit_mmm_with_effect(
+        _ScaledByDateLevelEffect(classic=True, renames=1, freeze=True)
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        expected = unfrozen.incrementality.compute_incremental_contribution(
+            frequency="monthly"
+        )
+        actual = frozen.incrementality.compute_incremental_contribution(
+            frequency="monthly"
+        )
+        split = frozen.incrementality.split_incremental_contribution_over_time(
+            frequency="monthly"
+        )
+
+    np.testing.assert_allclose(actual, expected.transpose(*actual.dims))
+    assert json.loads(split.attrs["assumptions"])["evaluation"] == "window"
+
+
+@pytest.mark.parametrize(
+    "scalar, freeze, evaluation",
+    [
+        pytest.param(False, False, "full_axis", id="unfrozen"),
+        pytest.param(False, True, "window", id="frozen"),
+        pytest.param(True, False, "window", id="scalar"),
+    ],
+)
+def test_yearly_incrementality_reads_a_classic_variable_like_its_pymc_dims_twin(
+    mock_pymc_sample, scaled_data, scalar, freeze, evaluation
+):
+    """A level declared with ``pymc`` gives the increments of the ``pymc.dims`` one.
+
+    Both models are evaluated on the same posterior, fitted once with the
+    ``pymc.dims`` level, so the comparison is exact.  Unfrozen, the classic level is
+    found as a path over the fitted dates and every period runs on the full date
+    axis; frozen, it is cut to each window (#3398).  A scalar level has no axes, so
+    it needs no ``dims`` and every period keeps its window.
+    """
+    data = scaled_data
+    reference = _scaled_mmm(scalar=scalar, freeze=freeze)
+    reference.fit(data["X"], data["y"], draws=50, chains=1, random_seed=42)
+    classic = _scaled_mmm(scalar=scalar, freeze=freeze, classic=True)
+    classic.build_model(data["X"], data["y"])
+    classic.idata = reference.idata
+
+    def yearly(mmm: MMM) -> tuple[xr.DataArray, xr.Dataset]:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            return (
+                mmm.incrementality.compute_incremental_contribution(frequency="yearly"),
+                mmm.incrementality.split_incremental_contribution_current_future(
+                    frequency="yearly"
+                ),
+            )
+
+    expected, expected_split = yearly(reference)
+    result, result_split = yearly(classic)
+
+    np.testing.assert_allclose(result, expected.transpose(*result.dims))
+    xr.testing.assert_allclose(result_split, expected_split)
+    assert json.loads(result_split.attrs["assumptions"])["evaluation"] == evaluation
+
+
+def test_incrementality_refuses_a_classic_variable_without_dims(
+    mock_pymc_sample, scaled_data
+):
+    """A ``pymc`` level over the dates declared by ``shape`` alone is refused.
+
+    It is stored with a generated axis name, so its date axis cannot be found, and
+    a windowed evaluation would read it at the wrong dates without an error.
+    """
+    mmm = _scaled_mmm(classic=True, classic_dims=False)
+    mmm.fit(scaled_data["X"], scaled_data["y"], draws=50, chains=1, random_seed=42)
+
+    with pytest.raises(
+        ValueError,
+        match=r"^The posterior variables \['scaled_level'\] are declared with pymc "
+        r"and have axes but no dims",
+    ):
+        mmm.incrementality.compute_incremental_contribution(frequency="yearly")
+
+
+def test_incrementality_refuses_a_classic_contribution(mock_pymc_sample, scaled_data):
+    """A contribution registered with ``pm.Deterministic`` is refused by name."""
+    mmm = _scaled_mmm(classic_contribution=True)
+    mmm.fit(scaled_data["X"], scaled_data["y"], draws=50, chains=1, random_seed=42)
+
+    with pytest.raises(
+        ValueError,
+        match=r"^The response variables \['scaled_effect_contribution'\] are not "
+        r"pymc.dims variables",
+    ):
+        mmm.incrementality.compute_incremental_contribution(frequency="all_time")
+
+
+def test_budget_optimizer_refuses_a_classic_response(single_dim_data, mock_pymc_sample):
+    """A response registered with ``pm.Deterministic`` is refused by name."""
+    X, y = single_dim_data
+    mmm = _mmm_with_effects(_ScaledByDateLevelEffect(classic_contribution=True))
+    mmm.fit(X.iloc[:9], y.iloc[:9], draws=50, chains=1, random_seed=42)
+
+    # BudgetOptimizer is a pydantic model, so the error arrives as a ValidationError.
+    with pytest.raises(
+        ValueError,
+        match=r"'scaled_effect_contribution' is not a pymc.dims variable",
+    ):
+        _optimize_budget(
+            "budget_optimizer",
+            mmm,
+            "2023-01-10",
+            "2023-01-14",
+            response_variable="scaled_effect_contribution",
+        )
 
 
 def test_no_full_axis_warning_where_the_mode_uses_the_full_axis_anyway(
@@ -3879,7 +4401,7 @@ def test_time_varying_intercept_with_batch_baseline(df, target_column):
     ],
 )
 def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
-    single_dim_data, hsgp_dims
+    single_dim_data, hsgp_dims, tmp_path
 ):
     """
     Ensure saved MMM with HSGP instance passed to time_varying_media can .save() and .load() (single-dim).
@@ -3917,7 +4439,7 @@ def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
 
     mmm.fit(X, y)
 
-    file = "test_hsgp_media.nc"
+    file = tmp_path / "test_hsgp_media.nc"
     mmm.save(file)
     loaded = MMM.load(file)
 
@@ -3925,8 +4447,6 @@ def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
     loaded_dict.pop("__type__", None)
     expected = {**data, "dims": tuple(data["dims"])}
     assert loaded_dict == expected
-
-    os.remove(file)
 
 
 @pytest.mark.parametrize(
@@ -3941,7 +4461,7 @@ def test_time_varying_media_with_custom_hsgp_single_dim_save_load(
     ],
 )
 def test_time_varying_intercept_with_custom_hsgp_single_dim_save_load(
-    single_dim_data, hsgp_dims
+    single_dim_data, hsgp_dims, tmp_path
 ):
     """
     Ensure MMM with an HSGP instance passed to time_varying_intercept can .save() and .load() (single-dim).
@@ -3979,7 +4499,7 @@ def test_time_varying_intercept_with_custom_hsgp_single_dim_save_load(
 
     mmm.fit(X, y)
 
-    file = "test_hsgp_intercept.nc"
+    file = tmp_path / "test_hsgp_intercept.nc"
     mmm.save(file)
     loaded = MMM.load(file)
 
@@ -3987,8 +4507,6 @@ def test_time_varying_intercept_with_custom_hsgp_single_dim_save_load(
     loaded_dict.pop("__type__", None)
     expected = {**data, "dims": tuple(data["dims"])}
     assert loaded_dict == expected
-
-    os.remove(file)
 
 
 @pytest.mark.parametrize(
@@ -4001,7 +4519,7 @@ def test_time_varying_intercept_with_custom_hsgp_single_dim_save_load(
     ],
 )
 def test_time_varying_media_with_custom_hsgp_multi_dim_save_load(
-    df, target_column, hsgp_dims
+    df, target_column, hsgp_dims, tmp_path
 ):
     """
     Ensure MMM with an HSGP instance passed to time_varying_media can .save() and .load() (multi-dim).
@@ -4039,7 +4557,7 @@ def test_time_varying_media_with_custom_hsgp_multi_dim_save_load(
     )
     mmm.fit(X, y)
 
-    file = "test_hsgp_intercept_multi_dim.nc"
+    file = tmp_path / "test_hsgp_intercept_multi_dim.nc"
     mmm.save(file)
     loaded = MMM.load(file)
 
@@ -4047,8 +4565,6 @@ def test_time_varying_media_with_custom_hsgp_multi_dim_save_load(
     loaded_dict.pop("__type__", None)
     expected = {**data, "dims": tuple(data["dims"])}
     assert loaded_dict == expected
-
-    os.remove(file)
 
 
 def test_sample_posterior_predictive_no_overlap_with_include_last_observations(

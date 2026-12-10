@@ -28,6 +28,13 @@ on:
      - "!docs/source/notebooks/*/dev/**.ipynb"
      - "docs/source/guide/**.ipynb"
 
+permissions:
+  contents: read
+  # actions: write: the cache-reservation backend only grants a cache
+  # write lease to a token with at least one writable scope, so the
+  # LFS cache/save step below fails silently without it.
+  actions: write
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -43,21 +50,40 @@ jobs:
         # `lfs: true` marks splits that run notebooks loading files stored in
         # Git LFS. All three MMM splits set it because the index ranges shift
         # as notebooks are added.
+        # `cache: false` marks the MMM splits: with the restored PyTensor
+        # compile cache, the runner dies at the two memory-heaviest cells
+        # (mmm_case_study3 cross-validation, mmm_gam_options prior
+        # predictive) in every run, with or without --no-sync, while the
+        # same cells pass every time without the restore. The restore is
+        # also slower there: start-idx 30 took 31 min with it vs 24 min
+        # without, because ~43% of the MMM graphs are notebook-only and
+        # miss the test suite's cache anyway. The fast splits keep it:
+        # clv drops from 181 compiles to 44 (review of #3549).
         include:
           # MMM runs in three splits to stay under the 60 min timeout (#3179)
           - split: "--notebooks mmm --end-idx 10"
             lfs: true
+            cache: false
           - split: "--notebooks mmm --start-idx 10 --end-idx 30"
             lfs: true
+            cache: false
           - split: "--notebooks mmm --start-idx 30"
             lfs: true
+            cache: false
           - split: "--notebooks clv"
+            cache: true
           - split: "--notebooks bass"
+            cache: true
           - split: "--notebooks customer_choice"
+            cache: true
           - split: "--notebooks general"
+            cache: true
           - split: "--exclude-dirs mmm clv bass customer_choice general"
+            cache: true
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
 
     # Some MMM notebooks load a fitted posterior stored in Git LFS
     # (docs/source/notebooks/mmm/multidimensional_model.nc, 95 MB). Pull it
@@ -74,7 +100,7 @@ jobs:
     - name: Restore LFS cache
       id: lfs-cache
       if: matrix.lfs
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@v6.1.0
       with:
         path: .git/lfs
         key: lfs-${{ hashFiles('.lfs-assets-id') }}
@@ -87,13 +113,13 @@ jobs:
     # succeeds, so a failing notebook would leave the cache empty.
     - name: Save LFS cache
       if: matrix.lfs && steps.lfs-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@v6.1.0
       with:
         path: .git/lfs
         key: ${{ steps.lfs-cache.outputs.cache-primary-key }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v8.3.2
+      uses: astral-sh/setup-uv@v10.4.2
 
     - name: Install dependencies
       run: |
@@ -103,5 +129,61 @@ jobs:
         uv pip install -e ".[docs,test,dag]"
         uv pip list
 
+    # Read-only consumer of the PyTensor compile cache the Test workflow
+    # maintains (single-writer union published on main, #3530): restore
+    # only, never save or delete. The restore action computes the
+    # toolchain hash from the environment just installed above, so the
+    # key matches the entry test.yml published for the same
+    # pytensor/numba/llvmlite/numpy versions.
+    - name: Restore PyTensor compile cache
+      if: matrix.cache
+      id: pytensor-cache
+      uses: $/.github/actions/pytensor-cache/restore
+      with:
+        python-version: "3.14"
+
+    # The cache-restoring splits compile into a shared workspace
+    # compiledir under the generic CPU target, the only combination that
+    # makes restored numba objects match. The MMM splits set no PyTensor
+    # or numba env at all and run the lock-resolved environment, exactly
+    # like main: with the restored cache or the generic target, the
+    # runner died at the two memory-heaviest cells in nearly every run
+    # while identical cells on other branches passed at the same time
+    # (review of #3549).
+    - name: Configure compile targeting for cache reuse
+      if: matrix.cache
+      run: |
+        {
+          echo "PYTENSOR_FLAGS=base_compiledir=${{ github.workspace }}/.pytensor"
+          echo "NUMBA_CPU_NAME=generic"
+        } >> "$GITHUB_ENV"
+
     - name: Run notebooks
-      run: uv run scripts/run_notebooks/runner.py ${{ matrix.split }}
+      run: |
+        # --no-sync keeps the runtime toolchain equal to what the hash key
+        # was computed from; only meaningful where the cache is consumed
+        if [ "${{ matrix.cache }}" = "true" ]; then
+          uv run --no-sync scripts/run_notebooks/runner.py ${{ matrix.split }}
+        else
+          uv run scripts/run_notebooks/runner.py ${{ matrix.split }}
+        fi
+
+    # Measurement only: counts how many numba objects this job compiled.
+    # A large fresh-compile delta in the MMM splits would justify a
+    # notebook-owned cache namespace; a small one means the shared cache
+    # alone carries the speedup.
+    - name: Report PyTensor compile delta
+      if: always()
+      env:
+        RESTORED: ${{ steps.pytensor-cache.outputs.restored }}
+      run: |
+        after=$(ls .pytensor/numba/*.nbc 2>/dev/null | wc -l | tr -d ' ')
+        before=${RESTORED:-0}
+        # One block, both to the job log and the run summary page, where
+        # the 8 matrix splits can be compared side by side
+        {
+          echo "### PyTensor compile delta"
+          echo "- split: \`${{ matrix.split }}\`"
+          echo "- restored numba objects: $before"
+          echo "- fresh numba compiles:   $((after - before))"
+        } | tee -a "$GITHUB_STEP_SUMMARY"

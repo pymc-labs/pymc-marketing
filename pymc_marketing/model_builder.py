@@ -344,6 +344,9 @@ class ModelIO:
               Library to use for writing netCDF files.
             - ``groups`` : list of str, optional
               Groups to save. If None, all groups are saved.
+            - ``mode`` : str, optional
+              For a Zarr store, ``"w"`` replaces an existing store; without it, saving to an existing store
+              raises. A netCDF file is always replaced.
 
         Returns
         -------
@@ -502,7 +505,9 @@ class ModelIO:
             model = MyModel.load(file_name)
 
         """
-        idata = load_idata(str(fname))
+        # read into memory and close the file, so the model doesn't hold it open and saving over it works
+        with load_idata(str(fname)) as tree:
+            idata = tree.load()
 
         try:
             return cls.load_from_idata(idata, check=check)
@@ -1596,10 +1601,17 @@ class RegressionModelBuilder(ModelBuilder):
         """
         X, y = self._validate_fit_inputs(X, y)
 
-        if not hasattr(self, "model"):
-            self.build_model(X, y)
-
-        self._fit_data_group = self.create_fit_data(X, y)
+        built_here = not hasattr(self, "model")
+        try:
+            if built_here:
+                self.build_model(X, y)
+            self._fit_data_group = self.create_fit_data(X, y)
+        except Exception:
+            # build_model assigns self.model before it adds the likelihood, so a
+            # failed call can leave a partial model; the next fit must build its own.
+            if built_here and hasattr(self, "model"):
+                del self.model
+            raise
 
         return super().fit(
             method=method,

@@ -6,6 +6,17 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+  pull-requests: read
+
+# Portable PyTensor compilation targeting: without these, numba cache
+# keys embed the host CPU model, so warm cache restores only hit on
+# the same runner generation
+env:
+  NUMBA_CPU_NAME: generic
+  PYTENSOR_FLAGS: base_compiledir=${{ github.workspace }}/.pytensor
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -18,34 +29,44 @@ jobs:
     outputs:
       should_test: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dorny/paths-filter@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@v4.0.3
         id: filter
         with:
           filters: |
             code:
               - ".github/workflows/test.yml"
+              - ".github/actions/**"
               - "pyproject.toml"
-              - "tests/**.py"
+              - "tests/**"
+              - "data/**"
               - "pymc_marketing/**"
 
   test:
     needs: changes
     if: ${{ needs.changes.outputs.should_test == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 40  # the slowest test step is about 21 min; a hang should not run for 6 h
     strategy:
       fail-fast: false
       matrix:
         config: [ {python-version: "3.14", oldest-pymc: false}, {python-version: "3.14", oldest-pymc: true}]
         group: [1, 2, 3, 4, 5, 6]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@v8.3.2
+        uses: astral-sh/setup-uv@v10.4.2
       - name: Set up Python
         run: uv python install ${{ matrix.config.python-version }}
       - name: Set up environment
         run: uv venv --python ${{ matrix.config.python-version }}
+      # Install resolves fresh from PyPI so CI keeps testing latest
+      # releases; the cache key below hashes the versions actually
+      # installed, so the key follows the code that compiles
       - name: Install package and dependencies
         run: |
           sudo apt-get install graphviz graphviz-dev
@@ -61,18 +82,56 @@ jobs:
         run: |
           OLDEST=$(grep '"pymc>=' pyproject.toml | head -1 | sed 's/.*>=//' | sed 's/[",].*//')
           uv run --no-sync --frozen python -c "import pymc; assert pymc.__version__ == '${OLDEST}', pymc.__version__"
+      - name: Restore PyTensor compile cache
+        id: pytensor-cache
+        uses: $/.github/actions/pytensor-cache/restore
+        with:
+          python-version: ${{ matrix.config.python-version }}
       - name: Run tests
+        env:
+          PYTEST_DURATIONS_OUT: durations.json  # tests/conftest.py
         run: |
+          # One worker per logical CPU (-n auto counts physical cores, since psutil is installed).
+          # --dist loadfile keeps a file's tests, and so its module fixtures, on one worker.
+          # Session fixtures shared across files are build-once-per-machine
+          # via the conftest's cached_session_artifact, so workers do not
+          # each repeat them.
           uv run --no-sync --frozen pytest --splits 6 \
                  --group ${{ matrix.group }} \
+                 -n logical --dist loadfile -o faulthandler_timeout=600 \
                  --splitting-algorithm least_duration \
                  --durations-path .test_durations
+      - name: Report PyTensor compile delta
+        if: always()
+        env:
+          RESTORED: ${{ steps.pytensor-cache.outputs.restored }}
+        run: |
+          after=$(ls .pytensor/numba/*.nbc 2>/dev/null | wc -l | tr -d ' ')
+          before=${RESTORED:-0}
+          echo "restored numba objects: $before"
+          echo "fresh numba compiles:   $((after - before))"
+      - name: Save PyTensor compile cache slice
+        if: success()
+        uses: $/.github/actions/pytensor-cache/save
+        with:
+          toolchain-hash: ${{ steps.pytensor-cache.outputs.hash }}
+          artifact-name: pytensor-cache-py${{ matrix.config.python-version }}-${{ matrix.config.oldest-pymc && 'oldest' || 'latest' }}-${{ matrix.group }}
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }} # use token for more robust uploads
           flags: py${{ matrix.config.python-version }}${{ matrix.config.oldest-pymc && '-oldest' || '-latest' }}
           fail_ci_if_error: false
+      - name: Upload test durations
+        # merged into .test_durations by generate-test-durations.yml
+        if: ${{ always() && github.ref == 'refs/heads/main' && !matrix.config.oldest-pymc }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: durations-latest-${{ matrix.group }}
+          path: durations.json
+          if-no-files-found: ignore
+          overwrite: true  # a re-run of a failed job uploads again
+          retention-days: 14
 
   test_slow:
     needs: changes
@@ -83,36 +142,157 @@ jobs:
       matrix:
         group: [1, 2]  # Reduced from 3 to 2 groups for better balance
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install uv
-        uses: astral-sh/setup-uv@v8.3.2
+        uses: astral-sh/setup-uv@v10.4.2
       - name: Set up Python
-        run: uv python install 3.13
+        run: uv python install 3.14
       - name: Set up environment
-        run: uv venv --python 3.13
+        run: uv venv --python 3.14
       - name: Install package and dependencies
         run: |
           sudo apt-get install graphviz graphviz-dev
           uv pip install -e .[test]
+      - name: Restore PyTensor compile cache
+        id: pytensor-cache
+        uses: $/.github/actions/pytensor-cache/restore
+        with:
+          python-version: "3.14"
+      # --no-sync: the venv must stay exactly what `uv pip install`
+      # resolved, which is the toolchain the hash above was computed
+      # from; syncing to uv.lock would test different versions than
+      # the objects being cached were built with
       - name: Run tests
+        env:
+          PYTEST_DURATIONS_OUT: durations.json  # tests/conftest.py
         run: |
-          uv run pytest --only-slow \
+          uv run --no-sync pytest --only-slow \
                  --splits 2 \
                  --group ${{ matrix.group }} \
                  --splitting-algorithm least_duration \
                  --durations-path .test_durations
+      - name: Report PyTensor compile delta
+        if: always()
+        env:
+          RESTORED: ${{ steps.pytensor-cache.outputs.restored }}
+        run: |
+          after=$(ls .pytensor/numba/*.nbc 2>/dev/null | wc -l | tr -d ' ')
+          before=${RESTORED:-0}
+          echo "restored numba objects: $before"
+          echo "fresh numba compiles:   $((after - before))"
+      - name: Save PyTensor compile cache slice
+        if: success()
+        uses: $/.github/actions/pytensor-cache/save
+        with:
+          toolchain-hash: ${{ steps.pytensor-cache.outputs.hash }}
+          artifact-name: pytensor-cache-py3.14-slow-${{ matrix.group }}
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }} # use token for more robust uploads
           name: "test_slow"
           fail_ci_if_error: false
+      - name: Upload test durations
+        if: ${{ always() && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: durations-latest-slow-${{ matrix.group }}
+          path: durations.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14
+
+  # The only cache writer: unions the per-group snapshots over the
+  # previous entry and publishes under a run-suffixed key, so a save
+  # can never conflict with the entry restores are reading. Superseded
+  # entries are swept after a successful save, leaving exactly one
+  # entry per os and python. A failed test job only loses its own
+  # slice, so union whatever succeeded instead of skipping the update.
+  # Needs test_slow too: it is usually the last job to finish when the
+  # cache is warm, and combine would otherwise download its artifacts
+  # before the upload lands and drop its slice from the union.
+  combine_pytensor_cache:
+    needs: [changes, test, test_slow]
+    if: ${{ needs.changes.outputs.should_test == 'true' && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Download group snapshots
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: pytensor-cache-py3.14-*
+          path: parts
+      - name: Read toolchain hash
+        id: toolchain
+        run: |
+          # Each snapshot ships the toolchain hash its producing job
+          # computed post-install, so combine keys on what the jobs
+          # actually ran, not on its own (absent) environment
+          shopt -s nullglob
+          for t in parts/*/pytensor-cache.tgz; do
+            tar xzf "$t" toolchain-hash.txt && break
+          done
+          shopt -u nullglob
+          H=$(head -1 toolchain-hash.txt)
+          echo "toolchain hash: $H"
+          echo "hash=$H" >> "$GITHUB_OUTPUT"
+      - name: Restore current union for this toolchain
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .pytensor
+          key: pytensor-compiled-${{ runner.os }}-py3.14-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
+          restore-keys: |
+            pytensor-compiled-${{ runner.os }}-py3.14-${{ steps.toolchain.outputs.hash }}-
+      - name: Union group snapshots
+        run: |
+          # Archives store members as .pytensor/..., so extract at the
+          # workspace root; -C .pytensor would nest at .pytensor/.pytensor
+          # and publish an entry PyTensor never reads
+          mkdir -p .pytensor
+          shopt -s nullglob
+          for t in parts/*/pytensor-cache.tgz; do
+            tar xzf "$t"
+          done
+          shopt -u nullglob
+          count=$(ls -A .pytensor | wc -l | tr -d ' ')
+          nbc=$(ls .pytensor/numba/*.nbc 2>/dev/null | wc -l | tr -d ' ')
+          echo "union: ${count} entries, ${nbc} numba objects"
+          if [ "${count}" -eq 0 ]; then
+            echo "::error::union is empty; refusing to publish a cache PyTensor cannot read"
+            exit 1
+          fi
+      - name: Save combined PyTensor compile cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .pytensor
+          key: pytensor-compiled-${{ runner.os }}-py3.14-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
+      # Sweeps every entry under the os + python prefix, older
+      # toolchain hashes included: after a bump the old entry holds
+      # objects no fresh install runs, so keeping it is dead weight
+      - name: Delete superseded cache entries
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_KEY: pytensor-compiled-${{ runner.os }}-py3.14-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
+          KEY_PREFIX: pytensor-compiled-${{ runner.os }}-py3.14-
+        run: |
+          gh cache list \
+            --key "$KEY_PREFIX" \
+            --json key -R "$GITHUB_REPOSITORY" --limit 100 \
+            | jq -r --arg keep "$KEEP_KEY" '.[].key | select(. != $keep)' \
+            | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY" \
+            || echo "::warning::cache cleanup skipped (delete failed or raced)"
 
   all_tests:
     if: ${{ always() }}
     runs-on: ubuntu-latest
-    needs: [changes, test, test_slow]
+    needs: [changes, test, test_slow, combine_pytensor_cache]
     steps:
       - name: Check build matrix status
-        if: ${{ !contains(fromJSON('["success", "skipped"]'), needs.test.result) || !contains(fromJSON('["success", "skipped"]'), needs.test_slow.result) }}
+        if: ${{ !contains(fromJSON('["success", "skipped"]'), needs.test.result) || !contains(fromJSON('["success", "skipped"]'), needs.test_slow.result) || !contains(fromJSON('["success", "skipped"]'), needs.combine_pytensor_cache.result) }}
         run: exit 1
