@@ -35,18 +35,26 @@
   <script defer src="{{ pathto('_static/measure.js', 1) | e }}"></script>
 {%- endblock %}
 
-{#- Content grouping for GA4. The theme's gtag('config', ...) call is rendered
-    inside the base theme's "scripts" block, which comes BEFORE extrahead in
-    the head. So to attach content_group to the automatic page_view we must
-    run gtag('set', ...) ahead of that block. gtag('set') registers a default
-    event parameter for every event GA4 sends, including page_view. The
-    parameter must also be registered in the GA4 Admin as an event-scoped
-    custom dimension named content_group, otherwise it is not reportable.
+{#- GA4 bootstrap and content grouping. This template OWNS the analytics
+    bootstrap (html_theme_options.analytics is not set in conf.py) because
+    Google's consent mode requires the consent 'default' to be queued
+    before any 'update', and the theme's own bootstrap would re-assert
+    analytics_storage denied after our stored-choice update. The order
+    here is: gtag definition, consent default (all denied), the stored
+    consent update (returning users who accepted), the default event
+    parameters, then gtag.js and gtag('config').
 
-    The prefix -> group mapping lives in conf.py (GA_CONTENT_GROUPS), exposed
-    to templates through html_context. The longest matching prefix wins, so
-    the dict order does not matter; pages outside any prefix fall back to
-    'other'. #}
+    gtag('set') registers default event parameters for every event GA4
+    sends, including the automatic page_view. Each parameter must also be
+    registered in the GA4 Admin as an event-scoped custom dimension, or it
+    is collected but not reportable.
+
+    The prefix -> group mapping lives in conf.py (GA_CONTENT_GROUPS),
+    exposed to templates through html_context. The longest matching
+    prefix wins, so the dict order does not matter; pages outside any
+    prefix fall back to 'other'. ga_measurement_id is None on RTD PR
+    previews (READTHEDOCS_VERSION_TYPE == "external") so they never send
+    to the production stream. #}
 {%- set ns = namespace(group='other', len=-1) %}
 {%- for prefix, group in ga_content_groups.items() %}
   {%- if pagename.startswith(prefix) and prefix | length > ns.len %}
@@ -55,42 +63,56 @@
   {%- endif %}
 {%- endfor %}
 {%- block scripts %}
+  {%- if ga_measurement_id %}
   <script>
-    window.dataLayer = window.dataLayer || [];
-    function gtag(){ dataLayer.push(arguments); }
-    // Served URL is the ground truth for which version people read on RTD,
-    // e.g. /en/stable/..., /en/latest/..., /en/1.4.0/... Local builds have
-    // no language segment.
-    var parts = location.pathname.split('/').filter(Boolean);
-    var docLang = '';
-    var docVer = '';
-    if (parts[0] && /^[a-z]{2}$/.test(parts[0])) {
-      docLang = parts[0];
-      docVer = parts[1] || '';
-    } else {
-      docVer = parts[0] || '';
-    }
-    // Returning users who granted analytics consent get their choice
-    // re-applied HERE, before the theme's gtag('config') below sends the
-    // automatic page_view. measure.js (deferred) would apply it too late
-    // for that first page_view.
-    var granted = false;
-    try {
-      granted = localStorage.getItem('pmm_docs_ga_consent') === 'granted';
-    } catch (e) {}
-    if (granted) {
-      gtag('consent', 'update', {
+    (function () {
+      window.dataLayer = window.dataLayer || [];
+      window.gtag = function () { dataLayer.push(arguments); };
+      gtag('consent', 'default', {
         ad_storage: 'denied',
         ad_user_data: 'denied',
         ad_personalization: 'denied',
-        analytics_storage: 'granted'
+        analytics_storage: 'denied'
       });
-    }
-    gtag('set', {
-      content_group: '{{ ns.group | e }}',
-      doc_language: docLang,
-      doc_version: docVer
-    });
+      // Returning users who accepted get their choice re-applied here,
+      // after the default above and before config sends the automatic
+      // page_view. measure.js shows the banner and stores the choice.
+      var granted = false;
+      try {
+        granted = localStorage.getItem('pmm_docs_ga_consent') === 'granted';
+      } catch (e) {}
+      if (granted) {
+        gtag('consent', 'update', {
+          ad_storage: 'denied',
+          ad_user_data: 'denied',
+          ad_personalization: 'denied',
+          analytics_storage: 'granted'
+        });
+      }
+      // Served URL is the ground truth for which version people read on
+      // RTD, e.g. /en/stable/..., /en/latest/..., /en/1.4.0/... Local
+      // builds have no language segment.
+      var parts = location.pathname.split('/').filter(Boolean);
+      var docLang = '';
+      var docVer = '';
+      if (parts[0] && /^[a-z]{2}$/.test(parts[0])) {
+        docLang = parts[0];
+        docVer = parts[1] || '';
+      } else {
+        docVer = parts[0] || '';
+      }
+      gtag('set', {
+        content_group: '{{ ns.group | e }}',
+        doc_language: docLang,
+        doc_version: docVer
+      });
+    })();
   </script>
+  <script async src="https://www.googletagmanager.com/gtag/js?id={{ ga_measurement_id | e }}"></script>
+  <script>
+    gtag('js', new Date());
+    gtag('config', '{{ ga_measurement_id | e }}');
+  </script>
+  {%- endif %}
   {{ super() }}
 {%- endblock %}

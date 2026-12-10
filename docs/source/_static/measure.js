@@ -1,9 +1,16 @@
 // GA4 measurement for the PyMC-Marketing docs.
 //
-// The theme loads gtag.js and calls gtag('config', ...) itself (see
-// html_theme_options["analytics"] in conf.py). This file only adds events
-// on top of that. Content groups are set per page in layout.html via
-// gtag('set', 'content_group', ...), which must run before gtag.js loads.
+// layout.html owns the GA4 bootstrap (gtag definition, consent mode,
+// default event parameters, gtag.js and config). It defines window.gtag
+// only when measurement is enabled (RTD PR previews load no GA at all),
+// so this file bails out early without gtag and never shows the consent
+// banner on builds without a stream.
+//
+// Docs search is NOT instrumented here: the theme ships with
+// search_as_you_type disabled, so searches land on search.html?q=...,
+// which GA4's enhanced-measurement site search tracks natively with the
+// search_term parameter (keep that toggle ON in the GA4 Admin; DO turn
+// OFF its outbound-clicks toggle, replaced by outbound_click/cta_click).
 //
 // Events added here:
 // - copy_code: user clicks a copy button (sphinx_copybutton) or copies
@@ -14,15 +21,17 @@
 // - cta_click: user follows a call-to-action link. Same exit as
 //   outbound_click but reported separately so the persistent navbar
 //   "Contact us" button (.pm-navbar-contact) does not swamp the CTA
-//   buttons on the homepage (.pm-cta-button). doc_language and
-//   doc_version default parameters are set in layout.html.
+//   buttons on the homepage (.pm-cta-button). cta_id is derived from the
+//   link target, not the label, so translations report the same ids.
 
 (function () {
   "use strict";
 
-  // The measurement ID lives only in conf.py
-  // (html_theme_options.analytics.google_analytics_id); this file never
-  // configures the tag itself, it only sends events through gtag.
+  // The measurement ID lives only in conf.py and layout.html; this file
+  // never configures the tag itself, it only sends events through gtag.
+  if (typeof window.gtag !== "function") {
+    return;
+  }
 
   function send(event, params) {
     if (typeof window.gtag === "function") {
@@ -43,10 +52,7 @@
       // Everything in these docs is Python, so the code block language
       // would just be noise. The page the copy happened on is the useful
       // part.
-      send("copy_code", {
-        copy_source: "button",
-        page_path: window.location.pathname,
-      });
+      send("copy_code", { copy_source: "button" });
     },
     true
   );
@@ -63,10 +69,7 @@
         node = node.parentElement;
       }
       if (node && node.closest && node.closest(".highlight")) {
-        send("copy_code", {
-          copy_source: "manual",
-          page_path: window.location.pathname,
-        });
+        send("copy_code", { copy_source: "manual" });
       }
     },
     true
@@ -76,60 +79,6 @@
   // The pydata theme searches as-you-type via Search.performSearch
   // (searchtools.js; the 300ms debounce lives in pydata's
   // pydata-sphinx-theme.js), so users rarely navigate to search.html?q=...
-  // and GA4's enhanced-measurement site search would miss nearly
-  // everything. Wrap the search entry point instead. The wrapper is also
-  // active on search.html itself, where Sphinx calls performSearch with
-  // the q URL parameter, so both paths produce one event per settled
-  // query. Disable the enhanced-measurement "site search" toggle in the
-  // GA4 Admin to avoid double counting.
-  // Volume control: distinct terms fire at most once per browsing session
-  // (sessionStorage survives page navigation), with a per-session cap so a
-  // heavy user cannot flood the stream.
-  var SEARCH_SEEN_KEY = "pmm_docs_search_sent";
-  var SEARCH_MAX_PER_SESSION = 20;
-
-  function searchSentSession() {
-    try {
-      var seen = JSON.parse(sessionStorage.getItem(SEARCH_SEEN_KEY) || "[]");
-      return Array.isArray(seen) ? seen : [];
-    } catch (err) {
-      return [];
-    }
-  }
-
-  function wrapSearch() {
-    if (!window.Search || typeof window.Search.performSearch !== "function" ||
-        window.Search.performSearch.__pmm_wrapped) {
-      return;
-    }
-    var original = window.Search.performSearch;
-    window.Search.performSearch = function (query) {
-      var term = String(query || "").trim().slice(0, 100);
-      var seen = searchSentSession();
-      if (term.length >= 2 && seen.indexOf(term) === -1 &&
-          seen.length < SEARCH_MAX_PER_SESSION) {
-        seen.push(term);
-        try {
-          sessionStorage.setItem(SEARCH_SEEN_KEY, JSON.stringify(seen));
-        } catch (err) {
-          // no-op: this session stops deduping, the cap still applies
-        }
-        send("search", {
-          search_term: term,
-          page_path: window.location.pathname,
-        });
-      }
-      return original.apply(this, arguments);
-    };
-    window.Search.performSearch.__pmm_wrapped = true;
-  }
-
-  // searchtools.js loads in the head before this deferred script, but try
-  // again on load anyway so a late-loading Search still gets wrapped.
-  wrapSearch();
-  document.addEventListener("DOMContentLoaded", wrapSearch);
-  window.addEventListener("load", wrapSearch);
-
   // --- outbound link tracking ------------------------------------------
   document.addEventListener(
     "click",
@@ -156,14 +105,15 @@
       var cta = link.closest(".pm-cta-button, .pm-navbar-contact");
       if (cta) {
         send("cta_click", {
-          page_path: window.location.pathname,
           cta_location: cta.classList.contains("pm-navbar-contact")
             ? "navbar"
             : "body",
-          cta_id: (link.textContent || "")
-            .trim()
+          // Derived from the target, not the label, so translated builds
+          // report the same ids for the same button.
+          cta_id: (target.hostname + target.pathname)
             .toLowerCase()
-            .replace(/\s+/g, "_")
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_+|_+$/g, "")
             .slice(0, 40),
           link_url: href,
           link_text: (link.textContent || "").trim().slice(0, 80),
@@ -186,19 +136,12 @@
     true
   );
 
-  // gtag is defined by the theme's analytics bootstrap (see conf.py
-  // html_theme_options.analytics). Without it there is no stream, so
-  // there is nothing to fall back to.
-  if (typeof window.gtag !== "function") {
-    return;
-  }
-
   // --- consent ---------------------------------------------------------
-  // The theme sets consent mode to analytics_storage: denied and ships no
-  // UI to grant it, so without this the docs would only ever send
-  // cookieless pings. Ask once, remember the choice, and tell GA4. The
-  // theme keeps ad_storage/ad_user_data/ad_personalization denied at all
-  // times, so granting analytics never enables ad tracking.
+  // layout.html queues consent default (denied) before this script runs,
+  // and ships no UI to grant it, so without this the docs would only ever
+  // send cookieless pings. Ask once, remember the choice, and tell GA4.
+  // Ad-related consent stays denied in every path, so granting analytics
+  // never enables ad tracking.
   var CONSENT_KEY = "pmm_docs_ga_consent";
 
   function consentGranted() {
@@ -242,8 +185,8 @@
     bar.innerHTML =
       '<p style="margin:0 0 12px;">We use Google Analytics cookies to see ' +
       "which docs pages are useful and where people get stuck. No ad " +
-      "tracking, and nothing is sold or shared. You can change your " +
-      "choice anytime.</p>";
+      "tracking; the data is not used for advertising. You can change " +
+      "your choice anytime.</p>";
     var row = document.createElement("div");
     row.style.cssText = "display:flex;gap:8px;justify-content:flex-end;";
     var decline = document.createElement("button");
@@ -262,6 +205,10 @@
       } catch (err) {
         // no-op: consent stays denied for this visit
       }
+      // Downgrade immediately, not just on the next navigation: the
+      // Cookie settings link can reach this handler on a page that was
+      // already granted.
+      setConsent(false);
       bar.remove();
     });
     accept.addEventListener("click", function () {

@@ -68,6 +68,16 @@ else:
     version = "local"
     rtd_version = version
 
+# GA4 measurement bootstrap lives in docs/source/_templates/layout.html,
+# which needs the measurement ID and must NOT load on RTD PR previews
+# (version type "external"), which would otherwise send events to the
+# production stream. The theme's html_theme_options.analytics is not used
+# because the template must control the order of the consent default,
+# the stored consent update, the default event parameters and the
+# gtag('config') call.
+rtd_version_type = os.environ.get("READTHEDOCS_VERSION_TYPE", "")
+GA_MEASUREMENT_ID = None if rtd_version_type == "external" else "G-DNPNG22HVY"
+
 # List of patterns, relative to source directory, that match files and
 # directories to ignore when looking for source files.
 # Notebooks under any "dev/" subdirectory are work-in-progress drafts kept
@@ -324,7 +334,6 @@ html_theme_options = {
         "image_light": "flat_logo.png",
         "image_dark": "flat_logo_darkmode.png",
     },
-    "analytics": {"google_analytics_id": "G-DNPNG22HVY"},
     # navbar_persistent is the only header slot shown at every width. Setting
     # it replaces the theme default, so keep the search button first.
     "navbar_persistent": ["search-button-field", "navbar-contact-button.html"],
@@ -368,14 +377,16 @@ GA_CONTENT_GROUPS = {
 #    Unregistered event parameters are still collected but not reportable.
 # 2. Admin > Events: mark cta_click and copy_code as key events.
 # 3. Data settings > Data retention > Events: 14 months.
-# 4. Enhanced measurement: disable BOTH the "site search" toggle (the
-#    custom search event would double count on search.html) and the
-#    "clicks on outbound links" toggle (the custom outbound_click and
-#    cta_click events replace it).
+# 4. Enhanced measurement: KEEP the "site search" toggle ON (docs search
+#    is not custom-instrumented; search_as_you_type is off in the theme,
+#    so searches land on search.html?q= and GA4 tracks search_term
+#    natively). Disable the "clicks on outbound links" toggle: the
+#    custom outbound_click and cta_click events replace it.
 # See docs/source/_static/measure.js for the events themselves.
 
 html_context = {
     "ga_content_groups": GA_CONTENT_GROUPS,
+    "ga_measurement_id": GA_MEASUREMENT_ID,
     "github_user": "pymc-labs",
     "github_repo": "pymc-marketing",
     "github_version": "main",
