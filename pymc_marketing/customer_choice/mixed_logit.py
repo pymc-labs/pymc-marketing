@@ -1226,11 +1226,11 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
             {
                 Var.X_INSTRUMENTS: (
                     (Dim.OBS, Dim.INSTRUMENT_COLUMNS),
-                    self.instrumental_vars[Var.X_INSTRUMENTS],
+                    np.array(self.instrumental_vars[Var.X_INSTRUMENTS], copy=True),
                 ),
                 Var.Y_PRICE: (
                     (Dim.OBS, Dim.ALTS),
-                    self.instrumental_vars[Var.Y_PRICE],
+                    np.array(self.instrumental_vars[Var.Y_PRICE], copy=True),
                 ),
             }
         )

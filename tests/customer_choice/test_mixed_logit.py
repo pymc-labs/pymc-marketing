@@ -1369,6 +1369,42 @@ def test_instrumental_vars_are_copied_when_stored(
     )
 
 
+def test_fit_data_keeps_training_data_when_model_inputs_change_after_fit(
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    instrumental_vars,
+    mock_pymc_sample,
+):
+    model = MixedLogit(
+        sample_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        instrumental_vars=instrumental_vars,
+    )
+    model.fit(random_seed=42)
+    fit_data = model.idata["fit_data"]
+    instruments = fit_data["_instruments"].dataset
+    expected = {
+        "bus_price": fit_data.dataset["bus_price"].values.copy(),
+        "X_instruments": instruments["X_instruments"].values.copy(),
+        "y_price": instruments["y_price"].values.copy(),
+    }
+
+    model.choice_df["bus_price"] += 100
+    model.instrumental_vars["X_instruments"][:] = -999
+    model.instrumental_vars["y_price"][:] = -888
+
+    np.testing.assert_array_equal(
+        fit_data.dataset["bus_price"].values, expected["bus_price"]
+    )
+    np.testing.assert_array_equal(
+        instruments["X_instruments"].values, expected["X_instruments"]
+    )
+    np.testing.assert_array_equal(instruments["y_price"].values, expected["y_price"])
+
+
 @pytest.mark.parametrize(
     ("model_kind", "reserved_columns", "match"),
     [
