@@ -124,6 +124,7 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
     },
     "customer_choice/mnl_logit.py": {
         "X": ("name of the instance attribute that holds the data", 1),
+        "betas_fixed": ("legacy model_config key of files saved before 1.3.0", 2),
         "covariates": (_KEYWORD, 1),
         "depvar": (_KEYWORD, 1),
         "utility_equations": (_KEYWORD, 1),
