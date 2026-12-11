@@ -190,6 +190,23 @@ class TestParetoGGGModel:
         assert res["customer_id"].to_numpy().tolist() == [7, 3, 11]
         xr.testing.assert_allclose(res, full.sel(customer_id=[7, 3, 11]))
 
+    def test_future_t_series_is_taken_in_order(self):
+        subset = self.data.iloc[[7, 3, 11]]
+        future_t = pd.Series([1.0, 2.0, 3.0], index=["a", "b", "c"])
+        res = self.model.expected_probability_alive(subset, future_t=future_t)
+        expected = self.model.expected_probability_alive(
+            subset, future_t=np.array([1.0, 2.0, 3.0])
+        )
+        assert np.isfinite(res).all()
+        xr.testing.assert_allclose(res, expected)
+
+    @pytest.mark.parametrize("column", ["frequency", "recency", "T", "litt"])
+    def test_predictions_from_changed_data_raise(self, column):
+        changed = self.data.iloc[[7, 3, 11]].copy()
+        changed[column] = changed[column] + 1.0
+        with pytest.raises(ValueError, match="differs from the data the model was"):
+            self.model.expected_probability_alive(changed)
+
     def test_predictions_for_unknown_customer(self):
         new = pd.DataFrame({"customer_id": [3, 10_000]})
         with pytest.raises(ValueError, match="only predict for customers"):

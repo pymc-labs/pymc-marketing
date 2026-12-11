@@ -47,7 +47,9 @@ class ParetoGGGModel(CLVModel):
 
     Unlike the other transaction models, the customer-level parameters cannot be
     integrated out, so the model has three parameters for each customer. It is fit
-    with NUTS, and predictions are available for the customers the model was fit on.
+    with NUTS, and predictions are available for the customers the model was fit on,
+    as of the end of the observation period it was fit on. To predict from newer
+    data, fit the model again.
 
     Parameters
     ----------
@@ -214,6 +216,7 @@ class ParetoGGGModel(CLVModel):
             Method used to fit the model. Options are:
 
             * "mcmc": Full posterior distributions via No U-Turn Sampler (NUTS) (default).
+            * "demz": Differential Evolution Metropolis sampler.
             * "advi", "fullrank_advi": Variational approximations.
 
             "map" is not available: the model has parameters for every customer,
@@ -251,12 +254,27 @@ class ParetoGGGModel(CLVModel):
             )
 
         if future_t is not None:
+            if isinstance(future_t, pd.Series):
+                # Take the values in order, as for an array; assign would align
+                # them on the index.
+                future_t = future_t.to_numpy()
             data = data.assign(**{Col.FUTURE_T: future_t})
         elif Col.FUTURE_T not in data:
             data = data.assign(**{Col.FUTURE_T: 0})
 
         customer_id = data[Col.CUSTOMER_ID]
         fit_data = fit_data.set_index(Col.CUSTOMER_ID).loc[customer_id]
+        # The customer-level posteriors belong to the fitted data, so other values
+        # of the same customers cannot be predicted from.
+        for col in (Col.FREQUENCY, Col.RECENCY, Col.T, Col.LITT):
+            if col in data and not np.allclose(
+                data[col].to_numpy(dtype=float), fit_data[col].to_numpy(dtype=float)
+            ):
+                raise ValueError(
+                    f"The {col!r} column of data differs from the data the model was "
+                    "fit on. ParetoGGGModel predicts from the fitted customer-level "
+                    "posteriors: fit the model again to predict from new data."
+                )
         customer_vars = to_xarray(
             customer_id,
             fit_data[Col.RECENCY],
@@ -334,6 +352,12 @@ class ParetoGGGModel(CLVModel):
         The values are draws from the posterior predictive distribution. Their mean
         over the `chain` and `draw` dimensions estimates the expected number of
         purchases, and their quantiles give prediction intervals.
+
+        Every call is a new simulation, so the results for two values of *future_t*
+        are independent draws and their difference is not the number of purchases in
+        between. A draw with a regularity close to zero has purchases in tight
+        clusters and can hold a very large count; where the posterior allows such
+        values, the median is a more stable summary than the mean.
 
         Parameters
         ----------

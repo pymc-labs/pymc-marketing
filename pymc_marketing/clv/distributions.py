@@ -919,11 +919,14 @@ class ParetoGGG(Continuous):
         log_1m_ck = pt.log1mexp(k * log_c)
 
         # Q(k, z) underflows for z >> k, and so does its gradient with respect to k.
-        # Where a Chernoff bound puts log Q below -600, drop the term and evaluate
-        # gammaincc at a harmless point; the same goes for the removable case a = 0.
+        # Where a Chernoff bound puts log Q below the cutoff, drop the term and
+        # evaluate gammaincc at a harmless point; the same goes for the removable
+        # case a = 0. The cutoff stays clear of the smallest float of the precision
+        # in use: exp(-708) in double and exp(-87) in single precision.
+        cutoff = 600.0 if config.floatX == "float64" else 60.0
         zero = pt.le(a, 0)
         z = pt.switch(zero, 1.0, (kl + mu) * a)
-        tiny = pt.gt(z, k) & pt.gt(z - k - k * pt.log(z / k), 600.0)
+        tiny = pt.gt(z, k) & pt.gt(z - k - k * pt.log(z / k), cutoff)
         log_q = pt.log(pt.gammaincc(k, pt.switch(tiny, k, z)))
         log_bracket = pt.switch(
             zero,

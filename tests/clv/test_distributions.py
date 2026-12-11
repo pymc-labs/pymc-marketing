@@ -1051,6 +1051,28 @@ class TestParetoGGG:
         assert np.isfinite(fn(k, lam, mu)).all()
 
     @pytest.mark.parametrize(
+        "value, k, lam, mu, T, expected_grad",
+        [
+            ([1.0, 3, -2.0], 8.0, 3.0, 0.5, 12.0, [1.4884143, -0.3034572, 0.8207429]),
+            ([79.0, 30, 25.0], 50.0, 5.0, 1e-6, 80.0, None),
+        ],
+    )
+    def test_gradient_is_finite_in_single_precision(
+        self, value, k, lam, mu, T, expected_grad
+    ):
+        with pytensor.config.change_flags(floatX="float32"):
+            params = [pt.fscalar(name) for name in ("k", "lam", "mu")]
+            logp = pm.logp(
+                ParetoGGG.dist(*params, T=np.float32(T)),
+                np.asarray(value, dtype="float32"),
+            )
+            fn = pytensor.function(params, [logp, *pytensor.grad(logp, params)])
+            _, *grad = fn(np.float32(k), np.float32(lam), np.float32(mu))
+        assert np.isfinite(grad).all()
+        if expected_grad is not None:
+            np.testing.assert_allclose(grad, expected_grad, rtol=1e-4)
+
+    @pytest.mark.parametrize(
         "k_size, lam_size, mu_size, pareto_ggg_size, expected_size",
         [
             (None, None, None, None, (3,)),

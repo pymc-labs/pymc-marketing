@@ -294,7 +294,7 @@ def rfm_summary(
     This transforms a DataFrame of transaction data of the form:
         *customer_id, datetime [, monetary_value]*
     to a DataFrame for CLV modeling:
-        *customer_id, frequency, recency, T [, monetary_value]*
+        *customer_id, frequency, recency, T [, monetary_value] [, litt]*
 
     If the `include_first_transaction = True` argument is specified, a DataFrame for RFM segmentation is returned:
         *customer_id, frequency, recency, monetary_value*
@@ -445,6 +445,7 @@ def rfm_train_test_split(
     granularity: str | None = None,
     time_unit: str = "day",
     week_start: str | None = None,
+    include_litt: bool = False,
 ) -> IntoFrameT:
     """Summarize transaction data and split into training and tests datasets for CLV modeling.
 
@@ -453,7 +454,7 @@ def rfm_train_test_split(
     This transforms a DataFrame of transaction data of the form:
         *customer_id, datetime [, monetary_value]*
     to a DataFrame of the form:
-        *customer_id, frequency, recency, T [, monetary_value], test_frequency [, test_monetary_value], test_T*
+        *customer_id, frequency, recency, T [, monetary_value] [, litt], test_frequency [, test_monetary_value], test_T*
 
     Note this function will exclude new customers whose first transactions occurred during the test period.
 
@@ -492,6 +493,11 @@ def rfm_train_test_split(
         Unit of *recency*, *T* and *test_T*; see :func:`rfm_summary`. Default ``"day"``.
     week_start : string, optional
         First day of the week for weekly buckets.
+    include_litt : bool, optional
+        Default: *False*
+        Set to *True* to add the column *litt* for the training period, as the
+        Pareto/GGG model requires; see :func:`rfm_summary`. Not available with
+        ``include_first_transaction=True``.
 
     Returns
     -------
@@ -521,6 +527,10 @@ def rfm_train_test_split(
         )
 
     """
+    if include_litt and include_first_transaction:
+        raise ValueError(
+            "include_litt is not available with include_first_transaction=True"
+        )
     spec = _resolve_time_spec(granularity, time_unit, week_start)
     frame, time_zone = _prepare_transactions(
         transactions, customer_id_col, datetime_col, monetary_value_col, spec
@@ -554,6 +564,7 @@ def rfm_train_test_split(
         train_end_period,
         include_first_transaction,
         spec,
+        include_litt,
     )
     test = _test_period_summary(test_rows, customer_id_col, monetary_value_col)
     test_columns = test.collect_schema().names()[1:]
