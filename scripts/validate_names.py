@@ -78,14 +78,6 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "imitators": (_LABEL, 1),
         "innovators": (_LABEL, 1),
     },
-    "clv/models/beta_geo.py": {
-        "dropout_coefficient": (_CONFIG_KEY, 7),
-        "purchase_coefficient": (_CONFIG_KEY, 3),
-    },
-    "clv/models/modified_beta_geo.py": {
-        "dropout_coefficient": (_CONFIG_KEY, 6),
-        "purchase_coefficient": (_CONFIG_KEY, 2),
-    },
     "clv/models/pareto_nbd.py": {
         "dropout_coefficient": (_CONFIG_KEY, 3),
         "purchase_coefficient": (_CONFIG_KEY, 3),
