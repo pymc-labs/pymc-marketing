@@ -13,6 +13,8 @@
 #   limitations under the License.
 
 
+import json
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -21,6 +23,9 @@ import pytensor.tensor as pt
 import pytest
 import xarray as xr
 
+from pymc_marketing.customer_choice.consideration_set_logit import (
+    ConsiderationSetMixedLogit,
+)
 from pymc_marketing.customer_choice.mixed_logit import MixedLogit
 
 seed = sum(map(ord, "MixedLogit"))
@@ -106,6 +111,27 @@ def utility_eqs_multiple_random():
 def covariates_list():
     """List of base covariate names without alternative prefixes."""
     return ["price", "time"]
+
+
+@pytest.fixture
+def instrumental_vars(sample_df, utility_eqs_basic):
+    """Diagonal instrument arrays with the default diagonal setting omitted."""
+    shape = (len(sample_df), len(utility_eqs_basic))
+    return {
+        "X_instruments": np.arange(1, np.prod(shape) + 1, dtype=float).reshape(shape),
+        "y_price": np.arange(100, 100 + np.prod(shape), dtype=float).reshape(shape),
+    }
+
+
+@pytest.fixture
+def instrument_storage_names():
+    return (
+        "X_instruments",
+        "y_price",
+        "Z_tilde",
+        "instruments",
+        "consideration",
+    )
 
 
 @pytest.fixture
@@ -1098,3 +1124,435 @@ class TestModelConfig:
         assert "depvar" in attrs
         assert "utility_equations" in attrs
         assert "group_id" in attrs
+
+
+def _assert_loaded_model_matches(model, loaded):
+    assert loaded.id == model.id
+    assert loaded.model_config == model.model_config
+    assert loaded.utility_equations == model.utility_equations
+    assert loaded.depvar == model.depvar
+    assert loaded.covariates == model.covariates
+    assert loaded.group_id == model.group_id
+    assert loaded.non_centered == model.non_centered
+    pd.testing.assert_frame_equal(
+        loaded.choice_df,
+        model.choice_df,
+        check_dtype=False,
+        check_index_type=False,
+        check_names=False,
+    )
+    if model.instrumental_vars is None:
+        assert loaded.instrumental_vars is None
+    else:
+        assert loaded.instrumental_vars is not None
+        for name in ("X_instruments", "y_price"):
+            assert isinstance(loaded.instrumental_vars[name], np.ndarray)
+            np.testing.assert_array_equal(
+                loaded.instrumental_vars[name], model.instrumental_vars[name]
+            )
+        assert loaded.instrumental_vars["diagonal"] == model.instrumental_vars.get(
+            "diagonal", True
+        )
+    xr.testing.assert_equal(loaded.idata["posterior"], model.idata["posterior"])
+
+
+@pytest.mark.parametrize(
+    ("variant", "storage"),
+    [
+        pytest.param("basic", "nc", id="basic-nc"),
+        pytest.param("panel_centered", "nc", id="panel-centered-nc"),
+        pytest.param("basic", "zarr", id="basic-zarr"),
+    ],
+)
+def test_save_load_roundtrip(
+    variant,
+    storage,
+    sample_df,
+    sample_df_panel,
+    utility_eqs_basic,
+    covariates_list,
+    tmp_path,
+    mock_pymc_sample,
+):
+    choice_df = sample_df.copy()
+    constructor_kwargs = {}
+    if variant == "panel_centered":
+        choice_df = sample_df_panel.copy()
+        constructor_kwargs = {"group_id": "individual_id", "non_centered": False}
+    elif storage == "nc":
+        choice_df["choice"] = pd.Categorical(
+            choice_df["choice"],
+            categories=["unused", "train", "car", "bus"],
+        )
+        choice_df.index = pd.Index(range(100, 100 + len(choice_df)), name="scenario")
+
+    model = MixedLogit(
+        choice_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        **constructor_kwargs,
+    )
+    model.fit(random_seed=42)
+
+    path = tmp_path / f"model.{storage}"
+    model.save(str(path))
+    loaded = MixedLogit.load(str(path))
+
+    _assert_loaded_model_matches(model, loaded)
+    prediction = loaded.sample_posterior_predictive(extend_idata=False)
+    assert prediction["posterior_predictive"]["p"].sizes["obs"] == len(choice_df)
+
+
+@pytest.mark.parametrize(
+    "diagonal",
+    [
+        pytest.param(None, id="nc-default-diagonal"),
+        pytest.param(np.bool_(True), id="nc-numpy-diagonal"),
+    ],
+)
+def test_instrumented_save_load_roundtrip(
+    diagonal,
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    instrumental_vars,
+    tmp_path,
+    mock_pymc_sample,
+):
+    if diagonal is not None:
+        instrumental_vars = {**instrumental_vars, "diagonal": diagonal}
+    choice_df = sample_df.copy()
+    choice_df.index = pd.Index(range(100, 100 + len(choice_df)), name="scenario")
+    model = MixedLogit(
+        choice_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        instrumental_vars=instrumental_vars,
+    )
+    model.fit(random_seed=42)
+
+    path = tmp_path / "instrumented.nc"
+    model.save(str(path))
+    loaded = MixedLogit.load(str(path))
+
+    _assert_loaded_model_matches(model, loaded)
+
+    prediction = loaded.sample_posterior_predictive(extend_idata=False)
+    assert prediction["posterior_predictive"]["p"].sizes["obs"] == len(choice_df)
+
+
+@pytest.mark.parametrize(
+    ("storage", "groups"),
+    [
+        pytest.param("nc", None, id="nc"),
+        pytest.param("zarr", None, id="zarr"),
+        pytest.param("nc", ["posterior", "fit_data"], id="nc-posterior-fit-data"),
+    ],
+)
+def test_roundtrip_with_choice_columns_named_like_stored_arrays(
+    storage,
+    groups,
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    instrumental_vars,
+    instrument_storage_names,
+    tmp_path,
+    mock_pymc_sample,
+):
+    choice_df = sample_df.assign(
+        **{
+            name: np.arange(len(sample_df)) + index
+            for index, name in enumerate(instrument_storage_names)
+        }
+    )
+    model = MixedLogit(
+        choice_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        instrumental_vars=instrumental_vars,
+    )
+    model.fit(random_seed=42)
+
+    path = tmp_path / f"storage-names.{storage}"
+    model.save(str(path), groups=groups)
+    loaded = MixedLogit.load(str(path))
+
+    _assert_loaded_model_matches(model, loaded)
+    for name in instrument_storage_names:
+        assert name in loaded.choice_df.columns
+
+
+def test_loaded_model_can_refit_save_and_load_again(
+    mxl, sample_df, tmp_path, mock_pymc_sample
+):
+    mxl.fit(sample_df, random_seed=42)
+    first_path = tmp_path / "first.nc"
+    mxl.save(str(first_path))
+    loaded = MixedLogit.load(str(first_path))
+
+    loaded.fit(random_seed=43)
+    second_path = tmp_path / "second.nc"
+    loaded.save(str(second_path))
+    reloaded = MixedLogit.load(str(second_path))
+
+    _assert_loaded_model_matches(loaded, reloaded)
+
+
+def test_fit_does_not_write_alt_encoded_to_input_or_fit_data(
+    mxl, sample_df, mock_pymc_sample
+):
+    original_df = sample_df.copy(deep=True)
+
+    mxl.fit(sample_df, random_seed=42)
+
+    pd.testing.assert_frame_equal(sample_df, original_df)
+    assert "alt_encoded" not in mxl.idata["fit_data"].dataset
+
+
+def test_second_fit_with_new_data_or_equations_raises(
+    sample_df, utility_eqs_basic, covariates_list, mock_pymc_sample
+):
+    model = MixedLogit(sample_df, utility_eqs_basic, "choice", covariates_list)
+    model.fit(random_seed=42)
+
+    other_df = sample_df.copy(deep=True)
+    other_df["bus_price"] += 100
+    with pytest.raises(ValueError, match="Create a new model"):
+        model.fit(other_df, random_seed=42)
+
+    with pytest.raises(ValueError, match="Create a new model"):
+        model.fit(
+            utility_equations=list(reversed(utility_eqs_basic)),
+            random_seed=42,
+        )
+
+
+def test_instrumental_vars_are_copied_when_stored(
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    instrumental_vars,
+    tmp_path,
+    mock_pymc_sample,
+):
+    choice_df = sample_df.copy()
+    choice_df.index = pd.Index(range(100, 100 + len(choice_df)), name="scenario")
+    expected_X = instrumental_vars["X_instruments"].copy()
+    expected_y = instrumental_vars["y_price"].copy()
+    model = MixedLogit(
+        choice_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        instrumental_vars=instrumental_vars,
+    )
+    assert model.instrumental_vars is not instrumental_vars
+
+    instrumental_vars["X_instruments"][:] = -999
+    instrumental_vars["y_price"][:] = -888
+    instrumental_vars["diagonal"] = False
+
+    model.fit(random_seed=42)
+    path = tmp_path / "instrumented-copy.nc"
+    model.save(str(path))
+    loaded = MixedLogit.load(str(path))
+
+    np.testing.assert_array_equal(loaded.instrumental_vars["X_instruments"], expected_X)
+    np.testing.assert_array_equal(loaded.instrumental_vars["y_price"], expected_y)
+    assert loaded.instrumental_vars["diagonal"] is True
+    pd.testing.assert_frame_equal(
+        loaded.choice_df, choice_df, check_dtype=False, check_names=False
+    )
+
+
+def test_fit_data_keeps_training_data_when_model_inputs_change_after_fit(
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    instrumental_vars,
+    mock_pymc_sample,
+):
+    model = MixedLogit(
+        sample_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        instrumental_vars=instrumental_vars,
+    )
+    model.fit(random_seed=42)
+    fit_data = model.idata["fit_data"]
+    instruments = fit_data["_instruments"].dataset
+    expected = {
+        "bus_price": fit_data.dataset["bus_price"].values.copy(),
+        "X_instruments": instruments["X_instruments"].values.copy(),
+        "y_price": instruments["y_price"].values.copy(),
+    }
+
+    model.choice_df["bus_price"] += 100
+    model.instrumental_vars["X_instruments"][:] = -999
+    model.instrumental_vars["y_price"][:] = -888
+
+    np.testing.assert_array_equal(
+        fit_data.dataset["bus_price"].values, expected["bus_price"]
+    )
+    np.testing.assert_array_equal(
+        instruments["X_instruments"].values, expected["X_instruments"]
+    )
+    np.testing.assert_array_equal(instruments["y_price"].values, expected["y_price"])
+
+
+@pytest.mark.parametrize(
+    ("model_kind", "reserved_columns", "match"),
+    [
+        pytest.param(
+            "instrumented", ["_instruments"], "_instruments", id="instrumented"
+        ),
+        pytest.param(
+            "consideration", ["_consideration"], "_consideration", id="consideration"
+        ),
+        pytest.param(
+            "plain", ["_instruments", "_consideration"], None, id="plain-keeps-columns"
+        ),
+    ],
+)
+def test_only_written_fit_data_node_names_are_reserved(
+    model_kind,
+    reserved_columns,
+    match,
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    instrumental_vars,
+):
+    choice_df = sample_df.assign(
+        **{name: np.arange(len(sample_df)) for name in reserved_columns}
+    )
+    model_class, extra_kwargs = {
+        "instrumented": (MixedLogit, {"instrumental_vars": instrumental_vars}),
+        "consideration": (
+            ConsiderationSetMixedLogit,
+            {
+                "consideration_instruments": {
+                    "Z_tilde": np.zeros((len(choice_df), len(utility_eqs_basic)))
+                }
+            },
+        ),
+        "plain": (MixedLogit, {}),
+    }[model_kind]
+
+    def construct():
+        return model_class(
+            choice_df, utility_eqs_basic, "choice", covariates_list, **extra_kwargs
+        )
+
+    if match is None:
+        model = construct()
+        model.build_model()
+        assert set(reserved_columns) <= set(model.choice_df.columns)
+        return
+
+    with pytest.raises(ValueError, match=match):
+        construct()
+
+
+def test_fit_rejects_reserved_column_before_sampling(
+    sample_df, utility_eqs_basic, covariates_list, instrumental_vars
+):
+    model = MixedLogit(
+        sample_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        instrumental_vars=instrumental_vars,
+    )
+    clashing_df = sample_df.assign(_instruments=0)
+
+    with pytest.raises(ValueError, match="_instruments"):
+        model.fit(clashing_df)
+
+
+def test_plain_model_round_trips_columns_named_like_fit_data_nodes(
+    sample_df, utility_eqs_basic, covariates_list, tmp_path, mock_pymc_sample
+):
+    choice_df = sample_df.assign(_instruments=0, _consideration=1)
+    model = MixedLogit(choice_df, utility_eqs_basic, "choice", covariates_list)
+    model.fit(random_seed=42)
+    path = tmp_path / "plain.nc"
+    model.save(str(path))
+
+    loaded = MixedLogit.load(str(path))
+
+    assert {"_instruments", "_consideration"} <= set(loaded.choice_df.columns)
+    pd.testing.assert_frame_equal(
+        loaded.choice_df, model.choice_df, check_dtype=False, check_names=False
+    )
+
+
+def test_legacy_alt_encoded_column_is_dropped_on_load(
+    mxl, sample_df, tmp_path, mock_pymc_sample
+):
+    mxl.fit(sample_df, random_seed=42)
+    path = tmp_path / "model.nc"
+    legacy_path = tmp_path / "legacy.nc"
+    mxl.save(str(path))
+
+    with xr.open_datatree(path) as idata:
+        fit_data = idata["fit_data"].dataset.copy(deep=True)
+        fit_data["alt_encoded"] = ("obs", np.arange(len(sample_df)))
+        fit_data.attrs.pop("choice_data_columns", None)
+        idata = idata.drop_nodes("fit_data")
+        idata["/fit_data"] = fit_data
+        idata.attrs["choice_df"] = json.dumps("Placeholder for DF")
+        idata.to_netcdf(str(legacy_path))
+
+    loaded = MixedLogit.load(str(legacy_path))
+
+    assert "alt_encoded" not in loaded.choice_df
+    pd.testing.assert_frame_equal(loaded.choice_df, mxl.choice_df)
+
+
+def test_load_without_fit_data_reports_missing_group(
+    mxl, sample_df, tmp_path, mock_pymc_sample
+):
+    mxl.fit(sample_df, random_seed=42)
+    path = tmp_path / "posterior-only.nc"
+    mxl.save(str(path), groups=["posterior"])
+
+    with pytest.raises(ValueError, match="fit_data"):
+        MixedLogit.load(str(path))
+
+
+def test_instrumented_file_reports_missing_arrays_before_id_check(
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    instrument_storage_names,
+    tmp_path,
+    mock_pymc_sample,
+):
+    choice_df = sample_df.assign(
+        **{
+            name: np.arange(len(sample_df)) + i
+            for i, name in enumerate(instrument_storage_names)
+        }
+    )
+    model = MixedLogit(choice_df, utility_eqs_basic, "choice", covariates_list)
+    model.fit(random_seed=42)
+    path = tmp_path / "plain.nc"
+    released_path = tmp_path / "released-instrumented.nc"
+    model.save(str(path))
+
+    with xr.open_datatree(path) as idata:
+        idata.attrs["instrumental_vars"] = json.dumps(
+            "Placeholder for instrumental_vars"
+        )
+        idata.attrs["choice_df"] = json.dumps("Placeholder for DF")
+        idata.attrs["id"] = "0" * 16
+        idata.to_netcdf(str(released_path))
+
+    with pytest.raises(ValueError, match="no complete _instruments node"):
+        MixedLogit.load(str(released_path))
