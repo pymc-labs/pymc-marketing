@@ -14,7 +14,7 @@
 
 """Gaussian process model terms.
 
-``pymc_marketing.terms_gp`` exposes the Hilbert Space Gaussian Process (HSGP)
+``pymc_marketing.terms.gp`` exposes the Hilbert Space Gaussian Process (HSGP)
 components from :mod:`pymc_marketing.mmm.hsgp` as composable
 :class:`~pymc_marketing.terms.ModelTerm` pieces: :class:`HSGPTerm`,
 :class:`HSGPPeriodicTerm`, and :class:`SoftPlusHSGPTerm`. They subclass the
@@ -103,7 +103,7 @@ HSGP term with deferred defaults, composed into an outcome equation:
         register_data,
         build_param,
     )
-    from pymc_marketing.terms_gp import HSGPTerm
+    from pymc_marketing.terms.gp import HSGPTerm
 
     trend = HSGPTerm(var_name="time", name="trend")
     mu = (
@@ -122,7 +122,7 @@ coordinate, then multiplied by a media term (dims ``(date, channel)``):
 
 .. code-block:: python
 
-    from pymc_marketing.terms_gp import SoftPlusHSGPTerm
+    from pymc_marketing.terms.gp import SoftPlusHSGPTerm
 
     tvp_media = SoftPlusHSGPTerm() * media
 
@@ -130,7 +130,7 @@ Higher-dimensional coefficients, one GP curve per channel:
 
 .. code-block:: python
 
-    from pymc_marketing.terms_gp import HSGPTerm
+    from pymc_marketing.terms.gp import HSGPTerm
 
     trend = HSGPTerm(var_name="time", name="trend", dims="channel")
 
@@ -139,7 +139,7 @@ Periodic seasonality term:
 .. code-block:: python
 
     from pymc_extras.prior import Prior
-    from pymc_marketing.terms_gp import HSGPPeriodicTerm
+    from pymc_marketing.terms.gp import HSGPPeriodicTerm
 
     seasonality = HSGPPeriodicTerm(
         var_name="time",
@@ -678,7 +678,7 @@ class HSGPTerm(GPDataTerm):
             register_data,
             build_param,
         )
-        from pymc_marketing.terms_gp import HSGPTerm
+        from pymc_marketing.terms.gp import HSGPTerm
 
         trend = HSGPTerm(var_name="time", name="trend")
         mu = (
@@ -697,7 +697,7 @@ class HSGPTerm(GPDataTerm):
     .. code-block:: python
 
         from pymc_extras.prior import Prior
-        from pymc_marketing.terms_gp import HSGPTerm
+        from pymc_marketing.terms.gp import HSGPTerm
 
         trend = HSGPTerm(
             var_name="time",
@@ -981,7 +981,7 @@ class HSGPPeriodicTerm(GPDataTerm):
     .. code-block:: python
 
         from pymc_extras.prior import Prior
-        from pymc_marketing.terms_gp import HSGPPeriodicTerm
+        from pymc_marketing.terms.gp import HSGPPeriodicTerm
 
         seasonality = HSGPPeriodicTerm(
             var_name="time",

@@ -600,6 +600,22 @@ def test_save_kwargs_backward_compatibility(fitted_regression_model_instance):
             os.unlink(temp_path)
 
 
+@pytest.mark.parametrize("suffix", [".nc", ".zarr"], ids=["netcdf", "zarr"])
+def test_a_loaded_model_can_be_saved_over_its_file(
+    fitted_regression_model_instance, tmp_path, suffix
+):
+    # the loaded model holds no handle on the file: saving over it works, and loading reads the new contents
+    path = tmp_path / f"model{suffix}"
+    fitted_regression_model_instance.save(path)
+    loaded = RegressionModelBuilderTest.load(path)
+    posterior = loaded.idata["posterior"].to_dataset()
+    loaded.idata["posterior"] = xr.DataTree(posterior * 2)
+    # a Zarr store is only overwritten when asked to
+    loaded.save(path, **({"mode": "w"} if suffix == ".zarr" else {}))
+    again = RegressionModelBuilderTest.load(path)
+    xr.testing.assert_allclose(again.idata["posterior"].to_dataset(), posterior * 2)
+
+
 def test_empty_sampler_config_fit(toy_X, toy_y, mock_pymc_sample):
     sampler_config = {}
     model_builder = RegressionModelBuilderTest(sampler_config=sampler_config)
@@ -1180,16 +1196,19 @@ def test_xarray_model_builder(X_is_array, xarray_X, xarray_y, mock_pymc_sample) 
 
 def test_check_X_y_and_check_array_fallback(monkeypatch):
     """Test fallback functions for check_X_y and check_array."""
-    import importlib
+    import importlib.util
     import sys
 
-    # Remove sklearn from sys.modules to force fallback
-    sys.modules["sklearn"] = None
-    sys.modules["sklearn.utils"] = None
-    sys.modules["sklearn.utils.validation"] = None
-    import pymc_marketing.model_builder as mb
-
-    importlib.reload(mb)
+    # Hide sklearn for this test only, and run a separate copy of the module: reloading the real one
+    # would replace its classes, such as DifferentModelError, for every later test
+    for name in ("sklearn", "sklearn.utils", "sklearn.utils.validation"):
+        monkeypatch.setitem(sys.modules, name, None)
+    spec = importlib.util.find_spec("pymc_marketing.model_builder")
+    mb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mb)
+    assert (
+        mb.check_X_y.__module__ == "pymc_marketing.model_builder"
+    )  # the fallback, not sklearn's
 
     X = np.array([[1, 2], [3, 4]])
     y = np.array([1, 2])

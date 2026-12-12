@@ -36,6 +36,7 @@ from pymc_marketing.clv.distributions import (
     BetaGeoNBD,
     BetaGeoNBDRV,
     ModifiedBetaGeoNBD,
+    ParetoGGG,
     ParetoNBD,
     ShiftedBetaGeometric,
 )
@@ -975,3 +976,146 @@ class TestShiftedBetaGeometric:
         assert np.all(init_point < 1e6)  # Should not be extremely large
 
         assert_support_point_is_expected(model, init_point)
+
+
+class TestParetoGGG:
+    # Reference values from integrating the likelihood over the dropout time
+    # numerically at 30 significant digits (mpmath.quad).
+    @pytest.mark.parametrize(
+        "value, k, lam, mu, T, expected_logp",
+        [
+            (np.array([20.0, 3, 4.5]), 2.0, 0.15, 0.05, 30.0, -10.731304773483366),
+            (np.array([0.0, 0, 0.0]), 0.5, 0.05, 0.02, 40.0, -1.211634221235985),
+            (np.array([51.0, 12, 16.0]), 6.0, 0.25, 0.004, 52.0, -24.964864211176124),
+            (np.array([10.0, 5, 1.0]), 1.0, 0.5, 0.1, 60.0, -11.257495372027314),
+            (
+                np.array([[20.0, 3, 4.5], [10.0, 5, 1.0]]),
+                [2.0, 1.0],
+                [0.15, 0.5],
+                [0.05, 0.1],
+                [30.0, 60.0],
+                np.array([-10.731304773483366, -11.257495372027314]),
+            ),
+        ],
+    )
+    def test_pareto_ggg(self, value, k, lam, mu, T, expected_logp):
+        with Model():
+            pareto_ggg = ParetoGGG("pareto_ggg", k=k, lam=lam, mu=mu, T=T)
+
+        assert_almost_equal(
+            pm.logp(pareto_ggg, value).eval(),
+            expected_logp,
+            decimal=9,
+            err_msg=str({"pareto_ggg": value}),
+        )
+
+    @pytest.mark.parametrize("litt", [-3.0, 0.0, 7.5])
+    def test_reduces_to_pareto_nbd(self, litt):
+        """With k = 1 the timing of the purchases is irrelevant, as in the Pareto/NBD."""
+        t_x, x, T, lam, mu = 12.0, 4, 30.0, 0.3, 0.07
+        pareto_ggg = ParetoGGG.dist(k=1.0, lam=lam, mu=mu, T=T)
+        # individual-level Pareto/NBD likelihood, equation (3) of Fader and Hardie (2005)
+        expected = np.log(
+            lam**x
+            / (lam + mu)
+            * (mu * np.exp(-(lam + mu) * t_x) + lam * np.exp(-(lam + mu) * T))
+        )
+        assert_almost_equal(
+            pm.logp(pareto_ggg, np.array([t_x, x, litt])).eval(), expected, decimal=10
+        )
+
+    def test_pareto_ggg_invalid(self):
+        pareto_ggg = ParetoGGG.dist(k=2.0, lam=0.2, mu=0.05, T=10)
+        assert pm.logp(pareto_ggg, np.array([3, -1, 0.5])).eval() == -np.inf
+        assert pm.logp(pareto_ggg, np.array([-1, 1.5, 0.5])).eval() == -np.inf
+        assert pm.logp(pareto_ggg, np.array([11, 1.5, 0.5])).eval() == -np.inf
+
+        for kwargs in ({"k": -1.0}, {"lam": 0.0}, {"mu": -0.1}):
+            params = {"k": 2.0, "lam": 0.2, "mu": 0.05} | kwargs
+            with pytest.raises(ParameterValueError):
+                pm.logp(ParetoGGG.dist(T=10, **params), np.array([3, 2, 0.5])).eval()
+
+    @pytest.mark.parametrize(
+        "value, k, lam, mu, T",
+        [
+            (np.array([0.0, 0, 0.0]), 0.3, 1e-4, 1e-8, 80.0),  # dropout rate near 0
+            (np.array([79.0, 30, 25.0]), 50.0, 5.0, 1e-6, 80.0),  # very regular
+            (np.array([1.0, 3, -2.0]), 8.0, 3.0, 0.5, 500.0),  # surely churned
+            (np.array([60.0, 4, 10.0]), 0.4, 0.1, 0.01, 60.0),  # purchase at T
+        ],
+    )
+    def test_logp_and_gradient_are_finite(self, value, k, lam, mu, T):
+        params = [pt.dscalar(name) for name in ("k", "lam", "mu")]
+        logp = pm.logp(ParetoGGG.dist(*params, T=T), value)
+        fn = pytensor.function(params, [logp, *pytensor.grad(logp, params)])
+        assert np.isfinite(fn(k, lam, mu)).all()
+
+    @pytest.mark.parametrize(
+        "value, k, lam, mu, T, expected_grad",
+        [
+            ([1.0, 3, -2.0], 8.0, 3.0, 0.5, 12.0, [1.4884143, -0.3034572, 0.8207429]),
+            ([79.0, 30, 25.0], 50.0, 5.0, 1e-6, 80.0, None),
+        ],
+    )
+    def test_gradient_is_finite_in_single_precision(
+        self, value, k, lam, mu, T, expected_grad
+    ):
+        with pytensor.config.change_flags(floatX="float32"):
+            params = [pt.fscalar(name) for name in ("k", "lam", "mu")]
+            logp = pm.logp(
+                ParetoGGG.dist(*params, T=np.float32(T)),
+                np.asarray(value, dtype="float32"),
+            )
+            fn = pytensor.function(params, [logp, *pytensor.grad(logp, params)])
+            _, *grad = fn(np.float32(k), np.float32(lam), np.float32(mu))
+        assert np.isfinite(grad).all()
+        if expected_grad is not None:
+            np.testing.assert_allclose(grad, expected_grad, rtol=1e-4)
+
+    @pytest.mark.parametrize(
+        "k_size, lam_size, mu_size, pareto_ggg_size, expected_size",
+        [
+            (None, None, None, None, (3,)),
+            ((5,), None, None, None, (5, 3)),
+            (None, (5,), None, (5,), (5, 3)),
+            (None, None, (2, 5), None, (2, 5, 3)),
+            ((5,), None, None, (2, 5), (2, 5, 3)),
+        ],
+    )
+    def test_pareto_ggg_sample_prior(
+        self, k_size, lam_size, mu_size, pareto_ggg_size, expected_size
+    ):
+        with Model():
+            k = pm.Gamma(name="k", alpha=4, beta=2, size=k_size)
+            lam = pm.Gamma(name="lam", alpha=2, beta=10, size=lam_size)
+            mu = pm.Gamma(name="mu", alpha=1, beta=20, size=mu_size)
+
+            T = pm.Data(name="T", value=np.array(10))
+
+            ParetoGGG(name="pareto_ggg", k=k, lam=lam, mu=mu, T=T, size=pareto_ggg_size)
+            prior = pm.sample_prior_predictive(draws=50, random_seed=3)
+
+        draws = prior["prior"]["pareto_ggg"].to_numpy()
+        assert draws.shape == (1, 50, *expected_size)
+        recency, frequency, litt = np.moveaxis(draws, -1, 0)
+        assert ((recency >= 0) & (recency <= 10)).all()
+        assert (np.mod(frequency, 1) == 0).all()
+        assert (recency[frequency == 0] == 0).all()
+        assert (litt[frequency == 0] == 0).all()
+
+    def test_rng_fn_matches_logp(self):
+        """Simulated recencies of one-time repeat buyers follow the density implied by logp."""
+        k, lam, mu, T = 3.0, 0.2, 0.1, 6.0
+        draws = pm.draw(
+            ParetoGGG.dist(k=k, lam=lam, mu=mu, T=T), draws=20_000, random_seed=5
+        )
+        no_repeat = draws[:, 1] == 0
+        # P(no repeat purchase) is the likelihood of the empty history
+        expected = np.exp(
+            pm.logp(
+                ParetoGGG.dist(k=k, lam=lam, mu=mu, T=T), np.array([0.0, 0, 0.0])
+            ).eval()
+        )
+        assert abs(no_repeat.mean() - expected) < 4 * np.sqrt(
+            expected * (1 - expected) / len(draws)
+        )
