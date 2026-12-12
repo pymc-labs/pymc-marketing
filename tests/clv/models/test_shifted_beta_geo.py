@@ -20,7 +20,7 @@ from pytensor.compile import ViewOp
 from pytensor.tensor.elemwise import Elemwise
 
 from pymc_marketing.clv import ShiftedBetaGeoModel
-from tests.clv.conftest import mock_sample
+from tests.clv.conftest import assert_save_load_roundtrip, mock_sample
 
 
 class TestShiftedBetaGeoModel:
@@ -507,14 +507,9 @@ class TestShiftedBetaGeoModel:
 
     def test_save_load(self, tmp_path):
         model = ShiftedBetaGeoModel()
-        save_path = tmp_path / "test_model"
         model.build_model(data=self.data)
         model.fit(data=self.data, method="map")
-        model.save(save_path)
-        model2 = ShiftedBetaGeoModel.load(save_path)
-        assert model.model_config == model2.model_config
-        assert model.sampler_config == model2.sampler_config
-        assert model.idata == model2.idata
+        assert_save_load_roundtrip(model, tmp_path)
 
     def test_requires_cohort_dims_on_alpha_beta_missing_raises(self):
         config_missing_dims = {

@@ -20,7 +20,12 @@ import xarray as xr
 from pymc_extras.prior import Prior
 
 from pymc_marketing.clv.models.modified_beta_geo import ModifiedBetaGeoModel
-from tests.clv.conftest import create_mock_fit, mock_sample, set_model_fit
+from tests.clv.conftest import (
+    assert_save_load_roundtrip,
+    create_mock_fit,
+    mock_sample,
+    set_model_fit,
+)
 
 
 class TestModifiedBetaGeoModel:
@@ -508,19 +513,7 @@ class TestModifiedBetaGeoModel:
         assert (rf.sel(obs_var="recency") <= 10).all()
 
     def test_save_load(self, tmp_path):
-        save_path = tmp_path / "test_model"
-        self.model.save(save_path)
-        # Testing the valid case.
-
-        model2 = ModifiedBetaGeoModel.load(save_path)
-
-        # Check if the loaded model is indeed an instance of the class
-        assert isinstance(self.model, ModifiedBetaGeoModel)
-        # Check if the loaded data matches with the model data
-        pd.testing.assert_frame_equal(self.model.data, model2.data, check_names=False)
-        assert self.model.model_config == model2.model_config
-        assert self.model.sampler_config == model2.sampler_config
-        assert self.model.idata == model2.idata
+        assert_save_load_roundtrip(self.model, tmp_path)
 
 
 class TestModifiedBetaGeoModelWithCovariates:
