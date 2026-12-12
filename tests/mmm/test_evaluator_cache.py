@@ -15,7 +15,7 @@
 
 The cache only asks an entry whether it went stale, so these tests store
 stand-ins.  How ``Incrementality`` uses the cache on a fitted MMM is tested in
-``tests/mmm/test_incrementality.py``.
+``tests/mmm/incrementality/``.
 """
 
 import copy
