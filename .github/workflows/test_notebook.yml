@@ -30,10 +30,6 @@ on:
 
 permissions:
   contents: read
-  # actions: write: the cache-reservation backend only grants a cache
-  # write lease to a token with at least one writable scope, so the
-  # LFS cache/save step below fails silently without it.
-  actions: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -44,6 +40,12 @@ jobs:
     name: notebooks (${{ matrix.split }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # actions: write: the cache-reservation backend only grants a cache
+    # write lease to a token with at least one writable scope, so the
+    # LFS cache/save steps below fail silently without it.
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -187,3 +189,23 @@ jobs:
           echo "- restored numba objects: $before"
           echo "- fresh numba compiles:   $((after - before))"
         } | tee -a "$GITHUB_STEP_SUMMARY"
+  # The matrix splits notebooks by directory and index ranges, so nothing in
+  # the matrix itself guarantees every website notebook is run somewhere.
+  # This job parses the matrix above, unions the splits, and fails if any
+  # notebook on the website (everything under docs/source/notebooks plus the
+  # guide notebooks, minus dev drafts and BLACKLIST) is not covered.
+  coverage:
+    name: notebook coverage check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+
+    - uses: astral-sh/setup-uv@v10.4.2
+
+    - name: Verify CI splits cover all website notebooks
+      run: uv run --extra test pytest tests/scripts/test_runner.py
