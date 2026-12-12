@@ -85,6 +85,19 @@ def set_idata(model):
         model.idata["/fit_data"] = fit_data
 
 
+def assert_save_load_roundtrip(model: CLVModel, tmp_path) -> None:
+    """Save a fitted CLV model, load it back and check nothing was lost."""
+    save_path = tmp_path / "test_model"
+    model.save(save_path)
+    loaded = type(model).load(save_path)
+
+    assert isinstance(loaded, type(model))
+    pd.testing.assert_frame_equal(model.data, loaded.data, check_names=False)
+    assert model.model_config == loaded.model_config
+    assert model.sampler_config == loaded.sampler_config
+    assert model.idata == loaded.idata
+
+
 def create_mock_fit(params: dict[str, float]):
     """This is a mock of the fit method for the CLVModel.
 
