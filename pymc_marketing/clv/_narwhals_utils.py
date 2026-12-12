@@ -58,6 +58,8 @@ class TempCol:
     N_PERIODS: Final = "_n_periods"
     MONETARY_SUM: Final = "_monetary_sum"
     REPEAT_MONETARY: Final = "_repeat_monetary"
+    LOG_GAP: Final = "_log_gap"
+    LITT_SUM: Final = "_litt_sum"
 
 
 # A transactions column with one of these names would be overwritten.

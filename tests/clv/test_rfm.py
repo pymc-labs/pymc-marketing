@@ -1829,3 +1829,150 @@ class TestRegressions:
         df = transaction_data.rename(columns={"date": "_period"})
         with pytest.raises(ValueError, match="reserved for internal use"):
             rfm_summary(df, "identifier", "_period", granularity="day")
+
+
+class TestLitt:
+    def test_litt_is_sum_of_log_intertransaction_times(self, to_backend):
+        transactions = pd.DataFrame(
+            {
+                "id": ["a", "a", "a", "b", "c", "c", "a", "c"],
+                "date": pd.to_datetime(
+                    [
+                        "2024-01-01",
+                        "2024-01-03",
+                        "2024-01-10",
+                        "2024-01-02",
+                        "2024-01-05",
+                        "2024-01-06",
+                        "2024-01-03",  # second purchase on the same day
+                        "2024-01-26",
+                    ]
+                ),
+            }
+        )
+        summary = collect_sorted(
+            rfm_summary(to_backend(transactions), "id", "date", include_litt=True)
+        )
+
+        assert summary.columns.tolist() == [
+            "customer_id",
+            "frequency",
+            "recency",
+            "T",
+            "litt",
+        ]
+        np.testing.assert_allclose(
+            summary["litt"].astype(float),
+            [np.log(2) + np.log(7), 0.0, np.log(1) + np.log(20)],
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(summary["frequency"].astype(float), [2, 0, 2])
+
+    def test_litt_uses_the_time_unit_of_recency(self, to_backend):
+        transactions = pd.DataFrame(
+            {
+                "id": [1, 1, 1, 2],
+                "date": pd.to_datetime(
+                    ["2024-01-01", "2024-01-15", "2024-02-12", "2024-01-08"]
+                ),
+            }
+        )
+        summary = collect_sorted(
+            rfm_summary(
+                to_backend(transactions),
+                "id",
+                "date",
+                granularity="day",
+                time_unit="week",
+                include_litt=True,
+            )
+        )
+        np.testing.assert_allclose(summary["recency"].astype(float), [6.0, 0.0])
+        np.testing.assert_allclose(
+            summary["litt"].astype(float), [np.log(2) + np.log(4), 0.0], atol=1e-12
+        )
+
+    def test_litt_respects_observation_period_end(self, to_backend):
+        transactions = pd.DataFrame(
+            {
+                "id": [1, 1, 1],
+                "date": pd.to_datetime(["2024-01-01", "2024-01-05", "2024-03-01"]),
+            }
+        )
+        summary = collect_sorted(
+            rfm_summary(
+                to_backend(transactions),
+                "id",
+                "date",
+                observation_period_end="2024-01-31",
+                include_litt=True,
+            )
+        )
+        np.testing.assert_allclose(summary["litt"].astype(float), [np.log(4)])
+
+    def test_litt_is_not_added_by_default(self, transaction_data):
+        summary = rfm_summary(transaction_data, "identifier", "date")
+        assert "litt" not in summary.columns
+
+    def test_litt_with_first_transaction_raises(self, transaction_data):
+        with pytest.raises(ValueError, match="include_litt"):
+            rfm_summary(
+                transaction_data,
+                "identifier",
+                "date",
+                include_first_transaction=True,
+                include_litt=True,
+            )
+
+    def test_train_test_split_adds_litt_of_the_training_period(self, to_backend):
+        transactions = pd.DataFrame(
+            {
+                "id": [1, 1, 1, 1, 2, 2],
+                "date": pd.to_datetime(
+                    [
+                        "2024-01-01",
+                        "2024-01-03",
+                        "2024-01-10",
+                        "2024-02-20",  # test period
+                        "2024-01-05",
+                        "2024-02-01",  # test period
+                    ]
+                ),
+            }
+        )
+        native = to_backend(transactions)
+        split = collect_sorted(
+            rfm_train_test_split(
+                native, "id", "date", train_period_end="2024-01-31", include_litt=True
+            )
+        )
+        summary = collect_sorted(
+            rfm_summary(
+                native,
+                "id",
+                "date",
+                observation_period_end="2024-01-31",
+                include_litt=True,
+            )
+        )
+        np.testing.assert_allclose(
+            split["litt"].astype(float), [np.log(2) + np.log(7), 0.0], atol=1e-12
+        )
+        for column in ("frequency", "recency", "T", "litt"):
+            np.testing.assert_allclose(
+                split[column].astype(float), summary[column].astype(float)
+            )
+        np.testing.assert_allclose(split["test_frequency"].astype(float), [1, 1])
+
+    def test_train_test_split_litt_with_first_transaction_raises(
+        self, transaction_data
+    ):
+        with pytest.raises(ValueError, match="include_litt"):
+            rfm_train_test_split(
+                transaction_data,
+                "identifier",
+                "date",
+                train_period_end="2015-02-01",
+                include_first_transaction=True,
+                include_litt=True,
+            )

@@ -50,6 +50,7 @@ class Col:
     TEST_FREQUENCY: Final = "test_frequency"
     TEST_MONETARY_VALUE: Final = "test_monetary_value"
     TEST_T: Final = "test_T"
+    LITT: Final = "litt"
 
 
 class Dim:
@@ -80,6 +81,7 @@ class Var:
     RECENCY_FREQUENCY: Final = "recency_frequency"
     DROPOUT: Final = "dropout"
     PURCHASE_RATE: Final = "purchase_rate"
+    REGULARITY: Final = "regularity"
     MEAN_SPEND: Final = "mean_spend"
     ALPHA_SCALE: Final = "alpha_scale"
     BETA_SCALE: Final = "beta_scale"
