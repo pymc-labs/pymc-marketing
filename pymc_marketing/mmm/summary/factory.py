@@ -45,11 +45,13 @@ from numpy.linalg import LinAlgError
 from pydantic import validate_call
 from pymc.util import RandomState
 from scipy.stats import gaussian_kde
+from xarray.indexes import PandasIndex
 
 from pymc_marketing.data.idata.mmm_wrapper import MMMIDataWrapper
 from pymc_marketing.data.idata.schema import Frequency
 from pymc_marketing.data.idata.utils import _aggregate_over_time
 from pymc_marketing.mmm.incrementality import Incrementality
+from pymc_marketing.mmm.original_scale_index import OriginalScaleIndex
 from pymc_marketing.mmm.summary.helpers import (
     DataFrameType,
     OutputFormat,
@@ -255,6 +257,22 @@ class MMMSummaryFactory:
         - Uses az.stats.hdi() for HDI computation when data has chain/draw dims
         - Uses quantile-based HDI for data with sample dimension
         """
+        # Drop custom xarray indexes (e.g. OriginalScaleIndex attached by
+        # sample_saturation_curve) before tabular conversion: they cannot be
+        # cast to pandas.Index, and the summary only needs coordinate values.
+        # Default pandas indexes are restored so the coordinates do not leak
+        # into the DataFrame as duplicated extra columns.
+        custom_index_coords = [
+            name
+            for name, idx in data.xindexes.items()
+            if isinstance(idx, OriginalScaleIndex)
+        ]
+        if custom_index_coords:
+            names = list(dict.fromkeys(custom_index_coords))
+            data = data.drop_indexes(names)
+            for name in names:
+                data = data.set_xindex(name, PandasIndex)
+
         # Auto-detect sample dimensions based on what's present in the data
         if "chain" in data.dims and "draw" in data.dims:
             sample_dims = ["chain", "draw"]
