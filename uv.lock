@@ -4812,6 +4812,7 @@ dependencies = [
     { name = "arviz" },
     { name = "arviz-plots", extra = ["matplotlib"] },
     { name = "arviz-stats" },
+    { name = "cloudpickle" },
     { name = "h5netcdf" },
     { name = "h5py" },
     { name = "matplotlib" },
@@ -4883,7 +4884,6 @@ pie = [
 ]
 test = [
     { name = "blackjax" },
-    { name = "cloudpickle" },
     { name = "coverage" },
     { name = "dowhy", version = "0.12", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "dowhy", version = "0.14", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
@@ -4939,7 +4939,7 @@ requires-dist = [
     { name = "arviz-stats", specifier = ">=1.2.0,<2.0" },
     { name = "blackjax", marker = "extra == 'docs'", specifier = "<1.6" },
     { name = "blackjax", marker = "extra == 'test'", specifier = "<1.6" },
-    { name = "cloudpickle", marker = "extra == 'test'" },
+    { name = "cloudpickle" },
     { name = "coverage", marker = "extra == 'test'", specifier = ">=7.1" },
     { name = "dowhy", marker = "extra == 'dag'" },
     { name = "dowhy", marker = "extra == 'docs'" },
