@@ -22,6 +22,7 @@ from pymc_marketing.clv.models.gamma_gamma import (
     GammaGammaModelIndividual,
 )
 from pymc_marketing.clv.models.modified_beta_geo import ModifiedBetaGeoModel
+from pymc_marketing.clv.models.pareto_ggg import ParetoGGGModel
 from pymc_marketing.clv.models.pareto_nbd import ParetoNBDModel
 from pymc_marketing.clv.models.shifted_beta_geo import ShiftedBetaGeoModel
 
@@ -32,6 +33,7 @@ __all__ = (
     "GammaGammaModel",
     "GammaGammaModelIndividual",
     "ModifiedBetaGeoModel",
+    "ParetoGGGModel",
     "ParetoNBDModel",
     "ShiftedBetaGeoModel",
 )

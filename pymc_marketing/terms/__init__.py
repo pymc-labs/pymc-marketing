@@ -289,7 +289,7 @@ from pymc_extras.prior import (
     VariableFactory,
     _get_transform,
 )
-from pytensor.xtensor.type import as_xtensor
+from pytensor.xtensor.type import XTensorVariable, as_xtensor
 
 from pymc_marketing.names import Key
 from pymc_marketing.serialization import (
@@ -299,9 +299,13 @@ from pymc_marketing.serialization import (
 )
 
 __all__ = [
+    "Bart",
     "Data",
     "Dot",
     "Equation",
+    "GPDataTerm",
+    "HSGPPeriodicTerm",
+    "HSGPTerm",
     "Intercept",
     "ModelTerm",
     "Named",
@@ -309,6 +313,7 @@ __all__ = [
     "Parameter",
     "Product",
     "Ref",
+    "SoftPlusHSGPTerm",
     "Sum",
     "SumOver",
     "Transform",
@@ -319,6 +324,7 @@ __all__ = [
     "frozen_deterministics",
     "get_coords",
     "register_data",
+    "sample_vars",
     "set_data",
 ]
 
@@ -564,7 +570,7 @@ class ModelTerm(_TermOps):
     def register_data(self, ds: xr.Dataset) -> None:
         """Register shared data variables as ``pmd.Data``."""
 
-    def create_variable(self) -> pt.TensorVariable | None:
+    def create_variable(self) -> XTensorVariable | pt.TensorVariable | None:
         """Build the term's tensor contribution.
 
         Must be called within a ``pm.Model`` context. Override this to
@@ -574,7 +580,7 @@ class ModelTerm(_TermOps):
 
         Returns
         -------
-        pt.TensorVariable or None
+        XTensorVariable or pt.TensorVariable or None
         """
         return None
 
@@ -588,6 +594,19 @@ class ModelTerm(_TermOps):
         model : pm.Model, optional
             The PyMC model to update.
         """
+
+    @property
+    def sample_vars(self) -> tuple[str, ...]:
+        """Names of unobserved variables re-sampled in predictive mode.
+
+        Members of the sixth lifecycle step. When the registered data are
+        swapped for out-of-sample prediction, variables listed here are
+        re-sampled rather than frozen from the trace, so the term's
+        out-of-sample contribution stays conditioned on the new data. The
+        default of ``()`` (nothing re-sampled) is correct for terms that
+        depend only on free parameters.
+        """
+        return ()
 
 
 @serialization.register
@@ -746,7 +765,7 @@ class Parameter(ModelTerm):
         dims = cast("tuple[str, ...]", dims)
         return {d: ds.coords[d].values.tolist() for d in dims if d in ds.coords}
 
-    def create_variable(self) -> pt.TensorVariable:
+    def create_variable(self) -> XTensorVariable | pt.TensorVariable:
         """Build a free parameter variable."""
         return self.prior.create_variable(self.name, xdist=True)
 
@@ -872,7 +891,7 @@ class Dot(ModelTerm):
             coords = {dim: ds[dim].values for dim in da.dims if dim in ds.coords}
             pm.set_data({self.var_name: da.values}, model=model, coords=coords)
 
-    def create_variable(self) -> pt.TensorVariable:
+    def create_variable(self) -> XTensorVariable | pt.TensorVariable:
         """Build ``data @ beta`` tensor."""
         model = pm.modelcontext(None)
         data = model[self.var_name]
@@ -948,7 +967,7 @@ class Transform(ModelTerm):
         """Register shared data for the inner expression."""
         register_data(self.inner, ds=ds)
 
-    def create_variable(self) -> pt.TensorVariable:
+    def create_variable(self) -> XTensorVariable | pt.TensorVariable:
         """Build ``func(build_param(inner))``."""
         return self.func(build_param(self.inner))
 
@@ -1050,7 +1069,7 @@ class Named(ModelTerm):
         """Update shared data for the inner expression."""
         set_data(self.expr, ds=ds, model=model)
 
-    def create_variable(self) -> pt.TensorVariable:
+    def create_variable(self) -> XTensorVariable | pt.TensorVariable:
         """Build the named deterministic from the inner expression.
 
         A ``VariableFactory`` passed *directly* as ``expr`` gets a derived
@@ -1122,7 +1141,7 @@ class SumOver(ModelTerm):
         """Register shared data for the inner expression."""
         register_data(self.inner, ds=ds)
 
-    def create_variable(self) -> pt.TensorVariable:
+    def create_variable(self) -> XTensorVariable | pt.TensorVariable:
         """Build the inner expression and sum it over ``dim``."""
         value: Any = build_param(self.inner)
         dims = tuple(getattr(value, "dims", ()))
@@ -1130,7 +1149,7 @@ class SumOver(ModelTerm):
             raise ValueError(
                 f"Cannot sum over {self.dim!r}; the expression has dimensions {dims}."
             )
-        return cast("pt.TensorVariable", value.sum(dim=self.dim))
+        return cast("XTensorVariable", value.sum(dim=self.dim))
 
     def set_data(self, ds: xr.Dataset, model: pm.Model | None = None) -> None:
         """Update shared data for the inner expression."""
@@ -1176,7 +1195,7 @@ class Ref(ModelTerm):
 
     name: str
 
-    def create_variable(self) -> pt.TensorVariable:
+    def create_variable(self) -> XTensorVariable | pt.TensorVariable:
         """Resolve the referenced variable from the active model.
 
         Raises
@@ -1271,7 +1290,9 @@ def register_data(param: Any, *, ds: xr.Dataset) -> None:
         register_data(param.right, ds=ds)
 
 
-def build_param(param: Any, name: str = "param") -> pt.TensorVariable | int | float:
+def build_param(
+    param: Any, name: str = "param"
+) -> XTensorVariable | pt.TensorVariable | int | float:
     """Build a tensor parameter from a term, composition, variable factory, or constant.
 
     Must be called within a ``pm.Model`` context.
@@ -1286,17 +1307,18 @@ def build_param(param: Any, name: str = "param") -> pt.TensorVariable | int | fl
 
     Returns
     -------
-    pt.TensorVariable or float
-        The parameter tensor (``XTensorVariable`` when dimensional).
+    XTensorVariable or pt.TensorVariable or float
+        The parameter tensor: ``XTensorVariable`` when dimensional, a plain
+        ``pt.TensorVariable`` for non-dims-native terms, or a constant.
     """
     if isinstance(param, (int, float)):
         return param
     if isinstance(param, xr.DataArray):
         return as_xtensor(param.values, dims=cast("Sequence[str]", param.dims))
     if isinstance(param, ModelTerm):
-        return cast("pt.TensorVariable", param.create_variable())
+        return cast("XTensorVariable | pt.TensorVariable", param.create_variable())
     if isinstance(param, Sum):
-        result: pt.TensorVariable | int | float = 0
+        result: XTensorVariable | pt.TensorVariable | int | float = 0
         for term in param.terms:
             result = result + build_param(term)
         return result
@@ -1451,6 +1473,55 @@ def frozen_deterministics(param: Any) -> list[str]:
     return found
 
 
+def sample_vars(param: Any) -> list[str]:
+    """Collect the re-sampled variable names a term tree declares, at any depth.
+
+    A term whose contribution must be recomputed on out-of-sample data
+    declares it through :attr:`ModelTerm.sample_vars` (the ``Bart`` term
+    declares its ensemble variable). This walks compositions and term
+    wrappers such as ``Named`` and ``Transform``, so a nested term's
+    variables are found in a whole recipe. Order is first-seen and names
+    are unique.
+
+    Parameters
+    ----------
+    param : ModelTerm, Sum, Product, int, or float
+        The term tree to inspect.
+
+    Returns
+    -------
+    list[str]
+        Names of the unobserved variables to re-sample in predictive mode.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        recipe = Named("f", Bart(var_name="X"))
+        sample_vars(recipe)
+        # ['bart']
+    """
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        for name in getattr(node, "sample_vars", ()):
+            if name not in found:
+                found.append(name)
+        if isinstance(node, Sum):
+            for term in node.terms:
+                walk(term)
+        elif isinstance(node, Product):
+            walk(node.left)
+            walk(node.right)
+        elif isinstance(node, ModelTerm):
+            # wrappers (Named.expr, Transform.inner) hold the real recipe
+            for inner in _inner_specs(node):
+                walk(inner)
+
+    walk(param)
+    return found
+
+
 def _inner_specs(term: ModelTerm) -> list[Any]:
     """Return the expressions a wrapper term delegates to, if any.
 
@@ -1509,3 +1580,18 @@ from pymc_marketing.terms._graph import (  # noqa: E402
     Equation,
 )
 from pymc_marketing.terms._observed import Observed  # noqa: E402
+
+# The BART term wraps the optional pymc_bart dependency; importing it here
+# (not from the package root) keeps `import pymc_marketing` working without
+# pymc-bart installed and registers its serializer as a side effect.
+from pymc_marketing.terms.bart import Bart  # noqa: E402
+
+# Gaussian process terms: importing them last resolves their recipe
+# vocabulary from this (partially initialized) module, and registering their
+# deserializers as a side effect of the import.
+from pymc_marketing.terms.gp import (  # noqa: E402
+    GPDataTerm,
+    HSGPPeriodicTerm,
+    HSGPTerm,
+    SoftPlusHSGPTerm,
+)

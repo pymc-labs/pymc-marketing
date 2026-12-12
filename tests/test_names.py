@@ -151,6 +151,10 @@ EXPECTED = {
         "M_QUARTILE": "m_quartile",
         "RFM_SCORE": "rfm_score",
         "SEGMENT": "segment",
+        "TEST_FREQUENCY": "test_frequency",
+        "TEST_MONETARY_VALUE": "test_monetary_value",
+        "TEST_T": "test_T",
+        "LITT": "litt",
     },
     (clv, "Dim"): {
         "CUSTOMER_ID": "customer_id",
@@ -165,6 +169,7 @@ EXPECTED = {
         "RECENCY_FREQUENCY": "recency_frequency",
         "DROPOUT": "dropout",
         "PURCHASE_RATE": "purchase_rate",
+        "REGULARITY": "regularity",
         "MEAN_SPEND": "mean_spend",
         "ALPHA_SCALE": "alpha_scale",
         "BETA_SCALE": "beta_scale",

@@ -19,6 +19,8 @@ from pymc_marketing.data.fivetran import (
     process_fivetran_shopify_unique_orders,
 )
 
+pytestmark = pytest.mark.narwhals
+
 
 @pytest.fixture
 def example_account_report_df() -> pd.DataFrame:

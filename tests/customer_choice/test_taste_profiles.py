@@ -75,15 +75,15 @@ class TestValidation:
         assert isinstance(grid, pd.DataFrame)
         assert grid.shape == (m.n_mc_draws, m._halton.shape[1])
 
-    def test_brand_buyer_nu_invalid_dim_raises(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_brand_buyer_nu_invalid_dim_raises(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         with pytest.raises(IndexError, match="dim"):
             taste_profiles.brand_buyer_nu(model, n_samples=10, dim=99)
         with pytest.raises(IndexError, match="dim"):
             taste_profiles.brand_buyer_nu(model, n_samples=10, dim=-1)
 
-    def test_taste_type_demand_share_invalid_threshold_raises(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_taste_type_demand_share_invalid_threshold_raises(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         with pytest.raises(ValueError, match="threshold"):
             taste_profiles.taste_type_demand_share(model, n_samples=10, threshold=-0.5)
         with pytest.raises(ValueError, match="threshold"):
@@ -101,51 +101,29 @@ class TestRandomCoefGuards:
     """
 
     @staticmethod
-    def _mock_fit(model):
-        from functools import partial
-        from unittest.mock import patch
-
-        import pymc as pm
-        import pymc.testing
-
-        with patch.object(
-            pm,
-            "sample",
-            partial(
-                pymc.testing.mock_sample,
-                sample_stats={"diverging": lambda size: np.zeros(size, dtype=int)},
-            ),
-        ):
-            model.fit(draws=10, tune=10, chains=2, progressbar=False, random_seed=0)
+    def _build_guard_model(blp_panel_small, rc: list[str]):
+        df, truth = blp_panel_small
+        model = BayesianBLP(
+            market_data=df,
+            characteristics=truth["characteristic_cols"],
+            instruments=truth["instrument_cols"],
+            random_coef_on=rc,
+            n_mc_draws=20 if rc else 10,
+            random_seed=0,
+        )
+        # the mock_pymc_sample_diverging fixture is active here
+        model.fit(draws=10, tune=10, chains=2, progressbar=False, random_seed=0)
         return model
 
-    @pytest.fixture(scope="class")
-    def fitted_no_price_rc(self, blp_panel_small):
+    @pytest.fixture
+    def fitted_no_price_rc(self, blp_panel_small, mock_pymc_sample_diverging):
         """Random coefficient on a characteristic only — no price RC."""
-        df, truth = blp_panel_small
-        model = BayesianBLP(
-            market_data=df,
-            characteristics=truth["characteristic_cols"],
-            instruments=truth["instrument_cols"],
-            random_coef_on=[truth["characteristic_cols"][0]],
-            n_mc_draws=20,
-            random_seed=0,
-        )
-        return self._mock_fit(model)
+        return self._build_guard_model(blp_panel_small, rc=["x_0"])
 
-    @pytest.fixture(scope="class")
-    def fitted_no_rc(self, blp_panel_small):
+    @pytest.fixture
+    def fitted_no_rc(self, blp_panel_small, mock_pymc_sample_diverging):
         """No random coefficients at all (plain logit)."""
-        df, truth = blp_panel_small
-        model = BayesianBLP(
-            market_data=df,
-            characteristics=truth["characteristic_cols"],
-            instruments=truth["instrument_cols"],
-            random_coef_on=[],
-            n_mc_draws=10,
-            random_seed=0,
-        )
-        return self._mock_fit(model)
+        return self._build_guard_model(blp_panel_small, rc=[])
 
     def test_price_bucket_functions_raise_without_price_rc(self, fitted_no_price_rc):
         with pytest.raises(ValueError, match="random coefficient on price"):
@@ -172,35 +150,35 @@ class TestRandomCoefGuards:
 # Shapes (1-D RC, via existing fitted_blp fixture)
 # --------------------------------------------------------------------------- #
 class TestComputeShapes:
-    def test_consumer_taste_grid(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_consumer_taste_grid(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         grid = taste_profiles.consumer_taste_grid(model)
         assert grid.shape == (model.n_mc_draws, 1)
         assert list(grid.columns) == list(model._random_coef_names)
 
-    def test_buyer_nu_posterior(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_buyer_nu_posterior(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         S = 50
         out = taste_profiles.buyer_nu_posterior(model, n_samples=S)
         assert out.shape == (S, model._M, 1)
         assert np.isfinite(out).all()
 
-    def test_brand_buyer_nu(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_brand_buyer_nu(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         out = taste_profiles.brand_buyer_nu(model, n_samples=50, dim=0)
         assert out.shape == (model._M, model._J)
         assert np.isfinite(out).all()
 
-    def test_demand_concentration_gini(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_demand_concentration_gini(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         S = 50
         out = taste_profiles.demand_concentration_gini(model, n_samples=S)
         assert out.shape == (S, model._M)
         # Gini is by construction in [0, 1]; allow tiny floating slack.
         assert (out >= -1e-9).all() and (out <= 1.0 + 1e-9).all()
 
-    def test_taste_type_demand_share(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_taste_type_demand_share(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         df = taste_profiles.taste_type_demand_share(model, n_samples=50)
         assert list(df.columns) == [
             "market",
@@ -245,8 +223,8 @@ class TestComputeMath:
         # Theoretical limit for a single-spike vector of length R is (R-1)/R.
         np.testing.assert_allclose(gini, (R - 1) / R, atol=1e-12)
 
-    def test_buyer_nu_posterior_means_finite(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_buyer_nu_posterior_means_finite(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         out = taste_profiles.buyer_nu_posterior(model, n_samples=80)
         # Posterior means per market should be finite and bounded by the
         # extreme Halton draws.
@@ -258,24 +236,24 @@ class TestComputeMath:
 
 
 # --------------------------------------------------------------------------- #
-# Multi-dim (D=3) via fitted_blp_multidim fixture
+# Multi-dim (D=3) via mock_fitted_blp_multidim fixture
 # --------------------------------------------------------------------------- #
 class TestMultiDim:
-    def test_buyer_nu_posterior_three_dims(self, fitted_blp_multidim):
-        model, _ = fitted_blp_multidim
+    def test_buyer_nu_posterior_three_dims(self, mock_fitted_blp_multidim):
+        model, _ = mock_fitted_blp_multidim
         S = 60
         out = taste_profiles.buyer_nu_posterior(model, n_samples=S)
         assert out.shape == (S, model._M, 3)
         assert np.isfinite(out).all()
 
-    def test_brand_buyer_nu_higher_dim_slice(self, fitted_blp_multidim):
-        model, _ = fitted_blp_multidim
+    def test_brand_buyer_nu_higher_dim_slice(self, mock_fitted_blp_multidim):
+        model, _ = mock_fitted_blp_multidim
         out = taste_profiles.brand_buyer_nu(model, n_samples=60, dim=2)
         assert out.shape == (model._M, model._J)
         assert np.isfinite(out).all()
 
-    def test_consumer_taste_grid_named_columns(self, fitted_blp_multidim):
-        model, _ = fitted_blp_multidim
+    def test_consumer_taste_grid_named_columns(self, mock_fitted_blp_multidim):
+        model, _ = mock_fitted_blp_multidim
         grid = taste_profiles.consumer_taste_grid(model)
         assert grid.shape == (model.n_mc_draws, 3)
         assert list(grid.columns) == list(model._random_coef_names)
@@ -285,48 +263,50 @@ class TestMultiDim:
 # Plotters (Agg backend)
 # --------------------------------------------------------------------------- #
 class TestPlotters:
-    def test_plot_taste_profile_stacked_default_picks_four_markets(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_taste_profile_stacked_default_picks_four_markets(
+        self, mock_fitted_blp
+    ):
+        model, _ = mock_fitted_blp
         fig = taste_profiles.plot_taste_profile_stacked(model, n_samples=20)
         # Default behaviour: 4 markets spanning the price range, so 4 axes.
         assert len(fig.axes) == 4
         plt.close(fig)
 
-    def test_plot_taste_profile_stacked_honours_market_indices(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_taste_profile_stacked_honours_market_indices(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         fig = taste_profiles.plot_taste_profile_stacked(
             model, market_indices=[0, 1], n_samples=20
         )
         assert len(fig.axes) == 2
         plt.close(fig)
 
-    def test_plot_buyer_profile_heatmap_returns_figure(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_buyer_profile_heatmap_returns_figure(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         fig = taste_profiles.plot_buyer_profile_heatmap(model, n_samples=40)
         assert isinstance(fig, Figure)
         plt.close(fig)
 
-    def test_plot_brand_buyer_heatmap_returns_figure(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_brand_buyer_heatmap_returns_figure(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         fig = taste_profiles.plot_brand_buyer_heatmap(model, n_samples=40, dim=0)
         assert isinstance(fig, Figure)
         plt.close(fig)
 
-    def test_plot_demand_concentration_returns_figure(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_demand_concentration_returns_figure(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         fig = taste_profiles.plot_demand_concentration(model, n_samples=40)
         assert isinstance(fig, Figure)
         plt.close(fig)
 
-    def test_plot_buyer_profile_heatmap_accepts_ax(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_buyer_profile_heatmap_accepts_ax(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         fig, ax = plt.subplots(layout="constrained")
         returned = taste_profiles.plot_buyer_profile_heatmap(model, n_samples=40, ax=ax)
         assert returned is fig
         plt.close(fig)
 
-    def test_plot_brand_buyer_heatmap_accepts_ax(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_brand_buyer_heatmap_accepts_ax(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         fig, ax = plt.subplots(layout="constrained")
         returned = taste_profiles.plot_brand_buyer_heatmap(
             model, n_samples=40, dim=0, ax=ax
@@ -334,15 +314,15 @@ class TestPlotters:
         assert returned is fig
         plt.close(fig)
 
-    def test_plot_demand_concentration_accepts_ax(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_demand_concentration_accepts_ax(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         fig, ax = plt.subplots(layout="constrained")
         returned = taste_profiles.plot_demand_concentration(model, n_samples=40, ax=ax)
         assert returned is fig
         plt.close(fig)
 
-    def test_plot_taste_profile_stacked_accepts_axes(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_taste_profile_stacked_accepts_axes(self, mock_fitted_blp):
+        model, _ = mock_fitted_blp
         fig, axes = plt.subplots(2, 1, layout="constrained")
         returned = taste_profiles.plot_taste_profile_stacked(
             model, market_indices=[0, 1], n_samples=30, axes=list(axes)
@@ -350,8 +330,10 @@ class TestPlotters:
         assert returned is fig
         plt.close(fig)
 
-    def test_plot_taste_profile_stacked_axes_length_mismatch_raises(self, fitted_blp):
-        model, _ = fitted_blp
+    def test_plot_taste_profile_stacked_axes_length_mismatch_raises(
+        self, mock_fitted_blp
+    ):
+        model, _ = mock_fitted_blp
         fig, axes = plt.subplots(2, 1, layout="constrained")
         with pytest.raises(ValueError, match="axes has length"):
             taste_profiles.plot_taste_profile_stacked(
@@ -362,28 +344,24 @@ class TestPlotters:
             )
         plt.close(fig)
 
-    def test_default_market_pick_handles_n_geq_M(self, fitted_blp):
+    def test_default_market_pick_handles_n_geq_M(self, mock_fitted_blp):
         """When the requested number of markets meets or exceeds M, return all."""
         from pymc_marketing.customer_choice.taste_profiles import (
             _default_price_span_markets,
         )
 
-        model, _ = fitted_blp
+        model, _ = mock_fitted_blp
         picks = _default_price_span_markets(model, n=model._M + 5)
         assert sorted(picks) == list(range(model._M))
 
-    def test_plot_taste_profile_stacked_with_many_brands(self, blp_panel_small):
+    def test_plot_taste_profile_stacked_with_many_brands(
+        self, blp_panel_small, mock_pymc_sample_diverging
+    ):
         """Drives the ``J > 8`` tab20 colormap + bbox legend branch.
 
         A throwaway model is built with J=9 inside products so the plotter
         takes the high-J path; the fit is mocked to keep this fast.
         """
-        from functools import partial
-        from unittest.mock import patch
-
-        import pymc as pm
-        import pymc.testing
-
         from pymc_marketing.customer_choice import (
             BayesianBLP,
             generate_blp_panel,
@@ -406,15 +384,7 @@ class TestPlotters:
             n_mc_draws=20,
             random_seed=0,
         )
-        with patch.object(
-            pm,
-            "sample",
-            partial(
-                pymc.testing.mock_sample,
-                sample_stats={"diverging": lambda size: np.zeros(size, dtype=int)},
-            ),
-        ):
-            model.fit(draws=10, tune=10, chains=2, progressbar=False, random_seed=0)
+        model.fit(draws=10, tune=10, chains=2, progressbar=False, random_seed=0)
 
         fig = taste_profiles.plot_taste_profile_stacked(
             model, market_indices=[0, 1], n_samples=20

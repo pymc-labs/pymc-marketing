@@ -5,7 +5,7 @@ directory in two modes:
 
 | Mode | Purpose | Backend |
 |---|---|---|
-| **Smoke-test** | Fast CI check for runtime errors | `papermill` + mocked PyMC sampling |
+| **Smoke-test** | Fast CI check for runtime errors | `nbclient` + mocked PyMC sampling |
 | **Real execution** | Full run-through with actual sampling | `jupyter execute` |
 
 The `.nc` files under `docs/source/notebooks/` are stored with Git LFS. Run
