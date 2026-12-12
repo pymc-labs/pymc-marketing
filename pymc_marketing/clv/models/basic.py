@@ -99,7 +99,12 @@ class CLVModel(ModelBuilder):
         counts = CLVModel._any_row(
             data,
             _n_rows=nw.len(),
-            **{f"{col}_n_unique": nw.col(col).n_unique() for col in counted},
+            # n_unique counts null as a value; pandas nunique does not.
+            **{
+                f"{col}_n_unique": nw.col(col).n_unique()
+                - nw.col(col).is_null().any().cast(nw.Int64)
+                for col in counted
+            },
         )
 
         for col in counted:
@@ -116,7 +121,8 @@ class CLVModel(ModelBuilder):
             data,
             negative=(frequency < 0).any(),
             # No modulo: pandas columns with a PyArrow dtype do not implement it.
-            fractional=(frequency != frequency.round()).any(),
+            # Subtraction makes inf NaN; fill_null flags missing values on every backend.
+            fractional=((frequency - frequency.round()) != 0).fill_null(True).any(),
         )
         if found["negative"]:
             raise ValueError("Column frequency has negative values")

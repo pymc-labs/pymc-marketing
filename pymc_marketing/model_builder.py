@@ -799,19 +799,8 @@ class ModelFitter:
             The training data as a Dataset, or ``None`` to omit the group entirely.
 
         """
-        data = getattr(self, "data", None)
-        if isinstance(data, pd.DataFrame):
-            return data.to_xarray()
-        frame = nw.from_native(data, pass_through=True)
-        if isinstance(frame, nw.LazyFrame):
-            frame = frame.collect()
-        if isinstance(frame, nw.DataFrame):
-            # Straight from the columns: the table may hold every customer, so it
-            # is not copied into pandas first.
-            return xr.Dataset(
-                {name: ("index", frame[name].to_numpy()) for name in frame.columns}
-            )
-        return data
+        data = _to_pandas(getattr(self, "data", None))
+        return data.to_xarray() if isinstance(data, pd.DataFrame) else data
 
     def _get_sampling_model(self) -> pm.Model:
         """Return the model handed to the sampler."""
@@ -1553,8 +1542,6 @@ class RegressionModelBuilder(ModelBuilder):
         Subclasses may override this to accept other X/y forms; ``MMM`` does so
         to read a target embedded in ``X``.
         """
-        X, y = _to_pandas(X), _to_pandas(y)
-
         if (
             isinstance(y, pd.Series)
             and isinstance(X, pd.DataFrame)

@@ -373,6 +373,8 @@ class TestValidationOnEveryBackend:
         [
             ("frequency", [-1.0, 2.0, 5.0], "frequency has negative values"),
             ("frequency", [0.0, 2.5, 5.0], "only integer values"),
+            ("frequency", [0.0, np.inf, 5.0], "only integer values"),
+            ("frequency", [0.0, np.nan, 5.0], "only integer values"),
             ("recency", [0.0, -3.0, 9.0], "recency has negative values"),
             ("T", [10.0, -1.0, 10.0], "T has negative values"),
             ("recency", [4.0, 3.0, 9.0], "greater than 0 if frequency is 0"),
@@ -397,6 +399,22 @@ class TestValidationOnEveryBackend:
             )
         with pytest.raises(ValueError, match="T has non-homogeneous entries"):
             CLVModel._validate_cols(data, required_cols=["T"], must_be_homogenous=["T"])
+
+    def test_nulls_are_not_counted_as_values(self, to_backend):
+        """Match pandas ``nunique``, which skips missing values."""
+        data = to_backend(
+            RFM_DATA.assign(customer_id=[1.0, 2.0, np.nan], T=[10.0, np.nan, 10.0])
+        )
+        with pytest.raises(ValueError, match="customer_id has duplicate entries"):
+            CLVModel._validate_cols(
+                data, required_cols=["customer_id"], must_be_unique=["customer_id"]
+            )
+        CLVModel._validate_cols(data, required_cols=["T"], must_be_homogenous=["T"])
+        all_missing = to_backend(RFM_DATA.assign(T=np.nan))
+        with pytest.raises(ValueError, match="T has non-homogeneous entries"):
+            CLVModel._validate_cols(
+                all_missing, required_cols=["T"], must_be_homogenous=["T"]
+            )
 
     def test_missing_columns_raise(self, to_backend):
         data = to_backend(RFM_DATA[["customer_id"]])

@@ -384,6 +384,10 @@ class PIEModel(RegressionModelBuilder):
             )
         return self._default_bart_recipe()
 
+    def _validate_fit_inputs(self, X: Any, y: Any = None) -> tuple[Any, Any]:
+        """Convert a dataframe of any Narwhals-supported library to pandas, then validate."""
+        return super()._validate_fit_inputs(_to_pandas(X), _to_pandas(y))
+
     def build_model(  # type: ignore[override]
         self,
         X: pd.DataFrame,
