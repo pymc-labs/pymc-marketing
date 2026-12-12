@@ -972,50 +972,22 @@ def michaelis_menten(
 
         x_np = np.linspace(0, 100, 500)
         x = ptx.as_xtensor(pt.as_tensor_variable(x_np), dims=('x',))
-        alpha = 10
-        lam = 50
-        y = michaelis_menten(x, alpha, lam).eval()
 
-        plt.plot(x_np, y)
-        plt.xlabel('Spend/Impressions (x)')
-        plt.ylabel('Contribution (y)')
-        plt.title('Michaelis-Menten Function')
-        plt.show()
-
-    .. plot::
-        :context: close-figs
-
-        import numpy as np
-        import matplotlib.pyplot as plt
-        import pytensor.tensor as pt
-        import pytensor.xtensor as ptx
-        from pymc_marketing.mmm.transformers import michaelis_menten
-
-        x_np = np.linspace(0, 100, 500)
-        x = ptx.as_xtensor(pt.as_tensor_variable(x_np), dims=('x',))
-        alpha_values = [5, 10, 15]  # Different values of alpha
-        lam_values = [25, 50, 75]  # Different values of lam
-
-        # Plot varying lam
-        plt.figure(figsize=(8, 6))
-        for lam in lam_values:
-            y = michaelis_menten(x, alpha_values[0], lam).eval()
-            plt.plot(x_np, y, label=f"lam={lam}")
-        plt.xlabel('Spend/Impressions (x)')
-        plt.ylabel('Contribution (y)')
-        plt.title('Michaelis-Menten Function (Varying lam)')
-        plt.legend()
-        plt.show()
-
-        # Plot varying alpha
-        plt.figure(figsize=(8, 6))
-        for alpha in alpha_values:
-            y = michaelis_menten(x, alpha, lam_values[0]).eval()
-            plt.plot(x_np, y, label=f"alpha={alpha}")
-        plt.xlabel('Spend/Impressions (x)')
-        plt.ylabel('Contribution (y)')
-        plt.title('Michaelis-Menten Function (Varying alpha)')
-        plt.legend()
+        fig, ax = plt.subplots(figsize=(8, 6))
+        # Vary the half-saturation point with the maximum contribution fixed.
+        for lam in [25, 50, 75]:
+            y = michaelis_menten(x, 10, lam).eval()
+            ax.plot(x_np, y, label=f"alpha=10, lam={lam}")
+        # Vary the maximum contribution with the half-saturation point fixed.
+        for alpha in [5, 15]:
+            y = michaelis_menten(x, alpha, 50).eval()
+            ax.plot(x_np, y, linestyle="--", label=f"alpha={alpha}, lam=50")
+        ax.set(
+            xlabel='Spend/Impressions (x)',
+            ylabel='Contribution (y)',
+            title='Michaelis-Menten Function',
+        )
+        ax.legend()
         plt.show()
 
     Parameters
@@ -1095,37 +1067,26 @@ def hill_function(
 
         x_np = np.linspace(0, 1, 200)
         x = ptx.as_xtensor(pt.as_tensor_variable(x_np), dims=("x",))
-        slopes = [0.7, 1.5, 3]
-        kappas = [0.1, 0.5, 2]
-        fig, axes = plt.subplots(3, 3, figsize=(10, 9), sharex=True, sharey=True)
-        for i, slope in enumerate(slopes):
-            for j, kappa in enumerate(kappas):
-                ax = axes[i, j]
-                y = hill_function(x, slope, kappa).eval()
-                ax.plot(x_np, y)
-                if kappa <= 1:
-                    ax.axvline(kappa, color="gray", linestyle="--", linewidth=1)
-                if slope > 1:
-                    x_inf = kappa * ((slope - 1) / (slope + 1)) ** (1 / slope)
-                    if x_inf <= 1:
-                        y_inf = (slope - 1) / (2 * slope)
-                        ax.plot(x_inf, y_inf, "o", color="C3")
-                        ax.annotate(
-                            f"x* = {x_inf:.2f}",
-                            (x_inf, y_inf),
-                            xytext=(6, -12),
-                            textcoords="offset points",
-                            fontsize=8,
-                        )
-                ax.set_xlim(0, 1)
-                ax.set_ylim(0, 1)
-                ax.set_title(f"slope = {slope}, kappa = {kappa}", fontsize=10)
-        for ax in axes[-1]:
-            ax.set_xlabel("x")
-        for ax in axes[:, 0]:
-            ax.set_ylabel("f(x)")
-        fig.suptitle("Hill Saturation")
-        fig.tight_layout()
+        kappa = 0.5
+        fig, ax = plt.subplots(figsize=(8, 6))
+        ax.axvline(kappa, color="gray", linestyle="--", linewidth=1, label=f"kappa = {kappa}")
+        for slope in [0.7, 1.5, 3]:
+            y = hill_function(x, slope, kappa).eval()
+            ax.plot(x_np, y, label=f"slope = {slope}")
+            if slope > 1:
+                x_inf = kappa * ((slope - 1) / (slope + 1)) ** (1 / slope)
+                y_inf = (slope - 1) / (2 * slope)
+                ax.plot(x_inf, y_inf, "o", color="C3")
+                ax.annotate(
+                    f"x* = {x_inf:.2f}",
+                    (x_inf, y_inf),
+                    xytext=(6, -12),
+                    textcoords="offset points",
+                    fontsize=8,
+                )
+        ax.set(xlim=(0, 1), ylim=(0, 1), xlabel="x", ylabel="f(x)")
+        ax.set_title("Hill Saturation")
+        ax.legend()
         plt.show()
 
     Parameters
@@ -1199,46 +1160,32 @@ def hill_saturation_sigmoid(
         import pytensor.tensor as pt
         import pytensor.xtensor as ptx
         from pymc_marketing.mmm.transformers import hill_saturation_sigmoid
+
         x_np = np.linspace(0, 10, 100)
         x = ptx.as_xtensor(pt.as_tensor_variable(x_np), dims=('x',))
-        # Varying sigma
-        sigmas = [0.5, 1, 1.5]
-        fig, axes = plt.subplots(1, 3, figsize=(12, 4), sharey=True)
-        for i, sigma in enumerate(sigmas):
-            plt.subplot(1, 3, i+1)
-            y = hill_saturation_sigmoid(x, sigma, 2, 5).eval()
-            plt.plot(x_np, y)
-            plt.xlabel('x')
-            plt.title(f'Sigma = {sigma}')
-        plt.subplot(1,3,1)
-        plt.ylabel('Hill Saturation Sigmoid')
-        plt.tight_layout()
-        plt.show()
-        # Varying beta
-        betas = [1, 2, 3]
-        fig, axes = plt.subplots(1, 3, figsize=(12, 4), sharey=True)
-        for i, beta in enumerate(betas):
-            plt.subplot(1, 3, i+1)
-            y = hill_saturation_sigmoid(x, 1, beta, 5).eval()
-            plt.plot(x_np, y)
-            plt.xlabel('x')
-            plt.title(f'Beta = {beta}')
-        plt.subplot(1,3,1)
-        plt.ylabel('Hill Saturation Sigmoid')
-        plt.tight_layout()
-        plt.show()
-        # Varying lam
-        lams = [3, 5, 7]
-        fig, axes = plt.subplots(1, 3, figsize=(12, 4), sharey=True)
-        for i, lam in enumerate(lams):
-            plt.subplot(1, 3, i+1)
-            y = hill_saturation_sigmoid(x, 1, 2, lam).eval()
-            plt.plot(x_np, y)
-            plt.xlabel('x')
-            plt.title(f'Lambda = {lam}')
-        plt.subplot(1,3,1)
-        plt.ylabel('Hill Saturation Sigmoid')
-        plt.tight_layout()
+
+        fig, ax = plt.subplots(figsize=(8, 6))
+        # Vary sigma with beta=2 and lam=5 fixed.
+        for sigma in [0.5, 1.5]:
+            ax.plot(x_np, hill_saturation_sigmoid(x, sigma, 2, 5).eval(), label=f'sigma = {sigma}')
+        # Vary beta with sigma=1 and lam=5 fixed.
+        for beta in [1, 3]:
+            ax.plot(
+                x_np,
+                hill_saturation_sigmoid(x, 1, beta, 5).eval(),
+                linestyle='--',
+                label=f'beta = {beta}',
+            )
+        # Vary lam with sigma=1 and beta=2 fixed.
+        for lam in [3, 7]:
+            ax.plot(
+                x_np,
+                hill_saturation_sigmoid(x, 1, 2, lam).eval(),
+                linestyle=':',
+                label=f'lam = {lam}',
+            )
+        ax.set(xlabel='x', ylabel='Hill Saturation Sigmoid')
+        ax.legend()
         plt.show()
 
     Parameters
