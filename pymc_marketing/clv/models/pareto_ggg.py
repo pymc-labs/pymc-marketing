@@ -13,6 +13,8 @@
 #   limitations under the License.
 """Pareto/GGG Model."""
 
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 import pymc as pm
@@ -163,12 +165,12 @@ class ParetoGGGModel(CLVModel):
         if ((data[Col.FREQUENCY] == 0) & (data[Col.LITT] != 0)).any():
             raise ValueError("litt must be 0 if frequency is 0")
 
-    def build_model(self, data: pd.DataFrame) -> None:  # type: ignore[override]
+    def build_model(self, data: pd.DataFrame | xarray.Dataset) -> None:  # type: ignore[override]
         """Build the model.
 
         Parameters
         ----------
-        data : pd.DataFrame
+        data : pd.DataFrame or xr.Dataset
             DataFrame containing the following columns:
 
             * `customer_id`: Unique customer identifier
@@ -178,7 +180,19 @@ class ParetoGGGModel(CLVModel):
             * `litt`: Sum of the logarithms of the intertransaction times, 0 for
               customers without repeat purchases. See
               :func:`~pymc_marketing.clv.rfm.rfm_summary` with ``include_litt=True``.
+
+            Or a Dataset with a `customer_id` coordinate and the other four as
+            variables along it, such as ``df.set_index("customer_id").to_xarray()``.
+            The Dataset may hold more variables, for example covariates; all its
+            variables are saved with the model.
         """
+        if isinstance(data, xarray.Dataset):
+            modeling_data: xarray.Dataset | None = data
+            data = _customer_frame(
+                data, required=(Col.FREQUENCY, Col.RECENCY, Col.T, Col.LITT)
+            )
+        else:
+            modeling_data = None
         self._validate_data(data)
 
         coords = {
@@ -220,11 +234,12 @@ class ParetoGGGModel(CLVModel):
                 dims=[Dim.CUSTOMER_ID, Dim.OBS_VAR],
             )
         self.data = data
+        self._modeling_data = modeling_data
         self.model = model
 
     def fit(  # type: ignore[override]
         self,
-        data: pd.DataFrame | None = None,
+        data: pd.DataFrame | xarray.Dataset | None = None,
         *,
         method: SamplingMethod = "mcmc",
         **kwargs,
@@ -233,7 +248,7 @@ class ParetoGGGModel(CLVModel):
 
         Parameters
         ----------
-        data : pd.DataFrame, optional
+        data : pd.DataFrame or xr.Dataset, optional
             Data to fit the model on. See :meth:`build_model` for the columns.
         method : str
             Method used to fit the model. Options are:
@@ -259,13 +274,18 @@ class ParetoGGGModel(CLVModel):
 
     def _extract_predictive_variables(
         self,
-        data: pd.DataFrame | None,
+        data: pd.DataFrame | xarray.Dataset | None,
         future_t: int | float | np.ndarray | pd.Series | None,
     ) -> xarray.Dataset:
         """Combine customer-level posterior draws with the fitted data of the same customers."""
         fit_data = self.data
         if data is None:
             data = fit_data
+        elif isinstance(data, xarray.Dataset):
+            data = _customer_frame(
+                data,
+                optional=(Col.FUTURE_T, Col.FREQUENCY, Col.RECENCY, Col.T, Col.LITT),
+            )
         self._validate_cols(
             data, required_cols=[Col.CUSTOMER_ID], must_be_unique=[Col.CUSTOMER_ID]
         )
@@ -294,7 +314,7 @@ class ParetoGGGModel(CLVModel):
                 data[col].to_numpy(dtype=float), fit_data[col].to_numpy(dtype=float)
             ):
                 raise ValueError(
-                    f"The {col!r} column of data differs from the data the model was "
+                    f"The {col!r} of data differs from the data the model was "
                     "fit on. ParetoGGGModel predicts from the fitted customer-level "
                     "posteriors: fit the model again to predict from new data."
                 )
@@ -312,7 +332,7 @@ class ParetoGGGModel(CLVModel):
 
     def expected_probability_alive(
         self,
-        data: pd.DataFrame | None = None,
+        data: pd.DataFrame | xarray.Dataset | None = None,
         *,
         future_t: int | float | np.ndarray | pd.Series | None = None,
     ) -> xarray.DataArray:
@@ -333,12 +353,13 @@ class ParetoGGGModel(CLVModel):
 
         Parameters
         ----------
-        data : ~pandas.DataFrame, optional
-            Dataframe with a `customer_id` column selecting customers the model was
-            fit on, and optionally a `future_t` column. Defaults to all fitted customers.
+        data : ~pandas.DataFrame or ~xarray.Dataset, optional
+            Customers the model was fit on: a DataFrame with a `customer_id` column,
+            or a Dataset with a `customer_id` coordinate, optionally with `future_t`.
+            Defaults to all fitted customers.
         future_t : array_like, optional
             Number of time periods in the future to estimate the alive probability for.
-            Defaults to 0, or to the `future_t` column of `data`.
+            Defaults to 0, or to the `future_t` of `data`.
 
         """
         dataset = self._extract_predictive_variables(data, future_t)
@@ -358,7 +379,7 @@ class ParetoGGGModel(CLVModel):
 
     def expected_purchases(
         self,
-        data: pd.DataFrame | None = None,
+        data: pd.DataFrame | xarray.Dataset | None = None,
         *,
         future_t: int | float | np.ndarray | pd.Series | None = None,
         random_seed: RandomState | None = None,
@@ -384,20 +405,19 @@ class ParetoGGGModel(CLVModel):
 
         Parameters
         ----------
-        data : ~pandas.DataFrame, optional
-            Dataframe with a `customer_id` column selecting customers the model was
-            fit on, and optionally a `future_t` column. Defaults to all fitted customers.
+        data : ~pandas.DataFrame or ~xarray.Dataset, optional
+            Customers the model was fit on: a DataFrame with a `customer_id` column,
+            or a Dataset with a `customer_id` coordinate, optionally with `future_t`.
+            Defaults to all fitted customers.
         future_t : array_like, optional
             Number of time periods to predict purchases for.
-            Not required if `data` contains a `future_t` column.
+            Not required if `data` contains `future_t`.
         random_seed : int, RandomState or Generator, optional
             Seed for the simulation.
 
         """
         if future_t is None and (data is None or Col.FUTURE_T not in data):
-            raise ValueError(
-                "future_t is required, either as an argument or as a column of data"
-            )
+            raise ValueError("future_t is required, either as an argument or in data")
         dataset = self._extract_predictive_variables(data, future_t)
         dataset = dataset.transpose("chain", "draw", Dim.CUSTOMER_ID)
         k = dataset[Var.REGULARITY]
@@ -414,6 +434,42 @@ class ParetoGGGModel(CLVModel):
         )
 
         return xarray.DataArray(purchases, coords=k.coords, dims=k.dims)
+
+
+def _customer_frame(
+    ds: xarray.Dataset,
+    required: Sequence[str] = (),
+    optional: Sequence[str] = (),
+) -> pd.DataFrame:
+    """Turn the per-customer variables of a dataset into DataFrame columns.
+
+    The `required` variables must be along `customer_id`. The `optional` ones are
+    used when present and may also be scalars, such as one `future_t` for all
+    customers. Other variables of the dataset are left out.
+    """
+    if Dim.CUSTOMER_ID not in ds.indexes:
+        raise ValueError("The dataset must have a 'customer_id' coordinate.")
+    if missing := [name for name in required if name not in ds]:
+        raise ValueError(f"The dataset is missing the variables {missing}.")
+    customer_id = ds.indexes[Dim.CUSTOMER_ID]
+    columns = {Col.CUSTOMER_ID: customer_id.to_numpy()}
+    for name in required:
+        if ds[name].dims != (Dim.CUSTOMER_ID,):
+            raise ValueError(
+                f"The {name!r} variable of the dataset must have the dims "
+                f"{(Dim.CUSTOMER_ID,)}, got {ds[name].dims}."
+            )
+        columns[name] = ds[name].to_numpy()
+    for name in optional:
+        if name not in ds:
+            continue
+        if ds[name].dims not in ((), (Dim.CUSTOMER_ID,)):
+            raise ValueError(
+                f"The {name!r} variable of the dataset must have no dims or the dims "
+                f"{(Dim.CUSTOMER_ID,)}, got {ds[name].dims}."
+            )
+        columns[name] = np.broadcast_to(ds[name].to_numpy(), len(customer_id))
+    return pd.DataFrame(columns)
 
 
 def _log_prob_alive(k, lam, mu, elapsed):
