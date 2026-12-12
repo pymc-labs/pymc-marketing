@@ -996,6 +996,24 @@ class TestParetoGGG:
                 [30.0, 60.0],
                 np.array([-10.731304773483366, -11.257495372027314]),
             ),
+            # scalar parameters next to a vector T get static shape (1,)
+            (
+                np.tile([20.0, 3, 4.5], (2, 1)),
+                2.0,
+                0.15,
+                0.05,
+                [30.0, 30.0],
+                np.full(2, -10.731304773483366),
+            ),
+            # batch axes line up from the right, as in numpy broadcasting
+            (
+                np.tile([20.0, 3, 4.5], (2, 1, 1)),
+                [2.0, 2.0],
+                0.15,
+                0.05,
+                30.0,
+                np.full((2, 2), -10.731304773483366),
+            ),
         ],
     )
     def test_pareto_ggg(self, value, k, lam, mu, T, expected_logp):
