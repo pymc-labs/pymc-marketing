@@ -31,19 +31,19 @@ from pymc_marketing.mmm.evaluator_cache import EvaluatorCacheKey, EvaluatorLease
 from pymc_marketing.mmm.incrementality.fitted import FittedState
 from pymc_marketing.mmm.incrementality.kernel import kernel_trailing_lags
 from pymc_marketing.mmm.incrementality.periods import (
-    _create_period_groups,
-    _data_freq_offset,
-    _validate_input,
+    create_period_groups,
+    data_freq_offset,
+    validate_input,
 )
 from pymc_marketing.mmm.incrementality.posterior import (
-    _channel_data_in_model_order,
-    _posterior_in_data_order,
+    channel_data_in_model_order,
+    posterior_in_data_order,
     subsample_draws_per_chain,
 )
 from pymc_marketing.mmm.incrementality.reducers import (
     CentralTendency,
     IncrementalReducer,
-    _build_reducer,
+    build_reducer,
 )
 from pymc_marketing.mmm.incrementality.results import PathReads
 from pymc_marketing.mmm.mediation import (
@@ -179,7 +179,7 @@ class PreparedEvaluation:
         self.probed.release()
 
 
-def _evaluates_on_full_axis(fitted: FittedState, reach: SpendReach) -> bool:
+def evaluates_on_full_axis(fitted: FittedState, reach: SpendReach) -> bool:
     """Whether every period is evaluated on the full date axis.
 
     The probe asks for it when it cannot bound the reach.  A model whose
@@ -267,7 +267,7 @@ def _evaluator_cache_key(
     response_vars: Sequence[str | Variable],
     frozen: tuple[str, ...],
 ) -> EvaluatorCacheKey:
-    """Return the cache identity of the evaluator ``_compute_increments`` needs.
+    """Return the cache identity of the evaluator ``compute_increments`` needs.
 
     The key mirrors what the evaluator bakes into its compiled graph (responses, target, mode, frozen
     deterministics) and identifies the data by its dates and a ``constant_data`` fingerprint.
@@ -279,7 +279,7 @@ def _evaluator_cache_key(
         evaluator resolves it against its intervened clone.
     frozen : tuple of str
         The frozen deterministics the evaluator holds fixed, from
-        :meth:`_evaluator_frozen`.
+        :func:`_evaluator_frozen`.
 
     Returns
     -------
@@ -305,11 +305,11 @@ def _evaluator_cache_key(
         intervention_mode="replace",
         frozen_deterministics=frozen,
         dates=tuple(fitted.data.dates),
-        data_fingerprint=fitted._data_fingerprint,
+        data_fingerprint=fitted.data_fingerprint,
     )
 
 
-def _prepare_evaluation(
+def prepare_evaluation(
     fitted: FittedState,
     *,
     frequency: Frequency,
@@ -333,7 +333,7 @@ def _prepare_evaluation(
     Parameters
     ----------
     frequency, start_date, end_date, num_samples, random_state, central_tendency
-        As in :meth:`~pymc_marketing.mmm.incrementality.pipeline._compute_increments`.
+        As in :func:`~pymc_marketing.mmm.incrementality.pipeline.compute_increments`.
     counterfactual_spend_factor : float
         Multiplicative factor applied to spend in the counterfactual.
     include_carryover : bool
@@ -379,10 +379,10 @@ def _prepare_evaluation(
             f"central_tendency must be 'median' or 'mean', got {central_tendency!r}"
         )
 
-    start_ts, end_ts = _validate_input(fitted, start_date, end_date)
+    start_ts, end_ts = validate_input(fitted, start_date, end_date)
 
     # Subsample the posterior's draws, unless the caller did.
-    posterior_sub = _posterior_in_data_order(
+    posterior_sub = posterior_in_data_order(
         fitted,
         posterior
         if posterior is not None
@@ -399,17 +399,15 @@ def _prepare_evaluation(
     # than after the expensive work.  A mediator's movement is read off the
     # graph as it is, so a request for mediators alone needs no reducer.
     reducer = (
-        _build_reducer(fitted, posterior_sub, central_tendency)
-        if reads.wanted
-        else None
+        build_reducer(fitted, posterior_sub, central_tendency) if reads.wanted else None
     )
     effects = resolve_channel_dependent_effects(fitted.model)
     refuse_blocked_spend_paths(fitted.model, effects)
 
     held_terms, mediators = _resolve_reads(fitted, reads, effects)
 
-    periods = _create_period_groups(fitted.data.dates, start_ts, end_ts, frequency)
-    freq_offset = _data_freq_offset(fitted)
+    periods = create_period_groups(fitted.data.dates, start_ts, end_ts, frequency)
+    freq_offset = data_freq_offset(fitted)
 
     probed = _probe_reach(
         fitted,
@@ -460,7 +458,7 @@ def _prepare_evaluation(
             dates=fitted.data.dates,
             l_max=probed.reach.effective_l_max,
             freq_offset=freq_offset,
-            full_axis=_evaluates_on_full_axis(fitted, probed.reach),
+            full_axis=evaluates_on_full_axis(fitted, probed.reach),
             include_carryover=include_carryover,
             mode=fitted.model.adstock.mode,
         )
@@ -508,7 +506,7 @@ def _evaluator_posterior(
         still receives the node.
     frozen : tuple of str
         The frozen deterministics the evaluator holds fixed, from
-        :meth:`_evaluator_frozen`.
+        :func:`_evaluator_frozen`.
 
     Returns
     -------
@@ -552,7 +550,7 @@ def _probe_reach(
 ) -> ProbedReach:
     """Compile the batched evaluator, evaluate the baseline and probe the reach.
 
-    Called from :meth:`_prepare_evaluation` for every route.  The closed
+    Called from :func:`prepare_evaluation` for every route.  The closed
     form evaluates no period, but it still needs the reach and the channel
     mixing that the probe measures on the evaluator.
 
@@ -687,7 +685,7 @@ def _probe_reach(
         # than trusting constant_data to already hold it, so date-first and the
         # position of ``channel`` are both facts about the model here, not
         # assumptions about the idata group.
-        channel_data = _channel_data_in_model_order(fitted)
+        channel_data = channel_data_in_model_order(fitted)
         if channel_data_dims:
             channel_data = channel_data.transpose(*channel_data_dims)
         baseline_array = channel_data.values

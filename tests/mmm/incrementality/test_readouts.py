@@ -21,18 +21,17 @@ import pytest
 import xarray as xr
 
 from pymc_marketing.mmm.counterfactual import EvaluationWindows
-from pymc_marketing.mmm.incrementality import (
+from pymc_marketing.mmm.incrementality import IdentityLinkReducer, LogLinkReducer
+from pymc_marketing.mmm.incrementality.periods import current_window_end, tail_dates
+from pymc_marketing.mmm.incrementality.pipeline import _join_sample_blocks
+from pymc_marketing.mmm.incrementality.readouts import (
     CurrentFuture,
-    IdentityLinkReducer,
-    LogLinkReducer,
     PeriodBand,
     PeriodCurrentFuture,
     PeriodTotal,
     ReadoutContext,
+    _append_unobserved_tail,
 )
-from pymc_marketing.mmm.incrementality.periods import _current_window_end, _tail_dates
-from pymc_marketing.mmm.incrementality.pipeline import _join_sample_blocks
-from pymc_marketing.mmm.incrementality.readouts import _append_unobserved_tail
 
 
 def _split_joined_band(band, *, start, end, lags, freq_offset):
@@ -42,7 +41,7 @@ def _split_joined_band(band, *, start, end, lags, freq_offset):
     over every sample block, extended by its unobserved tail, summed over the
     current and the future window.  Neither sum skips ``NaN``.
     """
-    current_end = _current_window_end(end, lags=lags, freq_offset=freq_offset)
+    current_end = current_window_end(end, lags=lags, freq_offset=freq_offset)
     realization = band.indexes["realization_date"]
     in_current = (realization >= start) & (realization <= current_end)
     current = band.isel(realization_date=in_current).sum(
@@ -244,7 +243,7 @@ class TestPeriodReadouts:
             freq_offset=self.WEEKLY,
         ).windows[0]
 
-        tail = _tail_dates(
+        tail = tail_dates(
             window=window,
             dates=self.DATES,
             tail_lags=tail_lags,

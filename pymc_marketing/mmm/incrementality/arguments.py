@@ -25,13 +25,14 @@ from pymc_marketing.mmm.counterfactual import Estimand
 from pymc_marketing.mmm.estimand_label import PathEffect
 
 
-def _validate_horizon(horizon: int | None, frequency: Frequency) -> int:
+def validate_horizon(horizon: int | None, frequency: Frequency) -> int:
     """Check a requested ``horizon`` and turn it into a number of lags.
 
     Parameters
     ----------
     horizon : int or None
-        As passed to :meth:`split_incremental_contribution_current_future`.
+        As passed to
+        :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_current_future`.
     frequency : Frequency
         Reporting period of the split.
 
@@ -68,7 +69,7 @@ def _validate_horizon(horizon: int | None, frequency: Frequency) -> int:
     return int(horizon)
 
 
-def _validate_paths(paths: object) -> None:
+def validate_paths(paths: object) -> None:
     """Refuse a value of ``paths`` that names no path.
 
     Raises
@@ -80,7 +81,7 @@ def _validate_paths(paths: object) -> None:
         raise ValueError(f"paths must be one of {get_args(PathEffect)}, got {paths!r}")
 
 
-def _validate_scope(scope: object) -> None:
+def validate_scope(scope: object) -> None:
     """Refuse a value of ``scope`` that names no scope.
 
     Raises
@@ -92,7 +93,7 @@ def _validate_scope(scope: object) -> None:
         raise ValueError(f"scope must be one of {get_args(Estimand)}, got {scope!r}")
 
 
-def _validated_names(names: object, argument: str) -> tuple[str, ...]:
+def validated_names(names: object, argument: str) -> tuple[str, ...]:
     """Return the mediator names a caller passed, as a tuple.
 
     Parameters
@@ -127,7 +128,7 @@ def _validated_names(names: object, argument: str) -> tuple[str, ...]:
     return listed
 
 
-def _induced_names(
+def induced_names(
     induced_spend: Sequence[str] | None, paths: PathEffect
 ) -> tuple[str, ...]:
     """Return the names of an ``induced_spend`` argument, checked against ``paths``.
@@ -138,10 +139,10 @@ def _induced_names(
         If *paths* names no path, the argument is not a sequence of
         distinct names, or it is given for a path other than the total.
     """
-    _validate_paths(paths)
+    validate_paths(paths)
     if induced_spend is None:
         return ()
-    names = _validated_names(induced_spend, "induced_spend")
+    names = validated_names(induced_spend, "induced_spend")
     if paths != "total":
         raise ValueError(
             "induced_spend goes with paths='total': the induced movement "

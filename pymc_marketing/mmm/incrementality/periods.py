@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from pymc_marketing.mmm.counterfactual import PeriodWindow
 
 
-def _data_freq_offset(fitted: FittedState) -> BaseOffset:
+def data_freq_offset(fitted: FittedState) -> BaseOffset:
     """Resolve the fitted data's date frequency.
 
     Returns
@@ -52,7 +52,7 @@ def _data_freq_offset(fitted: FittedState) -> BaseOffset:
     return pd.tseries.frequencies.to_offset(inferred_freq)
 
 
-def _current_window_end(
+def current_window_end(
     end: pd.Timestamp, *, lags: int, freq_offset: BaseOffset
 ) -> pd.Timestamp:
     """Return the last date a period's current window covers.
@@ -77,7 +77,7 @@ def _current_window_end(
     return end + lags * freq_offset if lags else end
 
 
-def _dates_past_the_data(
+def dates_past_the_data(
     dates: pd.DatetimeIndex, *, periods: int, freq_offset: BaseOffset
 ) -> pd.DatetimeIndex:
     """Extend the fitted dates by *periods* data periods.
@@ -103,7 +103,7 @@ def _dates_past_the_data(
     )
 
 
-def _validate_input(
+def validate_input(
     fitted: FittedState,
     start_date: str | pd.Timestamp | None,
     end_date: str | pd.Timestamp | None,
@@ -157,7 +157,7 @@ def _validate_input(
     return start_date_ts, end_date_ts
 
 
-def _tail_dates(
+def tail_dates(
     *,
     window: PeriodWindow,
     dates: pd.DatetimeIndex,
@@ -194,7 +194,7 @@ def _tail_dates(
     return tail
 
 
-def _carryover_cut(
+def carryover_cut(
     *,
     window: PeriodWindow,
     dates: pd.DatetimeIndex,
@@ -205,7 +205,7 @@ def _carryover_cut(
 
     That date is the last fitted date at most.  On the full date axis (every
     adstock ``mode`` other than ``After``, and an ``After`` model that
-    :meth:`~pymc_marketing.mmm.incrementality.preparation._evaluates_on_full_axis` sends there) it is the last fitted
+    :func:`~pymc_marketing.mmm.incrementality.preparation.evaluates_on_full_axis` sends there) it is the last fitted
     date;
     on an ``After`` window it is the window's own bound.
 
@@ -233,7 +233,7 @@ def _carryover_cut(
 
 
 @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
-def _create_period_groups(
+def create_period_groups(
     fitted_dates: pd.DatetimeIndex,
     start: pd.Timestamp,
     end: pd.Timestamp,

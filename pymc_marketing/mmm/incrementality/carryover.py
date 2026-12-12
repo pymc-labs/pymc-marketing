@@ -27,9 +27,9 @@ from pymc_marketing.data.idata.schema import Frequency
 from pymc_marketing.mmm.incrementality.fitted import FittedState
 from pymc_marketing.mmm.incrementality.kernel import (
     CUSTOM_ADSTOCK_NOTE,
-    _is_builtin_adstock,
+    is_builtin_adstock,
 )
-from pymc_marketing.mmm.incrementality.preparation import _evaluates_on_full_axis
+from pymc_marketing.mmm.incrementality.preparation import evaluates_on_full_axis
 from pymc_marketing.mmm.incrementality.results import PeriodIncrements
 from pymc_marketing.mmm.transformers import ConvMode
 from pymc_marketing.names.mmm import Dim
@@ -46,7 +46,7 @@ INCOMPLETE_SPLIT_NOTE = (
 )
 
 
-def _row_of_dates(
+def row_of_dates(
     dates: pd.DatetimeIndex, periods: list[tuple[pd.Timestamp, pd.Timestamp]]
 ) -> np.ndarray:
     """Map each date to the spend period it falls in.
@@ -69,7 +69,7 @@ def _row_of_dates(
     return row_of
 
 
-def _scatter_by_cohort(
+def scatter_by_cohort(
     values: np.ndarray,
     landed: np.ndarray,
     *,
@@ -91,7 +91,7 @@ def _scatter_by_cohort(
         What this lag puts on each date, ``(chain, draw, date, *rest)``, on the
         fitted dates.
     row_of : np.ndarray
-        Per date, its row, or ``-1``; see :func:`_row_of_dates`.
+        Per date, its row, or ``-1``; see :func:`row_of_dates`.
     lag : int
         The lag *landed* was taken at.
     columns : np.ndarray, optional
@@ -115,7 +115,7 @@ def _scatter_by_cohort(
     values[:, :, rows, target] += landed[:, :, realized]
 
 
-def _finish_counterfactual_matrix(
+def finish_counterfactual_matrix(
     fitted: FittedState,
     matrix: xr.DataArray,
     reach: SpendReach,
@@ -135,13 +135,13 @@ def _finish_counterfactual_matrix(
     Parameters
     ----------
     matrix : xr.DataArray
-        As :meth:`_carryover_band_to_matrix` returns it.
+        As :func:`carryover_band_to_matrix` returns it.
     reach : SpendReach
         What the spend probe measured for the evaluation behind *matrix*.
     notes : list of str
         Notes already collected on how to read the result.
     estimand, method : str
-        As passed to :meth:`split_incremental_contribution_over_time`.
+        As passed to :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`.
     frequency : Frequency
         Aggregation of the spend periods.
     counterfactual_spend_factor : float
@@ -175,7 +175,7 @@ def _finish_counterfactual_matrix(
 
     matrix = matrix.transpose(*dim_order, *fitted.model.dims)
 
-    matrix.attrs = _carryover_attrs(
+    matrix.attrs = carryover_attrs(
         fitted,
         reach,
         estimand=estimand,
@@ -188,7 +188,7 @@ def _finish_counterfactual_matrix(
     return matrix
 
 
-def _finish_allocation_matrix(
+def finish_allocation_matrix(
     fitted: FittedState,
     matrix: xr.DataArray,
     complete: list[bool],
@@ -250,7 +250,7 @@ def _finish_allocation_matrix(
             "value at zero spend) that those periods produced, not to all "
             "of it."
         )
-    if not _is_builtin_adstock(fitted.model.adstock):
+    if not is_builtin_adstock(fitted.model.adstock):
         notes.append(CUSTOM_ADSTOCK_NOTE)
     if not all(complete):
         notes.append(
@@ -268,7 +268,7 @@ def _finish_allocation_matrix(
 
     matrix = matrix.transpose(*dim_order, *fitted.model.dims)
 
-    matrix.attrs = _carryover_attrs(
+    matrix.attrs = carryover_attrs(
         fitted,
         reach,
         estimand="allocation",
@@ -281,7 +281,7 @@ def _finish_allocation_matrix(
     return matrix
 
 
-def _on_fitted_dates(fitted: FittedState, matrix: xr.DataArray) -> xr.DataArray:
+def on_fitted_dates(fitted: FittedState, matrix: xr.DataArray) -> xr.DataArray:
     """Give a matrix of per-period bands the fitted dates as its columns.
 
     The bands only cover the dates the requested periods move, and any past
@@ -291,7 +291,7 @@ def _on_fitted_dates(fitted: FittedState, matrix: xr.DataArray) -> xr.DataArray:
     Parameters
     ----------
     matrix : xr.DataArray
-        As :meth:`_carryover_band_to_matrix` returns it.
+        As :func:`carryover_band_to_matrix` returns it.
 
     Returns
     -------
@@ -312,7 +312,7 @@ def _on_fitted_dates(fitted: FittedState, matrix: xr.DataArray) -> xr.DataArray:
     )
 
 
-def _stack_current_future(
+def stack_current_future(
     current: Sequence[xr.DataArray],
     future: Sequence[xr.DataArray],
     complete: Sequence[bool],
@@ -348,7 +348,7 @@ def _stack_current_future(
     """
     index = pd.Index(spend_dates, name="spend_date")
 
-    return _current_future_dataset(
+    return current_future_dataset(
         xr.concat(current, dim=index),
         xr.concat(future, dim=index),
         complete,
@@ -358,7 +358,7 @@ def _stack_current_future(
     )
 
 
-def _current_future_dataset(
+def current_future_dataset(
     current: xr.DataArray,
     future: xr.DataArray,
     complete: Sequence[bool],
@@ -414,7 +414,7 @@ def _current_future_dataset(
     return result.transpose(*dim_order)
 
 
-def _carryover_attrs(
+def carryover_attrs(
     fitted: FittedState,
     reach: SpendReach,
     *,
@@ -432,7 +432,7 @@ def _carryover_attrs(
     reach : SpendReach
         What the spend probe measured for the evaluation behind the result.
     estimand, method : str
-        As passed to :meth:`split_incremental_contribution_over_time`.
+        As passed to :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`.
     frequency : Frequency
         Aggregation of the spend periods.
     counterfactual_spend_factor : float
@@ -497,7 +497,7 @@ def _carryover_attrs(
         "frequency": frequency,
         "counterfactual_spend_factor": float(counterfactual_spend_factor),
         "evaluation": (
-            "full_axis" if _evaluates_on_full_axis(fitted, reach) else "window"
+            "full_axis" if evaluates_on_full_axis(fitted, reach) else "window"
         ),
         **(extra_assumptions or {}),
     }
@@ -509,20 +509,21 @@ def _carryover_attrs(
     return attrs
 
 
-def _carryover_band_to_matrix(
+def carryover_band_to_matrix(
     increments: PeriodIncrements[xr.DataArray], frequency: Frequency
 ) -> xr.DataArray:
     """Lay per-period increment bands out as a spend x realization matrix.
 
     Each period contributes one row, labelled ``spend_date`` by the period's
-    end (the same label :meth:`compute_incremental_contribution` stamps on
-    its ``date``).  The columns are the union of every row's realization
+    end (the same label
+    :meth:`~pymc_marketing.mmm.incrementality.Incrementality.compute_incremental_contribution`
+    stamps on its ``date``).  The columns are the union of every row's realization
     dates.  Three kinds of entry result:
 
     - on the row's band and on the fitted axis: the model's per-date
       increment;
     - on the row's band but past the fitted axis: ``NaN``, with
-      ``observed=False`` (see :meth:`~pymc_marketing.mmm.incrementality.readouts._append_unobserved_tail`);
+      ``observed=False`` (see :func:`~pymc_marketing.mmm.incrementality.readouts._append_unobserved_tail`);
     - off the row's band: ``0``.  With a windowed evaluation the probe
       (:class:`~pymc_marketing.mmm.spend_reach.SpendProbe`) measured the
       window to contain every date the perturbation moves, so these entries
@@ -536,12 +537,12 @@ def _carryover_band_to_matrix(
       the axis start and ends at the axis end.
 
     A sum over ``realization_date`` with xarray's default ``skipna`` therefore
-    reproduces :meth:`compute_incremental_contribution` exactly.
+    reproduces :meth:`~pymc_marketing.mmm.incrementality.Incrementality.compute_incremental_contribution` exactly.
 
     Parameters
     ----------
     increments : PeriodIncrements
-        Per-period bands, from :meth:`~pymc_marketing.mmm.incrementality.pipeline._compute_increments` with
+        Per-period bands, from :func:`~pymc_marketing.mmm.incrementality.pipeline.compute_increments` with
         :class:`~pymc_marketing.mmm.incrementality.readouts.PeriodBand`.
     frequency : Frequency
         Aggregation frequency; ``"all_time"`` drops ``spend_date``.
@@ -591,7 +592,7 @@ def _carryover_band_to_matrix(
         for name, coord in template.coords.items()
         if name in ("chain", "draw", *out_dims)
     }
-    return _matrix_from_arrays(
+    return matrix_from_arrays(
         values,
         observed,
         realization=realization,
@@ -602,7 +603,7 @@ def _carryover_band_to_matrix(
     )
 
 
-def _matrix_from_arrays(
+def matrix_from_arrays(
     values: np.ndarray,
     observed: np.ndarray,
     *,

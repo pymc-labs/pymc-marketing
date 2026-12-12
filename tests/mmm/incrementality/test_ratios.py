@@ -19,7 +19,7 @@ import pytest
 import xarray as xr
 
 from pymc_marketing.mmm import incrementality as incrementality_module
-from pymc_marketing.mmm.incrementality.spend import _aggregate_spend
+from pymc_marketing.mmm.incrementality.spend import aggregate_spend
 from tests.mmm.incrementality.conftest import (
     compute_ground_truth_incremental_by_period,
     source_spend,
@@ -91,14 +91,14 @@ class TestConvenienceFunctions:
         incr = simple_fitted_mmm.incrementality
 
         # Get actual spend and inject a zero entry
-        spend = _aggregate_spend(incr, "original")
+        spend = aggregate_spend(incr, "original")
         zero_spend = spend.copy(deep=True)
         zero_date = zero_spend.date.values[0]
         zero_channel = zero_spend.channel.values[0]
         zero_spend.loc[dict(date=zero_date, channel=zero_channel)] = 0.0
 
         with patch.object(
-            incrementality_module, "_aggregate_spend", return_value=zero_spend
+            incrementality_module, "aggregate_spend", return_value=zero_spend
         ):
             roas = incr.contribution_over_spend(frequency="original")
 

@@ -31,7 +31,7 @@ CentralTendency = Literal["median", "mean"]
 class IncrementalReducer(ABC):
     r"""Map a linear-predictor perturbation to a response-scale increment.
 
-    :class:`Incrementality` perturbs spend and evaluates
+    :class:`~pymc_marketing.mmm.incrementality.Incrementality` perturbs spend and evaluates
     ``channel_contribution``, which lives in the **linear predictor**
 
     .. math::
@@ -47,7 +47,7 @@ class IncrementalReducer(ABC):
     change in :math:`\hat{Y}` is the *only* link-dependent step of the
     calculation, so it is isolated here.  Subclasses correspond one-to-one to
     the :class:`~pymc_marketing.mmm.link.LinkSpec` implementations; see
-    :func:`~pymc_marketing.mmm.incrementality.reducers._build_reducer` for the dispatch.
+    :func:`~pymc_marketing.mmm.incrementality.reducers.build_reducer` for the dispatch.
 
     Notes
     -----
@@ -81,7 +81,7 @@ class IncrementalReducer(ABC):
 
         The per-date term every reduction is built from.  Keeping the ``date``
         axis is what lets
-        :meth:`Incrementality.split_incremental_contribution_over_time` say
+        :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time` say
         *when* a period's increment lands, rather than only how large it is in
         total.
 
@@ -139,7 +139,7 @@ class IncrementalReducer(ABC):
     def for_samples(self, samples: slice) -> IncrementalReducer:
         """Restrict the reducer to a block of the flat ``sample`` axis.
 
-        :class:`Incrementality` reduces the counterfactual one block of
+        :class:`~pymc_marketing.mmm.incrementality.Incrementality` reduces the counterfactual one block of
         posterior samples at a time, and a *delta* then carries only that
         block's samples.  Abstract, so that every reducer decides: one
         holding nothing per sample returns itself, and one that inherited
@@ -384,7 +384,7 @@ def _baseline_response(fitted: FittedState, posterior: xr.Dataset) -> xr.DataArr
     return _stack_samples(posterior[Var.MU_ORIGINAL_SCALE])
 
 
-def _build_reducer(
+def build_reducer(
     fitted: FittedState,
     posterior: xr.Dataset,
     central_tendency: CentralTendency,

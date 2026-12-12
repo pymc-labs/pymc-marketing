@@ -25,13 +25,13 @@ from pymc_marketing.mmm.counterfactual import Estimand
 from pymc_marketing.mmm.incrementality.fitted import FittedState
 from pymc_marketing.mmm.incrementality.results import (
     PeriodResults,
-    _stack_period_arrays,
+    stack_period_arrays,
 )
 from pymc_marketing.mmm.spend_reach import _PKG_PREFIX
 from pymc_marketing.names.mmm import Dim
 
 
-def _spend_change(
+def spend_change(
     fitted: FittedState,
     *,
     frequency: Frequency,
@@ -62,7 +62,7 @@ def _spend_change(
         ``(date, channel, *custom_dims)``, without ``date`` for
         ``"all_time"`` and without ``channel`` for ``"joint"``.
     """
-    spend = _aggregate_spend(fitted, frequency, start_date, end_date)
+    spend = aggregate_spend(fitted, frequency, start_date, end_date)
     if scope == "joint":
         spend = spend.sum(Dim.CHANNEL)
     # A period that holds no fitted date is missing from the aggregate, and
@@ -75,7 +75,7 @@ def _spend_change(
     return abs(1.0 - counterfactual_spend_factor) * spend
 
 
-def _induced_movement(
+def induced_movement(
     results: PeriodResults[xr.DataArray], frequency: Frequency
 ) -> xr.DataArray:
     """Add up the movement of the spend mediators an evaluation read.
@@ -93,7 +93,7 @@ def _induced_movement(
         The summed movement, in the mediators' declared units.
     """
     movements = [
-        _stack_period_arrays(results.movements[mediator.name], frequency)
+        stack_period_arrays(results.movements[mediator.name], frequency)
         for mediator in results.mediators
     ]
     total = movements[0]
@@ -102,7 +102,7 @@ def _induced_movement(
     return total
 
 
-def _spend_with_induced(
+def spend_with_induced(
     spend: xr.DataArray,
     results: PeriodResults[xr.DataArray],
     frequency: Frequency,
@@ -132,7 +132,7 @@ def _spend_with_induced(
         or for none; here single draws can be, and a reduction that skips
         ``NaN`` is then taken over the others.
     """
-    induced = _induced_movement(results, frequency)
+    induced = induced_movement(results, frequency)
     denominator = spend + induced
     positive = denominator > 0
     nothing_moved = (spend == 0) & (induced == 0)
@@ -149,7 +149,7 @@ def _spend_with_induced(
     return denominator.where(positive)
 
 
-def _aggregate_spend(
+def aggregate_spend(
     fitted: FittedState,
     frequency: Frequency,
     start_date: str | pd.Timestamp | None = None,
@@ -157,7 +157,7 @@ def _aggregate_spend(
 ) -> xr.DataArray:
     """Aggregate channel spend by frequency over a date range.
 
-    Delegates to self.data (MMMIDataWrapper) for date filtering and time
+    Delegates to ``fitted.data`` (MMMIDataWrapper) for date filtering and time
     aggregation.
 
     Parameters
@@ -170,8 +170,8 @@ def _aggregate_spend(
     Returns
     -------
     xr.DataArray
-        Aggregated spend with dims (date, channel, *custom_dims) or
-        (channel, *custom_dims) for "all_time"
+        Aggregated spend with dims ``(date, channel, *custom_dims)`` or
+        ``(channel, *custom_dims)`` for ``"all_time"``
     """
     # 1. Filter to date range
     data = fitted.data.filter_dates(start_date, end_date)

@@ -39,12 +39,12 @@ if TYPE_CHECKING:
 class PeriodIncrements[R]:
     """Every period's increment, before the periods are laid out together.
 
-    What the evaluation shared by every :class:`Incrementality` method returns,
+    What the evaluation shared by every :class:`~pymc_marketing.mmm.incrementality.Incrementality` method returns,
     so that each public method chooses its own layout without re-deriving what
     the evaluation established: a dense matrix of bands for
-    :meth:`~Incrementality.split_incremental_contribution_over_time` and the
+    :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time` and the
     allocation estimand, and current and future value per period for
-    :meth:`~Incrementality.split_incremental_contribution_current_future`.
+    :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_current_future`.
 
     Parameters
     ----------
@@ -133,7 +133,7 @@ class PeriodResults[R]:
         the linear predictor, or there was nothing to check.
     complete : list of bool or None
         Per period, whether the dates it sums hold all of the carryover of what
-        the request reads; see :func:`~pymc_marketing.mmm.incrementality.periods._carryover_cut`.  ``None``
+        the request reads; see :func:`~pymc_marketing.mmm.incrementality.periods.carryover_cut`.  ``None``
         for a request that reads no mediator.
     """
 
@@ -150,7 +150,7 @@ class PeriodResults[R]:
     complete: list[bool] | None
 
 
-def _label(
+def label(
     results: PeriodResults[xr.DataArray],
     *,
     quantity: str,
@@ -216,7 +216,7 @@ def _label(
     )
 
 
-def _mark_complete(
+def mark_complete(
     result: xr.DataArray, complete: Sequence[bool] | None, frequency: Frequency
 ) -> xr.DataArray:
     """Attach the ``complete`` coordinate of a request that reads a mediator.
@@ -246,7 +246,7 @@ def _mark_complete(
     )
 
 
-def _stack_period_arrays(
+def stack_period_arrays(
     periods: Sequence[xr.DataArray], frequency: Frequency
 ) -> xr.DataArray:
     """Stack one result's periods into one array, one ``date`` per period.

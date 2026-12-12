@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import logging
-import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -46,7 +45,7 @@ class _DropSamplingLine(logging.Filter):
 
 
 @contextmanager
-def _quiet_posterior_predictive_log() -> Iterator[None]:
+def quiet_posterior_predictive_log() -> Iterator[None]:
     """Hold back pymc's ``Sampling: [...]`` line around an internal call.
 
     :meth:`~pymc_marketing.mmm.components.base.Transformation.sample_curve`
@@ -68,7 +67,7 @@ def _quiet_posterior_predictive_log() -> Iterator[None]:
         logger.removeFilter(dropper)
 
 
-def _transformation_parameters(
+def transformation_parameters(
     posterior: xr.Dataset,
     transformation: AdstockTransformation | SaturationTransformation,
 ) -> xr.Dataset:
@@ -124,7 +123,7 @@ def subsample_draws_per_chain(
     subsample is a block of *dataset* under its own ``chain`` and ``draw``
     labels: a result computed from it lines up with *dataset* by label.
 
-    The :class:`Incrementality` methods subsample the posterior with it.
+    The :class:`~pymc_marketing.mmm.incrementality.Incrementality` methods subsample the posterior with it.
     Called on the model's posterior with the ``num_samples`` and integer
     ``random_state`` passed to one of those methods, it returns the draws that
     method computes from, so other readouts computed on it pair with that
@@ -214,28 +213,7 @@ def subsample_draws_per_chain(
     return dataset.isel(draw=positions)
 
 
-def _subsample_draws_per_chain(
-    dataset: xr.Dataset,
-    *,
-    num_samples: int | None,
-    random_state: RandomState | Generator | None = None,
-) -> xr.Dataset:
-    """Warn that this name is deprecated, then call :func:`subsample_draws_per_chain`."""
-    # Both names are re-exported from the package, which is the path a
-    # caller imports them from; this module is where they happen to live.
-    public = "pymc_marketing.mmm.incrementality"
-    warnings.warn(
-        f"{public}._subsample_draws_per_chain is deprecated and will be removed "
-        f"in a future release; use {public}.subsample_draws_per_chain.",
-        FutureWarning,
-        stacklevel=2,
-    )
-    return subsample_draws_per_chain(
-        dataset, num_samples=num_samples, random_state=random_state
-    )
-
-
-def _missing_variables(
+def missing_variables(
     transformation: AdstockTransformation | SaturationTransformation,
     posterior: xr.Dataset,
 ) -> list[str]:
@@ -263,7 +241,7 @@ def _missing_variables(
     ]
 
 
-def _channel_data_in_model_order(fitted: FittedState) -> xr.DataArray:
+def channel_data_in_model_order(fitted: FittedState) -> xr.DataArray:
     """Return the channel data with each labeled dim in the model's coord order.
 
     The draws are read in the model's order, and a reloaded model's coords
@@ -279,7 +257,7 @@ def _channel_data_in_model_order(fitted: FittedState) -> xr.DataArray:
     return ordered[name]
 
 
-def _posterior_in_data_order(fitted: FittedState, posterior: xr.Dataset) -> xr.Dataset:
+def posterior_in_data_order(fitted: FittedState, posterior: xr.Dataset) -> xr.Dataset:
     """Return ``posterior`` laid out as PyMC reads it next to ``constant_data``.
 
     The closed form and the allocation shares evaluate the saturation and

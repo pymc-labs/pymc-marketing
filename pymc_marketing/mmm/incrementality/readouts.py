@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from pymc_marketing.mmm.incrementality.periods import _current_window_end, _tail_dates
+from pymc_marketing.mmm.incrementality.periods import current_window_end, tail_dates
 from pymc_marketing.mmm.incrementality.reducers import IncrementalReducer
 from pymc_marketing.names.mmm import Dim
 
@@ -82,7 +82,7 @@ class ReadoutContext:
 class PeriodReadout[B, R](ABC):
     """What one public output keeps of each period's increment.
 
-    :class:`Incrementality` reduces the counterfactual one block of samples at
+    :class:`~pymc_marketing.mmm.incrementality.Incrementality` reduces the counterfactual one block of samples at
     a time, and the readout decides what is kept at each step:
 
     1. :meth:`reduce_move` converts one period's change in the linear
@@ -193,8 +193,8 @@ class PeriodReadout[B, R](ABC):
 class PeriodTotal(PeriodReadout[xr.DataArray, xr.DataArray]):
     """Each period's increment summed over its evaluation dates.
 
-    What the totals report: :meth:`Incrementality.compute_incremental_contribution`,
-    :meth:`Incrementality.compute_joint_incremental_contribution` and the
+    What the totals report: :meth:`~pymc_marketing.mmm.incrementality.Incrementality.compute_incremental_contribution`,
+    :meth:`~pymc_marketing.mmm.incrementality.Incrementality.compute_joint_incremental_contribution` and the
     methods built on them, and every mediator's movement.  A period gets dims
     ``(date, chain, draw, *out_dims)``, with ``date`` of length one, the
     period end.
@@ -227,7 +227,7 @@ class PeriodTotal(PeriodReadout[xr.DataArray, xr.DataArray]):
 class PeriodBand(PeriodReadout[xr.DataArray, xr.DataArray]):
     """Each period's increment on every date it lands on.
 
-    What :meth:`Incrementality.split_incremental_contribution_over_time` lays
+    What :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time` lays
     out as a matrix, for either estimand.  A period gets dims
     ``(chain, draw, realization_date, *out_dims)``: its evaluated dates,
     extended past the fitted axis as far as the carryover reaches, with a
@@ -276,7 +276,7 @@ class CurrentFuture(NamedTuple):
 class PeriodCurrentFuture(PeriodReadout[xr.Dataset, CurrentFuture]):
     """Each period's increment split into its current and future value.
 
-    What :meth:`Incrementality.split_incremental_contribution_current_future`
+    What :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_current_future`
     reports.  Each block's band is split as soon as it is reduced, so only the
     two sums are held across blocks, never a band.  Each sum runs along
     ``realization_date`` alone, so splitting block by block adds the same
@@ -313,7 +313,7 @@ class PeriodCurrentFuture(PeriodReadout[xr.Dataset, CurrentFuture]):
             skips ``NaN``: an unobserved date is carryover the model has and
             the data cannot show, not a zero.
         """
-        current_end = _current_window_end(
+        current_end = current_window_end(
             window.end, lags=self.lags, freq_offset=context.freq_offset
         )
         realization = increment.indexes["realization_date"]
@@ -346,13 +346,13 @@ class PeriodCurrentFuture(PeriodReadout[xr.Dataset, CurrentFuture]):
             The period's current and future value, and whether its carryover
             is fully observed.
         """
-        tail = _tail_dates(
+        tail = tail_dates(
             window=window,
             dates=context.dates,
             tail_lags=context.tail_lags,
             freq_offset=context.freq_offset,
         )
-        current_end = _current_window_end(
+        current_end = current_window_end(
             window.end, lags=self.lags, freq_offset=context.freq_offset
         )
         sums = context.in_reported_order(increment)
@@ -398,8 +398,8 @@ def _append_unobserved_tail(
     loses the mass that falls before the first fitted date, which no date
     on the axis can label, so ``observed`` does not mark it.  Every mode
     other than ``ConvMode.After`` is evaluated on the full axis, and
-    :meth:`split_incremental_contribution_current_future` refuses those
-    modes.
+    :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_current_future`
+    refuses those modes.
 
     Parameters
     ----------
@@ -422,7 +422,7 @@ def _append_unobserved_tail(
         *band* with the unobserved dates appended and a boolean
         ``observed`` coordinate on ``realization_date``.
     """
-    tail = _tail_dates(
+    tail = tail_dates(
         window=window, dates=dates, tail_lags=tail_lags, freq_offset=freq_offset
     )
     realization = band.indexes["realization_date"].append(tail)

@@ -24,32 +24,32 @@ import xarray as xr
 
 from pymc_marketing.data.idata.schema import Frequency
 from pymc_marketing.mmm.incrementality.carryover import (
-    _carryover_band_to_matrix,
-    _finish_allocation_matrix,
-    _on_fitted_dates,
-    _row_of_dates,
-    _scatter_by_cohort,
+    carryover_band_to_matrix,
+    finish_allocation_matrix,
+    on_fitted_dates,
+    row_of_dates,
+    scatter_by_cohort,
 )
 from pymc_marketing.mmm.incrementality.fitted import FittedState
 from pymc_marketing.mmm.incrementality.guards import (
     ALLOCATION_REQUIREMENT,
-    _refuse_dedicated_rows,
-    _refuse_unbounded_reach,
-    _refuse_unsupported_allocation,
+    refuse_dedicated_rows,
+    refuse_unbounded_reach,
+    refuse_unsupported_allocation,
 )
 from pymc_marketing.mmm.incrementality.kernel import (
-    _adstock_kernel,
-    _adstock_terms,
-    _is_builtin_adstock,
+    adstock_kernel,
+    adstock_terms,
+    is_builtin_adstock,
     kernel_trailing_lags,
 )
 from pymc_marketing.mmm.incrementality.periods import (
-    _create_period_groups,
-    _validate_input,
+    create_period_groups,
+    validate_input,
 )
-from pymc_marketing.mmm.incrementality.pipeline import _compute_increments
+from pymc_marketing.mmm.incrementality.pipeline import compute_increments
 from pymc_marketing.mmm.incrementality.posterior import (
-    _posterior_in_data_order,
+    posterior_in_data_order,
     subsample_draws_per_chain,
 )
 from pymc_marketing.mmm.incrementality.readouts import PeriodBand
@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from numpy.random import Generator, RandomState
 
 
-def _split_allocation(
+def split_allocation(
     fitted: FittedState,
     *,
     frequency: Frequency,
@@ -75,8 +75,9 @@ def _split_allocation(
 ) -> xr.DataArray:
     """Build the ``estimand="allocation"`` matrix.
 
-    The body of :meth:`split_incremental_contribution_over_time` for the
-    allocation estimand; see there for the definition and the layout.  What
+    The body of
+    :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`
+    for the allocation estimand; see there for the definition and the layout.  What
     the model's structure rules out is refused before anything is
     evaluated; what only the spend probe can establish (an effect that dies out within the fitted dates,
     channels that do not mix) is refused after the probe and before any
@@ -85,7 +86,7 @@ def _split_allocation(
     Parameters
     ----------
     frequency, start_date, end_date, num_samples, random_state, central_tendency
-        As in :meth:`split_incremental_contribution_over_time`.
+        As in :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`.
     method : str
         Echoed into the result's attributes.
     counterfactual_spend_factor : float
@@ -94,7 +95,7 @@ def _split_allocation(
     Returns
     -------
     xr.DataArray
-        As :meth:`split_incremental_contribution_over_time`, with
+        As :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`, with
         ``realization_date`` restricted to the fitted dates and a ``complete``
         coordinate on ``spend_date``.
 
@@ -113,14 +114,14 @@ def _split_allocation(
         could not establish that each channel's column depends on that
         channel's spend alone.
     """
-    _refuse_unsupported_allocation(fitted, counterfactual_spend_factor)
+    refuse_unsupported_allocation(fitted, counterfactual_spend_factor)
 
-    start_ts, end_ts = _validate_input(fitted, start_date, end_date)
-    periods = _create_period_groups(fitted.data.dates, start_ts, end_ts, frequency)
+    start_ts, end_ts = validate_input(fitted, start_date, end_date)
+    periods = create_period_groups(fitted.data.dates, start_ts, end_ts, frequency)
 
     # One subset for both computations below: drawing twice from a
     # Generator would give each a different one.
-    posterior_sub = _posterior_in_data_order(
+    posterior_sub = posterior_in_data_order(
         fitted,
         subsample_draws_per_chain(
             fitted.idata.posterior.dataset,
@@ -135,11 +136,11 @@ def _split_allocation(
     # What the kernel alone can refuse is refused before the evaluation.
     weights = None
     if whole_axis:
-        weights = _adstock_kernel(fitted, posterior_sub, divides=True)
-    elif not _is_builtin_adstock(fitted.model.adstock):
+        weights = adstock_kernel(fitted, posterior_sub, divides=True)
+    elif not is_builtin_adstock(fitted.model.adstock):
         # Nothing divides by the adstocked spend here, but the cohorts only
         # separate if the adstock is a linear convolution.
-        _adstock_kernel(fitted, posterior_sub, divides=False)
+        adstock_kernel(fitted, posterior_sub, divides=False)
     increments = _allocation_increments(
         fitted,
         frequency="all_time" if whole_axis else frequency,
@@ -149,7 +150,7 @@ def _split_allocation(
         central_tendency=central_tendency,
     )
     max_lag = increments.reach.max_lag
-    if max_lag is None:  # pragma: no cover - _refuse_unbounded_reach ran
+    if max_lag is None:  # pragma: no cover - refuse_unbounded_reach ran
         raise ValueError("An unbounded reach reached the allocation.")
 
     if weights is not None:
@@ -166,7 +167,7 @@ def _split_allocation(
         rule = "separable_cohorts"
         # Saturation runs before the adstock, so each cohort's response is
         # its own and the counterfactual already adds up by column.
-        matrix = _carryover_band_to_matrix(increments, frequency=frequency)
+        matrix = carryover_band_to_matrix(increments, frequency=frequency)
         # A row is complete when no part of its carryover was left past the
         # fitted dates, which is what the band's unobserved tail records.
         complete = [
@@ -175,9 +176,9 @@ def _split_allocation(
                 matrix.coords["observed"].all("realization_date").values
             )
         ]
-        matrix = _on_fitted_dates(fitted, matrix)
+        matrix = on_fitted_dates(fitted, matrix)
 
-    return _finish_allocation_matrix(
+    return finish_allocation_matrix(
         fitted,
         matrix,
         complete,
@@ -212,15 +213,15 @@ def _allocation_increments(
     posterior : xr.Dataset
         The already subsampled posterior, shared with the shares.
     central_tendency : {"median", "mean"}
-        As in :meth:`split_incremental_contribution_over_time`.
+        As in :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`.
 
     Returns
     -------
     PeriodIncrements
-        Each period's per-date band, as :meth:`~pymc_marketing.mmm.incrementality.pipeline._compute_increments` with
+        Each period's per-date band, as :func:`~pymc_marketing.mmm.incrementality.pipeline.compute_increments` with
         :class:`~pymc_marketing.mmm.incrementality.readouts.PeriodBand`.
     """
-    return _compute_increments(
+    return compute_increments(
         fitted,
         scope="per_channel",
         frequency=frequency,
@@ -233,7 +234,7 @@ def _allocation_increments(
         central_tendency=central_tendency,
         readout=PeriodBand(),
         validate_reach=partial(
-            _refuse_unbounded_reach,
+            refuse_unbounded_reach,
             requirement=ALLOCATION_REQUIREMENT,
             kernel_lags=kernel_trailing_lags(
                 fitted.model.adstock.l_max, fitted.model.adstock.mode
@@ -241,7 +242,7 @@ def _allocation_increments(
         ),
         posterior=posterior,
         validate_dedicated_rows=partial(
-            _refuse_dedicated_rows, requirement=ALLOCATION_REQUIREMENT
+            refuse_dedicated_rows, requirement=ALLOCATION_REQUIREMENT
         ),
     )
 
@@ -313,7 +314,7 @@ def _allocate_by_shares(
         channel, *custom_dims)`` with an ``observed`` coordinate.
     weights : xr.DataArray
         The adstock's kernel at the draws *contribution* was computed at,
-        from :meth:`~pymc_marketing.mmm.incrementality.kernel._adstock_kernel`.
+        from :func:`~pymc_marketing.mmm.incrementality.kernel.adstock_kernel`.
     periods : list of tuple
         ``(start, end)`` of each spend period, the rows of the result.
     frequency : Frequency
@@ -325,7 +326,7 @@ def _allocate_by_shares(
         Dims ``(chain, draw, spend_date, realization_date, channel,
         *custom_dims)``, ``realization_date`` being the fitted dates, with
         ``period_start`` and ``observed`` coordinates as
-        :meth:`~pymc_marketing.mmm.incrementality.carryover._carryover_band_to_matrix`.  ``spend_date`` is a scalar
+        :func:`~pymc_marketing.mmm.incrementality.carryover.carryover_band_to_matrix`.  ``spend_date`` is a scalar
         coordinate for a single ``"all_time"`` period.
     """
     out_dims = tuple(
@@ -358,14 +359,14 @@ def _allocate_by_shares(
     )
     spend = fitted.data.get_channel_data().sel(in_total_order)
 
-    adstocked = sum(_adstock_terms(weights, spend))
+    adstocked = sum(adstock_terms(weights, spend))
     positive = adstocked > 0
     # The contribution per unit of adstocked spend: each cohort's entry is
     # this times its own term.  A NaN contribution on a date with spend
     # still comes through as NaN.
     per_unit = (total / adstocked.where(positive)).where(positive, 0.0)
 
-    row_of = _row_of_dates(dates, periods)
+    row_of = row_of_dates(dates, periods)
     values = np.zeros(
         (
             total.sizes["chain"],
@@ -376,9 +377,9 @@ def _allocate_by_shares(
         ),
         dtype=total.dtype,
     )
-    for lag, term in enumerate(_adstock_terms(weights, spend)):
+    for lag, term in enumerate(adstock_terms(weights, spend)):
         landed = per_unit * term
-        _scatter_by_cohort(
+        scatter_by_cohort(
             values,
             landed.transpose("chain", "draw", Dim.DATE, *out_dims).values,
             row_of=row_of,

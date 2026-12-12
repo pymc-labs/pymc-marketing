@@ -31,7 +31,7 @@ from pymc_marketing.mmm.additive_effect import (
 )
 from pymc_marketing.mmm.counterfactual import CounterfactualEvaluator
 from pymc_marketing.mmm.incrementality import Incrementality
-from pymc_marketing.mmm.incrementality.periods import _create_period_groups
+from pymc_marketing.mmm.incrementality.periods import create_period_groups
 from pymc_marketing.mmm.link import LinkFunction
 from pymc_marketing.mmm.transformers import ConvMode
 from pymc_marketing.model_graph import deterministics_to_flat
@@ -137,7 +137,7 @@ def compute_ground_truth_incremental_by_period(
     incr = mmm.incrementality
     start_date = dates[0] if start_date is None else pd.Timestamp(start_date)
     end_date = dates[-1] if end_date is None else pd.Timestamp(end_date)
-    periods = _create_period_groups(incr.data.dates, start_date, end_date, frequency)
+    periods = create_period_groups(incr.data.dates, start_date, end_date, frequency)
 
     # Evaluate baseline once (reused for all periods), always in original scale
     baseline_contrib = evaluate_channel_contribution(
@@ -270,9 +270,7 @@ def compute_log_link_ground_truth_by_period(
 
     start = dates[0] if start_date is None else pd.to_datetime(start_date)
     end = dates[-1] if end_date is None else pd.to_datetime(end_date)
-    periods = _create_period_groups(
-        mmm.incrementality.data.dates, start, end, frequency
-    )
+    periods = create_period_groups(mmm.incrementality.data.dates, start, end, frequency)
     if l_max is None:
         l_max = mmm.adstock.l_max
     freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
@@ -329,7 +327,7 @@ def source_spend(X, frequency, channels):
     """Total spend per channel per period, computed from the source frame.
 
     Independent of both the module and ``MMMIDataWrapper``.  A ROAS test whose
-    denominator comes from ``_aggregate_spend`` -- the very call the method under
+    denominator comes from ``aggregate_spend`` -- the very call the method under
     test makes -- verifies a division and nothing else, and would pass with an
     arbitrarily wrong numerator.
 
@@ -347,7 +345,7 @@ def source_spend(X, frequency, channels):
     xr.DataArray
         Dimensions ``("date", "channel")``, or ``("channel",)`` for
         ``"all_time"``.  Period labels are the period *ends*, matching
-        :meth:`Incrementality._create_period_groups`.
+        :func:`~pymc_marketing.mmm.incrementality.periods.create_period_groups`.
     """
     frame = X.set_index("date")[list(channels)]
     if frequency == "all_time":
@@ -450,8 +448,8 @@ def incrementality_lite():
     """Lightweight Incrementality stub for testing helpers without model fitting.
 
     Provides an ``Incrementality`` instance whose ``data`` and ``idata``
-    attributes are thin stubs — just enough for ``_validate_input``,
-    ``_create_period_groups``, and the static helper methods.  Avoids the
+    attributes are thin stubs — just enough for ``validate_input``,
+    ``create_period_groups``, and the static helper methods.  Avoids the
     expensive model-build + prior-sampling that ``simple_fitted_mmm`` requires.
 
     Returns ``(incr, l_max)`` tuple.
@@ -779,7 +777,7 @@ def oracle(mmm, *, frequency, factor=0.0, scope="per_channel", held=()) -> dict:
     """
     incr = mmm.incrementality
     dates = incr.data.dates
-    periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
+    periods = create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
     channels = list(mmm.channel_columns)
     keys = range(len(channels)) if scope == "per_channel" else [None]
     factual = response(mmm, mmm.model["channel_data"].get_value())

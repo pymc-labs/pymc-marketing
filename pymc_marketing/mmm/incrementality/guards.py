@@ -18,8 +18,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from pymc_marketing.mmm.incrementality.fitted import FittedState
-from pymc_marketing.mmm.incrementality.kernel import _is_builtin_adstock
-from pymc_marketing.mmm.incrementality.posterior import _missing_variables
+from pymc_marketing.mmm.incrementality.kernel import is_builtin_adstock
+from pymc_marketing.mmm.incrementality.posterior import missing_variables
 from pymc_marketing.mmm.link import LinkFunction
 from pymc_marketing.mmm.spend_reach import resolve_channel_dependent_effects
 from pymc_marketing.mmm.transformers import ConvMode
@@ -34,7 +34,7 @@ ALLOCATION_REQUIREMENT = "estimand='allocation'"
 CLOSED_FORM_REQUIREMENT = "method='closed_form'"
 
 
-def _refuse_unbounded_reach(
+def refuse_unbounded_reach(
     reach: SpendReach, *, kernel_lags: int, requirement: str
 ) -> None:
     """Refuse a reach that runs further than the adstock kernel.
@@ -81,7 +81,7 @@ def _refuse_unbounded_reach(
         )
 
 
-def _refuse_dedicated_rows(needs_dedicated_rows: bool, *, requirement: str) -> None:
+def refuse_dedicated_rows(needs_dedicated_rows: bool, *, requirement: str) -> None:
     """Refuse a result whose per-channel columns are not each channel's own.
 
     Passed as ``validate_dedicated_rows`` with *requirement* bound.  A
@@ -111,7 +111,7 @@ def _refuse_dedicated_rows(needs_dedicated_rows: bool, *, requirement: str) -> N
         )
 
 
-def _validate_closed_form_reach(
+def validate_closed_form_reach(
     reach: SpendReach, *, kernel_lags: int, lags: int | None
 ) -> None:
     """Refuse a reach the closed form cannot be read from.
@@ -132,14 +132,14 @@ def _validate_closed_form_reach(
     ValueError
         If *lags* is past the measured reach.
     """
-    _refuse_unbounded_reach(
+    refuse_unbounded_reach(
         reach, kernel_lags=kernel_lags, requirement=CLOSED_FORM_REQUIREMENT
     )
     if lags is not None:
-        _check_reach_supports_split(reach, lags=lags)
+        check_reach_supports_split(reach, lags=lags)
 
 
-def _refuse_unsupported_closed_form(fitted: FittedState) -> None:
+def refuse_unsupported_closed_form(fitted: FittedState) -> None:
     r"""Refuse what the closed form is not exact for, from the model alone.
 
     ``method="closed_form"`` reads each cohort's response as
@@ -178,7 +178,7 @@ def _refuse_unsupported_closed_form(fitted: FittedState) -> None:
         fitted, CLOSED_FORM_REQUIREMENT, hint="  Use method='pipeline'."
     )
 
-    if not _is_builtin_adstock(fitted.model.adstock):
+    if not is_builtin_adstock(fitted.model.adstock):
         raise NotImplementedError(
             "method='closed_form' needs one of the library's adstocks, whose "
             "kernels are known to be linear convolutions, got "
@@ -253,7 +253,7 @@ def _refuse_non_separable_route(
         )
 
 
-def _refuse_allocation_spend_factor(counterfactual_spend_factor: float) -> None:
+def refuse_allocation_spend_factor(counterfactual_spend_factor: float) -> None:
     """Refuse an allocation against anything but zero spend.
 
     Parameters
@@ -275,15 +275,15 @@ def _refuse_allocation_spend_factor(counterfactual_spend_factor: float) -> None:
         )
 
 
-def _refuse_unsupported_allocation(
+def refuse_unsupported_allocation(
     fitted: FittedState, counterfactual_spend_factor: float
 ) -> None:
     """Refuse what the allocation is not defined for, from the model alone.
 
     Every check here reads the model's structure, so none of them needs an
     evaluation.  The ones that need the spend probe run inside
-    :meth:`~pymc_marketing.mmm.incrementality.pipeline._compute_increments`, through :func:`_refuse_unbounded_reach` and
-    :func:`_refuse_dedicated_rows`.
+    :func:`~pymc_marketing.mmm.incrementality.pipeline.compute_increments`, through :func:`refuse_unbounded_reach` and
+    :func:`refuse_dedicated_rows`.
 
     Parameters
     ----------
@@ -300,7 +300,7 @@ def _refuse_unsupported_allocation(
         ``mu_effect``; and, with ``adstock_first=True``, for negative
         channel data.
     """
-    _refuse_allocation_spend_factor(counterfactual_spend_factor)
+    refuse_allocation_spend_factor(counterfactual_spend_factor)
     _refuse_non_separable_route(fitted, ALLOCATION_REQUIREMENT)
 
     if fitted.model.adstock_first:
@@ -308,7 +308,7 @@ def _refuse_unsupported_allocation(
 
     # The kernel is sampled whenever the shares need it or a custom adstock
     # has to be checked for linearity.
-    if fitted.model.adstock_first or not _is_builtin_adstock(fitted.model.adstock):
+    if fitted.model.adstock_first or not is_builtin_adstock(fitted.model.adstock):
         _refuse_missing_parameters(fitted, "adstock")
 
 
@@ -358,7 +358,7 @@ def _refuse_missing_parameters(
     ValueError
         If a random parameter of *component* is not in the posterior.
     """
-    missing = _missing_variables(
+    missing = missing_variables(
         getattr(fitted.model, component), fitted.idata.posterior.dataset
     )
     if missing:
@@ -368,7 +368,7 @@ def _refuse_missing_parameters(
         )
 
 
-def _check_reach_supports_split(reach: SpendReach, *, lags: int) -> None:
+def check_reach_supports_split(reach: SpendReach, *, lags: int) -> None:
     """Refuse a current/future split the measured reach cannot support.
 
     Parameters

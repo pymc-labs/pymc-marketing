@@ -38,6 +38,6 @@ class FittedState(Protocol):
     idata: xr.DataTree
 
     @property
-    def _data_fingerprint(self) -> tuple | None:
+    def data_fingerprint(self) -> tuple | None:
         """Fingerprint of the constant data the evaluator cache is keyed by."""
         ...

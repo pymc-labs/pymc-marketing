@@ -28,11 +28,11 @@ import xarray as xr
 from pymc_marketing.data.idata.schema import Frequency
 from pymc_marketing.mmm.counterfactual import CounterfactualScenarios, Estimand
 from pymc_marketing.mmm.incrementality.fitted import FittedState
-from pymc_marketing.mmm.incrementality.periods import _carryover_cut
-from pymc_marketing.mmm.incrementality.posterior import _channel_data_in_model_order
+from pymc_marketing.mmm.incrementality.periods import carryover_cut
+from pymc_marketing.mmm.incrementality.posterior import channel_data_in_model_order
 from pymc_marketing.mmm.incrementality.preparation import (
     PreparedEvaluation,
-    _prepare_evaluation,
+    prepare_evaluation,
 )
 from pymc_marketing.mmm.incrementality.readouts import (
     PeriodReadout,
@@ -42,7 +42,7 @@ from pymc_marketing.mmm.incrementality.readouts import (
 from pymc_marketing.mmm.incrementality.reducers import CentralTendency
 from pymc_marketing.mmm.incrementality.reduction import (
     PeriodReduction,
-    _compute_period_increments,
+    compute_period_increments,
 )
 from pymc_marketing.mmm.incrementality.results import (
     PathReads,
@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from pymc_marketing.mmm.spend_reach import SpendReach
 
 
-def _compute_increments[R](
+def compute_increments[R](
     fitted: FittedState,
     *,
     scope: Estimand,
@@ -137,7 +137,7 @@ def _compute_increments[R](
         If the link has no reducer, a channel-dependent ``mu_effect`` has
         not opted in, or the posterior holds a spend path fixed.
     """
-    results = _compute_results(
+    results = compute_results(
         fitted,
         scope=scope,
         frequency=frequency,
@@ -161,7 +161,7 @@ def _compute_increments[R](
     )
 
 
-def _compute_results[R](
+def compute_results[R](
     fitted: FittedState,
     *,
     scope: Estimand,
@@ -190,19 +190,19 @@ def _compute_results[R](
     the order of the effects, and is checked by the probe.  A request for
     the direct or the mediated path also evaluates actual spend on each
     period's window and checks its accounting on its own rows; see
-    :meth:`~pymc_marketing.mmm.incrementality.reduction._check_rows`.
+    :func:`~pymc_marketing.mmm.incrementality.reduction._check_rows`.
 
     Parameters
     ----------
     scope, frequency, start_date, end_date, include_carryover, num_samples
-        As in :meth:`_compute_increments`.
+        As in :func:`compute_increments`.
     random_state, counterfactual_spend_factor, central_tendency
-        As in :meth:`_compute_increments`.
+        As in :func:`compute_increments`.
     validate_reach, posterior, validate_dedicated_rows
-        As in :meth:`_compute_increments`.
+        As in :func:`compute_increments`.
     readout : PeriodReadout
         What each wanted path keeps of every period: its total
-        (:class:`~pymc_marketing.mmm.incrementality.readouts.PeriodTotal`), or as in :meth:`_compute_increments`.  A
+        (:class:`~pymc_marketing.mmm.incrementality.readouts.PeriodTotal`), or as in :func:`compute_increments`.  A
         mediator's movement is a total whatever the readout.
     reads : PathReads, optional
         The paths to reduce and the mediators to read.
@@ -215,14 +215,14 @@ def _compute_results[R](
     Raises
     ------
     ValueError
-        As in :meth:`~pymc_marketing.mmm.incrementality.preparation._prepare_evaluation`; or, for a path request, if an
+        As in :func:`~pymc_marketing.mmm.incrementality.preparation.prepare_evaluation`; or, for a path request, if an
         accounted term takes another value on a window than on the full
         date axis with spend unchanged.
     NotImplementedError
-        As in :meth:`~pymc_marketing.mmm.incrementality.preparation._prepare_evaluation`; or, for a path request, if the
+        As in :func:`~pymc_marketing.mmm.incrementality.preparation.prepare_evaluation`; or, for a path request, if the
         accounted terms do not reproduce the predictor's move on a row.
     """
-    prepared = _prepare_evaluation(
+    prepared = prepare_evaluation(
         fitted,
         frequency=frequency,
         start_date=start_date,
@@ -364,7 +364,7 @@ def _model_coords(fitted: FittedState) -> dict[str, np.ndarray]:
     The evaluator computes every node in that order, so a change in the
     linear predictor is labelled with these coordinates.
     """
-    channel_data = _channel_data_in_model_order(fitted)
+    channel_data = channel_data_in_model_order(fitted)
     return {
         dim: channel_data.coords[dim].values
         for dim in [Dim.CHANNEL, *fitted.model.dims]
@@ -382,7 +382,7 @@ def _reduce_in_sample_blocks(
     block of the counterfactual is held.  The iterator is closed on the way
     out, so even after an error the evaluator is bound to the request's
     draws again, as ``iter_counterfactual`` promises.  The cache does not
-    rely on that: :meth:`~pymc_marketing.mmm.incrementality.preparation._probe_reach` rebinds on every hit.
+    rely on that: :func:`~pymc_marketing.mmm.incrementality.preparation._probe_reach` rebinds on every hit.
 
     Parameters
     ----------
@@ -414,7 +414,7 @@ def _reduce_in_sample_blocks(
         for block in blocks:
             # A slice, so the baseline's share of the block is a view.
             samples = block.samples
-            periods = _compute_period_increments(
+            periods = compute_period_increments(
                 windows=windows,
                 scenarios=scenarios,
                 baseline={
@@ -487,7 +487,7 @@ def _finish_periods(
     Parameters
     ----------
     per_period : dict
-        What :meth:`_reduce_in_sample_blocks` returned.  Emptied as it is
+        What :func:`_reduce_in_sample_blocks` returned.  Emptied as it is
         read.
     prepared : PreparedEvaluation
         The request's evaluation.
@@ -596,7 +596,7 @@ def _complete_marks(
     Returns
     -------
     list of bool
-        One mark per period; see :meth:`~pymc_marketing.mmm.incrementality.periods._carryover_cut`.
+        One mark per period; see :func:`~pymc_marketing.mmm.incrementality.periods.carryover_cut`.
     """
     probed = prepared.probed
     # What the channel-dependent effects declare beyond the model's own
@@ -628,7 +628,7 @@ def _complete_marks(
         not include_carryover
         or (
             lags is not None
-            and not _carryover_cut(
+            and not carryover_cut(
                 window=window,
                 dates=fitted.data.dates,
                 lags=lags,

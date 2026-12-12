@@ -2731,7 +2731,6 @@
     "tests/mmm/incrementality/test_posterior.py::TestSubsampleDraws::test_refuses_fewer_than_one_draw[0-flattened]": 0.000502938999716207,
     "tests/mmm/incrementality/test_posterior.py::TestSubsampleDraws::test_refuses_fewer_than_one_draw[0-per_chain]": 0.0006042810000508325,
     "tests/mmm/incrementality/test_posterior.py::TestSubsampleDraws::test_rounding_up_to_every_draw_returns_the_posterior": 0.00035744900014833547,
-    "tests/mmm/incrementality/test_posterior.py::TestSubsampleDraws::test_the_private_name_warns": 0.0016148769996107148,
     "tests/mmm/incrementality/test_ratios.py::TestConvenienceFunctions::test_contribution_over_spend_handles_zero_spend": 0.38695024999969974,
     "tests/mmm/incrementality/test_ratios.py::TestConvenienceFunctions::test_contribution_over_spend_matches_the_oracle[all_time]": 0.5377634200001467,
     "tests/mmm/incrementality/test_ratios.py::TestConvenienceFunctions::test_contribution_over_spend_matches_the_oracle[monthly]": 0.9718457999999828,

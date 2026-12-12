@@ -36,8 +36,8 @@ from pymc_marketing.mmm.counterfactual import CounterfactualEvaluator
 from pymc_marketing.mmm.incrementality import kernel as kernel_module
 from pymc_marketing.mmm.incrementality import posterior as posterior_module
 from pymc_marketing.mmm.incrementality.kernel import (
-    _adstock_kernel,
     _adstock_parameters,
+    adstock_kernel,
 )
 from pymc_marketing.serialization import serialization
 from tests.mmm.incrementality.conftest import (
@@ -547,7 +547,7 @@ class TestAllocationEstimand:
         logger = logging.getLogger("pymc.sampling.forward")
 
         with caplog.at_level(logging.INFO, logger=logger.name):
-            with posterior_module._quiet_posterior_predictive_log():
+            with posterior_module.quiet_posterior_predictive_log():
                 logger.info("Sampling: [x]")
                 logger.info("something else")
 
@@ -782,8 +782,8 @@ class TestAllocationInputGuards:
         assert set(kept.data_vars) == {"adstock_alpha", "adstock_alpha_alpha"}
         assert set(pruned.data_vars) == {"adstock_alpha"}
         xr.testing.assert_allclose(
-            _adstock_kernel(incrementality, posterior, divides=True),
-            _adstock_kernel(
+            adstock_kernel(incrementality, posterior, divides=True),
+            adstock_kernel(
                 incrementality, posterior.drop_vars("adstock_alpha_alpha"), divides=True
             ),
         )
@@ -986,5 +986,5 @@ class TestAllocationInputGuards:
         assert not any("homogeneity" in n for n in json.loads(matrix.attrs["warnings"]))
 
     def test_a_subclass_of_a_built_in_adstock_is_not_built_in(self):
-        assert kernel_module._is_builtin_adstock(GeometricAdstock(l_max=2))
-        assert not kernel_module._is_builtin_adstock(DoubledGeometric(l_max=2))
+        assert kernel_module.is_builtin_adstock(GeometricAdstock(l_max=2))
+        assert not kernel_module.is_builtin_adstock(DoubledGeometric(l_max=2))

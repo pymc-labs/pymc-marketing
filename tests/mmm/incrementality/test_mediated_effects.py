@@ -25,7 +25,7 @@ from pydantic import ValidationError
 from pymc_marketing.mmm.additive_effect import IncrementalitySpec
 from pymc_marketing.mmm.counterfactual import CounterfactualEvaluator, EvaluationWindows
 from pymc_marketing.mmm.incrementality import preparation as preparation_module
-from pymc_marketing.mmm.incrementality.periods import _create_period_groups
+from pymc_marketing.mmm.incrementality.periods import create_period_groups
 from pymc_marketing.mmm.incrementality.preparation import _probe_reach
 from pymc_marketing.mmm.spend_reach import (
     LINEAR_PREDICTOR,
@@ -799,9 +799,7 @@ class TestMediatedMuEffects:
         incr, l_max = incrementality_lite
         dates = incr.data.dates
         freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
-        periods = _create_period_groups(
-            incr.data.dates, dates[0], dates[-1], "original"
-        )
+        periods = create_period_groups(incr.data.dates, dates[0], dates[-1], "original")
         windows = EvaluationWindows.build(
             periods=periods, dates=dates, l_max=l_max, freq_offset=freq_offset
         )
@@ -823,7 +821,7 @@ class TestMediatedMuEffects:
         dates = incr.data.dates
         freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
         baseline_array = incr.data.get_channel_spend().values
-        periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
+        periods = create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
         windows = EvaluationWindows.build(
             periods=periods, dates=dates, l_max=l_max, freq_offset=freq_offset
         )

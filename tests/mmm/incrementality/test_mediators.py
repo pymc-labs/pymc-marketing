@@ -27,9 +27,9 @@ from pymc_marketing.mmm import MMM, GeometricAdstock, LogisticSaturation
 from pymc_marketing.mmm.additive_effect import IncrementalitySpec, MediatorSpec
 from pymc_marketing.mmm.estimand_label import EstimandLabel
 from pymc_marketing.mmm.incrementality import kernel_trailing_lags
-from pymc_marketing.mmm.incrementality.periods import _create_period_groups
+from pymc_marketing.mmm.incrementality.periods import create_period_groups
 from pymc_marketing.mmm.incrementality.pipeline import _carryover_lags
-from pymc_marketing.mmm.incrementality.spend import _aggregate_spend
+from pymc_marketing.mmm.incrementality.spend import aggregate_spend
 from pymc_marketing.mmm.spend_reach import SpendReach, TemporalReach
 from pymc_marketing.mmm.transformers import ConvMode
 from tests.mmm.conftest import (
@@ -65,7 +65,7 @@ def expected_complete(mmm, frequency, max_lag) -> list[bool]:
     """Per period, whether its last spend date plus *max_lag* dates is still fitted."""
     incr = mmm.incrementality
     dates = incr.data.dates
-    periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
+    periods = create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
     step = dates[1] - dates[0]
     return [
         bool(dates[dates <= end][-1] + max_lag * step <= dates[-1])
@@ -233,7 +233,7 @@ def movement_oracle(
     """The node's movement by brute force, laid out as the module's."""
     incr = mmm.incrementality
     dates = incr.data.dates
-    periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
+    periods = create_period_groups(incr.data.dates, dates[0], dates[-1], frequency)
     channels = list(mmm.channel_columns)
     keys = range(len(channels)) if scope == "per_channel" else [None]
     factual = response(mmm, mmm.model["channel_data"].get_value(), var=variable)
@@ -886,7 +886,7 @@ class TestInducedSpend:
         """Numerator and denominator are each the intervention's, on the same draws."""
         mmm = funnel_log_link_fitted_mmm
         incr = mmm.incrementality
-        spend = _aggregate_spend(incr, "all_time")
+        spend = aggregate_spend(incr, "all_time")
 
         roas = incr.contribution_over_spend(
             frequency="all_time", induced_spend=[LF_SPEND]
@@ -905,7 +905,7 @@ class TestInducedSpend:
     ):
         """Each method adds the induced movement to its own denominator."""
         incr = funnel_log_link_fitted_mmm.incrementality
-        spend = _aggregate_spend(incr, "monthly")
+        spend = aggregate_spend(incr, "monthly")
         raised = {"frequency": "monthly", "counterfactual_spend_factor": 1.05}
         total = incr.compute_incremental_contribution(**raised)
         induced = incr.compute_incremental_mediator(**raised, mediators=[LF_SPEND])

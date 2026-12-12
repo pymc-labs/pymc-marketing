@@ -292,8 +292,9 @@ def test_clv_new_customer_vars() -> None:
 
 
 def test_kept_aliases_keep_their_values() -> None:
-    from pymc_marketing.mmm import budget_optimizer, incrementality, link, spend_reach
+    from pymc_marketing.mmm import budget_optimizer, link, spend_reach
     from pymc_marketing.mmm.counterfactual import CounterfactualEvaluator
+    from pymc_marketing.mmm.incrementality import kernel
 
     assert spend_reach.CHANNEL_CONTRIBUTION == "channel_contribution"
     assert spend_reach.LINEAR_PREDICTOR == "mu"
@@ -303,6 +304,6 @@ def test_kept_aliases_keep_their_values() -> None:
     )
     assert budget_optimizer.MMM_CHANNEL_DATA_VAR == "channel_data"
     assert link.MU_ORIGINAL_SCALE == "mu_original_scale"
-    assert incrementality.LAG_DIM == "time since exposure"
+    assert kernel.LAG_DIM == "time since exposure"
     assert CounterfactualEvaluator.CHANNEL_DATA == "channel_data"
     assert CounterfactualEvaluator.TIME_INDEX == "time_index"

@@ -94,14 +94,14 @@ The counterfactual is applied to spend and evaluated on
 :math:`\mu_t = \text{base}_t + \sum_c v_{t,c}` -- not on the response
 scale.  Turning a change in :math:`v_{t,m}` into a change in
 :math:`\hat{Y}_t = \text{inv}(\mu_t)\,s` is link-dependent, and is the job
-of an :class:`IncrementalReducer`:
+of an :class:`~pymc_marketing.mmm.incrementality.reducers.IncrementalReducer`:
 
-* ``link="identity"`` (:class:`IdentityLinkReducer`) -- the response is
+* ``link="identity"`` (:class:`~pymc_marketing.mmm.incrementality.reducers.IdentityLinkReducer`) -- the response is
   additive in the media contributions, the base term cancels, and the
   increment is :math:`s \sum_t \Delta_{t,m}`.  Per-channel increments are
   independent of the baseline and of each other, and they sum to the total
   media increment.
-* ``link="log"`` (:class:`LogLinkReducer`) -- the response is
+* ``link="log"`` (:class:`~pymc_marketing.mmm.incrementality.reducers.LogLinkReducer`) -- the response is
   *multiplicative*, so the base term does **not** cancel and the increment
   is :math:`\sum_t \hat{Y}_t [\exp(\Delta_{t,m}) - 1]`.  Per-channel
   increments depend on the baseline, the controls and the other channels,
@@ -126,7 +126,7 @@ included in the increment, additively in the linear predictor:
 
     \Delta \mu_t = \Delta v_{t,m} + \sum_j \Delta e_{t,j}
 
-which is then handed to the same :class:`IncrementalReducer` as before.
+which is then handed to the same :class:`~pymc_marketing.mmm.incrementality.reducers.IncrementalReducer` as before.
 The reducers are untouched by mediation: they convert a change in the
 linear predictor into a change in the response, and do not care how many
 nodes that change was collected from.
@@ -335,33 +335,33 @@ from pymc_marketing.mmm.counterfactual import (
 )
 from pymc_marketing.mmm.estimand_label import PathEffect
 from pymc_marketing.mmm.evaluator_cache import constant_data_fingerprint
-from pymc_marketing.mmm.incrementality.allocation import _split_allocation
+from pymc_marketing.mmm.incrementality.allocation import split_allocation
 from pymc_marketing.mmm.incrementality.arguments import (
-    _induced_names,
-    _validate_horizon,
-    _validate_paths,
-    _validate_scope,
-    _validated_names,
+    induced_names,
+    validate_horizon,
+    validate_paths,
+    validate_scope,
+    validated_names,
 )
 from pymc_marketing.mmm.incrementality.carryover import (
     INCOMPLETE_SPLIT_NOTE,
-    _carryover_attrs,
-    _carryover_band_to_matrix,
-    _finish_counterfactual_matrix,
-    _stack_current_future,
+    carryover_attrs,
+    carryover_band_to_matrix,
+    finish_counterfactual_matrix,
+    stack_current_future,
 )
 from pymc_marketing.mmm.incrementality.closed_form import (
-    _current_future_closed_form,
-    _split_closed_form,
+    current_future_closed_form,
+    split_closed_form,
 )
 from pymc_marketing.mmm.incrementality.guards import (
-    _check_reach_supports_split,
-    _refuse_unsupported_closed_form,
+    check_reach_supports_split,
+    refuse_unsupported_closed_form,
 )
 from pymc_marketing.mmm.incrementality.kernel import kernel_trailing_lags
 from pymc_marketing.mmm.incrementality.pipeline import (
-    _compute_increments,
-    _compute_results,
+    compute_increments,
+    compute_results,
 )
 from pymc_marketing.mmm.incrementality.posterior import subsample_draws_per_chain
 from pymc_marketing.mmm.incrementality.readouts import (
@@ -378,15 +378,15 @@ from pymc_marketing.mmm.incrementality.reducers import (
 from pymc_marketing.mmm.incrementality.results import (
     PathReads,
     PeriodResults,
-    _label,
-    _mark_complete,
-    _stack_period_arrays,
+    label,
+    mark_complete,
+    stack_period_arrays,
 )
 from pymc_marketing.mmm.incrementality.spend import (
-    _aggregate_spend,
-    _induced_movement,
-    _spend_change,
-    _spend_with_induced,
+    aggregate_spend,
+    induced_movement,
+    spend_change,
+    spend_with_induced,
 )
 from pymc_marketing.mmm.mediation import resolve_mediators
 from pymc_marketing.mmm.spend_reach import (
@@ -400,42 +400,6 @@ if TYPE_CHECKING:
     from numpy.random import Generator, RandomState
 
     from pymc_marketing.mmm.mmm import MMM
-
-# Re-exported for backwards compatibility: these names were module-level
-# names of ``incrementality.py`` before it became a package.
-from pymc_marketing.mmm.incrementality.closed_form import (
-    ClosedFormInputs as ClosedFormInputs,
-)
-from pymc_marketing.mmm.incrementality.guards import (
-    ALLOCATION_REQUIREMENT as ALLOCATION_REQUIREMENT,
-)
-from pymc_marketing.mmm.incrementality.guards import (
-    CLOSED_FORM_REQUIREMENT as CLOSED_FORM_REQUIREMENT,
-)
-from pymc_marketing.mmm.incrementality.kernel import (
-    BUILTIN_ADSTOCKS as BUILTIN_ADSTOCKS,
-)
-from pymc_marketing.mmm.incrementality.kernel import (
-    CUSTOM_ADSTOCK_NOTE as CUSTOM_ADSTOCK_NOTE,
-)
-from pymc_marketing.mmm.incrementality.kernel import LAG_DIM as LAG_DIM
-from pymc_marketing.mmm.incrementality.posterior import (
-    _subsample_draws_per_chain as _subsample_draws_per_chain,
-)
-from pymc_marketing.mmm.incrementality.preparation import (
-    PreparedEvaluation as PreparedEvaluation,
-)
-from pymc_marketing.mmm.incrementality.preparation import ProbedReach as ProbedReach
-from pymc_marketing.mmm.incrementality.readouts import CurrentFuture as CurrentFuture
-from pymc_marketing.mmm.incrementality.readouts import PeriodReadout as PeriodReadout
-from pymc_marketing.mmm.incrementality.readouts import ReadoutContext as ReadoutContext
-from pymc_marketing.mmm.incrementality.reduction import PathDeltas as PathDeltas
-from pymc_marketing.mmm.incrementality.reduction import (
-    PeriodReduction as PeriodReduction,
-)
-from pymc_marketing.mmm.incrementality.results import (
-    PeriodIncrements as PeriodIncrements,
-)
 
 __all__ = [
     "CentralTendency",
@@ -483,6 +447,9 @@ class Incrementality:
         Data wrapper for accessing model data.
     mediators : pd.DataFrame
         The mediator nodes the model's effects declare, one row each.
+    data_fingerprint : tuple or None
+        Content fingerprint of ``idata``'s ``constant_data``, which the cached
+        evaluators are keyed by.
 
     Raises
     ------
@@ -807,7 +774,7 @@ class Incrementality:
             counterfactual_spend_factor=counterfactual_spend_factor,
             central_tendency=central_tendency,
         )
-        return _label(
+        return label(
             results,
             quantity="incremental_contribution",
             scope="per_channel",
@@ -927,7 +894,7 @@ class Incrementality:
             counterfactual_spend_factor=counterfactual_spend_factor,
             central_tendency=central_tendency,
         )
-        return _label(
+        return label(
             results,
             quantity="incremental_contribution",
             scope="joint",
@@ -1057,14 +1024,14 @@ class Incrementality:
                 / (parts.spend_change.sum(cells) + parts.induced_spend.sum("channel"))
             ).drop_attrs()
         """
-        _validate_scope(scope)
+        validate_scope(scope)
         induced = (
             ()
             if induced_spend is None
-            else _validated_names(induced_spend, "induced_spend")
+            else validated_names(induced_spend, "induced_spend")
         )
         paths: tuple[PathEffect, ...] = ("total", "direct", "mediated")
-        results = _compute_results(
+        results = compute_results(
             self,
             scope=scope,
             frequency=frequency,
@@ -1083,7 +1050,7 @@ class Incrementality:
             ),
         )
         arrays: dict[str, xr.DataArray] = {
-            path: _stack_period_arrays(results.responses[path], frequency)
+            path: stack_period_arrays(results.responses[path], frequency)
             for path in paths
         }
         described: dict[str, dict[str, Any]] = {
@@ -1094,8 +1061,8 @@ class Incrementality:
             }
             for path in paths
         }
-        spend_change = IncrementalityResult.SPEND_CHANGE
-        arrays[spend_change] = _spend_change(
+        spend_change_name = IncrementalityResult.SPEND_CHANGE
+        arrays[spend_change_name] = spend_change(
             self,
             frequency=frequency,
             start_date=start_date,
@@ -1104,24 +1071,24 @@ class Incrementality:
             scope=scope,
             like=arrays["total"],
         )
-        described[spend_change] = {"quantity": spend_change}
+        described[spend_change_name] = {"quantity": spend_change_name}
         if results.mediators:
             induced_spend_name = IncrementalityResult.INDUCED_SPEND
-            arrays[induced_spend_name] = _induced_movement(results, frequency)
+            arrays[induced_spend_name] = induced_movement(results, frequency)
             described[induced_spend_name] = {
                 "quantity": induced_spend_name,
                 "induced": results.mediators,
             }
         return xr.Dataset(
             {
-                name: _label(
+                name: label(
                     results,
                     scope=scope,
                     frequency=frequency,
                     counterfactual_spend_factor=counterfactual_spend_factor,
                     include_carryover=include_carryover,
                     **described[name],
-                ).attach(_mark_complete(array, results.complete, frequency))
+                ).attach(mark_complete(array, results.complete, frequency))
                 for name, array in arrays.items()
             }
         )
@@ -1239,9 +1206,9 @@ class Incrementality:
             )
             moved["demand"].mean(("chain", "draw"))
         """
-        _validate_scope(scope)
-        names = None if mediators is None else _validated_names(mediators, "mediators")
-        results = _compute_results(
+        validate_scope(scope)
+        names = None if mediators is None else validated_names(mediators, "mediators")
+        results = compute_results(
             self,
             scope=scope,
             frequency=frequency,
@@ -1257,7 +1224,7 @@ class Incrementality:
         )
         return xr.Dataset(
             {
-                mediator.name: _label(
+                mediator.name: label(
                     results,
                     quantity="incremental_mediator",
                     scope=scope,
@@ -1266,8 +1233,8 @@ class Incrementality:
                     include_carryover=include_carryover,
                     mediator=mediator,
                 ).attach(
-                    _mark_complete(
-                        _stack_period_arrays(
+                    mark_complete(
+                        stack_period_arrays(
                             results.movements[mediator.name], frequency
                         ),
                         results.complete,
@@ -1686,7 +1653,7 @@ class Incrementality:
         # anything is evaluated.  The closed form takes both estimands, which
         # coincide on the models it accepts.
         if method == "closed_form":
-            return _split_closed_form(
+            return split_closed_form(
                 self,
                 frequency=frequency,
                 start_date=start_date,
@@ -1699,7 +1666,7 @@ class Incrementality:
                 central_tendency=central_tendency,
             )
         elif estimand == "allocation":
-            return _split_allocation(
+            return split_allocation(
                 self,
                 frequency=frequency,
                 start_date=start_date,
@@ -1784,7 +1751,7 @@ class Incrementality:
             notes.append(message)
             warnings.warn(message, UserWarning, skip_file_prefixes=(_PKG_PREFIX,))
 
-        increments = _compute_increments(
+        increments = compute_increments(
             self,
             scope="per_channel",
             frequency=frequency,
@@ -1798,9 +1765,9 @@ class Incrementality:
             readout=PeriodBand(),
         )
 
-        matrix = _carryover_band_to_matrix(increments, frequency=frequency)
+        matrix = carryover_band_to_matrix(increments, frequency=frequency)
 
-        return _finish_counterfactual_matrix(
+        return finish_counterfactual_matrix(
             self,
             matrix,
             increments.reach,
@@ -1980,12 +1947,12 @@ class Incrementality:
                 "effect lands."
             )
 
-        lags = _validate_horizon(horizon, frequency)
+        lags = validate_horizon(horizon, frequency)
 
         if method == "closed_form":
-            _refuse_unsupported_closed_form(self)
+            refuse_unsupported_closed_form(self)
 
-            return _current_future_closed_form(
+            return current_future_closed_form(
                 self,
                 frequency=frequency,
                 start_date=start_date,
@@ -1997,7 +1964,7 @@ class Incrementality:
                 central_tendency=central_tendency,
             )
 
-        increments = _compute_increments(
+        increments = compute_increments(
             self,
             scope="per_channel",
             frequency=frequency,
@@ -2011,13 +1978,13 @@ class Incrementality:
             readout=PeriodCurrentFuture(lags),
             # Checked as soon as the probe has measured the reach, before the
             # periods themselves are evaluated.
-            validate_reach=partial(_check_reach_supports_split, lags=lags),
+            validate_reach=partial(check_reach_supports_split, lags=lags),
         )
 
         windows = increments.windows.windows
         current, future, complete = zip(*increments.periods, strict=True)
 
-        result = _stack_current_future(
+        result = stack_current_future(
             current,
             future,
             complete,
@@ -2031,7 +1998,7 @@ class Incrementality:
         if not all(complete):
             notes.append(INCOMPLETE_SPLIT_NOTE)
 
-        result.attrs = _carryover_attrs(
+        result.attrs = carryover_attrs(
             self,
             increments.reach,
             estimand="counterfactual",
@@ -2045,11 +2012,13 @@ class Incrementality:
         return result
 
     @cached_property
-    def _data_fingerprint(self) -> tuple | None:
-        """Content fingerprint of :attr:`idata`'s ``constant_data``, computed once.
+    def data_fingerprint(self) -> tuple | None:
+        """Content fingerprint of ``idata``'s ``constant_data``, or ``None`` without one.
 
-        ``idata`` is fixed for the life of an ``Incrementality`` object.
-        Hashing every variable on every request would only repeat the same work.
+        The compiled evaluators cached on the model are keyed by it.  It is
+        computed once: ``idata`` is fixed for the life of an ``Incrementality``
+        object, and hashing every variable on every request would only repeat
+        the same work.
         """
         return constant_data_fingerprint(self.idata)
 
@@ -2098,12 +2067,12 @@ class Incrementality:
         Raises
         ------
         ValueError
-            If *paths* names no path, or as in :meth:`_compute_results`.
+            If *paths* names no path, or as in :func:`~pymc_marketing.mmm.incrementality.pipeline.compute_results`.
         NotImplementedError
-            As in :meth:`_compute_results`.
+            As in :func:`~pymc_marketing.mmm.incrementality.pipeline.compute_results`.
         """
-        _validate_paths(paths)
-        results = _compute_results(
+        validate_paths(paths)
+        results = compute_results(
             self,
             scope=scope,
             frequency=frequency,
@@ -2121,7 +2090,7 @@ class Incrementality:
                 induced_into="ratio" if induced_spend else None,
             ),
         )
-        increment = _stack_period_arrays(results.responses[paths], frequency)
+        increment = stack_period_arrays(results.responses[paths], frequency)
         return increment, results
 
     def contribution_over_spend(
@@ -2244,7 +2213,7 @@ class Incrementality:
             central_tendency=central_tendency,
             induced_spend=induced_spend,
         )
-        return _label(
+        return label(
             results,
             quantity="contribution_over_spend",
             scope="per_channel",
@@ -2298,16 +2267,16 @@ class Incrementality:
             random_state=random_state,
             counterfactual_spend_factor=0.0,
             central_tendency=central_tendency,
-            induced_spend=_induced_names(induced_spend, paths),
+            induced_spend=induced_names(induced_spend, paths),
         )
 
-        spend = _aggregate_spend(self, frequency, start_date, end_date)
+        spend = aggregate_spend(self, frequency, start_date, end_date)
         if results.mediators:
             # Marked before the division.  A period that holds no fitted date
             # has no spend to divide by, and leaves the ratio with its mark.
-            marked = _mark_complete(incremental, results.complete, frequency)
+            marked = mark_complete(incremental, results.complete, frequency)
             return (
-                marked / _spend_with_induced(spend, results, frequency),
+                marked / spend_with_induced(spend, results, frequency),
                 results,
             )
         spend_safe = xr.where(spend == 0, np.nan, spend)
@@ -2388,7 +2357,7 @@ class Incrementality:
         ...     frequency="monthly",
         ... )
         """
-        _validate_paths(paths)
+        validate_paths(paths)
         if paths == "mediated":
             raise ValueError(
                 "spend_over_contribution does not take paths='mediated': the "
@@ -2408,7 +2377,7 @@ class Incrementality:
             induced_spend=induced_spend,
         )
 
-        return _label(
+        return label(
             results,
             quantity="spend_over_contribution",
             scope="per_channel",
@@ -2542,24 +2511,24 @@ class Incrementality:
             random_state=random_state,
             counterfactual_spend_factor=factor,
             central_tendency=central_tendency,
-            induced_spend=_induced_names(induced_spend, paths),
+            induced_spend=induced_names(induced_spend, paths),
         )
 
-        spend = _aggregate_spend(self, frequency, start_date, end_date)
+        spend = aggregate_spend(self, frequency, start_date, end_date)
 
         # Denominator is the *incremental* spend: pct * total_spend
         incremental_spend = spend_increase_pct * spend
         if results.mediators:
-            ratio = _mark_complete(
+            ratio = mark_complete(
                 marginal_contribution, results.complete, frequency
-            ) / _spend_with_induced(incremental_spend, results, frequency)
+            ) / spend_with_induced(incremental_spend, results, frequency)
         else:
             incremental_spend_safe = xr.where(
                 incremental_spend == 0, np.nan, incremental_spend
             )
             ratio = marginal_contribution / incremental_spend_safe
 
-        return _label(
+        return label(
             results,
             quantity="marginal_contribution_over_spend",
             scope="per_channel",

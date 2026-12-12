@@ -20,7 +20,7 @@ import xarray as xr
 
 from pymc_marketing.mmm.additive_effect import IncrementalitySpec
 from pymc_marketing.mmm.estimand_label import EstimandLabel
-from pymc_marketing.mmm.incrementality.spend import _aggregate_spend
+from pymc_marketing.mmm.incrementality.spend import aggregate_spend
 from tests.mmm.conftest import (
     NegativeEffect,
     _build_funnel_mmm,
@@ -187,7 +187,7 @@ class TestPathsOnThePublicMethods:
     ):
         """The ratio methods keep their own denominators, the marginal one included."""
         incr = funnel_log_link_fitted_mmm.incrementality
-        spend = _aggregate_spend(incr, "all_time")
+        spend = aggregate_spend(incr, "all_time")
         direct = incr.compute_incremental_contribution(
             frequency="all_time", paths="direct"
         )
@@ -403,7 +403,7 @@ class TestTheDecomposition:
     ):
         """The denominator of any ratio of the parts, on the same periods."""
         incr = funnel_log_link_fitted_mmm.incrementality
-        spend = _aggregate_spend(incr, "monthly")
+        spend = aggregate_spend(incr, "monthly")
 
         parts = incr.decompose_incremental_contribution(
             frequency="monthly", counterfactual_spend_factor=factor, scope=scope

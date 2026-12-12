@@ -25,8 +25,8 @@ import xarray as xr
 import pymc_marketing
 from pymc_marketing.mmm import MMM, GeometricAdstock, LogisticSaturation, LogSaturation
 from pymc_marketing.mmm.incrementality import Incrementality
-from pymc_marketing.mmm.incrementality.periods import _create_period_groups
-from pymc_marketing.mmm.incrementality.spend import _aggregate_spend
+from pymc_marketing.mmm.incrementality.periods import create_period_groups
+from pymc_marketing.mmm.incrementality.spend import aggregate_spend
 from tests.mmm.conftest import mock_fit
 from tests.mmm.incrementality.conftest import (
     _fit_dataset_ordered_panel_mmm,
@@ -547,10 +547,10 @@ class TestIncrementality:
         assert result.sizes["draw"] >= 1
 
     def test_aggregate_spend_matches_data_wrapper(self, simple_fitted_mmm):
-        """Test that _aggregate_spend delegates correctly to data wrapper."""
+        """Test that aggregate_spend delegates correctly to data wrapper."""
         incr = simple_fitted_mmm.incrementality
 
-        spend_incr = _aggregate_spend(incr, frequency="monthly")
+        spend_incr = aggregate_spend(incr, frequency="monthly")
 
         data_monthly = simple_fitted_mmm.data.aggregate_time(
             period="monthly", method="sum"
@@ -560,11 +560,11 @@ class TestIncrementality:
         xr.testing.assert_allclose(spend_incr, spend_data)
 
     def test_create_period_groups_rejects_mid_end_date(self, incrementality_lite):
-        """_create_period_groups raises ValueError for mid-period end dates."""
+        """create_period_groups raises ValueError for mid-period end dates."""
         incr, _ = incrementality_lite
 
         with pytest.raises(ValueError, match="falls in the middle of a"):
-            _create_period_groups(
+            create_period_groups(
                 incr.data.dates,
                 pd.Timestamp("2023-01-01"),
                 pd.Timestamp("2023-02-15"),
@@ -1021,7 +1021,7 @@ class TestWarningFrameAttribution:
 
         Regression for the stacklevel=3 bug: at this call depth (test ->
         ``contribution_over_spend`` -> ``compute_incremental_contribution`` ->
-        ``_compute_increments`` -> ``SpendProbe.measure`` ->
+        ``compute_increments`` -> ``SpendProbe.measure`` ->
         ``warnings.warn``) a static ``stacklevel=3`` lands in the incrementality
         package, still inside the library, rather than at this test.
         """

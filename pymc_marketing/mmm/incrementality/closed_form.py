@@ -28,40 +28,40 @@ from pymc_marketing.data.idata.schema import Frequency
 from pymc_marketing.mmm.counterfactual import EvaluationWindows
 from pymc_marketing.mmm.incrementality.carryover import (
     INCOMPLETE_SPLIT_NOTE,
-    _carryover_attrs,
-    _current_future_dataset,
-    _finish_allocation_matrix,
-    _finish_counterfactual_matrix,
-    _matrix_from_arrays,
-    _on_fitted_dates,
-    _row_of_dates,
-    _scatter_by_cohort,
+    carryover_attrs,
+    current_future_dataset,
+    finish_allocation_matrix,
+    finish_counterfactual_matrix,
+    matrix_from_arrays,
+    on_fitted_dates,
+    row_of_dates,
+    scatter_by_cohort,
 )
 from pymc_marketing.mmm.incrementality.fitted import FittedState
 from pymc_marketing.mmm.incrementality.guards import (
     CLOSED_FORM_REQUIREMENT,
-    _refuse_allocation_spend_factor,
-    _refuse_dedicated_rows,
-    _refuse_unsupported_closed_form,
-    _validate_closed_form_reach,
+    refuse_allocation_spend_factor,
+    refuse_dedicated_rows,
+    refuse_unsupported_closed_form,
+    validate_closed_form_reach,
 )
 from pymc_marketing.mmm.incrementality.kernel import (
-    _adstock_kernel,
-    _adstock_terms,
+    adstock_kernel,
+    adstock_terms,
     kernel_trailing_lags,
 )
 from pymc_marketing.mmm.incrementality.periods import (
-    _current_window_end,
-    _dates_past_the_data,
-    _tail_dates,
+    current_window_end,
+    dates_past_the_data,
+    tail_dates,
 )
 from pymc_marketing.mmm.incrementality.posterior import (
-    _quiet_posterior_predictive_log,
-    _transformation_parameters,
+    quiet_posterior_predictive_log,
+    transformation_parameters,
 )
 from pymc_marketing.mmm.incrementality.preparation import (
     PreparedEvaluation,
-    _prepare_evaluation,
+    prepare_evaluation,
 )
 from pymc_marketing.mmm.incrementality.reducers import (
     CentralTendency,
@@ -108,14 +108,14 @@ def _closed_form_inputs(
 ) -> ClosedFormInputs:
     r"""Probe the model and evaluate the saturation stage, for the closed form.
 
-    Runs :meth:`~pymc_marketing.mmm.incrementality.preparation._prepare_evaluation`, refuses a media transform the spend
+    Runs :func:`~pymc_marketing.mmm.incrementality.preparation.prepare_evaluation`, refuses a media transform the spend
     probe finds to mix channels, and evaluates the change in saturated
     spend :math:`V_t` once for all dates.
 
     Parameters
     ----------
     frequency, start_date, end_date, num_samples, random_state, central_tendency
-        As in :meth:`split_incremental_contribution_over_time`.
+        As in :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`.
     counterfactual_spend_factor : float
         Multiplicative factor applied to spend in the counterfactual.
     lags : int, optional
@@ -140,7 +140,7 @@ def _closed_form_inputs(
         depends on that channel's spend alone.
     """
     adstock = fitted.model.adstock
-    prepared = _prepare_evaluation(
+    prepared = prepare_evaluation(
         fitted,
         frequency=frequency,
         start_date=start_date,
@@ -151,7 +151,7 @@ def _closed_form_inputs(
         counterfactual_spend_factor=counterfactual_spend_factor,
         include_carryover=True,
         validate_reach=partial(
-            _validate_closed_form_reach,
+            validate_closed_form_reach,
             kernel_lags=kernel_trailing_lags(adstock.l_max, adstock.mode),
             lags=lags,
         ),
@@ -161,7 +161,7 @@ def _closed_form_inputs(
     try:
         # No channel-dependent effects reach this point: the guards refused them.
         probed = prepared.probed
-        _refuse_dedicated_rows(
+        refuse_dedicated_rows(
             probed.probe.mixes_channels(non_date_dims=probed.evaluator.non_date_dims),
             requirement=CLOSED_FORM_REQUIREMENT,
         )
@@ -179,7 +179,7 @@ def _closed_form_inputs(
     return ClosedFormInputs(prepared=prepared, saturated=saturated, labels=labels)
 
 
-def _split_closed_form(
+def split_closed_form(
     fitted: FittedState,
     *,
     frequency: Frequency,
@@ -210,9 +210,9 @@ def _split_closed_form(
     Parameters
     ----------
     frequency, start_date, end_date, num_samples, random_state
-        As in :meth:`split_incremental_contribution_over_time`.
+        As in :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`.
     counterfactual_spend_factor, central_tendency
-        As in :meth:`split_incremental_contribution_over_time`.
+        As in :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`.
     estimand : {"counterfactual", "allocation"}
         Which layout to return.
     method : str
@@ -221,7 +221,7 @@ def _split_closed_form(
     Returns
     -------
     xr.DataArray
-        As :meth:`split_incremental_contribution_over_time`.
+        As :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_over_time`.
 
     Raises
     ------
@@ -232,15 +232,15 @@ def _split_closed_form(
         if the date range is out of range.
     NotImplementedError
         For a model outside the class the closed form is exact for (see
-        :meth:`~pymc_marketing.mmm.incrementality.guards._refuse_unsupported_closed_form`); when the spend probe
+        :func:`~pymc_marketing.mmm.incrementality.guards.refuse_unsupported_closed_form`); when the spend probe
         cannot verify that the effect of a change in spend dies out within
         the fitted dates and no further than the kernel reaches, or cannot
         establish that each channel's column depends on that channel's
         spend alone.
     """
     if estimand == "allocation":
-        _refuse_allocation_spend_factor(counterfactual_spend_factor)
-    _refuse_unsupported_closed_form(fitted)
+        refuse_allocation_spend_factor(counterfactual_spend_factor)
+    refuse_unsupported_closed_form(fitted)
 
     inputs = _closed_form_inputs(
         fitted,
@@ -255,7 +255,7 @@ def _split_closed_form(
     prepared = inputs.prepared
     probed, windows = prepared.probed, prepared.windows
     freq_offset = prepared.freq_offset
-    weights = _adstock_kernel(fitted, prepared.posterior, divides=False)
+    weights = adstock_kernel(fitted, prepared.posterior, divides=False)
     matrix = _closed_form_matrix(
         fitted,
         inputs.saturated,
@@ -269,7 +269,7 @@ def _split_closed_form(
     start_ts, end_ts = prepared.start_ts, prepared.end_ts
 
     if estimand == "counterfactual":
-        return _finish_counterfactual_matrix(
+        return finish_counterfactual_matrix(
             fitted,
             matrix,
             probed.reach,
@@ -286,9 +286,9 @@ def _split_closed_form(
             matrix.coords["observed"].all("realization_date").values
         )
     ]
-    return _finish_allocation_matrix(
+    return finish_allocation_matrix(
         fitted,
-        _on_fitted_dates(fitted, matrix),
+        on_fitted_dates(fitted, matrix),
         complete,
         probed.reach,
         rule="separable_cohorts",
@@ -337,7 +337,7 @@ def _saturated_media(
     # keep them in step.
     spend = fitted.data.get_channel_data() / fitted.data.get_channel_scale()
     spend = spend.where(np.isfinite(spend), 0.0)
-    parameters = _transformation_parameters(posterior, saturation)
+    parameters = transformation_parameters(posterior, saturation)
 
     # Both spend levels go through one application of the saturation: a
     # second application would create its parameters a second time.
@@ -347,7 +347,7 @@ def _saturated_media(
         if dim in spend.dims
     }
     coords["spend_level"] = np.asarray(["actual", "counterfactual"])
-    with _quiet_posterior_predictive_log():
+    with quiet_posterior_predictive_log():
         sampled = saturation._sample_response(
             "saturated_media",
             parameters,
@@ -407,9 +407,9 @@ def _closed_form_matrix(
     Returns
     -------
     xr.DataArray
-        As :meth:`~pymc_marketing.mmm.incrementality.carryover._carryover_band_to_matrix` returns it.
+        As :func:`~pymc_marketing.mmm.incrementality.carryover.carryover_band_to_matrix` returns it.
     """
-    if tail_lags is None:  # pragma: no cover - _refuse_unbounded_reach ran
+    if tail_lags is None:  # pragma: no cover - refuse_unbounded_reach ran
         raise ValueError("An unbounded reach reached the closed form.")
 
     dates = fitted.data.dates
@@ -420,7 +420,7 @@ def _closed_form_matrix(
     sizes = tuple(saturated.sizes[dim] for dim in out_dims)
 
     tails = [
-        _tail_dates(
+        tail_dates(
             window=window,
             dates=dates,
             tail_lags=tail_lags,
@@ -436,10 +436,10 @@ def _closed_form_matrix(
     # array of that size to copy from would cost more than the kernel pass.
     values = np.zeros((n_chains, n_draws, len(periods), len(realization), *sizes))
     observed = np.ones((len(periods), len(realization)), dtype=bool)
-    row_of = _row_of_dates(dates, periods)
+    row_of = row_of_dates(dates, periods)
     columns = realization.get_indexer(dates)
-    for lag, term in enumerate(_adstock_terms(weights, saturated)):
-        _scatter_by_cohort(
+    for lag, term in enumerate(adstock_terms(weights, saturated)):
+        scatter_by_cohort(
             values,
             term.transpose("chain", "draw", Dim.DATE, *out_dims).values,
             row_of=row_of,
@@ -451,7 +451,7 @@ def _closed_form_matrix(
         values[:, :, row, tail_columns] = np.nan
         observed[row, tail_columns] = False
 
-    return _matrix_from_arrays(
+    return matrix_from_arrays(
         values,
         observed,
         realization=realization,
@@ -466,7 +466,7 @@ def _closed_form_matrix(
     )
 
 
-def _current_future_closed_form(
+def current_future_closed_form(
     fitted: FittedState,
     *,
     frequency: Frequency,
@@ -500,16 +500,16 @@ def _current_future_closed_form(
     Parameters
     ----------
     frequency, start_date, end_date, num_samples, random_state
-        As in :meth:`split_incremental_contribution_current_future`.
+        As in :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_current_future`.
     counterfactual_spend_factor, central_tendency
-        As in :meth:`split_incremental_contribution_current_future`.
+        As in :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_current_future`.
     lags : int
         Lags after each spend date that count as current, already validated.
 
     Returns
     -------
     xr.Dataset
-        As :meth:`split_incremental_contribution_current_future`.
+        As :meth:`~pymc_marketing.mmm.incrementality.Incrementality.split_incremental_contribution_current_future`.
     """
     inputs = _closed_form_inputs(
         fitted,
@@ -526,14 +526,14 @@ def _current_future_closed_form(
     adstock = fitted.model.adstock
     reach, windows = prepared.probed.reach, prepared.windows.windows
     max_lag = reach.max_lag
-    if max_lag is None:  # pragma: no cover - _refuse_unbounded_reach ran
+    if max_lag is None:  # pragma: no cover - refuse_unbounded_reach ran
         raise ValueError("An unbounded reach reached the closed form.")
 
     # The kernel's weight within each lag, W C(m), read off one sampling of
     # the kernel.  Its last entry is the whole kernel, so the future part is
     # exactly zero for a date whose window covers it.
     cumulative = (
-        _adstock_kernel(fitted, prepared.posterior, divides=False)
+        adstock_kernel(fitted, prepared.posterior, divides=False)
         .sel(inputs.labels)
         .cumsum(Dim.TIME_SINCE_EXPOSURE)
     )
@@ -544,10 +544,10 @@ def _current_future_closed_form(
     out_dims = tuple(
         str(dim) for dim in saturated.dims if dim not in ("chain", "draw", Dim.DATE)
     )
-    row_of = _row_of_dates(dates, prepared.periods)
+    row_of = row_of_dates(dates, prepared.periods)
     current_end = pd.DatetimeIndex(
         [
-            _current_window_end(window.end, lags=lags, freq_offset=offset)
+            current_window_end(window.end, lags=lags, freq_offset=offset)
             for window in windows
         ]
     )
@@ -588,7 +588,7 @@ def _current_future_closed_form(
         **{dim: saturated.coords[dim].values for dim in out_dims},
     }
     dims = ("chain", "draw", "spend_date", *out_dims)
-    result = _current_future_dataset(
+    result = current_future_dataset(
         xr.DataArray(current, dims=dims, coords=coords),
         xr.DataArray(future, dims=dims, coords=coords),
         list(~cut),
@@ -600,7 +600,7 @@ def _current_future_closed_form(
     notes: list[str] = []
     if cut.any():
         notes.append(INCOMPLETE_SPLIT_NOTE)
-    result.attrs = _carryover_attrs(
+    result.attrs = carryover_attrs(
         fitted,
         reach,
         estimand="counterfactual",
@@ -635,7 +635,7 @@ def _lags_within_window(
     dates : pd.DatetimeIndex
         The fitted date axis.
     row_of : np.ndarray
-        Per date, its period, or ``-1``; see :func:`~pymc_marketing.mmm.incrementality.carryover._row_of_dates`.
+        Per date, its period, or ``-1``; see :func:`~pymc_marketing.mmm.incrementality.carryover.row_of_dates`.
     current_end : pd.DatetimeIndex
         Per period, the last date of its current window.
     l_max : int
@@ -653,7 +653,7 @@ def _lags_within_window(
         For each of them, the last lag that is current, ``0 .. l_max - 1``.
     """
     spent = np.flatnonzero(row_of >= 0)
-    extended = _dates_past_the_data(dates, periods=max_lag, freq_offset=freq_offset)
+    extended = dates_past_the_data(dates, periods=max_lag, freq_offset=freq_offset)
     position = np.searchsorted(
         extended.values, current_end.values[row_of[spent]], "right"
     )
@@ -680,7 +680,7 @@ def _cut_periods(
     dates : pd.DatetimeIndex
         The fitted date axis.
     row_of : np.ndarray
-        Per date, its period, or ``-1``; see :func:`~pymc_marketing.mmm.incrementality.carryover._row_of_dates`.
+        Per date, its period, or ``-1``; see :func:`~pymc_marketing.mmm.incrementality.carryover.row_of_dates`.
     current_end : pd.DatetimeIndex
         Per period, the last date of its current window.
     max_lag : int
@@ -699,7 +699,7 @@ def _cut_periods(
     np.maximum.at(last_spent, row_of[spent], spent)
     cut = (last_spent >= 0) & (last_spent + max_lag > n_dates - 1)
 
-    extended = _dates_past_the_data(dates, periods=max_lag, freq_offset=freq_offset)
+    extended = dates_past_the_data(dates, periods=max_lag, freq_offset=freq_offset)
     reached = extended.values[np.where(cut, last_spent + max_lag, 0)]
     # The first unobserved date comes from the last fitted one, since the
     # extended axis is empty past the data when the reach is zero.

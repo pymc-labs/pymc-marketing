@@ -18,7 +18,6 @@ import pytest
 import xarray as xr
 
 from pymc_marketing.data.idata.utils import subsample_draws
-from pymc_marketing.mmm import incrementality as incrementality_module
 from pymc_marketing.mmm.incrementality import subsample_draws_per_chain
 
 
@@ -73,21 +72,3 @@ class TestSubsampleDraws:
         assert subsample.sizes["draw"] < posterior.sizes["draw"]
         np.testing.assert_array_equal(result["chain"], subsample["chain"])
         np.testing.assert_array_equal(result["draw"], subsample["draw"])
-
-    def test_the_private_name_warns(self):
-        """The private name released up to 1.5.0 still works, with a warning."""
-        posterior = xr.Dataset(
-            {"x": (("chain", "draw"), np.arange(2 * 3, dtype=float).reshape(2, 3))}
-        )
-
-        with pytest.warns(
-            FutureWarning, match=r"incrementality\.subsample_draws_per_chain"
-        ):
-            subsample = incrementality_module._subsample_draws_per_chain(
-                posterior, num_samples=2, random_state=0
-            )
-
-        xr.testing.assert_identical(
-            subsample,
-            subsample_draws_per_chain(posterior, num_samples=2, random_state=0),
-        )

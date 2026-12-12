@@ -20,8 +20,8 @@ from pydantic import ValidationError
 
 from pymc_marketing.mmm.counterfactual import EvaluationWindows
 from pymc_marketing.mmm.incrementality.periods import (
-    _create_period_groups,
-    _validate_input,
+    create_period_groups,
+    validate_input,
 )
 
 
@@ -34,21 +34,21 @@ class TestHelperMethods:
         dates = incr.data.dates
 
         # None dates default to data bounds
-        start, end = _validate_input(incr, None, None)
+        start, end = validate_input(incr, None, None)
         assert start == dates[0]
         assert end == dates[-1]
 
         # Start before data raises
         with pytest.raises(ValueError, match="before fitted data"):
-            _validate_input(incr, "1900-01-01", None)
+            validate_input(incr, "1900-01-01", None)
 
         # End after data raises
         with pytest.raises(ValueError, match="after fitted data"):
-            _validate_input(incr, None, "2099-12-31")
+            validate_input(incr, None, "2099-12-31")
 
         # Reversed range raises
         with pytest.raises(ValueError, match="is after"):
-            _validate_input(incr, dates[-1], dates[0])
+            validate_input(incr, dates[-1], dates[0])
 
     def test_an_interior_window_reaches_l_max_either_side(self, incrementality_lite):
         """An interior period reaches l_max fitted dates either side."""
@@ -97,7 +97,7 @@ class TestHelperMethods:
         incr, l_max = incrementality_lite
         dates = incr.data.dates
         freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
-        periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], "monthly")
+        periods = create_period_groups(incr.data.dates, dates[0], dates[-1], "monthly")
 
         windows = EvaluationWindows.build(
             periods=periods,
@@ -121,7 +121,7 @@ class TestHelperMethods:
         baseline_array = incr.data.get_channel_spend().values
         extra_shape = baseline_array.shape[1:]
 
-        periods = _create_period_groups(incr.data.dates, dates[0], dates[-1], "monthly")
+        periods = create_period_groups(incr.data.dates, dates[0], dates[-1], "monthly")
         windows = EvaluationWindows.build(
             periods=periods, dates=dates, l_max=l_max, freq_offset=freq_offset
         )
@@ -156,9 +156,7 @@ class TestHelperMethods:
         extra_shape = baseline_array.shape[1:]
 
         # Use "original" frequency: each period is a single date
-        periods = _create_period_groups(
-            incr.data.dates, dates[0], dates[-1], "original"
-        )
+        periods = create_period_groups(incr.data.dates, dates[0], dates[-1], "original")
         windows = EvaluationWindows.build(
             periods=periods, dates=dates, l_max=l_max, freq_offset=freq_offset
         )
@@ -196,7 +194,7 @@ class TestHelperMethods:
         incr, _ = incrementality_lite
 
         with pytest.raises(ValidationError):
-            _create_period_groups(
+            create_period_groups(
                 incr.data.dates,
                 pd.Timestamp("2023-01-01"),
                 pd.Timestamp("2023-03-31"),

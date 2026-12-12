@@ -32,8 +32,8 @@ from pymc_marketing.mmm.components.adstock import (
 )
 from pymc_marketing.mmm.incrementality.fitted import FittedState
 from pymc_marketing.mmm.incrementality.posterior import (
-    _quiet_posterior_predictive_log,
-    _transformation_parameters,
+    quiet_posterior_predictive_log,
+    transformation_parameters,
 )
 from pymc_marketing.mmm.spend_reach import _PKG_PREFIX
 from pymc_marketing.mmm.transformers import ConvMode
@@ -79,7 +79,7 @@ def kernel_trailing_lags(l_max: int, mode: ConvMode) -> int:
     slack past the last lag; ``Overlap`` and ``Before`` are evaluated on the
     full axis, where the range ends at the last fitted date.
 
-    The one definition of how far a plain kernel carries.  :class:`Incrementality`
+    The one definition of how far a plain kernel carries.  :class:`~pymc_marketing.mmm.incrementality.Incrementality`
     passes it to :meth:`~pymc_marketing.mmm.spend_reach.SpendProbe.measure` as
     the floor under the measured horizon, and, where no horizon is reported,
     uses it as the floor under the lower bound on how far a period's carryover
@@ -122,7 +122,7 @@ def kernel_trailing_lags(l_max: int, mode: ConvMode) -> int:
     raise ValueError(f"Wrong Mode: {mode}, expected one of {', '.join(ConvMode)}")
 
 
-def _is_builtin_adstock(adstock: object) -> bool:
+def is_builtin_adstock(adstock: object) -> bool:
     """Whether *adstock* is exactly one of the library's own adstocks.
 
     The type is compared, not its ancestry: a subclass of a built-in adstock can
@@ -169,7 +169,7 @@ def _require_homogeneous_adstock(
     NotImplementedError
         If the response to a double impulse is not twice *weights*.
     """
-    with _quiet_posterior_predictive_log():
+    with quiet_posterior_predictive_log():
         doubled = adstock.sample_curve(
             parameters=posterior, amount=2.0, progressbar=False
         )
@@ -183,9 +183,7 @@ def _require_homogeneous_adstock(
     warnings.warn(CUSTOM_ADSTOCK_NOTE, UserWarning, skip_file_prefixes=(_PKG_PREFIX,))
 
 
-def _adstock_terms(
-    weights: xr.DataArray, spend: xr.DataArray
-) -> Iterator[xr.DataArray]:
+def adstock_terms(weights: xr.DataArray, spend: xr.DataArray) -> Iterator[xr.DataArray]:
     """Yield each lag's term of the adstocked spend, lag by lag.
 
     Term ``l`` is :math:`w_l x_{t-l}` on every date :math:`t`, with spend before
@@ -224,12 +222,12 @@ def _adstock_parameters(fitted: FittedState, posterior: xr.Dataset) -> xr.Datase
     -------
     xr.Dataset
         *posterior* without the variables the adstock does not read; see
-        :func:`~pymc_marketing.mmm.incrementality.posterior._transformation_parameters`.
+        :func:`~pymc_marketing.mmm.incrementality.posterior.transformation_parameters`.
     """
-    return _transformation_parameters(posterior, fitted.model.adstock)
+    return transformation_parameters(posterior, fitted.model.adstock)
 
 
-def _adstock_kernel(
+def adstock_kernel(
     fitted: FittedState, posterior: xr.Dataset, *, divides: bool
 ) -> xr.DataArray:
     """Sample the adstock's kernel at each posterior draw, and vet it.
@@ -262,7 +260,7 @@ def _adstock_kernel(
     """
     adstock = fitted.model.adstock
     parameters = _adstock_parameters(fitted, posterior)
-    with _quiet_posterior_predictive_log():
+    with quiet_posterior_predictive_log():
         weights = adstock.sample_curve(parameters=parameters, progressbar=False)
     if divides and bool((weights < 0).any()):
         raise NotImplementedError(
@@ -271,6 +269,6 @@ def _adstock_kernel(
             "be zero or negative on a date where the contribution is not, "
             "and that date would be left out of the matrix."
         )
-    if not _is_builtin_adstock(adstock):
+    if not is_builtin_adstock(adstock):
         _require_homogeneous_adstock(adstock, weights, parameters)
     return weights

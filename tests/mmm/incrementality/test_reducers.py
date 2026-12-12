@@ -23,7 +23,7 @@ from pymc_marketing.mmm.incrementality import (
     IncrementalReducer,
     LogLinkReducer,
 )
-from pymc_marketing.mmm.incrementality.reducers import _build_reducer, _stack_samples
+from pymc_marketing.mmm.incrementality.reducers import _stack_samples, build_reducer
 
 
 class TestStackSamples:
@@ -239,12 +239,12 @@ class TestLinkDispatch:
 
     def test_identity_link_uses_identity_reducer(self, simple_fitted_mmm):
         incr = simple_fitted_mmm.incrementality
-        reducer = _build_reducer(incr, incr.idata.posterior.dataset, "median")
+        reducer = build_reducer(incr, incr.idata.posterior.dataset, "median")
         assert isinstance(reducer, IdentityLinkReducer)
 
     def test_log_link_uses_log_reducer(self, log_link_fitted_mmm):
         incr = log_link_fitted_mmm.incrementality
-        reducer = _build_reducer(incr, incr.idata.posterior.dataset, "median")
+        reducer = build_reducer(incr, incr.idata.posterior.dataset, "median")
         assert isinstance(reducer, LogLinkReducer)
 
     def test_unknown_link_raises_not_implemented(self, simple_fitted_mmm):
@@ -317,7 +317,7 @@ class TestLinkDispatch:
         posterior = incr.idata.posterior.dataset.drop_vars("mu_original_scale")
 
         with pytest.raises(ValueError, match="mu_original_scale"):
-            _build_reducer(incr, posterior, "median")
+            build_reducer(incr, posterior, "median")
 
     def test_fixed_sigma_lognormal_refuses_mean_central_tendency(
         self, log_link_fixed_sigma_fitted_mmm

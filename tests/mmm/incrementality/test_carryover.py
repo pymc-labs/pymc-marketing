@@ -23,18 +23,21 @@ import xarray as xr
 
 from pymc_marketing.mmm import MMM, GeometricAdstock, LogisticSaturation
 from pymc_marketing.mmm.counterfactual import EvaluationWindows
-from pymc_marketing.mmm.incrementality import PeriodCurrentFuture, ReadoutContext
 from pymc_marketing.mmm.incrementality import carryover as carryover_module
 from pymc_marketing.mmm.incrementality import kernel as kernel_module
-from pymc_marketing.mmm.incrementality.arguments import _validate_horizon
-from pymc_marketing.mmm.incrementality.carryover import _stack_current_future
+from pymc_marketing.mmm.incrementality.arguments import validate_horizon
+from pymc_marketing.mmm.incrementality.carryover import stack_current_future
 from pymc_marketing.mmm.incrementality.closed_form import (
     _cut_periods,
     _lags_within_window,
     _sum_by_period,
 )
-from pymc_marketing.mmm.incrementality.guards import _check_reach_supports_split
-from pymc_marketing.mmm.incrementality.periods import _current_window_end
+from pymc_marketing.mmm.incrementality.guards import check_reach_supports_split
+from pymc_marketing.mmm.incrementality.periods import current_window_end
+from pymc_marketing.mmm.incrementality.readouts import (
+    PeriodCurrentFuture,
+    ReadoutContext,
+)
 from pymc_marketing.mmm.spend_reach import SpendReach
 from pymc_marketing.mmm.transformers import ConvMode, batched_convolution
 from tests.mmm.conftest import mock_fit
@@ -703,7 +706,7 @@ class TestAllocationHelpers:
         periods = [(dates[1], dates[2]), (dates[3], dates[3])]
 
         np.testing.assert_array_equal(
-            carryover_module._row_of_dates(dates, periods), [-1, 0, 0, 1, -1]
+            carryover_module.row_of_dates(dates, periods), [-1, 0, 0, 1, -1]
         )
 
     def test_scatter_by_cohort_places_a_lag_by_its_spend_date(self):
@@ -712,7 +715,7 @@ class TestAllocationHelpers:
         landed = np.arange(1.0, 5.0).reshape(1, 1, 4)
         values = np.zeros((1, 1, 2, 4))
 
-        carryover_module._scatter_by_cohort(values, landed, row_of=row_of, lag=1)
+        carryover_module.scatter_by_cohort(values, landed, row_of=row_of, lag=1)
 
         # Spent on 0 and 1 (row 0) lands on 1 and 2; spent on 2 (row 1) on 3;
         # what was spent on 3 would land past the axis.
@@ -723,7 +726,7 @@ class TestAllocationHelpers:
     def test_scatter_by_cohort_ignores_a_lag_longer_than_the_axis(self):
         values = np.zeros((1, 1, 1, 2))
 
-        carryover_module._scatter_by_cohort(
+        carryover_module.scatter_by_cohort(
             values, np.ones((1, 1, 2)), row_of=np.array([0, 0]), lag=3
         )
 
@@ -737,7 +740,7 @@ class TestAllocationHelpers:
             dims=("date", "channel"),
         )
 
-        terms = list(kernel_module._adstock_terms(weights, spend))
+        terms = list(kernel_module.adstock_terms(weights, spend))
         convolved = batched_convolution(
             ptx.as_xtensor(spend.values, dims=spend.dims),
             ptx.as_xtensor(weights.values, dims=("lag",)),
@@ -784,7 +787,7 @@ class TestSplitIncrementalContributionHelpers:
     ]
 
     def _month_rows(self):
-        return carryover_module._row_of_dates(self.WEEKS, self.MONTHS)
+        return carryover_module.row_of_dates(self.WEEKS, self.MONTHS)
 
     @pytest.mark.parametrize(
         "lags, expected",
@@ -792,7 +795,7 @@ class TestSplitIncrementalContributionHelpers:
     )
     def test_current_window_end(self, lags, expected):
         """A zero lag leaves an off-anchor period end where it is."""
-        end = _current_window_end(
+        end = current_window_end(
             pd.Timestamp("2023-01-31"), lags=lags, freq_offset=self.WEEKLY
         )
 
@@ -827,14 +830,14 @@ class TestSplitIncrementalContributionHelpers:
         periods = [(date, date) for date in self.WEEKS]
         current_end = pd.DatetimeIndex(
             [
-                _current_window_end(end, lags=1, freq_offset=self.WEEKLY)
+                current_window_end(end, lags=1, freq_offset=self.WEEKLY)
                 for _, end in periods
             ]
         )
 
         _, counted = _lags_within_window(
             self.WEEKS,
-            carryover_module._row_of_dates(self.WEEKS, periods),
+            carryover_module.row_of_dates(self.WEEKS, periods),
             current_end,
             l_max=4,
             max_lag=3,
@@ -900,7 +903,7 @@ class TestSplitIncrementalContributionHelpers:
     def test_validate_horizon_refuses(self, horizon, frequency, error, match):
         """Non-integers, ``bool``, negatives, and positives off ``original``."""
         with pytest.raises(error, match=match):
-            _validate_horizon(horizon, frequency)
+            validate_horizon(horizon, frequency)
 
     @pytest.mark.parametrize(
         "horizon, frequency, lags",
@@ -914,7 +917,7 @@ class TestSplitIncrementalContributionHelpers:
     )
     def test_validate_horizon_returns_the_lags(self, horizon, frequency, lags):
         """An accepted ``horizon`` comes back as a plain ``int`` of lags."""
-        result = _validate_horizon(horizon, frequency)
+        result = validate_horizon(horizon, frequency)
 
         assert result == lags
         assert type(result) is int
@@ -923,16 +926,16 @@ class TestSplitIncrementalContributionHelpers:
         """The measured horizon is the last lag allowed, not the first refused."""
         reach = SpendReach(effective_l_max=4, requires_full_axis=False, max_lag=3)
 
-        _check_reach_supports_split(reach, lags=3)
+        check_reach_supports_split(reach, lags=3)
         with pytest.raises(ValueError, match=r"horizon must be in 0\.\.3"):
-            _check_reach_supports_split(reach, lags=4)
+            check_reach_supports_split(reach, lags=4)
 
     def test_a_full_axis_reach_supports_no_split(self):
         """Without a measured horizon even the same-period split is refused."""
         reach = SpendReach(effective_l_max=4, requires_full_axis=True)
 
         with pytest.raises(ValueError, match="full date axis"):
-            _check_reach_supports_split(reach, lags=0)
+            check_reach_supports_split(reach, lags=0)
 
     def _split(self, band, *, start, end, lags, dates, tail_lags):
         """Split *band* through :class:`PeriodCurrentFuture`, in one block."""
@@ -1041,7 +1044,7 @@ class TestSplitIncrementalContributionHelpers:
         spend_dates = pd.DatetimeIndex(["2023-01-31", "2023-02-28"])
         period_starts = pd.DatetimeIndex(["2023-01-01", "2023-02-01"])
 
-        result = _stack_current_future(
+        result = stack_current_future(
             self._per_period([3.0, -1.0]),
             self._per_period([1.0, 1.0]),
             [True, False],
@@ -1073,7 +1076,7 @@ class TestSplitIncrementalContributionHelpers:
 
     def test_stack_current_future_all_time(self):
         """``all_time`` keeps the single period's labels as scalar coordinates."""
-        result = _stack_current_future(
+        result = stack_current_future(
             self._per_period([3.0]),
             self._per_period([1.0]),
             [True],

@@ -294,7 +294,7 @@ def _path_deltas(
     return PathDeltas(kept=kept, released=released)
 
 
-def _compute_period_increments(
+def compute_period_increments(
     windows: EvaluationWindows,
     scenarios: CounterfactualScenarios,
     baseline: Mapping[str, np.ndarray],
@@ -306,10 +306,10 @@ def _compute_period_increments(
     """Compute each period's results on one block of samples.
 
     For each period, checks what the request has to check on its rows,
-    reduces the wanted paths (:meth:`_path_increments`), has the request's
+    reduces the wanted paths (:func:`_path_increments`), has the request's
     readout reduce each path to what it holds of the block
     (:meth:`PeriodReadout.reduce_block <pymc_marketing.mmm.incrementality.readouts.PeriodReadout.reduce_block>`),
-    and reads the mediators' movement (:meth:`_mediator_movement`).
+    and reads the mediators' movement (:func:`_mediator_movement`).
     Everything that depends on the period alone, such as the dates past
     the fitted axis and the order of the custom dims, is left to the
     readout's :meth:`PeriodReadout.finish_period

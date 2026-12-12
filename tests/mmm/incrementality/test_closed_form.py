@@ -47,8 +47,8 @@ from pymc_marketing.mmm.counterfactual import CounterfactualEvaluator
 from pymc_marketing.mmm.incrementality import kernel as kernel_module
 from pymc_marketing.mmm.incrementality.closed_form import _saturated_media
 from pymc_marketing.mmm.incrementality.kernel import (
-    _adstock_kernel,
     _adstock_parameters,
+    adstock_kernel,
 )
 from tests.mmm.conftest import mock_fit
 from tests.mmm.incrementality.conftest import (
@@ -378,8 +378,8 @@ class TestClosedFormMatrix:
 
         saturated = _saturated_media(incrementality, posterior, 0.0)
         saturated = saturated * float(mmm.data.get_target_scale())
-        weights = _adstock_kernel(incrementality, posterior, divides=False)
-        rebuilt = sum(kernel_module._adstock_terms(weights, saturated))
+        weights = adstock_kernel(incrementality, posterior, divides=False)
+        rebuilt = sum(kernel_module.adstock_terms(weights, saturated))
 
         stored = posterior["channel_contribution_original_scale"]
         np.testing.assert_allclose(

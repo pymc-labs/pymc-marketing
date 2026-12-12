@@ -299,7 +299,7 @@ def dtype_probe(*, spend, channel_dtype, **paired_arrays):
 def build_spend_probe(mmm, counterfactual_spend_factor=0.0):
     """Return ``(probe, evaluator, effects)`` for *mmm*, as the module builds them.
 
-    Reassembles the pieces :meth:`Incrementality._compute_increments` puts
+    Reassembles the pieces :func:`~pymc_marketing.mmm.incrementality.pipeline.compute_increments` puts
     together, so a test can ask what the probe concluded without inferring it from
     the numbers that come out the other end.
     """
