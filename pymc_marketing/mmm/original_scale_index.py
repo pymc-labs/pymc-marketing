@@ -24,6 +24,8 @@ from xarray import Index
 from xarray.core.indexing import IndexSelResult
 from xarray.indexes import PandasIndex
 
+from pymc_marketing.names.mmm import Var
+
 
 def _is_scalar_indexer(idx: Any) -> bool:
     """Check whether an integer indexer reduces its dimension to a scalar."""
@@ -175,7 +177,7 @@ class OriginalScaleIndex(Index):
         """
         options = options or {}
         x_var = variables.get("x")
-        channel_scale = options.get("channel_scale")
+        channel_scale = options.get(Var.CHANNEL_SCALE)
         if x_var is None:
             raise ValueError(
                 f"OriginalScaleIndex requires an 'x' variable. Got: {list(variables)}"
