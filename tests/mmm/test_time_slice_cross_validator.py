@@ -928,6 +928,94 @@ def test_prepare_fold_model_omits_default_likelihood_keyword():
     assert len(fold_model._last_lift_test_df) == len(df_lift_test)
 
 
+def _lift_frame(dates):
+    return pd.DataFrame(
+        {
+            "date": dates,
+            "channel": ["x1"] * len(dates),
+            "x": [0.1] * len(dates),
+            "delta_x": [0.1] * len(dates),
+            "delta_y": [1.0] * len(dates),
+            "sigma": [0.5] * len(dates),
+        }
+    )
+
+
+def test_prepare_fold_model_passes_lift_test_paths():
+    class PathsFoldModel:
+        def add_lift_test_measurements(self, df_lift_test, paths="total"):
+            self._paths = paths
+
+    dates = pd.date_range("2025-01-01", periods=2, freq="D")
+    cv = TimeSliceCrossValidator(
+        n_init=1, forecast_horizon=1, date_column="date", step_size=1
+    )
+
+    fold_model = cv._prepare_fold_model(
+        PathsFoldModel(),
+        X_train=pd.DataFrame({"date": dates}),
+        df_lift_test=_lift_frame(dates),
+        lift_test_date_column="date",
+        lift_test_paths="direct",
+    )
+
+    assert fold_model._paths == "direct"
+
+
+def test_run_rejects_lift_paths_without_lift_tests():
+    dates = pd.date_range("2025-01-01", periods=4, freq="D")
+    cv = TimeSliceCrossValidator(
+        n_init=1, forecast_horizon=1, date_column="date", step_size=1
+    )
+    with pytest.raises(ValueError, match="`lift_test_paths` requires `df_lift_test`"):
+        cv.run(
+            pd.DataFrame({"date": dates}),
+            pd.Series(np.arange(len(dates))),
+            mmm=_RecordingFoldModel(),
+            lift_test_paths="direct",
+        )
+
+
+def test_run_uses_the_templates_lift_paths():
+    dates = pd.date_range("2025-01-01", periods=6, freq="D")
+    X = pd.DataFrame({"date": dates})
+    y = pd.Series(np.arange(len(dates), dtype=float))
+
+    class Template(_RecordingFoldModel):
+        def __init__(self, paths):
+            super().__init__()
+            self._lift_test_calibrations = [
+                {"paths": p, "likelihood": {"dist": "Normal"}} for p in paths
+            ]
+
+        def add_lift_test_measurements(
+            self, df_lift_test, likelihood=None, paths="total"
+        ):
+            self._paths = paths
+
+    cv = TimeSliceCrossValidator(
+        n_init=3, forecast_horizon=1, date_column="date", step_size=1
+    )
+    with pytest.raises(ValueError, match="different `paths`"):
+        cv.run(
+            X,
+            y,
+            mmm=Template(["total", "direct"]),
+            df_lift_test=_lift_frame(dates),
+            lift_test_date_column="date",
+        )
+
+    _, models = cv.run(
+        X,
+        y,
+        mmm=Template(["direct"]),
+        df_lift_test=_lift_frame(dates),
+        lift_test_date_column="date",
+        return_models=True,
+    )
+    assert {model._paths for model in models} == {"direct"}
+
+
 def test_run_rejects_lift_likelihood_without_lift_tests():
     dates = pd.date_range("2025-01-01", periods=4, freq="D")
     X = pd.DataFrame({"date": dates})

@@ -286,6 +286,26 @@ def _validate_lift_likelihood_data(
             )
 
 
+def _validate_window_lift_data(
+    df_lift_test: pd.DataFrame, likelihood: Prior, spend_change: str
+) -> None:
+    """Validate the measurements of total-effect lift tests over a test window.
+
+    The total effect is the difference between two runs of the whole model,
+    which no prior on a parameter keeps positive, so the positive-support
+    families are refused rather than checked at the initial point.
+    """
+    _validate_measurement_data(df_lift_test, [spend_change, "delta_y", "sigma"])
+    _validate_likelihood_prior(likelihood, _LIFT_LIKELIHOODS)
+    if likelihood.distribution in _POSITIVE_SUPPORT_DISTRIBUTIONS:
+        raise ValueError(
+            f"{likelihood.distribution} lift likelihood is not supported for "
+            "total-effect lift tests: the model-implied lift is the difference "
+            "of two runs of the whole model, whose sign no prior fixes. Use "
+            "Prior('Normal') or Prior('StudentT', nu=...)."
+        )
+
+
 def _validate_positive_model_lift(
     model: pm.Model, model_estimated_lift: XTensorVariable, likelihood: Prior
 ) -> None:
@@ -752,20 +772,61 @@ def add_saturation_observations(
 
     model_estimated_lift = saturation_curve(x_after) - saturation_curve(x_before)
 
-    with current_model:
-        current_model.add_coord(lift_dim, length=len(df_lift_test))
-        _validate_positive_model_lift(current_model, model_estimated_lift, likelihood)
+    add_lift_likelihood(
+        current_model,
+        model_estimated_lift,
+        delta_y=df_lift_test["delta_y"].to_numpy(),
+        sigma=df_lift_test["sigma"].to_numpy(),
+        likelihood=likelihood,
+        name=name,
+    )
+
+
+def add_lift_likelihood(
+    model: pm.Model,
+    model_estimated_lift: XTensorVariable,
+    *,
+    delta_y: npt.NDArray,
+    sigma: npt.NDArray,
+    likelihood: Prior,
+    name: str,
+) -> None:
+    """Condition a model-implied lift on the observed lift of each test.
+
+    Registers ``model_estimated_lift`` as ``f"{name}_model_estimated_lift"``
+    and adds the observed variable *name*, both on the ``f"_{name}_dim"``
+    coordinate, one entry per test.  Shared by the direct-path lift of
+    :func:`add_saturation_observations` and the total-effect lift of
+    :meth:`~pymc_marketing.mmm.mmm.MMM.add_lift_test_measurements`, which only
+    differ in how the model-implied lift is computed.
+
+    Parameters
+    ----------
+    model : pm.Model
+        The model to add the likelihood to.
+    model_estimated_lift : XTensorVariable
+        Model-implied lift on the ``f"_{name}_dim"`` dimension, in the units
+        of *delta_y*.
+    delta_y, sigma : np.ndarray
+        Observed lifts and their standard errors, one per test.
+    likelihood : Prior
+        The validated likelihood; *sigma* is supplied as its ``sigma``.
+    name : str
+        Name of the observed variable.
+    """
+    lift_dim = f"_{name}_dim"
+    with model:
+        model.add_coord(lift_dim, length=len(delta_y))
+        _validate_positive_model_lift(model, model_estimated_lift, likelihood)
         model_estimated_lift = pmd.Deterministic(
             f"{name}_model_estimated_lift", model_estimated_lift
         )
         likelihood = likelihood.deepcopy()
-        likelihood.parameters["sigma"] = as_xtensor(
-            df_lift_test["sigma"].to_numpy(), dims=(lift_dim,)
-        )
+        likelihood.parameters["sigma"] = as_xtensor(np.asarray(sigma), dims=(lift_dim,))
         likelihood.create_likelihood_variable(
             name=name,
             mu=model_estimated_lift,
-            observed=as_xtensor(df_lift_test["delta_y"].to_numpy(), dims=(lift_dim,)),
+            observed=as_xtensor(np.asarray(delta_y), dims=(lift_dim,)),
             xdist=True,
         )
 
