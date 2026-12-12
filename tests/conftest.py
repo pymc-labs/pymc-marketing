@@ -139,6 +139,42 @@ def mock_pymc_sample():
     yield from mock_sample_setup_and_teardown()
 
 
+# Salvaged helper from the closed stack root PR #3148 ("Add recovery tier,
+# nightly parameter-recovery workflow, and faster per-PR fit tests",
+# branch chore/recovery-marker). Only this fixture was extracted: the
+# salvaged test changes (mocked ADVI warn-path in tests/clv/models/
+# test_basic.py) need it; the rest of #3148 (recovery marker, tiering,
+# mock_pymc_find_map) was not required.
+@pytest.fixture
+def mock_pymc_fit(mocker):
+    """Replace `pm.fit` (the variational fit seam) with prior draws.
+
+    Stands in for the `pm.fit` + `Approximation.sample` chain the wrapper
+    performs: whatever `draws` and `chains` the test passes to ``fit`` are
+    honored by drawing from the sampling model's own priors via
+    `pymc.testing.mock_sample`, so no graph optimization or gradient
+    compilation ever runs::
+
+        def test_something(mock_pymc_fit):
+            idata = model.fit(data, method="advi", draws=10)
+    """
+
+    def fake_fit(*args, **kwargs):
+        fake_approx = mocker.Mock(name="pm.fit")
+
+        def fake_sample(**sample_kwargs):
+            return mock_sample(
+                draws=sample_kwargs.get("draws", 10),
+                chains=sample_kwargs.get("chains", 1),
+                model=pm.modelcontext(None),
+            )
+
+        fake_approx.sample.side_effect = fake_sample
+        return fake_approx
+
+    return mocker.patch("pymc.fit", side_effect=fake_fit)
+
+
 @pytest.fixture
 def mock_pymc_sample_diverging():
     """``mock_pymc_sample`` for a single fit, carrying a zero ``diverging``
