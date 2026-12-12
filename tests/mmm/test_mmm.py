@@ -1215,6 +1215,48 @@ def test_sample_prior_predictive(mmm: MMM, target_column, df: pd.DataFrame):
     assert isinstance(mmm.prior_predictive, xr.Dataset)
 
 
+def test_sample_prior_predictive_free_rvs_only(
+    mmm: MMM, target_column, df: pd.DataFrame
+):
+    X = df.drop(columns=[target_column])
+    var_names = ["saturation_beta", "adstock_alpha"]
+    result = mmm.sample_prior_predictive(X, samples=10, var_names=var_names)
+
+    assert sorted(result.data_vars) == sorted(var_names)
+    assert "prior_predictive" not in mmm.idata.children
+
+
+def test_sample_prior_predictive_original_scale_contribution_only(
+    mmm: MMM, target_column, df: pd.DataFrame
+):
+    X = df.drop(columns=[target_column])
+    y = df[target_column]
+    mmm.build_model(X, y)
+    mmm.add_original_scale_contribution_variable(var=["channel_contribution"])
+    result = mmm.sample_prior_predictive(
+        X, y, samples=10, var_names=["channel_contribution_original_scale"]
+    )
+
+    assert list(result.data_vars) == ["channel_contribution_original_scale"]
+    assert "channel_contribution_original_scale" in mmm.prior
+    assert "prior_predictive" not in mmm.idata.children
+
+
+def test_sample_prior_predictive_original_scale_uses_build_target(
+    mmm: MMM, target_column, df: pd.DataFrame
+):
+    X = df.drop(columns=[target_column])
+    y = df[target_column]
+    mmm.build_model(X, y)
+    mmm.add_original_scale_contribution_variable(var=["channel_contribution"])
+    # No y here: the model keeps the target it was built with.
+    result = mmm.sample_prior_predictive(
+        X, samples=10, var_names=["channel_contribution_original_scale"]
+    )
+
+    assert (result["channel_contribution_original_scale"] != 0).any()
+
+
 class TestMultidimMMMEdgeCases:
     @staticmethod
     def _build_basic_mmm() -> MMM:

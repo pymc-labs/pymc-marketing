@@ -1357,13 +1357,54 @@ class ModelBuilder(ABC, ModelIO, ModelFitter):
                             posterior_flat[var_name] = var
                 self.idata["/posterior"] = posterior_flat
 
+    @staticmethod
+    def _prepare_prior_predictive(prior_pred: xr.DataTree) -> str:
+        """Drop an empty ``prior_predictive`` group and set the version attribute.
+
+        The group is empty when ``var_names`` leaves out every observed variable.
+
+        Returns
+        -------
+        str
+            The group that holds the draws: ``"prior_predictive"``, or ``"prior"``
+            when that group was dropped.
+        """
+        if (
+            "prior_predictive" in prior_pred.children
+            and not prior_pred["prior_predictive"].data_vars
+        ):
+            del prior_pred["prior_predictive"]
+        group = (
+            "prior_predictive" if "prior_predictive" in prior_pred.children else "prior"
+        )
+        for name in {"prior", group}:
+            prior_pred[name].attrs["pymc_marketing_version"] = __version__
+        return group
+
+    def _extend_idata_with_prior(self, prior_pred: xr.DataTree) -> None:
+        """Merge prior draws into ``self.idata``.
+
+        If ``prior_pred`` has no ``prior_predictive`` group, an earlier one is
+        removed, because it no longer matches the new ``prior`` group.
+        """
+        if self.idata is None:
+            self.idata = prior_pred
+            return
+        if (
+            "prior_predictive" not in prior_pred.children
+            and "prior_predictive" in self.idata.children
+        ):
+            del self.idata["prior_predictive"]
+        self.idata.update(prior_pred)
+
     prior = create_idata_accessor(
         "prior",
         "The model hasn't been sampled yet, call .sample_prior_predictive() first",
     )
     prior_predictive = create_idata_accessor(
         "prior_predictive",
-        "The model hasn't been sampled yet, call .sample_prior_predictive() first",
+        "The model hasn't been sampled yet, call .sample_prior_predictive() first. "
+        "If var_names is given, it must include an observed variable for this group.",
     )
     posterior = create_idata_accessor(
         "posterior", "The model hasn't been fit yet, call .fit() first"
@@ -1762,8 +1803,13 @@ class RegressionModelBuilder(ModelBuilder):
 
         Returns
         -------
-        prior_predictive_samples : DataArray, shape (n_pred, samples)
-            Prior predictive samples for each input X
+        prior_predictive_samples : xr.Dataset
+            Prior predictive samples for each input X. If ``var_names`` includes an
+            observed variable, only the observed variables are returned; the other
+            names in ``var_names`` are kept in the ``prior`` group of ``idata``
+            when ``extend_idata`` is True. If ``var_names`` leaves out every
+            observed variable, the ``prior`` draws of ``var_names`` are returned
+            instead.
 
         """
         if y is None:
@@ -1778,21 +1824,13 @@ class RegressionModelBuilder(ModelBuilder):
             prior_pred: xr.DataTree = pm.sample_prior_predictive(
                 draws=samples, **kwargs
             )
-            prior_pred["/prior"].attrs["pymc_marketing_version"] = __version__
-            prior_pred["/prior_predictive"].attrs["pymc_marketing_version"] = (
-                __version__
-            )
+            group = self._prepare_prior_predictive(prior_pred)
             self.set_idata_attrs(prior_pred)
 
         if extend_idata:
-            if self.idata is not None:
-                self.idata.update(prior_pred)
-            else:
-                self.idata = prior_pred
+            self._extend_idata_with_prior(prior_pred)
 
-        result = az.extract(
-            prior_pred, "prior_predictive", combined=combined, keep_dataset=True
-        )
+        result = az.extract(prior_pred, group, combined=combined, keep_dataset=True)
         return result
 
     def sample_posterior_predictive(
