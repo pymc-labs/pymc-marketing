@@ -365,8 +365,17 @@ class OriginalScaleIndex(Index):
             selected = selected.drop_vars("x")
         return OriginalScaleIndex(selected)
 
-    def equals(self, other: object) -> bool:
-        """Check equality with another index."""
+    def equals(self, other: object, *, exclude: Any = None) -> bool:
+        """Check equality with another index.
+
+        Parameters
+        ----------
+        other : object
+            The other index.
+        exclude : object, optional
+            Unused; accepted for compatibility with the xarray ``Index.equals``
+            signature.
+        """
         return isinstance(other, OriginalScaleIndex) and self.x_original.equals(
             other.x_original
         )
