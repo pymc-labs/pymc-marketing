@@ -36,6 +36,7 @@ import pytest
 import xarray as xr
 from mlflow.client import MlflowClient
 from mlflow.data.schema import TensorDatasetSchema
+from mlflow.utils.autologging_utils import revert_patches
 from pymc.backends.base import IBaseTrace
 from pymc.exceptions import SamplingError
 from pymc_extras.prior import Prior
@@ -69,6 +70,24 @@ from pymc_marketing.version import __version__
 seed = sum(map(ord, "mlflow-with-pymc"))
 rng = np.random.default_rng(seed)
 
+# The unpatched callables, captured before any test enables autologging.
+_PRISTINE = {
+    (pm, "sample"): pm.sample,
+    (pm, "find_MAP"): pm.find_MAP,
+    (MMM, "fit"): MMM.fit,
+    (CLVModel, "fit"): CLVModel.fit,
+    (BassModel, "fit"): BassModel.fit,
+}
+
+
+def _count_autolog_patches(queue) -> None:
+    """Report how many autolog patches a fresh interpreter carries."""
+    from mlflow.utils.autologging_utils.safety import _AUTOLOGGING_PATCHES
+
+    import pymc_marketing.mlflow as pmm
+
+    queue.put(len(_AUTOLOGGING_PATCHES.get(pmm.FLAVOR_NAME, {})))
+
 
 def parsed_schema(dataset) -> list[tuple[str, tuple[int, ...]]]:
     """The schema as MLflow stores it, i.e. through JSON and back."""
@@ -77,12 +96,8 @@ def parsed_schema(dataset) -> list[tuple[str, tuple[int, ...]]]:
 
 
 def _unwrap_autolog() -> None:
-    """Remove the wrappers ``autolog`` installed on every patched callable."""
-    pm.sample = pmm_mlflow._without_autolog_wrappers(pm.sample)
-    pm.find_MAP = pmm_mlflow._without_autolog_wrappers(pm.find_MAP)
-    MMM.fit = pmm_mlflow._without_autolog_wrappers(MMM.fit)
-    CLVModel.fit = pmm_mlflow._without_autolog_wrappers(CLVModel.fit)
-    BassModel.fit = pmm_mlflow._without_autolog_wrappers(BassModel.fit)
+    """Revert the patches ``autolog`` installed on every patched callable."""
+    revert_patches(pmm_mlflow.FLAVOR_NAME)
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -1339,21 +1354,52 @@ def test_autolog_does_not_stack_wrappers() -> None:
     ]
 
 
-def test_autolog_keeps_wrappers_it_did_not_install() -> None:
-    original = pmm_mlflow._without_autolog_wrappers(pm.find_MAP)
+def test_autolog_disable_then_enable_logs_again(mmm, toy_X, toy_y) -> None:
+    autolog(disable=True)
+
+    with mlflow.start_run() as run:
+        mmm.fit(toy_X, toy_y, draws=2, chains=1, tune=1)
+    assert get_run_data(run.info.run_id).artifacts == []
+
+    autolog()
+    with mlflow.start_run() as run:
+        mmm.fit(toy_X, toy_y, draws=2, chains=1, tune=1)
+    assert (
+        pmm_mlflow._idata_artifact_name("netcdf")
+        in get_run_data(run.info.run_id).artifacts
+    )
+
+
+def test_autolog_patches_do_not_leak_into_a_spawn_process() -> None:
+    import multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    queue = ctx.SimpleQueue()
+
+    # Spawn re-imports the package fresh: no autolog call, no patches.
+    process = ctx.Process(target=_count_autolog_patches, args=(queue,))
+    process.start()
+    process.join(120)
+    assert process.exitcode == 0
+    assert queue.get() == 0
+
+
+def test_autolog_removes_foreign_wrappers_like_other_mlflow_integrations() -> None:
+    original = pm.find_MAP.__wrapped__
 
     @functools.wraps(original)
     def foreign(*args, **kwargs):
         return original(*args, **kwargs)
 
     pm.find_MAP = foreign
-    try:
-        autolog()
+    autolog()
 
-        assert pm.find_MAP.__wrapped__ is foreign
-        assert pmm_mlflow._without_autolog_wrappers(pm.find_MAP) is foreign
-    finally:
-        pm.find_MAP = original
+    # Common mlflow behavior: the revert restores the pre-patch attribute, so
+    # a wrapper installed on top of a patch does not survive the next call.
+    assert pm.find_MAP is not foreign
+
+    revert_patches(pmm_mlflow.FLAVOR_NAME)
+    assert pm.find_MAP is original
 
 
 def test_autolog_disable_switches_the_patches_off(mmm, toy_X, toy_y) -> None:
@@ -1372,24 +1418,16 @@ def test_autolog_disable_switches_the_patches_off(mmm, toy_X, toy_y) -> None:
     [(pm, "find_MAP"), (CLVModel, "fit"), (BassModel, "fit")],
     ids=["find_MAP", "clv-fit", "bass-fit"],
 )
-def test_autolog_disable_passes_straight_through(monkeypatch, owner, name) -> None:
-    calls = []
-
-    def original(*args, **kwargs):
-        calls.append((args, kwargs))
-        return "result"
-
-    monkeypatch.setattr(owner, name, original)
-    autolog()  # wraps `original`
+def test_autolog_disable_restores_the_original_functions(owner, name) -> None:
     autolog(disable=True)
 
-    with mlflow.start_run() as run:
-        assert getattr(owner, name)(object()) == "result"
+    # Common mlflow behavior: disable reverts every patch, so the callables
+    # are exactly what they were before autologging was ever enabled.
+    assert getattr(owner, name) is _PRISTINE[(owner, name)]
 
-    assert len(calls) == 1
-    _, params, _, _, artifacts = get_run_data(run.info.run_id)
-    assert params == {}
-    assert artifacts == []
+    from mlflow.utils.autologging_utils.safety import _AUTOLOGGING_PATCHES
+
+    assert not _AUTOLOGGING_PATCHES.get(pmm_mlflow.FLAVOR_NAME, {})
 
 
 def test_autolog_disable_skips_error_logging(bad_starting_point_model) -> None:
