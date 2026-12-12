@@ -145,6 +145,11 @@ class TestParetoGGGModel:
             model.build_model(self.data)
         # a half-built model would be fit as it is on the next call
         assert not hasattr(model, "model")
+        # the failed build keeps no data for a later fit to build from
+        with pytest.raises(ValueError, match="data is required"):
+            model.fit()
+        with pytest.raises(ValueError, match="'dropout' in model_config must have"):
+            model.fit(self.data)
 
     @pytest.mark.parametrize(
         "missing_column", ["customer_id", "frequency", "recency", "T", "litt"]

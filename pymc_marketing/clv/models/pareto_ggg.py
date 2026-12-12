@@ -194,15 +194,14 @@ class ParetoGGGModel(CLVModel):
         else:
             modeling_data = None
         self._validate_data(data)
-        self.data = data
-        self._modeling_data = modeling_data
 
         coords = {
             Dim.OBS_VAR: [Col.RECENCY, Col.FREQUENCY, Col.LITT],
-            Dim.CUSTOMER_ID: self.data[Col.CUSTOMER_ID],
+            Dim.CUSTOMER_ID: data[Col.CUSTOMER_ID],
         }
-        # self.model is set only once the model is complete: fit skips the build when
-        # self.model exists, so it would sample a half-built model left by an error.
+        # self.data and self.model are set only once the model is complete: fit skips
+        # the build when self.model exists, so it would sample a half-built model left
+        # by an error, and builds from self.data when it exists without a model.
         with pm.Model(coords=coords) as model:
             regularity = self.model_config["regularity"].create_variable(Var.REGULARITY)
             purchase_rate = self.model_config["purchase_rate"].create_variable(
@@ -223,17 +222,19 @@ class ParetoGGGModel(CLVModel):
                 k=regularity,
                 lam=purchase_rate,
                 mu=dropout,
-                T=self.data[Col.T],
+                T=data[Col.T],
                 observed=np.stack(
                     (
-                        self.data[Col.RECENCY],
-                        self.data[Col.FREQUENCY],
-                        self.data[Col.LITT],
+                        data[Col.RECENCY],
+                        data[Col.FREQUENCY],
+                        data[Col.LITT],
                     ),
                     axis=1,
                 ),
                 dims=[Dim.CUSTOMER_ID, Dim.OBS_VAR],
             )
+        self.data = data
+        self._modeling_data = modeling_data
         self.model = model
 
     def fit(  # type: ignore[override]
