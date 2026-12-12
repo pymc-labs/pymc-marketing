@@ -39,11 +39,12 @@ class ParetoGGGModel(CLVModel):
     (k > 1) a long time since the last purchase is much stronger evidence of churn
     than for irregular ones, which sharpens the estimate of who is still alive.
 
-    Heterogeneity across customers is modeled with three Gamma distributions:
+    By default, heterogeneity across customers is modeled with three Gamma
+    distributions, with Weibull hyperpriors on their shapes and rates:
 
-    * regularity ~ Gamma(t, gamma)
-    * purchase_rate ~ Gamma(r, alpha)
-    * dropout ~ Gamma(s, beta)
+    * regularity ~ Gamma(regularity_alpha, regularity_beta)
+    * purchase_rate ~ Gamma(purchase_rate_alpha, purchase_rate_beta)
+    * dropout ~ Gamma(dropout_alpha, dropout_beta)
 
     Unlike the other transaction models, the customer-level parameters cannot be
     integrated out, so the model has three parameters for each customer. It is fit
@@ -54,14 +55,21 @@ class ParetoGGGModel(CLVModel):
     Parameters
     ----------
     model_config : dict, optional
-        Dictionary of model prior parameters:
+        Dictionary of the priors of the customer-level parameters. Each must have
+        ``dims="customer_id"``. The defaults are
+        ``Prior("Gamma", alpha=..., beta=..., dims="customer_id")`` with these
+        hyperpriors on the shape ``alpha`` and the rate ``beta``:
 
-        * `t`: Shape parameter of the regularity distribution; defaults to `Prior("Weibull", alpha=2, beta=2)`
-        * `gamma`: Rate parameter of the regularity distribution; defaults to `Prior("Weibull", alpha=2, beta=1)`
-        * `r`: Shape parameter of the purchase rate distribution; defaults to `Prior("Weibull", alpha=2, beta=1)`
-        * `alpha`: Rate parameter of the purchase rate distribution; defaults to `Prior("Weibull", alpha=2, beta=10)`
-        * `s`: Shape parameter of the dropout rate distribution; defaults to `Prior("Weibull", alpha=2, beta=1)`
-        * `beta`: Rate parameter of the dropout rate distribution; defaults to `Prior("Weibull", alpha=2, beta=10)`
+        * `regularity`: Regularity of the purchase timing;
+          ``alpha=Prior("Weibull", alpha=2, beta=2)``, ``beta=Prior("Weibull", alpha=2, beta=1)``
+        * `purchase_rate`: Purchase rate while alive;
+          ``alpha=Prior("Weibull", alpha=2, beta=1)``, ``beta=Prior("Weibull", alpha=2, beta=10)``
+        * `dropout`: Dropout rate;
+          ``alpha=Prior("Weibull", alpha=2, beta=1)``, ``beta=Prior("Weibull", alpha=2, beta=10)``
+
+        The likelihood takes the parameters of each customer as given, so any prior
+        on positive values can replace a default, for example
+        ``Prior("LogNormal", mu=0, sigma=Prior("HalfNormal", sigma=1), dims="customer_id")``.
 
     sampler_config : dict, optional
         Dictionary of sampler parameters. Defaults to *None*.
@@ -81,7 +89,7 @@ class ParetoGGGModel(CLVModel):
 
         model = ParetoGGGModel()
         model.fit(rfm_df, nuts_sampler="nutpie")
-        print(model.fit_summary(var_names=["t", "gamma", "r", "alpha", "s", "beta"]))
+        print(model.fit_summary(var_names=["regularity_alpha", "regularity_beta"]))
 
         # Probability that each customer is still alive
         p_alive = model.expected_probability_alive()
@@ -116,12 +124,24 @@ class ParetoGGGModel(CLVModel):
     def default_model_config(self) -> ModelConfig:
         """Default model configuration."""
         return {
-            "t": Prior("Weibull", alpha=2, beta=2),
-            "gamma": Prior("Weibull", alpha=2, beta=1),
-            "r": Prior("Weibull", alpha=2, beta=1),
-            "alpha": Prior("Weibull", alpha=2, beta=10),
-            "s": Prior("Weibull", alpha=2, beta=1),
-            "beta": Prior("Weibull", alpha=2, beta=10),
+            "regularity": Prior(
+                "Gamma",
+                alpha=Prior("Weibull", alpha=2, beta=2),
+                beta=Prior("Weibull", alpha=2, beta=1),
+                dims=Dim.CUSTOMER_ID,
+            ),
+            "purchase_rate": Prior(
+                "Gamma",
+                alpha=Prior("Weibull", alpha=2, beta=1),
+                beta=Prior("Weibull", alpha=2, beta=10),
+                dims=Dim.CUSTOMER_ID,
+            ),
+            "dropout": Prior(
+                "Gamma",
+                alpha=Prior("Weibull", alpha=2, beta=1),
+                beta=Prior("Weibull", alpha=2, beta=10),
+                dims=Dim.CUSTOMER_ID,
+            ),
         }
 
     def _validate_data(self, data: pd.DataFrame) -> None:
@@ -166,21 +186,22 @@ class ParetoGGGModel(CLVModel):
             Dim.OBS_VAR: [Col.RECENCY, Col.FREQUENCY, Col.LITT],
             Dim.CUSTOMER_ID: self.data[Col.CUSTOMER_ID],
         }
-        with pm.Model(coords=coords) as self.model:
-            t = self.model_config["t"].create_variable("t")
-            gamma = self.model_config["gamma"].create_variable("gamma")
-            r = self.model_config["r"].create_variable("r")
-            alpha = self.model_config["alpha"].create_variable("alpha")
-            s = self.model_config["s"].create_variable("s")
-            beta = self.model_config["beta"].create_variable("beta")
-
-            regularity = pm.Gamma(
-                Var.REGULARITY, alpha=t, beta=gamma, dims=Dim.CUSTOMER_ID
+        # self.model is set only once the model is complete: fit skips the build when
+        # self.model exists, so it would sample a half-built model left by an error.
+        with pm.Model(coords=coords) as model:
+            regularity = self.model_config["regularity"].create_variable(Var.REGULARITY)
+            purchase_rate = self.model_config["purchase_rate"].create_variable(
+                Var.PURCHASE_RATE
             )
-            purchase_rate = pm.Gamma(
-                Var.PURCHASE_RATE, alpha=r, beta=alpha, dims=Dim.CUSTOMER_ID
-            )
-            dropout = pm.Gamma(Var.DROPOUT, alpha=s, beta=beta, dims=Dim.CUSTOMER_ID)
+            dropout = self.model_config["dropout"].create_variable(Var.DROPOUT)
+            # Predictions read one value of each parameter per customer.
+            for name in (Var.REGULARITY, Var.PURCHASE_RATE, Var.DROPOUT):
+                dims = model.named_vars_to_dims.get(name)
+                if dims != (Dim.CUSTOMER_ID,):
+                    raise ValueError(
+                        f"The prior of {name!r} in model_config must have "
+                        f"dims={Dim.CUSTOMER_ID!r}, got dims={dims!r}"
+                    )
 
             ParetoGGG(
                 name=Var.RECENCY_FREQUENCY,
@@ -198,6 +219,7 @@ class ParetoGGGModel(CLVModel):
                 ),
                 dims=[Dim.CUSTOMER_ID, Dim.OBS_VAR],
             )
+        self.model = model
 
     def fit(  # type: ignore[override]
         self,
