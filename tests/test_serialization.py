@@ -20,7 +20,6 @@ from typing import Any, Self
 import pytest
 
 from pymc_marketing.serialization import serialization
-from pymc_marketing.testing import assert_sharing
 
 
 def _make_effect_class() -> type:
@@ -544,7 +543,13 @@ class TestSerializeModelConfig:
         serialized = serialization.serialize_model_config(config)
         restored = serialization.deserialize_model_config(serialized)
 
-        assert_sharing(restored)
+        split_decomp = restored["gamma_control"].decomposition
+        sigma_obj = restored["likelihood"].parameters["sigma"]
+        sigma_decomp = sigma_obj.decomposition
+
+        assert split_decomp is sigma_decomp, (
+            "Shared decomposition should be the same object after round-trip"
+        )
 
     def test_plain_values_passthrough(self):
         import numpy as np

@@ -25,7 +25,6 @@ from pymc_extras.prior import Prior
 
 from pymc_marketing.r2d2 import R2D2, R2D2Sigma, R2D2Split
 from pymc_marketing.serialization import serialization
-from pymc_marketing.testing import assert_config_roundtrip
 
 
 class TestR2D2Split:
@@ -449,27 +448,6 @@ class TestR2D2Serialization:
 
 
 class TestR2D2Integration:
-    def test_config_roundtrip_builds_equivalent_model(self):
-        """Model-level roundtrip: serialize config, rebuild, compare graphs."""
-        r2d2 = R2D2(
-            r2=Prior("Beta", mu=0.8, sigma=0.2),
-            total_sigma=Prior("LogNormal", mu=0.0, sigma=1.0),
-            dims={"control": "control"},
-        )
-        config = {
-            "gamma": r2d2.split("control"),
-            "sigma": r2d2.error_sigma,
-        }
-
-        def build_model(config):
-            with pm.Model(coords={"control": ["a", "b", "c"]}) as model:
-                beta = config["gamma"].create_variable("gamma_control")
-                sigma = config["sigma"].create_variable("sigma")
-                pmd.Normal("y", mu=beta.sum(), sigma=sigma)
-            return model
-
-        assert_config_roundtrip(config, build_model)
-
     """Integration tests for R2D2 with MMM-like regression patterns."""
 
     def test_r2d2_mmm_style_regression(self):

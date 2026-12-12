@@ -18,51 +18,27 @@ Covers two coupled prior factories:
 - R2D2 (in-package): r2d2.split("control") and r2d2.error_sigma share
   one decomposition; save/load must keep that sharing.
 - BetaPrime (test-local prototype): a = m * k, b = (1 - m) * k derived
-  from shared latents; exercises the structure-driven merge on a
-  factory the library merge does not know about.
+  from shared latents; proves the registry-driven merge in
+  serialization.py generalizes beyond the R2D2 classes (the ref is
+  registered with parent_attr="params").
 
-The XReduce shim below works around pymc-devs/pytensor#2742 (missing
-__props__ makes identical xtensor reductions compare unequal in
-assert_equivalent_model). Remove it once that fix ships.
+The XReduce shim lives in tests/conftest.py: it works around
+pymc-devs/pytensor#2742 (missing __props__ makes identical xtensor
+reductions compare unequal in assert_equivalent_model). Remove both
+once that fix ships.
 """
 
 import numpy as np
 import pymc as pm
 import pymc.dims as pmd
 import pytest
-from pymc.testing import assert_equivalent_model
 from pymc_extras.deserialize import deserialize
 from pymc_extras.prior import Prior
 
+import pymc_marketing.serialization as serialization_module
 from pymc_marketing.r2d2 import R2D2
 from pymc_marketing.serialization import serialization
-from pymc_marketing.testing import (
-    assert_config_roundtrip,
-    assert_sharing,
-    merge_shared_parents,
-    split_deserialize,
-)
-
-try:
-    from pytensor.xtensor.reduction import XReduce
-
-    _needs_shim = getattr(XReduce, "__props__", None) is None
-except ImportError:  # pragma: no cover
-    _needs_shim = False
-
-if _needs_shim:
-
-    def _xreduce_eq(self, other):
-        return self is other or (
-            type(self) is type(other)
-            and (self.binary_op, self.dims) == (other.binary_op, other.dims)
-        )
-
-    def _xreduce_hash(self):
-        return hash((type(self), self.binary_op, self.dims))
-
-    XReduce.__eq__ = _xreduce_eq
-    XReduce.__hash__ = _xreduce_hash
+from pymc_marketing.testing import assert_config_roundtrip
 
 
 class BetaPrime:
@@ -130,7 +106,7 @@ class BetaPrimeRef:
 
 
 serialization.register(BetaPrime)
-serialization.register(BetaPrimeRef)
+serialization.register(BetaPrimeRef, parent_attr="params")
 
 
 def make_beta_prime_config():
@@ -175,46 +151,18 @@ def build_r2d2_model(config):
     ids=["beta_prime", "r2d2"],
 )
 def test_config_roundtrip(make_config, build):
-    loaded = assert_config_roundtrip(make_config(), build)
-    assert_sharing(loaded)
+    assert_config_roundtrip(make_config(), build)
 
 
-@pytest.mark.parametrize(
-    "make_config,build",
-    [
-        (make_beta_prime_config, build_beta_prime_model),
-        (make_r2d2_config, build_r2d2_model),
-    ],
-    ids=["beta_prime", "r2d2"],
-)
-def test_split_deserialize_loses_sharing_and_diverges(make_config, build):
-    """Without the identity merge, sharing is lost and the model differs.
+def test_load_without_merge_builds_duplicate_variables(monkeypatch):
+    """With the identity merge disabled, R2D2 sharing is lost on load.
 
-    R2D2 fails loudly (duplicate variable name, the issue #3057
-    failure); BetaPrime builds but with a different variable
-    inventory. Both divergences must be caught by model comparison.
+    The regression test for the two-models bug (issue #3057): without
+    the merge, each thin ref deserializes its own copy of the parent
+    and the rebuilt model fails loudly with a duplicate variable name.
     """
-    config = make_config()
-    saved = serialization.serialize_model_config(config)
-    broken = split_deserialize(saved)
-
-    parents = [
-        getattr(ref, "decomposition", None) or getattr(ref, "params", None)
-        for ref in broken.values()
-    ]
-    assert parents[0] is not parents[1]
-
-    with pytest.raises((AssertionError, ValueError)):
-        model_broken = build(broken)
-        model_original = build(make_config())
-        assert_equivalent_model(model_original, model_broken)
-
-
-def test_merge_is_idempotent():
-    config = make_beta_prime_config()
-    saved = serialization.serialize_model_config(config)
-    loaded = serialization.deserialize_model_config(saved)
-    once = merge_shared_parents(loaded)
-    twice = merge_shared_parents(dict(once))
-    assert twice["a"].params is twice["b"].params
-    assert_sharing(twice)
+    monkeypatch.setattr(
+        serialization_module, "_merge_shared_decompositions", lambda config: config
+    )
+    with pytest.raises(ValueError, match="already exists"):
+        assert_config_roundtrip(make_r2d2_config(), build_r2d2_model)
