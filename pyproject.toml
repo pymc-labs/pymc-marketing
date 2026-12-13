@@ -104,7 +104,7 @@ test = [
     "ipykernel",
     "jax",
     "graphviz>=0.20.1",
-    "papermill",
+    "nbclient>=0.10.4",
     # Non-pandas backends exercised by the Narwhals-based CLV utilities.
     "duckdb>=1.0.0",
     "polars>=2.0.0",

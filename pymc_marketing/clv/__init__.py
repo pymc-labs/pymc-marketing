@@ -19,6 +19,7 @@ from pymc_marketing.clv.models import (
     GammaGammaModel,
     GammaGammaModelIndividual,
     ModifiedBetaGeoModel,
+    ParetoGGGModel,
     ParetoNBDModel,
     ShiftedBetaGeoModel,
 )
@@ -40,6 +41,7 @@ __all__ = (
     "GammaGammaModel",
     "GammaGammaModelIndividual",
     "ModifiedBetaGeoModel",
+    "ParetoGGGModel",
     "ParetoNBDModel",
     "ShiftedBetaGeoModel",
     "customer_lifetime_value",

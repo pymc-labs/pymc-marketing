@@ -5,7 +5,7 @@ directory in two modes:
 
 | Mode | Purpose | Backend |
 |---|---|---|
-| **Smoke-test** | Fast CI check for runtime errors | `papermill` + mocked PyMC sampling |
+| **Smoke-test** | Fast CI check for runtime errors | `nbclient` + mocked PyMC sampling |
 | **Real execution** | Full run-through with actual sampling | `jupyter execute` |
 
 The `.nc` files under `docs/source/notebooks/` are stored with Git LFS. Run
@@ -55,6 +55,32 @@ python scripts/run_notebooks/runner.py --exclude-dirs mmm clv
 # Run in parallel
 python scripts/run_notebooks/runner.py --parallel
 ```
+
+### Listing a selection
+
+Pass `--list` to print the notebooks a selection resolves to, one per line,
+without running anything:
+
+```bash
+python scripts/run_notebooks/runner.py --notebooks mmm --end-idx 10 --list
+```
+
+### Coverage check
+
+The CI matrix in `.github/workflows/test_notebook.yml` splits notebooks by
+directory and index ranges, so the matrix alone does not guarantee that every
+website notebook is run somewhere. A pytest check parses the matrix, unions
+the splits, and compares the result against every notebook under
+`docs/source/notebooks/` plus the guide notebooks, minus dev drafts (not
+rendered on the website) and `BLACKLIST`:
+
+```bash
+uv run --extra test pytest tests/scripts/test_runner.py
+```
+
+The same check runs as the `coverage` job in the `Test Notebooks` workflow.
+If it fails, either add a split covering the missing notebooks or fix the
+selection of an existing split.
 
 ---
 
