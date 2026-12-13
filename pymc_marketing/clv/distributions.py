@@ -15,12 +15,13 @@
 
 import numpy as np
 import pytensor.tensor as pt
+import pytensor.xtensor as ptx
 from pymc.distributions.continuous import Continuous, PositiveContinuous
 from pymc.distributions.dist_math import betaln, check_parameters
 from pymc.distributions.distribution import Discrete
 from pymc.distributions.shape_utils import rv_size_is_none
 from pytensor import config, scan
-from pytensor.graph import vectorize_graph
+from pytensor.graph import graph_replace, rewrite_graph, vectorize_graph
 from pytensor.tensor.random.op import RandomVariable
 from scipy.special import gammainc, gammaincinv
 
@@ -904,19 +905,27 @@ class ParetoGGG(Continuous):
 
     def logp(value, k, lam, mu, T):
         """Log-likelihood of the distribution."""
-        t_x = value[..., 0]
-        x = value[..., 1]
-        litt = value[..., 2]
+        checks = (k > 0, lam > 0, mu > 0)
+        # The likelihood of one customer is computed with xtensor ops on scalars,
+        # and then vectorized over the batch axes, which broadcast as in numpy.
+        # xtensor broadcasts by dim name instead, and would not broadcast the
+        # length-1 axes that the random variable op pads scalar parameters to.
+        tensors = (value[..., 0], value[..., 1], value[..., 2], k, lam, mu, T)
+        scalars = [pt.tensor(dtype=tensor.dtype, shape=()) for tensor in tensors]
+        t_x, x, litt, k, lam, mu, T = (ptx.as_xtensor(s) for s in scalars)
 
         a = T - t_x
         kl = k * lam
 
         log_itt = (
-            k * x * pt.log(kl) - x * pt.gammaln(k) + (k - 1) * litt - (kl + mu) * t_x
+            k * x * ptx.math.log(kl)
+            - x * ptx.math.gammaln(k)
+            + (k - 1) * litt
+            - (kl + mu) * t_x
         )
 
-        log_c = -pt.log1p(mu / kl)
-        log_1m_ck = pt.log1mexp(k * log_c)
+        log_c = -ptx.math.log1p(mu / kl)
+        log_1m_ck = ptx.math.log1mexp(k * log_c)
 
         # Q(k, z) underflows for z >> k, and so does its gradient with respect to k.
         # Where a Chernoff bound puts log Q below the cutoff, drop the term and
@@ -924,34 +933,31 @@ class ParetoGGG(Continuous):
         # case a = 0. The cutoff stays clear of the smallest float of the precision
         # in use: exp(-708) in double and exp(-87) in single precision.
         cutoff = 600.0 if config.floatX == "float64" else 60.0
-        zero = pt.le(a, 0)
-        z = pt.switch(zero, 1.0, (kl + mu) * a)
-        tiny = pt.gt(z, k) & pt.gt(z - k - k * pt.log(z / k), cutoff)
-        log_q = pt.log(pt.gammaincc(k, pt.switch(tiny, k, z)))
-        log_bracket = pt.switch(
-            zero,
-            0.0,
-            pt.switch(tiny, log_1m_ck, pt.logaddexp(log_1m_ck, k * log_c + log_q)),
+        zero = a <= 0
+        z = ptx.math.where(zero, 1.0, (kl + mu) * a)
+        tiny = (z > k) & (z - k - k * ptx.math.log(z / k) > cutoff)
+        log_q = ptx.math.log(ptx.math.gammaincc(k, ptx.math.where(tiny, k, z)))
+        # pytensor.xtensor has no logaddexp, so pt.logaddexp is applied to the
+        # operands as tensors. A max shift written out by hand would be rewritten
+        # differently and change the gradient in the last bits.
+        log_sum = pt.logaddexp(log_1m_ck.values, (k * log_c + log_q).values)
+        log_bracket = ptx.math.where(
+            zero, 0.0, ptx.math.where(tiny, log_1m_ck, ptx.as_xtensor(log_sum))
         )
 
         logp = log_itt + log_bracket
 
-        logp = pt.switch(
-            pt.or_(
-                pt.or_(
-                    pt.lt(t_x, 0),
-                    pt.lt(x, 0),
-                ),
-                pt.gt(t_x, T),
-            ),
-            -np.inf,
-            logp,
-        )
+        logp = ptx.math.where((t_x < 0) | (x < 0) | (t_x > T), -np.inf, logp)
 
-        return check_parameters(
-            logp,
-            k > 0,
-            lam > 0,
-            mu > 0,
-            msg="k > 0, lam > 0, mu > 0",
+        # Lower to tensor ops in place, as pm.logp returns the graph unlowered and
+        # pytensor.grad cannot differentiate xtensor ops, then vectorize.
+        # vectorize_graph may wrap pt.logaddexp in a Blockwise loop, which changes
+        # logp and its gradient in the last bits, so pt.logaddexp is applied anew to
+        # the vectorized operands.
+        logp = rewrite_graph(logp.values, include=("lower_xtensor",), clone=False)
+        logp, log_sum = vectorize_graph(
+            [logp, log_sum], dict(zip(scalars, tensors, strict=True))
         )
+        logp = graph_replace(logp, {log_sum: pt.logaddexp(*log_sum.owner.inputs)})
+
+        return check_parameters(logp, *checks, msg="k > 0, lam > 0, mu > 0")
