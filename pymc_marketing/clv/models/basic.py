@@ -96,8 +96,6 @@ class CLVModel(ModelBuilder):
             for col in required_cols
             if col in must_be_unique or col in must_be_homogenous
         ]
-        if not counted:
-            return
         # Suffixed so no count can shadow a data column.
         counts = CLVModel._any_row(
             data,

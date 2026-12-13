@@ -430,6 +430,11 @@ class TestValidationOnEveryBackend:
                 must_be_homogenous=["T"],
             )
 
+    def test_empty_data_raises_without_counted_columns(self, to_eager_backend):
+        data = to_eager_backend(RFM_DATA.iloc[:0])
+        with pytest.raises(ValueError, match="The input data has no rows"):
+            CLVModel._validate_cols(data, required_cols=["customer_id", "T"])
+
     def test_missing_columns_raise(self, to_eager_backend):
         data = to_eager_backend(RFM_DATA[["customer_id"]])
         with pytest.raises(ValueError, match=r"missing from the input data: \['T'\]"):
