@@ -678,14 +678,14 @@ def test_plot_transaction_cohorts_numbers_fit_cells(cdnow_trans) -> None:
     [
         (0, "0"),
         (999, "999"),
-        (1_000, "1.0k"),
-        (1_549, "1.5k"),
-        (9_949, "9.9k"),
-        (9_950, "10k"),
+        (1_211, "1,211"),
+        (9_999, "9,999"),
+        (10_000, "10k"),
         (118_500, "118k"),
         (999_499, "999k"),
         (999_500, "1.0M"),
         (2_000_000, "2.0M"),
+        (9_949_999, "9.9M"),
         (12_400_000, "12M"),
         (np.nan, ""),
     ],
@@ -695,10 +695,12 @@ def test_compact_count(value, expected) -> None:
 
 
 def test_plot_cohorts_counts_use_compact_labels() -> None:
-    # Every customer is retained through both ages: 1,500 in cohort a, 999 in b.
-    data = pd.DataFrame({"cohort": ["a"] * 1_500 + ["b"] * 999, "recency": 2, "T": 2})
+    # Every customer is retained through both ages: 12,000 in cohort a, 1,500 in b.
+    data = pd.DataFrame(
+        {"cohort": ["a"] * 12_000 + ["b"] * 1_500, "recency": 2, "T": 2}
+    )
     ax = plot_cohorts(data)
-    assert [text.get_text() for text in ax.texts] == ["1.5k", "1.5k", "999", "999"]
+    assert [text.get_text() for text in ax.texts] == ["12k", "12k", "1,500", "1,500"]
     plt.close("all")
 
 
@@ -707,9 +709,9 @@ def test_plot_transaction_cohorts_grows_own_figure(cdnow_trans) -> None:
     ax = plot_transaction_cohorts(cdnow_trans, "id", "date", time_unit="month")
     # 18 monthly columns of three-digit counts need more than the default width.
     assert ax.figure.get_size_inches()[0] > default_width
-    assert [text.get_fontsize() for text in ax.texts] == pytest.approx(
-        [plt.rcParams["font.size"]] * len(ax.texts), rel=1e-3
-    )
+    sizes = {text.get_fontsize() for text in ax.texts}
+    assert len(sizes) == 1
+    assert sizes.pop() >= 0.999 * plt.rcParams["font.size"]
     # Only the width grows.
     assert ax.figure.get_size_inches()[1] == plt.rcParams["figure.figsize"][1]
     plt.close("all")
@@ -721,10 +723,64 @@ def test_plot_transaction_cohorts_grows_own_figure(cdnow_trans) -> None:
 
 
 def test_plot_cohorts_labels_grow_in_large_cells(sbg_cohort_data) -> None:
-    ax = plot_cohorts(sbg_cohort_data)
+    ax = plot_cohorts(sbg_cohort_data, show_pct=True)
     sizes = {text.get_fontsize() for text in ax.texts}
     assert len(sizes) == 1
     assert plt.rcParams["font.size"] < sizes.pop() <= 1.4 * plt.rcParams["font.size"]
+    plt.close("all")
+
+
+def test_plot_cohorts_calendar_axis(dated_cohort_data) -> None:
+    data = dated_cohort_data.assign(cohort=pd.to_datetime(dated_cohort_data["cohort"]))
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="month")
+
+    assert ax.get_xlabel() == "Time Period"
+    assert {text.get_rotation() for text in ax.get_xticklabels()} == {30}
+    assert plot_cohorts(data).get_xticklabels()[0].get_rotation() == 0
+    assert [text.get_text() for text in ax.get_yticklabels()] == [
+        "2025-01",
+        "2025-02",
+        "2025-03",
+    ]
+    assert [text.get_text() for text in ax.get_xticklabels()] == [
+        f"2025-{month:02d}" for month in range(1, 7)
+    ]
+    # Each later cohort starts one month to the right of the one before.
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(3, 6)
+    assert [int(np.argmax(~np.isnan(row))) for row in values] == [0, 1, 2]
+
+    by_age = plot_cohorts(data)
+    np.testing.assert_array_equal(
+        np.sort(values[~np.isnan(values)]),
+        np.sort(np.ma.compressed(by_age.collections[0].get_array())),
+    )
+    plt.close("all")
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"x_axis": "calendar"}, r"needs a cohort column of date or datetime dtype"),
+        ({"x_axis": "quarterly"}, r"'x_axis' must be one of"),
+        ({"x_axis": "calendar", "time_unit": "M"}, r"Unsupported time_unit"),
+    ],
+)
+def test_plot_cohorts_calendar_invalid(dated_cohort_data, kwargs, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        plot_cohorts(dated_cohort_data, **kwargs)
+
+
+def test_plot_transaction_cohorts_calendar_labels_do_not_overlap(cdnow_trans) -> None:
+    ax = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", show_pct=True
+    )
+    ax.apply_aspect()
+    n_cols = len(ax.get_xticklabels())
+    cell_width = ax.get_position().width * ax.figure.get_size_inches()[0] * 72 / n_cols
+    # Neighbouring labels slanted 30 degrees sit cell_width * sin(30) apart, which must
+    # cover a line of text.
+    line_height = 1.2 * ax.get_xticklabels()[0].get_fontsize()
+    assert cell_width * np.sin(np.radians(30)) >= 0.99 * line_height
     plt.close("all")
 
 
