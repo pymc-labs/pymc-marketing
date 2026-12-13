@@ -176,7 +176,8 @@ def execute_notebook(nb, notebook_path: Path, kernel_name: str = KERNEL_NAME) ->
     except CellExecutionError:
         # Keep the partially executed notebook (outputs up to the failing
         # cell) for debugging; nbclient mutates the node in place
-        failed_path = gettempdir() / f"failed-{notebook_path.name}"
+        # gettempdir() returns str, so wrap it for the / operator
+        failed_path = Path(gettempdir()) / f"failed-{notebook_path.name}"
         nbformat.write(nb, failed_path)
         logging.error(f"Partially executed notebook written to {failed_path}")
         raise
