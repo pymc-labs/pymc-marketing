@@ -79,7 +79,7 @@ from pymc_extras.prior import Prior
 from pytensor.xtensor.type import XTensorVariable
 from sklearn.preprocessing import LabelEncoder
 
-from pymc_marketing.model_builder import RegressionModelBuilder
+from pymc_marketing.model_builder import RegressionModelBuilder, _to_pandas
 from pymc_marketing.model_config import parse_model_config
 from pymc_marketing.names import Key
 from pymc_marketing.serialization import serialization
@@ -384,6 +384,19 @@ class PIEModel(RegressionModelBuilder):
             )
         return self._default_bart_recipe()
 
+    def _validate_fit_inputs(self, X: Any, y: Any = None) -> tuple[Any, Any]:
+        """Convert a dataframe of any Narwhals-supported library to pandas, then validate."""
+        return super()._validate_fit_inputs(_to_pandas(X), _to_pandas(y))
+
+    def sample_prior_predictive(self, X: Any, y: Any = None, *args: Any, **kwargs: Any):
+        """Convert ``X`` and ``y`` to pandas, then sample the prior predictive.
+
+        See :meth:`RegressionModelBuilder.sample_prior_predictive`.
+        """
+        return super().sample_prior_predictive(
+            _to_pandas(X), _to_pandas(y), *args, **kwargs
+        )
+
     def build_model(  # type: ignore[override]
         self,
         X: pd.DataFrame,
@@ -402,6 +415,7 @@ class PIEModel(RegressionModelBuilder):
         y : pd.Series or np.ndarray
             Measured incrementality (one value per campaign).
         """
+        X = _to_pandas(X)
         feature_cols = self.pre_determined_features + self.post_determined_features
         missing = set(feature_cols) - set(X.columns)
         if missing:
@@ -499,6 +513,7 @@ class PIEModel(RegressionModelBuilder):
         y : pd.Series or np.ndarray, optional
             Target values. When ``None`` (predict mode), dummy zeros are used.
         """
+        X = _to_pandas(X)
         missing = set(self._feature_columns) - set(X.columns)
         if missing:
             raise ValueError(
