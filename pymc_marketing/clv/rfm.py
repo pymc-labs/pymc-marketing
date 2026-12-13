@@ -369,8 +369,8 @@ def rfm_summary(
     Warns
     -----
     UserWarning
-        If *T* exceeds 200 time units, which can make model fits diverge. Data
-        spanning more than six months fits better with ``time_unit="week"`` or
+        If *T* exceeds 200 time units, which can make model fits diverge. More
+        than six months of daily data fits better with ``time_unit="week"`` or
         ``"month"``. Lazy results are not checked, since that would run the query.
 
     Notes
@@ -458,7 +458,7 @@ def _warn_on_large_T(result: Any, time_unit: str) -> None:
     if max_T is not None and max_T > _LARGE_T:
         warnings.warn(
             f"T reaches {max_T:g} {time_unit}s. Values above {_LARGE_T} can make "
-            "model fits diverge: for data spanning more than six months, pass a "
+            "model fits diverge: for more than six months of daily data, pass a "
             'coarser time_unit such as "week" or "month".',
             UserWarning,
             stacklevel=3,
