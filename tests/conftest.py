@@ -27,6 +27,31 @@ import pytest
 from filelock import FileLock
 from pymc.testing import mock_sample, mock_sample_setup_and_teardown
 
+# Workaround for pymc-devs/pytensor#2742: XReduce lacks __props__, so two
+# identical xtensor reductions compare unequal in
+# pymc.testing.assert_equivalent_model (any model whose config builds a
+# reduction, e.g. an R2D2 split summed over dims, fails the save/load
+# roundtrip comparison). Applied here so results do not depend on which test
+# modules get collected. Remove once that fix ships.
+try:
+    from pytensor.xtensor.reduction import XReduce
+
+    if getattr(XReduce, "__props__", None) is None:
+
+        def _xreduce_eq(self, other):
+            return self is other or (
+                type(self) is type(other)
+                and (self.binary_op, self.dims) == (other.binary_op, other.dims)
+            )
+
+        def _xreduce_hash(self):
+            return hash((type(self), self.binary_op, self.dims))
+
+        XReduce.__eq__ = _xreduce_eq
+        XReduce.__hash__ = _xreduce_hash
+except ImportError:  # pragma: no cover
+    pass
+
 
 def session_artifact(fixture_func):
     """Decorator for a session fixture whose artifact is built once per run.
