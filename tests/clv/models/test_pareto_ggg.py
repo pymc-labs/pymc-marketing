@@ -102,28 +102,54 @@ class TestParetoGGGModel:
         set_model_fit(cls.model, posterior)
 
     def test_model(self):
-        default = Prior("Weibull", alpha=2, beta=1)
-        custom = Prior("HalfNormal", sigma=3)
-        model = ParetoGGGModel(model_config={"t": custom})
-        model.build_model(self.data)
-
-        assert model.model_config["t"] == custom
-        assert model.model_config["r"] == default
-        assert [rv.name for rv in model.model.free_RVs] == [
-            "t",
-            "gamma",
-            "r",
-            "alpha",
-            "s",
-            "beta",
+        assert set(self.model.model_config) == {
             "regularity",
             "purchase_rate",
             "dropout",
+        }
+        assert [rv.name for rv in self.model.model.free_RVs] == [
+            "regularity_alpha",
+            "regularity_beta",
+            "regularity",
+            "purchase_rate_alpha",
+            "purchase_rate_beta",
+            "purchase_rate",
+            "dropout_alpha",
+            "dropout_beta",
+            "dropout",
+        ]
+
+        # the likelihood takes each customer's parameters as given, so the
+        # heterogeneity does not have to be Gamma
+        custom = Prior(
+            "LogNormal", mu=0, sigma=Prior("HalfNormal", sigma=1), dims="customer_id"
+        )
+        model = ParetoGGGModel(model_config={"regularity": custom})
+        model.build_model(self.data)
+
+        assert model.model_config["regularity"] == custom
+        assert [rv.name for rv in model.model.free_RVs][:2] == [
+            "regularity_sigma",
+            "regularity",
         ]
         assert [rv.name for rv in model.model.observed_RVs] == ["recency_frequency"]
         assert model.model.coords["obs_var"] == ("recency", "frequency", "litt")
         logp = model.model.compile_logp()(model.model.initial_point())
         assert np.isfinite(logp)
+
+    def test_prior_without_customer_dims_raises(self):
+        model = ParetoGGGModel(
+            model_config={"dropout": Prior("Gamma", alpha=1, beta=20)}
+        )
+        with pytest.raises(ValueError, match="'dropout' in model_config must have"):
+            model.build_model(self.data)
+        # a half-built model would be fit as it is on the next call
+        assert not hasattr(model, "model")
+        # the failed build keeps no data for a later fit to build from
+        with pytest.raises(ValueError, match="data is required"):
+            model.fit()
+        with pytest.raises(ValueError, match="'dropout' in model_config must have"):
+            model.fit(self.data)
 
     @pytest.mark.parametrize(
         "missing_column", ["customer_id", "frequency", "recency", "T", "litt"]
@@ -306,7 +332,8 @@ def test_model_convergence():
     repeat = data["frequency"].to_numpy() >= 3
     assert np.corrcoef(np.log(estimate[repeat]), np.log(lam[repeat]))[0, 1] > 0.8
     np.testing.assert_allclose(
-        model.fit_result["t"].mean() / model.fit_result["gamma"].mean(),
+        model.fit_result["regularity_alpha"].mean()
+        / model.fit_result["regularity_beta"].mean(),
         k.mean(),
         rtol=0.5,
     )

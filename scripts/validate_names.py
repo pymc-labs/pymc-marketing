@@ -87,7 +87,9 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "purchase_coefficient": (_CONFIG_KEY, 2),
     },
     "clv/models/pareto_ggg.py": {
-        "t": (_CONFIG_KEY, 3),
+        "dropout": (_CONFIG_KEY, 2),
+        "purchase_rate": (_CONFIG_KEY, 2),
+        "regularity": (_CONFIG_KEY, 2),
     },
     "clv/models/pareto_nbd.py": {
         "dropout_coefficient": (_CONFIG_KEY, 3),
