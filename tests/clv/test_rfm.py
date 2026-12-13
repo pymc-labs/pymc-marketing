@@ -1512,13 +1512,21 @@ class TestTimeUnit:
 
 
 class TestRegressions:
-    @pytest.mark.parametrize("time_unit, warns", [("day", True), ("week", False)])
-    def test_large_T_warns(self, to_backend, time_unit, warns):
-        """Over 200 time units, fits diverge; a lazy result is not checked."""
+    @pytest.mark.parametrize(
+        "last_purchase, time_unit, warns",
+        [
+            ("2015-09-01", "day", True),
+            ("2015-09-01", "week", False),
+            # Over 200 weeks: only daily units are checked.
+            ("2020-01-01", "week", False),
+        ],
+    )
+    def test_large_T_warns(self, to_backend, last_purchase, time_unit, warns):
+        """Over 200 days, fits diverge; a lazy result is not checked."""
         df = pd.DataFrame(
             {
                 "id": [1, 1, 2],
-                "date": pd.to_datetime(["2015-01-01", "2015-03-01", "2015-09-01"]),
+                "date": pd.to_datetime(["2015-01-01", "2015-03-01", last_purchase]),
             }
         )
         lazy = to_backend.backend_name in ("polars_lazy", "duckdb")

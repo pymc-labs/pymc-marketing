@@ -369,9 +369,9 @@ def rfm_summary(
     Warns
     -----
     UserWarning
-        If *T* exceeds 200 time units, which can make model fits diverge. More
-        than six months of daily data fits better with ``time_unit="week"`` or
-        ``"month"``. Lazy results are not checked, since that would run the query.
+        If ``time_unit="day"`` and *T* exceeds 200, which can make model fits
+        diverge. More than six months of daily data fits better with
+        ``time_unit="week"`` or ``"month"``. Lazy results are not checked, since that would run the query.
 
     Notes
     -----
@@ -443,12 +443,17 @@ def rfm_summary(
     return result
 
 
-# Above this many time units, fits of the CLV models tend to diverge.
+# Above this many days, fits of the CLV models tend to diverge.
 _LARGE_T = 200
 
 
 def _warn_on_large_T(result: Any, time_unit: str) -> None:
-    """Warn when *T* is large enough to make model fits diverge."""
+    """Warn when *T* in days is large enough to make model fits diverge.
+
+    Coarser units are the remedy, so they are not checked.
+    """
+    if time_unit != "day":
+        return
     frame = nw.from_native(result)
     if not isinstance(frame, nw.DataFrame):
         # shortcut: a lazy result is not checked, as that would run the query
@@ -457,7 +462,7 @@ def _warn_on_large_T(result: Any, time_unit: str) -> None:
     max_T = frame[Col.T].max()
     if max_T is not None and max_T > _LARGE_T:
         warnings.warn(
-            f"T reaches {max_T:g} {time_unit}s. Values above {_LARGE_T} can make "
+            f"T reaches {max_T:g} days. Values above {_LARGE_T} can make "
             "model fits diverge: for more than six months of daily data, pass a "
             'coarser time_unit such as "week" or "month".',
             UserWarning,
@@ -547,7 +552,8 @@ def rfm_train_test_split(
     Warns
     -----
     UserWarning
-        If the training *T* exceeds 200 time units; see :func:`rfm_summary`.
+        If ``time_unit="day"`` and the training *T* exceeds 200; see
+        :func:`rfm_summary`.
 
     Examples
     --------
