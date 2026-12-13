@@ -784,6 +784,15 @@ def test_plot_transaction_cohorts_calendar_labels_do_not_overlap(cdnow_trans) ->
     plt.close("all")
 
 
+def test_plot_cohorts_draws_each_chart_on_its_own_figure(sbg_cohort_data) -> None:
+    first = plot_cohorts(sbg_cohort_data)
+    second = plot_cohorts(sbg_cohort_data, square=False)
+    assert first.figure is not second.figure
+    assert first.get_aspect() == 1.0
+    assert second.get_aspect() == "auto"
+    plt.close("all")
+
+
 def test_plot_cohorts_missing_cohort_col(sbg_cohort_data) -> None:
     with pytest.raises(ValueError, match=r"not a column of the provided data"):
         plot_cohorts(sbg_cohort_data, cohort_col="segment")

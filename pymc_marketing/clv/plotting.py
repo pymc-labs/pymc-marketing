@@ -380,7 +380,10 @@ def _plot_retention(
 
     owns_figure = ax is None
     if ax is None:
-        ax = plt.subplot(111)
+        # A new figure, so a second chart neither draws over the first nor inherits
+        # its aspect and tick labels, and the resizing below touches no figure of the
+        # caller's.
+        _, ax = plt.subplots()
 
     kwargs.setdefault("cmap", "viridis_r")
     kwargs.setdefault("square", True)
