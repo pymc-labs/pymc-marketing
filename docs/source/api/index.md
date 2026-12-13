@@ -17,6 +17,7 @@
   metrics
   mlflow
   mmm
+  coupled
   model_builder
   model_config
   model_graph
@@ -29,6 +30,7 @@
   serialization
   serialization_migration
   special_priors
+  testing
   terms
   utils
 ```
