@@ -1522,11 +1522,16 @@ class TestRegressions:
             }
         )
         lazy = to_backend.backend_name in ("polars_lazy", "duckdb")
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            rfm_summary(to_backend(df), "id", "date", time_unit=time_unit)
-        large_T = [w for w in caught if "T reaches 243 days" in str(w.message)]
-        assert len(large_T) == (1 if warns and not lazy else 0)
+        native = to_backend(df)
+        for function, args in [
+            (rfm_summary, ()),
+            (rfm_train_test_split, ("2015-08-15",)),
+        ]:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                function(native, "id", "date", *args, time_unit=time_unit)
+            large_T = [w for w in caught if "T reaches" in str(w.message)]
+            assert len(large_T) == (1 if warns and not lazy else 0), function.__name__
 
     def test_lazy_sql_input_does_not_need_pyarrow(self, monkeypatch, transaction_data):
         """PyArrow is no runtime dependency, but Narwhals collects SQL frames into it.

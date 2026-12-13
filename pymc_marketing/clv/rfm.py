@@ -544,6 +544,11 @@ def rfm_train_test_split(
         (Polars ``LazyFrame``, DuckDB, ...) this check runs two one-row queries
         when the function is called; the result itself stays lazy.
 
+    Warns
+    -----
+    UserWarning
+        If the training *T* exceeds 200 time units; see :func:`rfm_summary`.
+
     Examples
     --------
     .. code-block:: python
@@ -614,7 +619,10 @@ def rfm_train_test_split(
     )
 
     columns = [*training.collect_schema().names(), *test_columns, Col.TEST_T]
-    return _finalize(result.select(columns), transactions)
+    result = _finalize(result.select(columns), transactions)
+    if not include_first_transaction:
+        _warn_on_large_T(result, time_unit)
+    return result
 
 
 def _bin_edges(edges: Sequence[float]) -> list[float]:
