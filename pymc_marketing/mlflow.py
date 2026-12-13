@@ -2103,7 +2103,11 @@ def autolog(
         if log_model_info:
             log_model_derived_info(model)
 
-        idata = original(*args, **kwargs)
+        # Only errors from sampling itself go to sample-error.txt.
+        sample = (
+            log_error(original, sample_error_file) if sample_error_file else original
+        )
+        idata = sample(*args, **kwargs)
         _attach_run_id(idata)
 
         # Align with the default values in pymc.sample
@@ -2123,11 +2127,7 @@ def autolog(
 
         return idata
 
-    patch_sample = patched_sample
-    if sample_error_file:
-        patch_sample = log_error(patch_sample, sample_error_file)
-
-    safe_patch(FLAVOR_NAME, pm, "sample", patch_sample)
+    safe_patch(FLAVOR_NAME, pm, "sample", patched_sample)
 
     def patched_find_MAP(original, *args, **kwargs):
         model = pm.modelcontext(kwargs.get("model"))

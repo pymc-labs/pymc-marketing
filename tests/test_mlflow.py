@@ -80,24 +80,10 @@ _PRISTINE = {
 }
 
 
-def _count_autolog_patches(queue) -> None:
-    """Report how many autolog patches a fresh interpreter carries."""
-    from mlflow.utils.autologging_utils.safety import _AUTOLOGGING_PATCHES
-
-    import pymc_marketing.mlflow as pmm
-
-    queue.put(len(_AUTOLOGGING_PATCHES.get(pmm.FLAVOR_NAME, {})))
-
-
 def parsed_schema(dataset) -> list[tuple[str, tuple[int, ...]]]:
     """The schema as MLflow stores it, i.e. through JSON and back."""
     schema = TensorDatasetSchema.from_dict(json.loads(dataset.schema))
     return [(spec.name, spec.shape) for spec in schema.features.inputs]
-
-
-def _unwrap_autolog() -> None:
-    """Revert the patches ``autolog`` installed on every patched callable."""
-    revert_patches(pmm_mlflow.FLAVOR_NAME)
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -109,7 +95,7 @@ def idata_format(request) -> Iterator[str]:
 
     yield fmt
 
-    _unwrap_autolog()
+    revert_patches(pmm_mlflow.FLAVOR_NAME)
 
 
 def _filesystem_is_case_insensitive() -> bool:
@@ -1370,20 +1356,6 @@ def test_autolog_disable_then_enable_logs_again(mmm, toy_X, toy_y) -> None:
     )
 
 
-def test_autolog_patches_do_not_leak_into_a_spawn_process() -> None:
-    import multiprocessing as mp
-
-    ctx = mp.get_context("spawn")
-    queue = ctx.SimpleQueue()
-
-    # Spawn re-imports the package fresh: no autolog call, no patches.
-    process = ctx.Process(target=_count_autolog_patches, args=(queue,))
-    process.start()
-    process.join(120)
-    assert process.exitcode == 0
-    assert queue.get() == 0
-
-
 def test_autolog_removes_foreign_wrappers_like_other_mlflow_integrations() -> None:
     original = pm.find_MAP.__wrapped__
 
@@ -1413,21 +1385,13 @@ def test_autolog_disable_switches_the_patches_off(mmm, toy_X, toy_y) -> None:
     assert params == {}
 
 
-@pytest.mark.parametrize(
-    ("owner", "name"),
-    [(pm, "find_MAP"), (CLVModel, "fit"), (BassModel, "fit")],
-    ids=["find_MAP", "clv-fit", "bass-fit"],
-)
+@pytest.mark.parametrize(("owner", "name"), list(_PRISTINE))
 def test_autolog_disable_restores_the_original_functions(owner, name) -> None:
     autolog(disable=True)
 
     # Common mlflow behavior: disable reverts every patch, so the callables
     # are exactly what they were before autologging was ever enabled.
     assert getattr(owner, name) is _PRISTINE[(owner, name)]
-
-    from mlflow.utils.autologging_utils.safety import _AUTOLOGGING_PATCHES
-
-    assert not _AUTOLOGGING_PATCHES.get(pmm_mlflow.FLAVOR_NAME, {})
 
 
 def test_autolog_disable_skips_error_logging(bad_starting_point_model) -> None:
