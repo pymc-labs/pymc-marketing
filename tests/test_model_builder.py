@@ -1489,13 +1489,20 @@ class TestModelConfigFormattingClassForm:
         assert isinstance(result["x"], LogNormalPrior)
 
 
-def test_to_pandas(to_backend):
+def test_to_pandas(to_eager_backend):
     from pymc_marketing.model_builder import _to_pandas
 
     df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
-    result = _to_pandas(to_backend(df))
+    result = _to_pandas(to_eager_backend(df))
     assert isinstance(result, pd.DataFrame)
     pd.testing.assert_frame_equal(result, df, check_dtype=False)
+
+
+def test_to_pandas_rejects_lazy_frames(to_lazy_backend):
+    from pymc_marketing.model_builder import _to_pandas
+
+    with pytest.raises(TypeError, match=r"Lazy frames .* are not supported"):
+        _to_pandas(to_lazy_backend(pd.DataFrame({"a": [1, 2, 3]})))
 
 
 def test_to_pandas_series_and_pass_through():

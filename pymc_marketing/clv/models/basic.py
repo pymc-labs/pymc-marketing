@@ -26,6 +26,7 @@ from pydantic import ConfigDict, InstanceOf, validate_call
 from pymc_marketing.model_builder import (
     DifferentModelError,
     ModelBuilder,
+    _from_native_eager,
     _to_pandas,
 )
 from pymc_marketing.model_config import (
@@ -63,14 +64,10 @@ class CLVModel(ModelBuilder):
 
     @staticmethod
     def _any_row(data: IntoFrame, **checks: nw.Expr) -> dict[str, Any]:
-        """Evaluate aggregate expressions over ``data`` in a single query.
-
-        A lazy table is scanned once, where it lives, and only the one-row result
-        is collected.
-        """
-        frame = nw.from_native(data).lazy()
+        """Evaluate aggregate expressions over ``data`` in a single pass."""
+        frame = _from_native_eager(data)
         result = frame.select(*(expr.alias(name) for name, expr in checks.items()))
-        return result.collect().rows(named=True)[0]
+        return result.rows(named=True)[0]
 
     @staticmethod
     def _validate_cols(
@@ -80,7 +77,7 @@ class CLVModel(ModelBuilder):
         must_be_homogenous: Sequence[str] = (),
     ):
         missing = set(required_cols).difference(
-            nw.from_native(data).collect_schema().names()
+            _from_native_eager(data).collect_schema().names()
         )
         if missing:
             raise ValueError(

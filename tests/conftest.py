@@ -194,13 +194,14 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 # Dataframe libraries the Narwhals-based code paths are tested against.
-BACKENDS = ["pandas", "pandas_pyarrow", "polars", "polars_lazy", "pyarrow", "duckdb"]
+EAGER_BACKENDS = ["pandas", "pandas_pyarrow", "polars", "pyarrow"]
+# Accepted by the RFM utilities; the models reject them and ask for a collect.
+LAZY_BACKENDS = ["polars_lazy", "duckdb"]
+BACKENDS = EAGER_BACKENDS + LAZY_BACKENDS
 
 
-@pytest.fixture(params=BACKENDS)
-def to_backend(request) -> Callable[[pd.DataFrame], Any]:
-    """Convert a pandas frame into the native frame of the parametrised backend."""
-    name = request.param
+def _backend_converter(name: str) -> Callable[[pd.DataFrame], Any]:
+    """Return a function converting a pandas frame into ``name``'s native frame."""
 
     def convert(df: pd.DataFrame):
         if name == "pandas":
@@ -222,6 +223,24 @@ def to_backend(request) -> Callable[[pd.DataFrame], Any]:
 
     convert.backend_name = name  # type: ignore[attr-defined]
     return convert
+
+
+@pytest.fixture(params=BACKENDS)
+def to_backend(request) -> Callable[[pd.DataFrame], Any]:
+    """Convert a pandas frame into the native frame of the parametrised backend."""
+    return _backend_converter(request.param)
+
+
+@pytest.fixture(params=EAGER_BACKENDS)
+def to_eager_backend(request) -> Callable[[pd.DataFrame], Any]:
+    """Like ``to_backend``, for the in-memory backends only."""
+    return _backend_converter(request.param)
+
+
+@pytest.fixture(params=LAZY_BACKENDS)
+def to_lazy_backend(request) -> Callable[[pd.DataFrame], Any]:
+    """Like ``to_backend``, for the lazy backends only."""
+    return _backend_converter(request.param)
 
 
 def collect_sorted(result, by: str | list[str] = "customer_id") -> pd.DataFrame:

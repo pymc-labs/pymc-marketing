@@ -360,11 +360,11 @@ def test_bart_response_override(small_corpus, response):
 
 
 def test_any_dataframe_library_builds_the_pandas_model(
-    to_backend, default_model, small_corpus
+    to_eager_backend, default_model, small_corpus
 ):
     """Non-pandas X goes through validation, build, fit_data and prediction data."""
     X, y = small_corpus
-    X_native = to_backend(X)
+    X_native = to_eager_backend(X)
 
     X_valid, y_valid = default_model._validate_fit_inputs(X_native, y)
     default_model.build_model(X_valid, y_valid)
@@ -380,6 +380,17 @@ def test_any_dataframe_library_builds_the_pandas_model(
         default_model.model["X"].get_value(), expected.model["X"].get_value()
     )
     assert set(fit_data.data_vars) == {*X.columns, default_model.output_var}
+    prior = default_model.sample_prior_predictive(X_native, samples=5)
+    assert prior[default_model.output_var].sizes["sample"] == 5
+
+
+def test_lazy_X_is_rejected(to_lazy_backend, default_model, small_corpus):
+    X, y = small_corpus
+    X_lazy = to_lazy_backend(X)
+    with pytest.raises(TypeError, match=r"Lazy frames .* are not supported"):
+        default_model.fit(X_lazy, y)
+    with pytest.raises(TypeError, match=r"Lazy frames .* are not supported"):
+        default_model.sample_prior_predictive(X_lazy)
 
 
 def test_extra_columns_in_X_are_ignored(small_corpus):

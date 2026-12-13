@@ -56,17 +56,30 @@ except ImportError:
         return X
 
 
-def _to_pandas(data: Any) -> Any:
-    """Return a dataframe or series of any Narwhals-supported library as pandas.
+def _from_native_eager(data: Any, **kwargs: Any) -> Any:
+    """Wrap ``data`` with Narwhals, rejecting lazy frames.
 
-    Lazy frames are collected. Anything Narwhals does not know (arrays, xarray
-    objects, ``None``) is returned unchanged.
+    A model reads its data more than once, so a lazy query would be run again
+    each time, with no guarantee of the same row order.
+    """
+    frame = nw.from_native(data, **kwargs)
+    if isinstance(frame, nw.LazyFrame):
+        raise TypeError(
+            f"Lazy frames ({type(data).__name__}) are not supported. Collect the "
+            "data first, e.g. `.collect()` for Polars or `.df()` for DuckDB."
+        )
+    return frame
+
+
+def _to_pandas(data: Any) -> Any:
+    """Return an eager dataframe or series of any Narwhals-supported library as pandas.
+
+    Lazy frames raise ``TypeError``. Anything Narwhals does not know (arrays,
+    xarray objects, ``None``) is returned unchanged.
     """
     if isinstance(data, (pd.DataFrame, pd.Series)):
         return data
-    frame = nw.from_native(data, pass_through=True, allow_series=True)
-    if isinstance(frame, nw.LazyFrame):
-        frame = frame.collect()
+    frame = _from_native_eager(data, pass_through=True, allow_series=True)
     # Built from NumPy arrays: ``to_pandas`` needs pyarrow for some libraries.
     if isinstance(frame, nw.DataFrame):
         return pd.DataFrame({name: frame[name].to_numpy() for name in frame.columns})

@@ -388,6 +388,15 @@ class PIEModel(RegressionModelBuilder):
         """Convert a dataframe of any Narwhals-supported library to pandas, then validate."""
         return super()._validate_fit_inputs(_to_pandas(X), _to_pandas(y))
 
+    def sample_prior_predictive(self, X: Any, y: Any = None, *args: Any, **kwargs: Any):
+        """Convert ``X`` and ``y`` to pandas, then sample the prior predictive.
+
+        See :meth:`RegressionModelBuilder.sample_prior_predictive`.
+        """
+        return super().sample_prior_predictive(
+            _to_pandas(X), _to_pandas(y), *args, **kwargs
+        )
+
     def build_model(  # type: ignore[override]
         self,
         X: pd.DataFrame,
