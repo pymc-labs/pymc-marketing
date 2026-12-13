@@ -41,11 +41,6 @@ from pymc_marketing.clv._narwhals_utils import (
     _prepare_transactions,
     _resolve_time_spec,
 )
-from pymc_marketing.clv.rfm import (
-    _customer_periods,
-    _summary_columns,
-    _with_study_end,
-)
 from pymc_marketing.names.clv import Col, Dim, Var
 
 __all__ = [
@@ -75,6 +70,11 @@ _REFERENCE_DRAWS = 100
 # are suppressed unless the caller asks for them explicitly. A daily transaction log easily
 # produces hundreds of cohorts by hundreds of periods.
 _MAX_ANNOT_CELLS = 200
+# A digit is about 0.65 em wide in matplotlib's default font; labels fill 85% of a cell.
+_DIGIT_EMS = 0.65
+_LABEL_FILL = 0.85
+# Labels in large cells grow up to this multiple of the default font size.
+_MAX_LABEL_SCALE = 1.4
 
 
 def plot_customer_exposure(
@@ -207,30 +207,53 @@ def _count_customers(customers: nw.LazyFrame, keys: list[str]) -> pd.DataFrame:
     return pd.DataFrame({col: counts[col].to_numpy() for col in counts.columns})
 
 
-def _cohorts_from_transactions(
+def _active_by_period(
     data: IntoFrame,
     customer_id_col: str,
     datetime_col: str,
     spec: TimeSpec,
+    show_pct: bool,
 ) -> pd.DataFrame:
-    """Count customers by cohort, *recency* and *T* from a transaction log.
+    """Count each cohort's customers with a purchase in each period of ``spec``.
 
-    A customer's cohort is the period of their first transaction. *recency* and *T* are
-    those of :func:`rfm_summary`, in whole periods of ``spec``.
+    A customer's cohort is the period of their first transaction, so every customer is
+    active at age 0. Periods run from the cohort's first to the last period of the log,
+    and periods without a purchase count as zero. Returns one row per cohort and age.
     """
     frame, _ = _prepare_transactions(data, customer_id_col, datetime_col, None, spec)
-    customers = _with_study_end(
-        _customer_periods(frame, customer_id_col, None, False), frame, None
-    ).select(
-        nw.col(TempCol.FIRST).alias(Col.COHORT),
-        *_summary_columns(False, False, spec),
+    active = (
+        frame.select(customer_id_col, TempCol.PERIOD)
+        .unique()
+        .with_columns(
+            nw.col(TempCol.PERIOD).min().over(customer_id_col).alias(TempCol.FIRST)
+        )
     )
-    counts = _count_customers(customers, [Col.COHORT, Col.RECENCY, Col.T])
-    # The first period is a day number; label it as the calendar period it starts.
-    counts[Col.COHORT] = pd.PeriodIndex(
-        pd.to_datetime(counts[Col.COHORT], unit="D"), freq=_period_freq(spec)
+    counts = _count_customers(active, [TempCol.FIRST, TempCol.PERIOD])
+
+    # Periods are day numbers; label them as the calendar periods they start.
+    freq = _period_freq(spec)
+    cohorts = pd.PeriodIndex(pd.to_datetime(counts[TempCol.FIRST], unit="D"), freq=freq)
+    periods = pd.PeriodIndex(
+        pd.to_datetime(counts[TempCol.PERIOD], unit="D"), freq=freq
     )
-    return counts
+    wide = pd.Series(counts["n"].to_numpy(), index=[cohorts, periods]).unstack(
+        fill_value=0
+    )
+    wide = wide.reindex(
+        columns=pd.period_range(cohorts.min(), periods.max(), freq=freq), fill_value=0
+    )
+
+    table = wide.rename_axis(index=Col.COHORT, columns="period").stack().reset_index()
+    table["cohort_age"] = [
+        (period - cohort).n
+        for cohort, period in zip(table[Col.COHORT], table["period"], strict=True)
+    ]
+    table = table[table["cohort_age"] >= 0].rename(columns={0: "value"})
+    if show_pct:
+        size = table.loc[table["cohort_age"] == 0].set_index(Col.COHORT)["value"]
+        size = table[Col.COHORT].map(size)
+        table["value"] = 100 * table["value"] / size
+    return table
 
 
 def _cohorts_from_summary(data: IntoFrame, cohort_col: str | None) -> pd.DataFrame:
@@ -301,6 +324,23 @@ def _cohort_retention_table(customers: pd.DataFrame, show_pct: bool) -> pd.DataF
     return pd.concat(frames, ignore_index=True)
 
 
+def _compact_count(value: float) -> str:
+    """Format a count in at most four characters, as 950, 1.5k, 118k or 2.0M."""
+    if np.isnan(value):
+        return ""
+    # Each cut-off sits where rounding would carry, so 9,950 prints "10k", not "10.0k".
+    size = abs(value)
+    if size >= 9_950_000:
+        return f"{value / 1e6:.0f}M"
+    if size >= 999_500:
+        return f"{value / 1e6:.1f}M"
+    if size >= 9_950:
+        return f"{value / 1e3:.0f}k"
+    if size >= 999.5:
+        return f"{value / 1e3:.1f}k"
+    return f"{value:.0f}"
+
+
 def _plot_retention(
     table: pd.DataFrame,
     *,
@@ -319,24 +359,53 @@ def _plot_retention(
     if annot is None:
         annot = pivot.size <= _MAX_ANNOT_CELLS
 
+    if show_pct:
+        cbar_format = mtick.FuncFormatter(lambda y, _: f"{y:.0f}%")
+        default_title = "Cohort Retention Rate (%)"
+        labels = pivot.map(lambda value: "" if np.isnan(value) else f"{value:.0f}")
+    else:
+        cbar_format = mtick.FuncFormatter(lambda y, _: _compact_count(y))
+        default_title = "Cohort Customer Counts"
+        labels = pivot.map(_compact_count)
+    widest = labels.map(len).to_numpy().max() if annot else 0
+    # Width of a cell that fits the widest label, in font sizes.
+    cell_ems = _DIGIT_EMS * widest / _LABEL_FILL
+
+    owns_figure = ax is None
     if ax is None:
         ax = plt.subplot(111)
 
-    if show_pct:
-        fmt = ".0f"
-        cbar_format = mtick.FuncFormatter(lambda y, _: f"{y:.0f}%")
-        default_title = "Cohort Retention Rate (%)"
-    else:
-        fmt = ",.0f"
-        cbar_format = mtick.FuncFormatter(lambda y, _: f"{y:,.0f}")
-        default_title = "Cohort Customer Counts"
-
     kwargs.setdefault("cmap", "viridis_r")
+    kwargs.setdefault("square", True)
     kwargs.setdefault("linewidths", 0.2)
     kwargs.setdefault("linecolor", "black")
     kwargs.setdefault("cbar_kws", {"format": cbar_format})
 
-    sns.heatmap(pivot, annot=annot, fmt=fmt, ax=ax, **kwargs)
+    sns.heatmap(
+        pivot, annot=labels.to_numpy() if annot else False, fmt="", ax=ax, **kwargs
+    )
+
+    if ax.texts:
+
+        def fitting_fontsize() -> float:
+            """Largest font size at which the widest label fits its cell."""
+            ax.apply_aspect()
+            box = ax.get_position()
+            fig_width, fig_height = ax.figure.get_size_inches()
+            cell_width = box.width * fig_width * 72 / pivot.shape[1]
+            cell_height = box.height * fig_height * 72 / pivot.shape[0]
+            return min(cell_width / cell_ems, 0.6 * cell_height)
+
+        # Labels fill their cells: widen a figure this function made when they would
+        # fall below the default font size, then size them to the cells as they are.
+        fontsize = fitting_fontsize()
+        default_size = plt.rcParams["font.size"]
+        if owns_figure and fontsize < default_size:
+            fig_width, fig_height = ax.figure.get_size_inches()
+            ax.figure.set_size_inches(fig_width * default_size / fontsize, fig_height)
+            fontsize = fitting_fontsize()
+        for text in ax.texts:
+            text.set_fontsize(min(fontsize, _MAX_LABEL_SCALE * default_size))
 
     ax.set_yticklabels(ax.get_yticklabels(), rotation=0)
     ax.set(
@@ -366,8 +435,8 @@ def plot_cohorts(
     that cohort were still active. This describes the observed data only; no model is
     fitted or consulted. The data is the summary consumed by ``BetaGeoModel``,
     ``ModifiedBetaGeoModel``, ``ParetoNBDModel``, ``BetaGeoBetaBinomModel`` and
-    ``ShiftedBetaGeoModel``. To plot cohorts on a calendar straight from a transaction
-    log, use :func:`plot_transaction_cohorts`.
+    ``ShiftedBetaGeoModel``. To plot the share of each cohort that purchased in each
+    period, which needs the full transaction log, use :func:`plot_transaction_cohorts`.
 
     A customer counts as retained at cohort age ``a`` when their last observed activity falls
     strictly after ``a``. Note what this means for the first column, because it differs by
@@ -388,7 +457,7 @@ def plot_cohorts(
         labels that sort in time order, such as ``"2025-01"``, for a chronological chart.
     show_pct : bool, optional
         Default: *False*. Show retention as a percentage of the cohort's starting size rather
-        than as raw customer counts.
+        than as customer counts. Counts from 1,000 up are shortened, as in 1.5k or 2.0M.
     annot : bool, optional
         Write the value into each cell. Defaults to *True* for small matrices and *False*
         beyond 200 cells, where the annotations stop being readable.
@@ -402,6 +471,7 @@ def plot_cohorts(
         A matplotlib Axes instance. Creates new axes instance by default.
     kwargs
         Passed into the seaborn.heatmap command.
+        Cells are square by default; pass ``square=False`` to fill the axes.
 
     Returns
     -------
@@ -451,12 +521,17 @@ def plot_transaction_cohorts(
     ax: plt.Axes | None = None,
     **kwargs,
 ) -> plt.Axes:
-    """Plot observed cohort retention from a transaction log as a heatmap.
+    """Plot how many of each cohort purchased in each period, from a transaction log.
 
-    A customer's cohort is the period of their first transaction. *recency* and *T* are
-    those of :func:`rfm_summary` in whole periods of *time_unit*, and retention is counted
-    as in :func:`plot_cohorts`, which draws the same counts on a cohort-age axis from
-    summary data.
+    A customer's cohort is the period of their first transaction, and they count as
+    active in every period of *time_unit* with at least one transaction. Every customer
+    is active at age 0, and later periods can rise and fall as customers lapse and
+    return, as is usual for non-contractual businesses. Periods run up to the last period
+    of the log, which may be incomplete.
+
+    For the share of each cohort whose last purchase falls after each age, which can only
+    fall with age, summarise the log with :func:`rfm_summary` and pass it to
+    :func:`plot_cohorts`.
 
     Parameters
     ----------
@@ -477,8 +552,8 @@ def plot_transaction_cohorts(
         upper-triangular chart. ``'cohort_age'`` indexes columns by periods since the cohort
         started, giving a rectangular chart. Default: ``'calendar'``.
     show_pct : bool, optional
-        Default: *False*. Show retention as a percentage of the cohort's starting size rather
-        than as raw customer counts.
+        Default: *False*. Show active customers as a percentage of the cohort's size rather
+        than as customer counts. Counts from 1,000 up are shortened, as in 1.5k or 2.0M.
     annot : bool, optional
         Write the value into each cell. Defaults to *True* for small matrices and *False*
         beyond 200 cells, where the annotations stop being readable.
@@ -491,7 +566,10 @@ def plot_transaction_cohorts(
     ax : matplotlib.Axes, optional
         A matplotlib Axes instance. Creates new axes instance by default.
     kwargs
-        Passed into the seaborn.heatmap command.
+        Passed into the seaborn.heatmap command. The colour scale tops out at the highest
+        value after age 0, which would otherwise wash out every later period; pass *vmax*
+        to change it.
+        Cells are square by default; pass ``square=False`` to fill the axes.
 
     Returns
     -------
@@ -500,8 +578,7 @@ def plot_transaction_cohorts(
     Raises
     ------
     ValueError
-        If *x_axis* or *time_unit* is not a recognized option, or if no cohort has a full
-        period of follow-up.
+        If *x_axis* or *time_unit* is not a recognized option.
 
     Examples
     --------
@@ -516,18 +593,21 @@ def plot_transaction_cohorts(
         raise ValueError("'x_axis' must be one of 'calendar' or 'cohort_age'.")
 
     spec = _resolve_time_spec(None, time_unit, week_start)
-    customers = _cohorts_from_transactions(
-        transactions, customer_id_col, datetime_col, spec
+    table = _active_by_period(
+        transactions, customer_id_col, datetime_col, spec, show_pct
     )
-    table = _cohort_retention_table(customers, show_pct)
 
     if x_axis == "calendar":
-        # Cohort labels are periods of time_unit, so adding the age gives the calendar period.
-        column = (table[Col.COHORT] + table["cohort_age"]).astype(str)
+        column = table["period"].astype(str)
         default_xlabel = "Time Period"
     else:
         column = table["cohort_age"]
         default_xlabel = "Cohort Age"
+
+    # Age 0 holds the whole cohort; scaling colours to later ages keeps them apart.
+    vmax = table.loc[table["cohort_age"] > 0, "value"].max()
+    if vmax > 0:
+        kwargs.setdefault("vmax", vmax)
 
     return _plot_retention(
         table.assign(column=column),

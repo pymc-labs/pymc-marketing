@@ -28,9 +28,8 @@ from pymc_marketing.clv import (
     plot_frequency_recency_matrix,
     plot_probability_alive_matrix,
     plot_transaction_cohorts,
-    rfm_summary,
 )
-from pymc_marketing.clv.plotting import _plot_expected_purchases_ecdf
+from pymc_marketing.clv.plotting import _compact_count, _plot_expected_purchases_ecdf
 
 
 class MockModel:
@@ -461,22 +460,33 @@ def test_plot_cohorts_dated_cohorts(dated_cohort_data) -> None:
     plt.close("all")
 
 
-def test_plot_cohorts_transaction_log_matches_rfm_summary(cdnow_trans) -> None:
-    """Both input forms count the same customers once the log is summarised."""
-    pl = pytest.importorskip("polars")
-    from_log = plot_transaction_cohorts(
-        cdnow_trans,
-        "id",
-        "date",
-        time_unit="month",
-        x_axis="cohort_age",
+def test_plot_transaction_cohorts_counts_active_customers(cdnow_trans) -> None:
+    """Cells are the share of each cohort with a purchase in that period."""
+    ax = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", x_axis="cohort_age", show_pct=True
     )
-    summary = rfm_summary(cdnow_trans, "id", "date", time_unit="month")
-    from_summary = plot_cohorts(pl.from_pandas(summary).lazy())
 
-    np.testing.assert_array_equal(
-        from_summary.collections[0].get_array(), from_log.collections[0].get_array()
+    month = cdnow_trans["date"].dt.to_period("M")
+    cohort = month.groupby(cdnow_trans["id"]).transform("min")
+    active = pd.DataFrame(
+        {
+            "id": cdnow_trans["id"],
+            "cohort": cohort,
+            "age": (month - cohort).apply(lambda x: x.n),
+        }
     )
+    active = active.drop_duplicates()
+    expected = (
+        active.groupby(["cohort", "age"]).size().unstack()
+        / active.groupby("cohort")["id"].nunique().to_numpy()[:, None]
+        * 100
+    )
+
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(expected.shape)
+    np.testing.assert_allclose(values, expected.to_numpy())
+    assert np.all(values[:, 0] == 100)
+    # Customers lapse and return, so a cohort's activity can rise again.
+    assert np.any(np.diff(values[:, 1:], axis=1) > 0)
 
     plt.close("all")
 
@@ -526,6 +536,21 @@ def test_plot_cohorts_transaction_log_backends_agree(cdnow_trans, to_backend) ->
     plt.close("all")
 
 
+def test_plot_transaction_cohorts_colour_scale_skips_age_zero(cdnow_trans) -> None:
+    ax = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", x_axis="cohort_age", show_pct=True
+    )
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(3, -1)
+    assert ax.collections[0].norm.vmax == np.nanmax(values[:, 1:]) < 100
+
+    custom = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", vmax=50
+    )
+    assert custom.collections[0].norm.vmax == 50
+
+    plt.close("all")
+
+
 def test_plot_cohorts_transaction_log_matches_manual_count() -> None:
     # Weeks start on Monday: 2024-01-01 is a Monday, 2024-01-07 a Sunday.
     transactions = pd.DataFrame(
@@ -540,10 +565,10 @@ def test_plot_cohorts_transaction_log_matches_manual_count() -> None:
         transactions, "customer_id", "date", time_unit="week", x_axis="cohort_age"
     )
 
-    # The log ends in week 3. Cohort week 1 (customers 1 and 2, last active at ages 2
-    # and 1) has ages 0 and 1; cohort week 2 (customer 3, last active at age 0) has age 0.
-    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(2, 2)
-    np.testing.assert_array_equal(values, [[2, 1], [0, np.nan]])
+    # The log ends in week 3. Cohort week 1 holds customers 1 (weeks 1 and 3) and 2
+    # (weeks 1 and 2); cohort week 2 holds customer 3 (week 2 only).
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(2, 3)
+    np.testing.assert_array_equal(values, [[2, 1, 1], [1, 0, np.nan]])
 
     plt.close("all")
 
@@ -566,12 +591,12 @@ def test_plot_cohorts_transaction_log_week_start() -> None:
         x_axis="cohort_age",
     )
 
-    # Sunday weeks: customer 1 starts in the week of 2023-12-31 and is last active
-    # two weeks later; customers 2 and 3 both start and stop in the week of 2024-01-07.
+    # Sunday weeks: customer 1 buys in the weeks of 2023-12-31 and 2024-01-14;
+    # customers 2 and 3 buy only in the week of 2024-01-07.
     cohorts = [text.get_text() for text in ax.get_yticklabels()]
     assert cohorts == ["2023-12-31/2024-01-06", "2024-01-07/2024-01-13"]
-    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(2, 2)
-    np.testing.assert_array_equal(values, [[1, 1], [0, np.nan]])
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(2, 3)
+    np.testing.assert_array_equal(values, [[1, 0, 1], [2, 0, np.nan]])
 
     plt.close("all")
 
@@ -584,24 +609,6 @@ def test_plot_cohorts_summary_data_polars(sbg_cohort_data) -> None:
     np.testing.assert_array_equal(
         result.collections[0].get_array(), expected.collections[0].get_array()
     )
-
-    plt.close("all")
-
-
-def test_plot_cohorts_retention_is_non_increasing(cdnow_trans) -> None:
-    ax = plot_transaction_cohorts(
-        cdnow_trans,
-        "id",
-        "date",
-        time_unit="month",
-        show_pct=True,
-    )
-
-    values = ax.collections[0].get_array().reshape(3, -1)
-
-    for cohort in np.ma.filled(values, np.nan):
-        observed = cohort[~np.isnan(cohort)]
-        assert np.all(np.diff(observed) <= 0)
 
     plt.close("all")
 
@@ -638,6 +645,86 @@ def test_plot_cohorts_with_ax(sbg_cohort_data) -> None:
     assert ax.get_title() == "Custom"
     assert ax.get_ylabel() == "Segment"
 
+    plt.close("all")
+
+
+def test_plot_cohorts_square_cells_by_default(sbg_cohort_data) -> None:
+    assert plot_cohorts(sbg_cohort_data).get_aspect() == 1.0
+    assert plot_cohorts(sbg_cohort_data, square=False).get_aspect() == "auto"
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_numbers_fit_cells(cdnow_trans) -> None:
+    ax = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", show_pct=True
+    )
+    renderer = ax.figure.canvas.get_renderer()
+    ax.figure.canvas.draw()
+    n_rows, n_cols = 3, len(ax.get_xticklabels())
+    box = ax.get_window_extent(renderer)
+    assert (
+        max(text.get_window_extent(renderer).width for text in ax.texts)
+        < box.width / n_cols
+    )
+    assert (
+        max(text.get_window_extent(renderer).height for text in ax.texts)
+        < box.height / n_rows
+    )
+    plt.close("all")
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (0, "0"),
+        (999, "999"),
+        (1_000, "1.0k"),
+        (1_549, "1.5k"),
+        (9_949, "9.9k"),
+        (9_950, "10k"),
+        (118_500, "118k"),
+        (999_499, "999k"),
+        (999_500, "1.0M"),
+        (2_000_000, "2.0M"),
+        (12_400_000, "12M"),
+        (np.nan, ""),
+    ],
+)
+def test_compact_count(value, expected) -> None:
+    assert _compact_count(value) == expected
+
+
+def test_plot_cohorts_counts_use_compact_labels() -> None:
+    # Every customer is retained through both ages: 1,500 in cohort a, 999 in b.
+    data = pd.DataFrame({"cohort": ["a"] * 1_500 + ["b"] * 999, "recency": 2, "T": 2})
+    ax = plot_cohorts(data)
+    assert [text.get_text() for text in ax.texts] == ["1.5k", "1.5k", "999", "999"]
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_grows_own_figure(cdnow_trans) -> None:
+    default_width = plt.rcParams["figure.figsize"][0]
+    ax = plot_transaction_cohorts(cdnow_trans, "id", "date", time_unit="month")
+    # 18 monthly columns of three-digit counts need more than the default width.
+    assert ax.figure.get_size_inches()[0] > default_width
+    assert [text.get_fontsize() for text in ax.texts] == pytest.approx(
+        [plt.rcParams["font.size"]] * len(ax.texts), rel=1e-3
+    )
+    # Only the width grows.
+    assert ax.figure.get_size_inches()[1] == plt.rcParams["figure.figsize"][1]
+    plt.close("all")
+
+    fig, own = plt.subplots(figsize=(4, 3))
+    plot_transaction_cohorts(cdnow_trans, "id", "date", time_unit="month", ax=own)
+    assert tuple(fig.get_size_inches()) == (4, 3)
+    plt.close("all")
+
+
+def test_plot_cohorts_labels_grow_in_large_cells(sbg_cohort_data) -> None:
+    ax = plot_cohorts(sbg_cohort_data)
+    sizes = {text.get_fontsize() for text in ax.texts}
+    assert len(sizes) == 1
+    assert plt.rcParams["font.size"] < sizes.pop() <= 1.4 * plt.rcParams["font.size"]
     plt.close("all")
 
 
