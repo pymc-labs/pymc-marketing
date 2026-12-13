@@ -391,6 +391,9 @@ def test_lazy_X_is_rejected(to_lazy_backend, default_model, small_corpus):
         default_model.fit(X_lazy, y)
     with pytest.raises(TypeError, match=r"Lazy frames .* are not supported"):
         default_model.sample_prior_predictive(X_lazy)
+    # Also covers predict and predict_posterior, which share this path.
+    with pytest.raises(TypeError, match=r"Lazy frames .* are not supported"):
+        default_model.sample_posterior_predictive(X_lazy)
 
 
 def test_extra_columns_in_X_are_ignored(small_corpus):
