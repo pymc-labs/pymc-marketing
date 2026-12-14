@@ -17,6 +17,8 @@ import shlex
 import sys
 from pathlib import Path
 
+import impulso.samplers
+import pymc as pm
 import yaml
 
 # Add scripts to path for import
@@ -27,6 +29,7 @@ sys.path.insert(
 from runner import (
     BLACKLIST,
     DOC_SOURCE,
+    INJECTED_CODE,
     NOTEBOOKS_PATH,
     clear_cell_outputs,
     discover_notebooks,
@@ -230,3 +233,30 @@ class TestRunParameters:
         """Test run_parameters with an empty list."""
         result = run_parameters([])
         assert result == []
+
+
+class TestInjectedCode:
+    """Tests for the mocks injected at the top of each notebook."""
+
+    def test_caps_posterior_and_prior_draws(self, monkeypatch):
+        """Test the mock posterior keeps its own cap, above the prior predictive cap."""
+        # Register the originals so monkeypatch restores what the injected code patches
+        for name in ("sample", "sample_prior_predictive", "HalfFlat", "Flat"):
+            monkeypatch.setattr(pm, name, getattr(pm, name))
+        monkeypatch.setattr(
+            impulso.samplers,
+            "_raise_on_incomplete_draws",
+            impulso.samplers._raise_on_incomplete_draws,
+        )
+        injected: dict = {}
+        exec(INJECTED_CODE, injected)  # noqa: S102 -- runs it as the injected cell does
+
+        with pm.Model():
+            pm.Normal("x")
+            idata = pm.sample(draws=2_000, chains=2)
+            prior = pm.sample_prior_predictive(draws=2_000)
+
+        posterior_draws = injected["MAX_POSTERIOR_DRAWS"]
+        assert dict(idata["posterior"].sizes) == {"chain": 2, "draw": posterior_draws}
+        assert prior["prior"].sizes["draw"] == injected["MAX_PRIOR_DRAWS"]
+        assert posterior_draws > injected["MAX_PRIOR_DRAWS"]
