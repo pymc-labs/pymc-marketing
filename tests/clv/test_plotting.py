@@ -414,15 +414,77 @@ def test_plot_cohorts_sbg_retention_starts_at_full_cohort(sbg_cohort_data) -> No
     plt.close("all")
 
 
-def test_plot_cohorts_derives_cohorts_from_T(test_summary_data) -> None:
-    ax = plot_cohorts(test_summary_data)
+def test_plot_cohorts_derives_cohorts_from_T() -> None:
+    data = pd.DataFrame(
+        {
+            "customer_id": [1, 2, 3, 4],
+            "recency": [3, 1, 2, 0],
+            "T": [4, 4, 3, 2],
+        }
+    )
 
-    assert isinstance(ax, plt.Axes)
-    # a larger T means an earlier acquisition, so cohorts are integer offsets
-    assert ax.get_xlabel() == "Cohort Age"
-    assert len(ax.get_yticklabels()) > 1
+    ax = plot_cohorts(data)
+
+    # empty cells carry no label; a larger T means an earlier acquisition: T=4 is cohort 0, T=3 cohort 1, T=2 cohort 2
+    assert [text.get_text() for text in ax.get_yticklabels()] == ["0", "1", "2"]
+    assert [text.get_text() for text in ax.texts] == [
+        *["2", "1", "1", "0"],
+        *["1", "1", "0"],
+        *["0", "0"],
+    ]
 
     plt.close("all")
+
+
+def test_plot_cohorts_stops_at_shortest_T() -> None:
+    # customer 2 joined late and was last seen at age 3, the end of their own T
+    data = pd.DataFrame({"cohort": ["A", "A"], "recency": [5, 3], "T": [6, 3]})
+
+    ax = plot_cohorts(data, show_pct=True)
+
+    # ages 3-5 are unobserved for customer 2, so they are left out, not shown as churn
+    assert [text.get_text() for text in ax.texts] == ["100", "100", "100"]
+
+    plt.close("all")
+
+
+def test_plot_cohorts_calendar_groups_dates_by_period() -> None:
+    data = pd.DataFrame(
+        {
+            "cohort": pd.to_datetime(["2025-01-03", "2025-01-20", "2025-02-07"]),
+            "recency": [2, 1, 1],
+            "T": [3, 3, 2],
+        }
+    )
+
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="month")
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == [
+        "2025-01",
+        "2025-02",
+    ]
+    assert [text.get_text() for text in ax.texts] == [
+        *["2", "1", "0"],
+        *["1", "0"],
+    ]
+
+    plt.close("all")
+
+
+def test_plot_cohorts_fmt_and_label_size() -> None:
+    data = pd.DataFrame({"cohort": ["A"] * 3, "recency": [0, 1, 2], "T": [3] * 3})
+
+    ax = plot_cohorts(data, show_pct=True, fmt=".1f", annot_kws={"fontsize": 6})
+
+    assert [text.get_text() for text in ax.texts] == ["66.7", "33.3", "0.0"]
+    assert {text.get_fontsize() for text in ax.texts} == {6}
+
+    plt.close("all")
+
+
+def test_plot_cohorts_rejects_time_unit_on_age_axis(sbg_cohort_data) -> None:
+    with pytest.raises(ValueError, match=r"Unsupported time_unit"):
+        plot_cohorts(sbg_cohort_data, time_unit="M")
 
 
 def test_plot_cohorts_warns_on_homogeneous_T() -> None:
@@ -492,7 +554,7 @@ def test_plot_transaction_cohorts_counts_active_customers(cdnow_trans) -> None:
 
 
 @pytest.mark.parametrize("time_unit", ["week", "month"])
-def test_plot_cohorts_transaction_log(cdnow_trans, time_unit) -> None:
+def test_plot_transaction_cohorts_time_units(cdnow_trans, time_unit) -> None:
     ax = plot_transaction_cohorts(
         cdnow_trans,
         "id",
@@ -514,7 +576,7 @@ def test_plot_cohorts_transaction_log(cdnow_trans, time_unit) -> None:
     plt.close("all")
 
 
-def test_plot_cohorts_transaction_log_backends_agree(cdnow_trans, to_backend) -> None:
+def test_plot_transaction_cohorts_backends_agree(cdnow_trans, to_backend) -> None:
     expected = plot_transaction_cohorts(cdnow_trans, "id", "date", time_unit="month")
     result = plot_transaction_cohorts(
         to_backend(cdnow_trans), "id", "date", time_unit="month"
@@ -551,7 +613,7 @@ def test_plot_transaction_cohorts_colour_scale_skips_age_zero(cdnow_trans) -> No
     plt.close("all")
 
 
-def test_plot_cohorts_transaction_log_matches_manual_count() -> None:
+def test_plot_transaction_cohorts_matches_manual_count() -> None:
     # Weeks start on Monday: 2024-01-01 is a Monday, 2024-01-07 a Sunday.
     transactions = pd.DataFrame(
         {
@@ -573,7 +635,7 @@ def test_plot_cohorts_transaction_log_matches_manual_count() -> None:
     plt.close("all")
 
 
-def test_plot_cohorts_transaction_log_week_start() -> None:
+def test_plot_transaction_cohorts_week_start() -> None:
     transactions = pd.DataFrame(
         {
             "customer_id": [1, 1, 2, 2, 3],

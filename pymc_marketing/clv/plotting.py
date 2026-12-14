@@ -247,10 +247,8 @@ def _active_by_period(
     )
 
     table = wide.rename_axis(index=Col.COHORT, columns="period").stack().reset_index()
-    table["cohort_age"] = [
-        (period - cohort).n
-        for cohort, period in zip(table[Col.COHORT], table["period"], strict=True)
-    ]
+    # Period ordinals of one frequency differ by the number of periods between them.
+    table["cohort_age"] = table["period"].array.asi8 - table[Col.COHORT].array.asi8
     table = table[table["cohort_age"] >= 0].rename(columns={0: "value"})
     if show_pct:
         size = table.loc[table["cohort_age"] == 0].set_index(Col.COHORT)["value"]
@@ -271,7 +269,7 @@ def _cohorts_from_summary(data: IntoFrame, cohort_col: str | None) -> pd.DataFra
     if missing:
         raise ValueError(
             f"Summary data must contain 'recency' and 'T' columns; missing {missing}. "
-            "Pass 'datetime_col' to supply a raw transaction log instead."
+            "For a raw transaction log, use plot_transaction_cohorts instead."
         )
 
     if cohort_col is None and Col.COHORT in columns:
@@ -306,7 +304,9 @@ def _cohort_retention_table(customers: pd.DataFrame, show_pct: bool) -> pd.DataF
     frames = []
 
     for label, group in customers.groupby(Col.COHORT, sort=True):
-        n_ages = int(np.floor(group[Col.T].max()))
+        # Only ages that every member was observed through; past a member's own T,
+        # their lapse is unknown, not churn.
+        n_ages = int(np.floor(group[Col.T].min()))
         if n_ages < 1:
             continue
         ages = np.arange(n_ages)
@@ -362,19 +362,29 @@ def _plot_retention(
     """
     pivot = table.pivot(index=Col.COHORT, columns="column", values="value")
     pivot = pivot.sort_index()[sorted(pivot.columns)]
+    # Text labels: seaborn reads Period rows through the deprecated PeriodIndex.values,
+    # and prints datetimes to the nanosecond.
+    pivot.index = pivot.index.astype(str)
 
     if annot is None:
         annot = pivot.size <= _MAX_ANNOT_CELLS
 
+    fmt = kwargs.pop("fmt", None)
     if show_pct:
         cbar_format = mtick.FuncFormatter(lambda y, _: f"{y:.0f}%")
         default_title = "Cohort Retention Rate (%)"
-        labels = pivot.map(lambda value: "" if np.isnan(value) else f"{value:.0f}")
+        fmt = ".0f" if fmt is None else fmt
     else:
         cbar_format = mtick.FuncFormatter(lambda y, _: _compact_count(y))
         default_title = "Cohort Customer Counts"
-        labels = pivot.map(_compact_count)
-    widest = labels.map(len).to_numpy().max() if annot else 0
+
+    def label(value: float) -> str:
+        if np.isnan(value):
+            return ""
+        return _compact_count(value) if fmt is None else format(value, fmt)
+
+    labels = pivot.map(label) if annot else None
+    widest = labels.map(len).to_numpy().max() if labels is not None else 0
     # Width of a cell that fits the widest label, in font sizes.
     cell_ems = _DIGIT_EMS * widest / _LABEL_FILL
 
@@ -392,7 +402,11 @@ def _plot_retention(
     kwargs.setdefault("cbar_kws", {"format": cbar_format})
 
     sns.heatmap(
-        pivot, annot=labels.to_numpy() if annot else False, fmt="", ax=ax, **kwargs
+        pivot,
+        annot=labels.to_numpy() if labels is not None else False,
+        fmt="",
+        ax=ax,
+        **kwargs,
     )
 
     def cell_size() -> tuple[float, float]:
@@ -424,7 +438,8 @@ def _plot_retention(
             fig_width, fig_height = ax.figure.get_size_inches()
             ax.figure.set_size_inches(fig_width * scale, fig_height)
 
-    if ax.texts:
+    annot_kws = kwargs.get("annot_kws") or {}
+    if ax.texts and not {"size", "fontsize"} & annot_kws.keys():
         fontsize = min(fitting_fontsize(), _MAX_LABEL_SCALE * default_size)
         for text in ax.texts:
             text.set_fontsize(fontsize)
@@ -470,7 +485,8 @@ def plot_cohorts(
     last contract renewal, so *recency* is always at least 1 and age 0 is 100% by
     construction. In RFM data *recency* is elapsed time since the first purchase, which is 0
     for one-time buyers, so age 0 sits below 100% and reads as the repeat-purchase rate.
-    Percentages are always relative to the full cohort size.
+    Percentages are always relative to the full cohort size. Each cohort runs to the
+    shortest *T* among its members, the last age at which all of them were observed.
 
     Parameters
     ----------
@@ -506,7 +522,8 @@ def plot_cohorts(
         A matplotlib Axes instance. Creates new axes instance by default.
     kwargs
         Passed into the seaborn.heatmap command.
-        Cells are square by default; pass ``square=False`` to fill the axes.
+        Cells are square by default; pass ``square=False`` to fill the axes. *fmt*
+        formats the cell labels, as in ``fmt=".1f"``.
 
     Returns
     -------
@@ -530,18 +547,21 @@ def plot_cohorts(
     """
     if x_axis not in ("cohort_age", "calendar"):
         raise ValueError("'x_axis' must be one of 'cohort_age' or 'calendar'.")
+    freq = _period_freq(_resolve_time_spec(None, time_unit, None))
 
-    table = _cohort_retention_table(_cohorts_from_summary(data, cohort_col), show_pct)
-
+    customers = _cohorts_from_summary(data, cohort_col)
     if x_axis == "calendar":
-        freq = _period_freq(_resolve_time_spec(None, time_unit, None))
         # Only real dates place cohorts on a calendar; text labels are never parsed.
-        if not pd.api.types.is_datetime64_any_dtype(table[Col.COHORT]):
+        if not pd.api.types.is_datetime64_any_dtype(customers[Col.COHORT]):
             raise ValueError(
                 "x_axis='calendar' needs a cohort column of date or datetime dtype, "
-                f"not {table[Col.COHORT].dtype}."
+                f"not {customers[Col.COHORT].dtype}."
             )
-        table[Col.COHORT] = table[Col.COHORT].dt.to_period(freq)
+        # Before grouping, so dates within one period form one cohort.
+        customers[Col.COHORT] = customers[Col.COHORT].dt.to_period(freq)
+    table = _cohort_retention_table(customers, show_pct)
+
+    if x_axis == "calendar":
         column = (table[Col.COHORT] + table["cohort_age"]).astype(str)
         default_xlabel = "Time Period"
     else:
@@ -625,7 +645,8 @@ def plot_transaction_cohorts(
         Passed into the seaborn.heatmap command. The colour scale tops out at the highest
         value after age 0, which would otherwise wash out every later period; pass *vmax*
         to change it.
-        Cells are square by default; pass ``square=False`` to fill the axes.
+        Cells are square by default; pass ``square=False`` to fill the axes. *fmt*
+        formats the cell labels, as in ``fmt=".1f"``.
 
     Returns
     -------
