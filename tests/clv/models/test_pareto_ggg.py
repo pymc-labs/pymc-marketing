@@ -331,10 +331,14 @@ class TestParetoGGGModel:
         loaded = ParetoGGGModel.load(tmp_path / "pareto_ggg.nc")
 
         assert loaded.model_config == model.model_config
-        # a read-only view of the fit_data group, so assert_equal rejects its type
-        assert loaded._modeling_data.equals(ds)
+        xr.testing.assert_equal(loaded._modeling_data, ds)
         xr.testing.assert_allclose(
             loaded.expected_probability_alive(), model.expected_probability_alive()
+        )
+
+        loaded.save(tmp_path / "again.nc")
+        xr.testing.assert_equal(
+            ParetoGGGModel.load(tmp_path / "again.nc")._modeling_data, ds
         )
 
 

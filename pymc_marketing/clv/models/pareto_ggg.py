@@ -187,7 +187,8 @@ class ParetoGGGModel(CLVModel):
             variables are saved with the model.
         """
         if isinstance(data, xarray.Dataset):
-            modeling_data: xarray.Dataset | None = data
+            # shallow copy: later edits to the caller's Dataset stay out of the model
+            modeling_data: xarray.Dataset | None = data.copy()
             data = _customer_frame(
                 data, required=(Col.FREQUENCY, Col.RECENCY, Col.T, Col.LITT)
             )
