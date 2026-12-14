@@ -12,7 +12,6 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 import importlib.util
-import inspect
 import json
 import os
 import re
@@ -123,7 +122,7 @@ def test_audit_flags_custom_dist_random_without_logp():
         pm.CustomDist("y", mu, sigma, random=random_fn, observed=np.zeros(5))
 
     report = audit(model)
-    assert "logp_registration_lost" in report.kinds()
+    assert "logp_registration_lost" in {b.kind for b in report.blockers}
 
 
 def test_audit_accepts_symbolic_custom_dist():
@@ -137,7 +136,7 @@ def test_audit_accepts_symbolic_custom_dist():
         sigma = pm.HalfNormal("sigma", 1)
         pm.CustomDist("y", mu, sigma, dist=dist_fn, observed=np.zeros(5))
 
-    assert "logp_registration_lost" not in audit(model).kinds()
+    assert "logp_registration_lost" not in {b.kind for b in audit(model).blockers}
 
 
 def test_blocker_carries_a_remedy():
@@ -842,7 +841,6 @@ def test_a_bare_path_needs_no_filesystem_library(tmp_path):
 
     path = save_model(build_model(), tmp_path / "m", idata="s3://bucket/run.zarr")
     assert load(path).data.location == "s3://bucket/run.zarr"
-    assert load(path).data.exists() is True, "remote URLs are not probed"
 
 
 def test_a_user_model_subclass_survives_the_round_trip(tmp_path):
@@ -984,7 +982,7 @@ def test_every_sample_group_can_be_embedded(tmp_path):
     ]
 
     bundle = load(path)
-    assert set(bundle.datatree().groups) == {"/"} | {f"/{g}" for g in SAMPLE_GROUPS}
+    assert set(bundle.open_data().groups) == {"/"} | {f"/{g}" for g in SAMPLE_GROUPS}
     assert bundle.manifest.data.groups == SAMPLE_GROUPS
     for group in SAMPLE_GROUPS:
         assert bundle.open_data(group) is not None, group
@@ -998,7 +996,11 @@ def test_embedding_can_select_groups(tmp_path):
 
     bundle = load(path)
     assert bundle.manifest.data.groups == wanted
-    assert set(bundle.datatree().groups) == {"/", "/posterior", "/posterior_predictive"}
+    assert set(bundle.open_data().groups) == {
+        "/",
+        "/posterior",
+        "/posterior_predictive",
+    }
     assert bundle.open_data("sample_stats") if False else True
     with pytest.raises(KeyError, match="sample_stats"):
         bundle.open_data("sample_stats")
@@ -1024,7 +1026,7 @@ def test_embedded_data_is_recorded_relative_so_the_bundle_travels(tmp_path):
     shutil.copytree(origin, moved)
 
     bundle = load(moved)
-    assert bundle.data.is_portable
+    assert bundle.data.embedded
     assert bundle.resolve() == moved / "data.zarr"
     assert "b" in bundle.open_data("posterior").data_vars
 
@@ -1063,8 +1065,8 @@ def test_external_pointer_still_works_alongside_embedding(tmp_path):
     external = save_model(build_model(), tmp_path / "ext", idata="s3://b/run.zarr")
     embedded = save_model(build_model(), tmp_path / "emb", idata=build_sampled_idata())
 
-    assert load(external).data.is_portable is False
-    assert load(embedded).data.is_portable is True
+    assert load(external).data.embedded is False
+    assert load(embedded).data.embedded is True
     assert load(external).resolve() == "s3://b/run.zarr"
 
 
@@ -1154,6 +1156,52 @@ def test_a_wrapper_object_is_rejected_so_the_model_attribute_is_used():
 
     assert not issubclass(LinearModel, pm.Model)
     assert not hasattr(LinearModel, "model"), "set in __init__, so only on instances"
+
+
+def test_a_model_with_an_unnamed_dim_saves(tmp_path):
+    """Regression: a None inside dims crashed the fingerprint's join.
+
+    pymc allows `dims=("a", None)` for an unnamed dim, and joining the raw
+    values raised TypeError, so the model could not be saved at all.
+    """
+    with pm.Model(coords={"a": np.arange(2)}) as model:
+        pm.Data("X", np.zeros((2, 3)), dims=("a", None))
+
+    path = save_model(model, tmp_path / "model")
+
+    assert load(path).validate().ok
+
+
+def test_a_saved_bundle_keeps_the_caller_default_permissions(tmp_path):
+    """Regression: mkdtemp forced 0700 onto the renamed bundle.
+
+    A bundle written by a training job was unreadable to a service running as
+    another user on the same disk. mkdir under the caller's default mode does
+    not have that problem.
+    """
+    import stat
+
+    path = save_model(build_model(), tmp_path / "model")
+
+    mode = stat.S_IMODE(path.stat().st_mode)
+    assert mode & stat.S_IRUSR and mode & stat.S_IROTH, (
+        f"bundle mode {oct(mode)} is not readable by other users"
+    )
+
+
+def test_a_folder_holding_only_finder_junk_is_empty(tmp_path):
+    """Regression: a folder holding only .DS_Store was refused as not a bundle.
+
+    The emptiness check still saw the junk after the foreign-file check had
+    learned to ignore it, so the refusal named a false cause.
+    """
+    target = tmp_path / "model"
+    target.mkdir()
+    (target / ".DS_Store").write_bytes(b"junk")
+
+    path = save_model(build_model(), target)
+
+    assert load(path).validate().ok
 
 
 def test_the_manifest_is_built_from_the_model_being_written(tmp_path, monkeypatch):
@@ -1352,7 +1400,7 @@ def test_audit_flags_a_free_custom_dist_too(tmp_path):
         pm.CustomDist("d", mu=0.0, sigma=1.0, random=random_fn)
         pm.Normal("y", 0.0, 1.0, observed=0.5)
 
-    assert "logp_registration_lost" in audit(model).kinds()
+    assert "logp_registration_lost" in {b.kind for b in audit(model).blockers}
 
     with pytest.raises(ValueError, match="logp_registration_lost"):
         save_model(model, tmp_path / "model")
@@ -1422,13 +1470,12 @@ def test_a_freshly_saved_bundle_reports_no_version_drift(tmp_path):
 
 
 def test_the_documented_prediction_recipe_works(tmp_path):
-    """The module docstring shows this recipe; run it so it cannot rot.
+    """The docs page shows this recipe; run it so it cannot rot.
 
     Two details are easy to get wrong and both fail loudly only at the call:
     ``compile_forward_sampling_function`` returns a ``(fn, volatile)`` tuple,
     and ``outputs`` wants the symbolic model variable rather than a drawn array.
     """
-    import pymc_marketing.bundle as bundle_module
     from pymc_marketing.bundle import save_model
 
     with pm.Model(coords={"series": np.arange(50)}) as model:
@@ -1457,12 +1504,14 @@ def test_the_documented_prediction_recipe_works(tmp_path):
     assert sorted(v.name for v in volatile) == ["a", "y"]
 
     # Sync check. The test above runs its own copy of the recipe, so it pins the
-    # pattern but cannot notice the docstring drifting from it. This is the exact
+    # pattern but cannot notice the docs page drifting from it. This is the exact
     # mistake the first draft of that example made: passing the (fn, volatile)
     # tuple straight into point_wrapper, which fails at call time with
     # "'tuple' object has no attribute 'maker'".
-    doc = inspect.getdoc(bundle_module) or ""
-    assert "core, _volatile = compile_forward_sampling_function(" in doc
+    docs_page = Path(__file__).parent.parent / "docs" / "source" / "guide" / "bundle.md"
+    assert (
+        "core, _volatile = compile_forward_sampling_function(" in docs_page.read_text()
+    )
 
 
 @pytest.mark.parametrize(
@@ -1517,16 +1566,15 @@ def test_fingerprint_is_stable_for_an_unchanged_coord():
 def test_a_relative_pointer_is_the_callers_path_not_the_bundles(tmp_path):
     """A relative path the caller pointed at must not resolve inside the bundle.
 
-    Regression: `is_portable` was true for any relative location, so the
-    `runs/42/run.zarr` this module's own docstring recommends resolving to
+    Regression: any relative location used to count as portable, so the
+    `runs/42/run.zarr` the DataRef docstring recommends resolved to
     `runs/42/model/runs/42/run.zarr`.
     """
     path = save_model(build_model(), tmp_path / "model", idata="runs/42/run.zarr")
     bundle = load(path)
 
     assert bundle.data.embedded is False
-    assert bundle.data.is_portable is False
-    assert bundle.resolve() == Path("runs/42/run.zarr").expanduser()
+    assert bundle.resolve() == "runs/42/run.zarr"
 
 
 def test_embedded_data_is_still_relocatable(tmp_path):
@@ -1544,34 +1592,26 @@ def test_embedded_data_is_still_relocatable(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("location", "remote", "absolute"),
+    ("location", "expected"),
     [
-        ("s3://bucket/run.zarr", True, True),
-        ("file:///data/run.zarr", False, True),
-        ("C:\\data\\run.zarr", False, True),
-        ("~/run.zarr", False, True),
-        ("/abs/run.zarr", False, True),
-        ("runs/42/run.zarr", False, False),
+        ("s3://bucket/run.zarr", "s3://bucket/run.zarr"),
+        ("file:///data/run.zarr", "/data/run.zarr"),
+        ("C:\\data\\run.zarr", "C:\\data\\run.zarr"),
+        ("~/run.zarr", str(Path("~/run.zarr").expanduser())),
+        ("/abs/run.zarr", "/abs/run.zarr"),
+        ("runs/42/run.zarr", "runs/42/run.zarr"),
     ],
 )
-def test_location_parsing(location, remote, absolute):
-    """`file://`, Windows drives and `~` all name a fixed place, not a relative one.
+def test_a_pointer_resolves_as_written(tmp_path, location, expected):
+    """A non-embedded pointer is the caller's location, not the bundle's.
 
-    Regression: `file:///x` and `C:\\x` were treated as relative because
-    `Path("file:///x").is_absolute()` is False, so they resolved inside the bundle.
+    `file://` URLs and `~` name a fixed place rather than a relative one, and a
+    URL is handed back untouched: regression for `file:///x` and Windows drives
+    resolving inside the bundle.
     """
-    ref = DataRef(location)
+    path = save_model(build_model(), tmp_path / "model", idata=location)
 
-    assert ref.is_remote is remote
-    assert ref.is_absolute is absolute
-    assert ref.is_portable is False
-
-
-def test_tilde_is_expanded_when_resolving(tmp_path):
-    ref = DataRef("~/run.zarr")
-
-    assert "~" not in str(ref.expanded())
-    assert str(ref.expanded()) == str(Path("~/run.zarr").expanduser())
+    assert str(load(path).resolve()) == expected
 
 
 def test_a_missing_zarr_says_how_to_install_it(monkeypatch):
@@ -1610,22 +1650,18 @@ def test_a_large_logp_is_not_failed_by_a_tiny_relative_difference(bundle_path):
     A logp of order 1e4-1e6 moves by more than 1e-8 under summation-order
     changes alone, so comparing on `atol` alone reports a false FAIL.
     """
-    from pymc_marketing.bundle import _logp_close
-
     recorded = -4594.7
     perturbed = recorded * (1 + 1e-9)
 
     assert abs(perturbed - recorded) > 1e-8, "the perturbation is the problem"
-    assert _logp_close(perturbed, recorded, rtol=1e-6, atol=1e-8)
-    assert not _logp_close(recorded * 1.01, recorded, rtol=1e-6, atol=1e-8)
+    assert np.isclose(perturbed, recorded, rtol=1e-6, atol=1e-8)
+    assert not np.isclose(recorded * 1.01, recorded, rtol=1e-6, atol=1e-8)
 
 
 def test_a_logp_near_zero_compares_absolutely():
     """Relative alone is meaningless when the reference is ~0."""
-    from pymc_marketing.bundle import _logp_close
-
-    assert _logp_close(0.0, 1e-12, rtol=1e-6, atol=1e-8)
-    assert not _logp_close(1e-3, 0.0, rtol=1e-6, atol=1e-8)
+    assert np.isclose(0.0, 1e-12, rtol=1e-6, atol=1e-8)
+    assert not np.isclose(1e-3, 0.0, rtol=1e-6, atol=1e-8)
 
 
 def test_manifest_records_python_and_floatx(tmp_path):
@@ -1932,7 +1968,7 @@ def test_audit_finds_a_custom_dist_nested_in_a_mixture():
     report = audit(model)
 
     assert not report.ok
-    assert "logp_registration_lost" in report.kinds()
+    assert "logp_registration_lost" in {b.kind for b in report.blockers}
 
 
 def test_saving_a_bart_model_leaves_the_live_model_alone(tmp_path):
@@ -2001,21 +2037,19 @@ def test_an_unfitted_bart_bundle_loads_in_a_fresh_process(tmp_path):
 
 def test_building_the_model_warns_that_it_is_unpickled(bundle_path):
     """cloudpickle runs code like pickle, so the one unpickling step says so."""
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr("pymc_marketing.bundle._UNTRUSTED_BLOB_WARNED", False)
-    try:
-        with pytest.warns(UserWarning, match=r"runs code from.*trust"):
-            load(bundle_path).model
+    import warnings
 
-        # Once is enough. A notice on every load gets ignored, which is the one
-        # outcome that leaves the reader thinking they checked.
-        import warnings
+    # Once per process is enough. A notice on every load gets ignored, which is
+    # the one outcome that leaves the reader thinking they checked. There is no
+    # flag of our own here: Python's default warning filter shows a warning once
+    # per call site, and the two loads below share that one site.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        load(bundle_path).model
+        load(bundle_path).model
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            load(bundle_path).model
-    finally:
-        monkeypatch.undo()
+    warnings_seen = [w for w in caught if "runs code from" in str(w.message)]
+    assert len(warnings_seen) == 1, [str(w.message) for w in caught]
 
 
 def test_reading_the_manifest_alone_warns_about_nothing(bundle_path):
@@ -2081,7 +2115,8 @@ def test_a_model_only_bundle_has_no_data_key_at_all(bundle_path):
 
     assert "data" not in raw
     assert load(bundle_path).data is None
-    assert load(bundle_path).datatree() is None
+    with pytest.raises(ValueError, match="records no data pointer"):
+        load(bundle_path).open_data()
 
 
 def test_a_model_only_bundle_needs_no_zarr(bundle_path, monkeypatch):

@@ -13,13 +13,11 @@
 #   limitations under the License.
 """Save a PyMC Model to a bundle and get it back.
 
-The model and the inference data are kept separate on purpose.  This module
-persists the Model; you persist whatever ``pm.sample`` produced wherever you
-already keep it, with plain xarray.  Combining the two is your call, and both
-halves stay readable by anything that speaks zarr.
-
-Writing the model
------------------
+A bundle is a directory holding ``manifest.json`` (version pins, a fingerprint,
+a reference logp, free-form metadata) and ``model.cloudpickle`` (the Model,
+cloudpickled whole), plus an optional data file when you embed inference data.
+The manifest is plain JSON, readable without importing anything; the Model is
+only unpickled when you ask for it, which runs code the way ``pickle.load`` does.
 
 .. code-block:: python
 
@@ -27,204 +25,29 @@ Writing the model
 
     report = audit(model)  # dry run, writes nothing
     if report.ok:
-        path = save_model(model, "runs/42/model")  # -> PosixPath
+        path = save_model(model, "runs/42/model")
 
-The second argument is any local directory you like, written as a path so it
-reads as one. Nothing here infers a bundle from its name.
+    model = load_model(path)
+    bundle = load(path)
+    bundle.validate()  # recompiles logp and compares against the recorded value
 
-``idata`` is optional, and leaving it out is the common case: a model on its
-own is two files, ``manifest.json`` and ``model.cloudpickle``, with no ``data``
-key in the manifest at all, rather than an empty or null pointer. The next
-section covers what changes when you pass one.
+Passing ``idata=`` is optional, and leaving it out is the common case: the
+bundle is then just the two files, with no ``data`` key in the manifest. Pass a
+``DataRef`` or a path to record where the data already is, or a ``Dataset`` /
+``DataTree`` to embed it, recorded relative to the bundle so the directory can
+be moved and still find its own data. The Model's own ``pm.Data`` values and
+observed arrays travel inside the pickle either way.
 
-Writing the inference data
---------------------------
+For a builder class such as ``MMM``, use ``ModelIO.save`` / ``ModelIO.load``
+instead: they call your class again and survive you editing it. This module
+stores the Model as built, which is the faithful answer for a model built
+without a builder, and a same-environment artifact: it depends on the pymc,
+pytensor, numpy and Python that wrote it, which is why the manifest pins them.
 
-``idata=`` is what ``pm.sample`` returned, not the model. It is a whole
-``xarray.DataTree``: the posterior, but also ``sample_stats``, ``observed_data``,
-and anything else your workflow put there. You own it. Keeping it separate is
-one line and needs nothing from this package::
-
-    idata.to_zarr("runs/42/run.zarr")  # every group
-    idata["posterior"].to_zarr("runs/42/post.zarr")  # or one group of it
-
-Or embed it in the bundle, keeping the groups you name. Anything a ``pm.sample``
-or prior/posterior predictive workflow produces can go in: ``posterior``,
-``posterior_predictive``, ``prior_predictive``, ``observed_data``,
-``constant_data``, ``sample_stats``::
-
-    save_model(model, "runs/42/model", idata=idata)  # all groups
-    save_model(
-        model,
-        "runs/42/model",
-        idata=idata,
-        data_groups=("posterior", "posterior_predictive"),
-    )  # just those
-
-Embedded data is recorded *relative* to the bundle, so the directory can be
-moved or copied and still find its own data.
-
-Or pass neither and point at wherever you already keep it::
-
-    save_model(model, "runs/42/model", idata=DataRef("s3://bucket/runs/42/run.zarr"))
-
-Reading it back
----------------
-
-.. code-block:: python
-
-    model = load_model("runs/42/model")  # a real pm.Model
-    bundle = load("runs/42/model")  # Model plus metadata
-
-    bundle.manifest.fingerprint  # structural hash, to detect drift
-    bundle.manifest.version_mismatch()  # recorded pins vs this environment
-    bundle.validate()  # recompile logp and compare
-
-    bundle.data.location  # where the data is, embedded or not
-    bundle.open_data("posterior")  # xr.Dataset, for embedded or local data
-
-Compiling a prediction function
--------------------------------
-
-You often want the prediction function rather than the model, for serving. A
-bundle stores the model, so you compile it once on load. ``pm.sample``'s
-posterior predictive already does this through
-:func:`pymc.sampling.compile_forward_sampling_function`, which is public, and
-reusing it keeps your graph identical to the one you validated::
-
-    from pymc.sampling import compile_forward_sampling_function
-    from pymc.util import point_wrapper
-
-    # it returns (function, volatile_rvs), so unpack before wrapping
-    core, _volatile = compile_forward_sampling_function(
-        outputs=[model["y"]],  # symbolic, not pm.draw(...)
-        vars_in_trace=["a"],  # the names you supply per call
-        basic_rvs=model.basic_RVs,
-        model=model,
-        random_seed=1,
-    )
-    predict = point_wrapper(core)
-    predict(a=draws)
-
-**Call it once at startup, not on the request path.** The first call is much
-more expensive than the ones after it, and by how much depends on your backend
-and whether its on-disk cache is warm. Unpickling and compiling are cheap next
-to that first predict: it is the call that fills the cache, and it is seconds
-cold against milliseconds warm, while every request after it is a fraction of a
-millisecond. The startup cost moves with the backend; the steady-state cost does
-not. Measure the startup cost for your own model rather than trusting anyone's
-numbers, including these.
-
-What does *not* vary is that the cost is paid once, not per bundle. A second
-model compiled in the same process reuses the warm caches, so a service holding
-several bundles pays the startup cost once at boot rather than once per model.
-
-You *can* pickle the compiled function instead, and it round-trips across
-processes. It is still the wrong thing to persist here, for three reasons. It
-ties the artifact to the pytensor that linked it rather than merely imported it.
-Its pickled ``Generator`` is its own, so the draw sequence does not continue
-from the model's. And you get back a callable, not a ``pm.Model``, so you cannot
-refit or change the predictive. Persisting the model costs one recompile and
-keeps all of that.
-
-Saving somewhere else
----------------------
-
-``save_model`` writes a local directory, which is the common case. It is not the
-only route: the two steps are public, so you can write the same bundle anywhere
-without giving up ``load`` or ``validate``.
-
-Nothing here talks to a filesystem. ``save_model`` takes a local ``Path``, and
-the compose route below hands you a ``dict`` and ``bytes``; where they go is
-entirely yours. So this package depends on no filesystem library at all, not
-fsspec and not zarr. The remote example uses an fsspec filesystem that *you*
-create and that *you* would have to add to your own dependencies::
-
-    import json
-
-    import fsspec  # your dependency, not ours
-
-    from pymc_marketing.bundle import ModelBundle, build_manifest, serialize_model
-
-    fs = fsspec.filesystem("s3")  # needs s3fs, also yours
-
-    manifest = build_manifest(model, idata="s3://bucket/runs/42/run.zarr")
-    blob = serialize_model(model)
-
-    fs.pipe_file(
-        "s3://bucket/runs/42/model/manifest.json", json.dumps(manifest).encode()
-    )
-    fs.pipe_file("s3://bucket/runs/42/model/model.cloudpickle", blob)
-
-    # and back, from wherever you keep it
-    bundle = ModelBundle.from_parts(
-        json.loads(fs.cat("s3://bucket/runs/42/model/manifest.json")),
-        fs.cat("s3://bucket/runs/42/model/model.cloudpickle"),
-    )
-    bundle.validate()
-
-Any object with the methods you need will do, not just fsspec: a database
-cursor, an HTTP client, a ``tarfile``. ``save_model`` is that compose route
-plus the writes: the two files, and the data file when you hand it a Dataset or
-a DataTree. The two routes agree on the manifest provided the compose route,
-which writes nothing, is handed a pointer and not an object. What stays fixed
-is the contract: the manifest keys, and the two files. What you choose is the
-pickler, the destination, and any extra files you want alongside.
-
-What a bundle is
-----------------
-
-A JSON manifest and a cloudpickled Model, plus data only if you embedded it:
-
-.. code-block:: text
-
-    model/
-      manifest.json       version pins, fingerprint, reference logp, metadata
-      model.cloudpickle   the Model itself, pickled
-      data.zarr           only if you embedded data, and only the groups named
-
-``manifest.json`` and ``model.cloudpickle`` are the whole contract and they are
-fixed, as are the keys inside the manifest.  The **directory** is not: ``save_model``
-creates whatever local path you
-give it, so ``runs/42/model``, ``churn/`` and ``churn.model`` are all equally
-valid, and nothing here infers a bundle from its name. A URL is refused, since
-``Path("s3://b/runs/42/model")`` would otherwise create a directory named ``s3:``; use
-the compose route below for anywhere but a local disk.
-``data.zarr`` appears only when you embed, named by ``data_format``.
-
-The Model itself is what gets serialized: cloudpickled whole, and unpickled on
-the way back.  Not lowered to a ``pytensor.FunctionGraph`` and rebuilt with
-``pymc.model.fgraph.model_from_fgraph``.  Both routes round trip the same numbers,
-but rebuilding re-derives ``named_vars_to_dims`` and lands a list where the Model
-holds a tuple, so dims do not survive on a pymc that has not fixed it
-(pymc-devs/pymc#8465).  ``Model.copy()`` and ``copy.deepcopy`` go through the same
-pair and have the same defect, so the Model is pickled rather than rebuilt.
-
-That also means a **subclass** of ``pm.Model`` comes back as its own type, with
-its state, and a class defined only in a notebook comes back by value without
-needing that code at load time.  Wrapper classes that *contain* a Model are
-unaffected, because they hand you a plain ``pm.Model`` to begin with.
-
-For an **Op** the same by-value rebuild is the failure mode rather than the
-feature.  pymc registers logprob implementations on the class object, so a
-rebuilt class has none and ``compile_logp`` raises.  That is the one thing
-:func:`audit` refuses; a Model subclass and a notebook-defined Op are handled
-oppositely despite being pickled the same way.
-
-**Scope: a raw** ``pm.Model`` **in the environment that wrote it.**  This is a
-same-environment artefact, not an archival format: it depends on the pymc,
-pytensor, numpy and Python that produced the model, which is why the manifest
-pins them.  For a builder class such as ``MMM``, use ``ModelIO.save`` / ``ModelIO.load``,
-which calls your class again, stores your configuration, and survives you editing
-the class.  This module stores the Model as built, which is the faithful answer
-for a model built without a builder and the least portable.  If a format that
-crosses versions is what you need, this is not it.
-
-The manifest deliberately does *not* copy the model structure.  Names, roles,
-dims, transforms and coords travel with the Model, so re-deriving them into the
-manifest would be a second thing to keep in step, and not the thing that is
-actually loaded.  What a Model cannot know is what wrote it, so that plus a
-fingerprint is all that is stored.
+The manifest's key set is a contract; what each key means lives in the
+:class:`Manifest` docstring. Writing the same two files somewhere that is not a
+local disk, and compiling a prediction function for serving, is covered in the
+"Model persistence" page of the guide.
 """
 
 from __future__ import annotations
@@ -233,9 +56,8 @@ import datetime as dt
 import hashlib
 import json
 import os
-import re
 import shutil
-import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -275,19 +97,16 @@ MODEL_FILE = "model.cloudpickle"
 _NETCDF_SUFFIXES = (".nc", ".nc4", ".cdf", ".netcdf")
 _ZARR_SUFFIXES = (".zarr",)
 
-#: A Windows drive-letter path, e.g. ``C:\\data``. ``Path("C:\\data").drive`` is
-#: empty on POSIX, because pathlib does not treat backslash as a separator, so the
-#: pattern has to be matched against the raw string.
-_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
-
 
 @dataclass(frozen=True)
 class DataRef:
-    """A pointer to inference data that lives outside the bundle.
+    """A pointer to inference data, either embedded in the bundle or outside it.
 
-    The bundle never writes or reads the referenced data. It only records where
-    the caller put it, so that a consumer reading ``manifest.json`` can find the
-    samples without knowing the naming convention in advance.
+    A ref records where the data is so that a consumer reading ``manifest.json``
+    can find the samples without knowing the naming convention in advance. The
+    referenced location itself is never written or read here: when the data is
+    embedded, :func:`save_model` wrote it and :meth:`ModelBundle.open_data` opens
+    it; when the ref is a pointer, the caller owns the location entirely.
 
     The *name* is standardized; the *format* is not. ``location`` may be a
     ``.zarr`` directory, a ``.nc`` file, or an object-store URL, and ``format`` is
@@ -304,8 +123,8 @@ class DataRef:
       **not** resolve it against the bundle: a caller who wrote
       ``runs/42/run.zarr`` means that path, and joining it to the bundle
       directory would look for ``runs/42/model/runs/42/run.zarr``.
-    * ``file://`` URLs and Windows drive letters name one fixed location and are
-      never relative. ``~`` expands in the reading process.
+    * ``file://`` URLs name one fixed local location. ``~`` expands in the
+      reading process; URLs are handed back unchanged.
 
     Parameters
     ----------
@@ -404,57 +223,27 @@ class DataRef:
             embedded=raw.get("embedded", False),
         )
 
-    @property
-    def is_remote(self) -> bool:
-        """True for a URL this package cannot open itself, e.g. ``s3://bucket/run.zarr``.
 
-        ``file://`` is deliberately *not* remote: it is a local path, and treating
-        it as remote would hide the fact that ``Path("file:///x").is_absolute()``
-        is False, which would otherwise make it look like a portable ref.
-        """
-        scheme = urlparse(self.location).scheme
-        if scheme in ("", "file"):
-            return False
-        if _WINDOWS_DRIVE.match(self.location):
-            return False
-        return True
+def _pins() -> dict[str, str]:
+    """Record the version pins that both manifest sides must agree on.
 
-    @property
-    def is_absolute(self) -> bool:
-        """True for a location that names the same place in every process."""
-        if self.is_remote:
-            return True
-        if urlparse(self.location).scheme == "file":
-            return True
-        # Windows drive letters are absolute on Windows, which is where such a
-        # path would have been written, so treat them as absolute everywhere.
-        if _WINDOWS_DRIVE.match(self.location):
-            return True
-        return Path(self.location).expanduser().is_absolute()
-
-    @property
-    def is_portable(self) -> bool:
-        """True when the location travels with the bundle.
-
-        Only data this bundle wrote into itself, and only when its location is
-        relative. A *relative path the caller pointed at* is not portable: it is
-        the caller's path, and resolving it against the bundle would look for
-        ``runs/42/model/runs/42/run.zarr``.
-        """
-        return self.embedded and not self.is_remote and not self.is_absolute
-
-    def expanded(self) -> Path:
-        """Return the local path with ``~`` expanded."""
-        text = self.location
-        if urlparse(text).scheme == "file":
-            text = urlunparse(urlparse(text)._replace(scheme=""))
-        return Path(text).expanduser()
-
-    def exists(self) -> bool:
-        """Whether the location resolves. Remote URLs are not probed."""
-        if self.is_remote:
-            return True
-        return self.expanded().exists()
+    One source, not two: the lists in :func:`build_manifest` and
+    :meth:`Manifest.version_mismatch` must always agree, and a pin that is
+    added to one but not the other drifts silently. The next pin is added
+    here, once.
+    """
+    return {
+        "pymc": _version("pymc"),
+        "pytensor": _version("pytensor"),
+        "numpy": _version("numpy"),
+        "pymc_marketing": _version("pymc_marketing"),
+        # cloudpickle stores dynamic classes as bytecode, so the Python that
+        # writes a bundle is the version most likely to break loading it.
+        "python": _python_version(),
+        # The logp reference is only meaningful at the precision it was taken
+        # at, so record the precision it was taken at.
+        "floatX": _floatX(),
+    }
 
 
 @dataclass(frozen=True)
@@ -566,8 +355,7 @@ class Manifest:
             raise ValueError(
                 f"manifest declares schema_version={found}, but this "
                 f"pymc_marketing understands {SCHEMA_VERSION}. Upgrade pymc-marketing, "
-                f"or read the manifest yourself with ModelBundle.from_parts and "
-                f"keep the graph."
+                f"or read manifest.json as plain JSON and keep the graph."
             )
 
     def version_mismatch(self) -> dict[str, tuple[str, str]]:
@@ -578,18 +366,7 @@ class Manifest:
         logp numerics ``validate`` compares depend on the numpy that wrote
         the reference as much as on the precision it was taken at.
         """
-        live = {
-            "pymc": _version("pymc"),
-            "pytensor": _version("pytensor"),
-            "numpy": _version("numpy"),
-            "pymc_marketing": _version("pymc_marketing"),
-            # cloudpickle stores dynamic classes as bytecode, so the Python that
-            # writes a bundle is the version most likely to break loading it.
-            "python": _python_version(),
-            # The logp reference is only meaningful at the precision it was taken
-            # at, so record the precision it was taken at.
-            "floatX": _floatX(),
-        }
+        live = _pins()
         return {
             k: (self.raw[k], live[k])
             for k in live
@@ -634,8 +411,10 @@ def _fingerprint(model: pm.Model) -> str:
         )
     h.update(("|vv:" + ",".join(sorted(_names(model.value_vars)))).encode())
     for name in sorted(model.named_vars):
+        # pymc allows None inside dims for an unnamed dim, so stringify rather
+        # than join: a None would raise TypeError here and block the save.
         h.update(
-            f"|dim:{name}={'/'.join(model.named_vars_to_dims.get(name) or ())}".encode()
+            f"|dim:{name}={'/'.join(map(str, model.named_vars_to_dims.get(name) or ()))}".encode()
         )
     transforms = model.rvs_to_transforms or {}
     for key in sorted(transforms, key=str):
@@ -704,10 +483,6 @@ class AuditReport:
     def ok(self) -> bool:
         """Return True when no blocker applies."""
         return not self.blockers
-
-    def kinds(self) -> set[str]:
-        """Return the distinct blocker kinds, for pattern matching in tests."""
-        return {b.kind for b in self.blockers}
 
     def __str__(self) -> str:
         """Return the report as lines: the verdict, then any blocker and its remedy."""
@@ -894,47 +669,6 @@ def _ops_with_manager_proxy(model: pm.Model) -> list[Any]:
     return ops
 
 
-def _dump_without_manager_proxies(model: pm.Model) -> bytes:
-    """Pickle the model with Manager-backed state swapped out, then put back.
-
-    pymc-bart stores the sampled ensembles in ``op.all_trees``, a
-    multiprocessing ``Manager`` list whose manager is a local in
-    ``BART.__new__`` and gets GC'd, so a cloudpickle of the model would dump
-    the proxy by reference and fail at load. While the manager is still alive,
-    the trees are copied into a plain list on the class, the model is dumped,
-    and whatever was there before is restored in a ``finally``.
-
-    Two behaviors are deliberate here, each with a reproduction behind it:
-
-    - The swap happens for an empty ensemble too. Skipping it used to leave a
-      proxy on an unfitted model, whose bundle failed to load in a fresh
-      process.
-    - The restore happens even when the dump raises. Leaving the plain list in
-      place used to silently corrupt a refit with ``cores=2``: the workers add
-      their trees to their own copies, so the parent's posterior predictive
-      came from the previous fit.
-    """
-    import cloudpickle
-
-    # type[op] is a plain type object at runtime, but mypy cannot know a
-    # dynamically-created Op class carries all_trees, so the class is held as
-    # Any and the attribute is set directly.
-    saved: list[tuple[Any, Any]] = []
-    for op in _ops_with_manager_proxy(model):
-        try:
-            trees = list(op.all_trees)
-        except (AttributeError, TypeError, BrokenPipeError, EOFError, OSError):
-            continue
-        cls: Any = type(op)
-        saved.append((cls, getattr(cls, "all_trees", None)))
-        cls.all_trees = trees
-    try:
-        return cloudpickle.dumps(model, protocol=-1)
-    finally:
-        for cls, trees in saved:
-            cls.all_trees = trees
-
-
 def serialize_model(model: pm.Model) -> bytes:
     """Serialize the model, without deciding where it goes.
 
@@ -966,6 +700,23 @@ def serialize_model(model: pm.Model) -> bytes:
     ``Model.copy()`` and ``copy.deepcopy`` go through the same pair and have the
     same defect, so pickling the Model avoids inheriting it.
 
+    The dump also swaps Manager-backed state out for its duration, then puts
+    it back. pymc-bart stores the sampled ensembles in ``op.all_trees``, a
+    multiprocessing ``Manager`` list whose manager is a local in
+    ``BART.__new__`` and gets GC'd, so a cloudpickle of the model would dump
+    the proxy by reference and fail at load. While the manager is still alive,
+    the trees are copied into a plain list on the class, the model is dumped,
+    and whatever was there before is restored in a ``finally``. Two behaviors
+    are deliberate here, each with a reproduction behind it:
+
+    - The swap happens for an empty ensemble too. Skipping it used to leave a
+      proxy on an unfitted model, whose bundle failed to load in a fresh
+      process.
+    - The restore happens even when the dump raises. Leaving the plain list in
+      place used to silently corrupt a refit with ``cores=2``: the workers add
+      their trees to their own copies, so the parent's posterior predictive
+      came from the previous fit.
+
     Examples
     --------
     .. code-block:: python
@@ -975,7 +726,25 @@ def serialize_model(model: pm.Model) -> bytes:
 
     ``write_somewhere`` is yours; this function only produces bytes.
     """
-    return _dump_without_manager_proxies(model)
+    import cloudpickle
+
+    # type[op] is a plain type object at runtime, but mypy cannot know a
+    # dynamically-created Op class carries all_trees, so the class is held as
+    # Any and the attribute is set directly.
+    saved: list[tuple[Any, Any]] = []
+    for op in _ops_with_manager_proxy(model):
+        try:
+            trees = list(op.all_trees)
+        except (AttributeError, TypeError, BrokenPipeError, EOFError, OSError):
+            continue
+        cls: Any = type(op)
+        saved.append((cls, getattr(cls, "all_trees", None)))
+        cls.all_trees = trees
+    try:
+        return cloudpickle.dumps(model, protocol=-1)
+    finally:
+        for cls, trees in saved:
+            cls.all_trees = trees
 
 
 #: File name for data embedded in a bundle, by format.
@@ -987,32 +756,6 @@ _FORMATS = ("zarr", "netcdf")
 def _looks_remote(value: str | Path) -> bool:
     """Return True for anything carrying a URL scheme, so we never mkdir a ``s3:`` dir."""
     return "://" in str(value)
-
-
-def _logp_close(actual: float, recorded: float, rtol: float, atol: float) -> bool:
-    """Compare two logp values on both a relative and an absolute scale.
-
-    Relative alone would be wrong for a logp near zero, and absolute alone is
-    hopeless for a logp of 1e6, where a relative difference of 1e-9 is already
-    1e-3 in absolute terms.
-    """
-    import numpy as np
-
-    return bool(np.isclose(actual, recorded, rtol=rtol, atol=atol))
-
-
-def _idata_io():
-    """Import the shared inference-data IO lazily.
-
-    One implementation, not two: :mod:`pymc_marketing.data.idata.io` already
-    knows the two formats, checks for zarr with the right install hint, and
-    keeps root attributes when it filters groups. A bundle-local copy would
-    only drift away from it. Imported here rather than at module level, so a
-    bundle that stores only the Model pulls in neither xarray nor zarr.
-    """
-    from pymc_marketing.data.idata.io import load_idata, require_zarr, save_idata
-
-    return load_idata, require_zarr, save_idata
 
 
 def _write_embedded(idata, dest: Path, fmt: str, groups) -> None:
@@ -1028,7 +771,11 @@ def _write_embedded(idata, dest: Path, fmt: str, groups) -> None:
     """
     import xarray as xr
 
-    _, _, save_idata = _idata_io()
+    # One implementation, not two: the shared inference-data IO already knows
+    # the two formats, checks for zarr with the right install hint, and keeps
+    # root attributes when it filters groups. Imported here so a bundle that
+    # stores only the Model pulls in neither xarray nor zarr.
+    from pymc_marketing.data.idata.io import save_idata
 
     # The groups the store will actually hold, which is what the manifest must
     # record. None keeps every group, the DataTree case of a full pm.sample
@@ -1221,16 +968,6 @@ def save_model(
 
         path = save_model(model, "runs/42/model", metadata={"tier": 3})
     """
-    report = audit(model)
-    if strict and report.blockers:
-        raise ValueError(
-            "cannot save this model:\n  "
-            + "\n  ".join(
-                f"{b.kind}: {b.detail}\n      remedy: {b.remedy}"
-                for b in report.blockers
-            )
-        )
-
     import xarray as xr
 
     if data_format not in _FORMATS:
@@ -1284,6 +1021,39 @@ def save_model(
             f"{type(idata).__name__}"
         )
 
+    # Cheap refusals before any expensive work: auditing compiles the model's
+    # logp and pickles it, and neither the URL check nor the destination check
+    # has to wait for that. ``absolute`` and not ``resolve``: on macOS resolve
+    # rewrites /var to /private/var, and the directory we then write is no
+    # longer the one asked for.
+    if _looks_remote(path):
+        raise ValueError(
+            f"cannot write a bundle to {path!r}: save_model only writes to a local "
+            f"directory, and given a URL it would silently create a directory named "
+            f"{str(path).split('/')[0]!r} instead. Use build_manifest and "
+            f"serialize_model, then write the two parts wherever you like, and read "
+            f"them back with ModelBundle.from_parts."
+        )
+    root = Path(path).absolute()
+    if root.is_symlink():
+        # A symlinked destination, the common `latest -> runs/42/model` link,
+        # is saved through to its target. Renaming the link itself would
+        # replace it with a real directory, strand the real bundle where the
+        # link pointed, and leave a ``latest.previous`` symlink that every
+        # later save then fails on.
+        root = root.resolve()
+    _check_destination_is_a_bundle(root)
+
+    report = audit(model)
+    if strict and report.blockers:
+        raise ValueError(
+            "cannot save this model:\n  "
+            + "\n  ".join(
+                f"{b.kind}: {b.detail}\n      remedy: {b.remedy}"
+                for b in report.blockers
+            )
+        )
+
     manifest = build_manifest(
         model,
         metadata=metadata,
@@ -1294,46 +1064,23 @@ def save_model(
     # directory behind.
     text = _dump_json(manifest)
 
-    if _looks_remote(path):
-        raise ValueError(
-            f"cannot write a bundle to {path!r}: save_model only writes to a local "
-            f"directory, and given a URL it would silently create a directory named "
-            f"{str(path).split('/')[0]!r} instead. Use build_manifest and "
-            f"serialize_model, then write the two parts wherever you like, and read "
-            f"them back with ModelBundle.from_parts."
-        )
-    # Build in a sibling and move it into place, so the destination is either the
-    # old bundle or the new one and never a mixture. Writing directly meant a
-    # failure part-way through left a manifest describing one model beside the
-    # previous model's data, and a re-save over an existing data.zarr raised
-    # FileExistsError *after* the manifest and graph had already been replaced.
-    # ``Path(".").name`` is "", so the sibling names have to come from a path
-    # that has one. ``absolute`` and not ``resolve``: on macOS resolve rewrites
-    # /var to /private/var, and the directory we then write is no longer the
-    # one asked for.
-    root = Path(path).absolute()
-    if root.is_symlink():
-        # A symlinked destination, the common `latest -> runs/42/model` link,
-        # is saved through to its target. Renaming the link itself would
-        # replace it with a real directory, strand the real bundle where the
-        # link pointed, and leave a ``latest.previous`` symlink that every
-        # later save then fails on.
-        root = root.resolve()
+    # Build in a sibling and move it into place, so the destination is either
+    # the old bundle or the new one and never a mixture.
     root.parent.mkdir(parents=True, exist_ok=True)
-    _check_destination_is_a_bundle(root)
 
     # Unique names for both the staging directory and the backup of the bundle
     # being replaced, so a save only ever touches directories it created
     # itself. Fixed names (``model.incomplete``, ``model.previous``) meant the
     # next save deleted whatever sat there, including a hand-made ``cp -r
     # model model.previous`` backup, and two concurrent saves deleted each
-    # other's staging. mkdtemp for the backup reserves the name; the empty
-    # directory is removed again because ``os.replace`` needs a free target.
-    staging = Path(
-        tempfile.mkdtemp(dir=root.parent, prefix=f".{root.name}.incomplete.")
-    )
-    backup = Path(tempfile.mkdtemp(dir=root.parent, prefix=f".{root.name}.previous."))
-    backup.rmdir()
+    # other's staging. mkdir rather than mkdtemp, because mkdtemp forces mode
+    # 0700 and the renamed-into-place bundle would then be unreadable to any
+    # other user on a shared disk; mkdir keeps the caller's default mode, and
+    # the uuid hex keeps the name unique.
+    tag = uuid.uuid4().hex
+    staging = root.parent / f".{root.name}.incomplete.{tag}"
+    backup = root.parent / f".{root.name}.previous.{tag}"
+    staging.mkdir()
 
     try:
         (staging / MANIFEST_FILE).write_text(text)
@@ -1350,15 +1097,11 @@ def save_model(
         _swap_into_place(staging, root, backup)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
-        if backup.exists() and not root.exists():
-            # The swap itself renamed the old bundle aside and then failed;
-            # put it back so the caller is never left with nothing.
-            os.replace(backup, root)
+        # The restore of a backup whose swap failed is _swap_into_place's job;
+        # repeating it here would be a second implementation of the same
+        # decision.
         raise
     return root
-
-
-_UNTRUSTED_BLOB_WARNED = False
 
 
 def _warn_untrusted_blob() -> None:
@@ -1369,14 +1112,13 @@ def _warn_untrusted_blob() -> None:
     reader, so the honest options are to trust the bundle or not read it at all,
     and silence here is how people lose track of which one they did.
 
-    Once per process. The step happens once per bundle, but ``load_model`` builds
-    a fresh bundle per call, and a warning that fires on every ordinary load
-    trains people to ignore it.
+    No once-per-process flag of our own: Python's default warning filter
+    already shows a warning once per call site, which is the behavior the
+    message wants. stacklevel=2 is what makes that hold: it attributes the
+    warning to the one property that loads the blob, so every load in a
+    process lands on the same registry key. stacklevel=3 would attribute to
+    the caller's line, and two loads from two lines would both show.
     """
-    global _UNTRUSTED_BLOB_WARNED
-    if _UNTRUSTED_BLOB_WARNED:
-        return
-
     import warnings
 
     warnings.warn(
@@ -1384,9 +1126,8 @@ def _warn_untrusted_blob() -> None:
         "whoever wrote the bundle, the same way pickle.load does. Only load a "
         "bundle you produced yourself or otherwise trust.",
         UserWarning,
-        stacklevel=3,
+        stacklevel=2,
     )
-    _UNTRUSTED_BLOB_WARNED = True
 
 
 _BUNDLE_ENTRIES = frozenset({MANIFEST_FILE, MODEL_FILE, *EMBEDDED_NAMES.values()})
@@ -1396,9 +1137,6 @@ _BUNDLE_ENTRIES = frozenset({MANIFEST_FILE, MODEL_FILE, *EMBEDDED_NAMES.values()
 _OS_JUNK_FILES = frozenset(
     {
         ".DS_Store",
-        ".Spotlight-V100",
-        ".Trashes",
-        ".fseventsd",
         "Thumbs.db",
         "desktop.ini",
     }
@@ -1423,18 +1161,15 @@ def _check_destination_is_a_bundle(root: Path) -> None:
             "exists. Move it aside, or save to a path that does not."
         )
 
-    entries = list(root.iterdir())
+    entries = [p for p in root.iterdir() if p.name not in _OS_JUNK_FILES]
     if not entries:
         return
 
-    # OS junk, not the user's: Finder drops .DS_Store in any folder it opens,
-    # and a re-save must not refuse because of it. The swap replaces the
-    # directory wholesale, so the junk goes with the old bundle.
-    foreign = sorted(
-        p.name
-        for p in entries
-        if p.name not in _BUNDLE_ENTRIES and p.name not in _OS_JUNK_FILES
-    )
+    # OS junk is filtered before anything else, not only before the foreign
+    # check: Finder drops .DS_Store in any folder it opens, and a folder the
+    # user just made that holds only junk is empty as far as this module is
+    # concerned, not "a bundle missing its manifest".
+    foreign = sorted(p.name for p in entries if p.name not in _BUNDLE_ENTRIES)
     if foreign:
         raise ValueError(
             f"refusing to write a bundle to {root}: it is not empty, and "
@@ -1477,22 +1212,33 @@ def _swap_into_place(staging: Path, root: Path, backup: Path) -> None:
     shutil.rmtree(backup, ignore_errors=True)
 
 
+def _initial_logp(model: pm.Model) -> float:
+    """Logp at the initial point drawn with :data:`_REFERENCE_SEED`.
+
+    One implementation, not two: saving records this value and validate
+    recomputes it, and if the two sides ever differ in how they compute it,
+    every correct bundle fails validate. ``initval="prior"`` draws, which is
+    why the point is seeded rather than whatever the model happens to hold.
+    """
+    import numpy as np
+
+    point = model.initial_point(random_seed=_REFERENCE_SEED)
+    return float(np.asarray(model.compile_logp()(point), dtype=float))
+
+
 def _reference_logp(model: pm.Model) -> float | None:
     """Logp at the initial point, so :meth:`ModelBundle.validate` has something to compare.
 
-    The point is computed with :data:`_REFERENCE_SEED`, because ``initval="prior"``
-    draws and an unseeded reference would differ on every save. It returns None and
-    says so when the model cannot produce one: a bundle whose reference is silently
-    missing reads as "nothing to compare", which is easy to mistake for "nothing to
-    worry about".
+    It returns None and says so when the model cannot produce one: a bundle
+    whose reference is silently missing reads as "nothing to compare", which is
+    easy to mistake for "nothing to worry about".
     """
     import warnings
 
-    try:
-        import numpy as np
+    import numpy as np
 
-        point = model.initial_point(random_seed=_REFERENCE_SEED)
-        value = float(np.asarray(model.compile_logp()(point), dtype=float))
+    try:
+        value = _initial_logp(model)
     except Exception as exc:
         warnings.warn(
             f"could not compute a reference logp for this model, so the bundle "
@@ -1651,8 +1397,14 @@ class ModelBundle:
         ref = ref if ref is not None else self.data
         if ref is None:
             raise ValueError(f"{self.path} records no data pointer")
-        if not ref.is_portable:
-            return ref.location if ref.is_remote else ref.expanded()
+        if not ref.embedded:
+            # The caller's own path or URL, returned as written: a file:// URL
+            # is a local path in URL clothes, ~ expands in this process, and
+            # expanduser leaves a URL like s3:// untouched.
+            text = ref.location
+            if urlparse(text).scheme == "file":
+                text = urlunparse(urlparse(text)._replace(scheme=""))
+            return os.path.expanduser(text)
         if str(self.path) == _IN_MEMORY:
             # Embedded data travels with the bundle, so a bundle assembled from
             # bytes in memory has nowhere to look. MLflow and friends hand the
@@ -1699,10 +1451,14 @@ class ModelBundle:
             )
 
         target = self.resolve(ref)
-        load_idata, require_zarr, _ = _idata_io()
         if ref.format == "netcdf":
-            tree = load_idata(target)
+            # Not the shared load_idata: it wraps its argument in Path, which
+            # mangles a URL like s3://bucket/run.nc4 into s3:/bucket/run.nc4.
+            # xarray opens URLs as written, so call it directly.
+            tree = xr.open_datatree(target)
         else:
+            from pymc_marketing.data.idata.io import require_zarr
+
             require_zarr()
             # consolidated=False because _write_embedded does not write the
             # .zarr_metadata sidecar. Asking for consolidated on a store that has
@@ -1711,10 +1467,6 @@ class ModelBundle:
             # real speedup, which is the cost of not writing one ourselves.
             tree = xr.open_datatree(target, engine="zarr", consolidated=False)
         return tree if group is None else tree[group].to_dataset()
-
-    def datatree(self):
-        """Return the stored data as a whole DataTree, or None if there is none."""
-        return None if self.data is None else self.open_data()
 
     @property
     def model(self) -> pm.Model:
@@ -1792,13 +1544,7 @@ class ModelBundle:
         try:
             import numpy as np
 
-            actual = float(
-                np.asarray(
-                    self.model.compile_logp()(
-                        self.model.initial_point(random_seed=_REFERENCE_SEED)
-                    )
-                )
-            )
+            actual = _initial_logp(self.model)
             result.logp = actual
         except Exception as exc:
             # A model that cannot compute logp is unusable, whether or not a
@@ -1815,7 +1561,11 @@ class ModelBundle:
             else:
                 result.reference_logp = recorded
                 result.logp_delta = abs(actual - recorded)
-                result.checks["logp"] = _logp_close(actual, recorded, rtol, atol)
+                # Relative and absolute together: relative alone is wrong for a
+                # logp near zero, absolute alone is hopeless for a logp of 1e6.
+                result.checks["logp"] = bool(
+                    np.isclose(actual, recorded, rtol=rtol, atol=atol)
+                )
                 if not result.checks["logp"]:
                     result.differences.append(
                         f"logp drifted: recorded {recorded!r}, now {actual!r}"
@@ -1828,11 +1578,9 @@ class ModelBundle:
                         "treating this as corruption."
                     )
 
-        result.ok = (
-            bool(result.checks)
-            and all(result.checks.values())
-            and not result.differences
-        )
+        # Every difference comes with a False check, so the checks are the
+        # whole verdict.
+        result.ok = bool(result.checks) and all(result.checks.values())
         return result
 
     def __repr__(self) -> str:
