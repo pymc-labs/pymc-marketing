@@ -71,8 +71,7 @@ def test_audit_passes_for_an_ordinary_model():
     report = audit(build_model())
     assert report.ok
     assert report.blockers == []
-    assert report.n_nodes > 0
-    assert report.depth > 0
+    assert report.notes == []
 
 
 def test_a_model_with_initval_is_not_blocked(tmp_path):
@@ -91,24 +90,11 @@ def test_a_model_with_initval_is_not_blocked(tmp_path):
     assert restored.initial_point()["a"] == model.initial_point()["a"]
 
 
-def test_a_graph_that_will_not_build_is_a_note_not_a_blocker(tmp_path):
-    """The graph is no longer what gets written, so failing to build one is survivable."""
-    with pm.Model():
-        pm.Normal("a", 0, 1, shape=20)
-        with pm.Model() as inner:
-            pm.Normal("b", 0, 1)
-
-    report = audit(inner)
-    assert "fgraph" not in report.kinds()
-    assert any("fgraph" in note for note in report.notes)
-
-
 def test_a_nested_model_is_a_note_and_still_saves(tmp_path):
     """Regression: audit used to refuse nested models.
 
-    The reason was that fgraph_from_model could not represent one, which is no
-    longer the round trip. A nested model pickles and loads correctly, so the
-    only consequence is size, and that is worth a note rather than a refusal.
+    A nested model pickles and loads correctly, so the only consequence is
+    size, and that is worth a note rather than a refusal.
     """
     with pm.Model() as outer:
         pm.Normal("a", 0, 1)
@@ -419,7 +405,6 @@ def test_pymc_itself_agrees_a_model_survives_its_own_fgraph_round_trip():
     This is pymc's round trip, not the bundle's. The bundle pickles the Model, so
     this asserts that the alternative route is sound rather than that we use it.
     """
-    from pymc.model.fgraph import fgraph_from_model
     from pymc.testing import assert_equivalent_model
 
     model = build_model()
@@ -438,7 +423,6 @@ def test_restored_model_keeps_every_variable_kind(bundle_path):
         ModelNamed,
         ModelObservedRV,
         ModelPotential,
-        fgraph_from_model,
     )
 
     restored = load_model(bundle_path)
@@ -751,7 +735,6 @@ def test_build_manifest_matches_what_save_model_writes(tmp_path):
     assert sorted(saved) == sorted(built)
     assert saved["fingerprint"] == built["fingerprint"]
     assert saved["reference_logp"] == built["reference_logp"]
-    assert saved["n_nodes"] == built["n_nodes"] and saved["depth"] == built["depth"]
 
 
 def test_a_bundle_written_by_hand_loads_and_validates():
@@ -1173,40 +1156,14 @@ def test_a_wrapper_object_is_rejected_so_the_model_attribute_is_used():
     assert not hasattr(LinearModel, "model"), "set in __init__, so only on instances"
 
 
-def test_save_builds_the_graph_once(tmp_path, monkeypatch):
-    calls = []
-    real = fgraph_from_model
-
-    def counting(model, *args, **kwargs):
-        calls.append(model)
-        return real(model, *args, **kwargs)
-
-    monkeypatch.setattr("pymc.model.fgraph.fgraph_from_model", counting)
-    save_model(build_model(), tmp_path / "m")
-
-    assert len(calls) == 1
-
-
-def test_manifest_and_blob_come_from_one_graph(tmp_path, monkeypatch):
-    """The described node count has to be the written graph's, not a sibling build."""
+def test_the_manifest_is_built_from_the_model_being_written(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "pymc_marketing.bundle._fingerprint", lambda model: "same-every-time"
     )
     target = tmp_path / "consistent"
     save_model(build_model(), target, metadata={"tier": 1})
 
-    bundle = load(target)
-    assert bundle.manifest["n_nodes"] == audit(build_model()).n_nodes
-    assert bundle.manifest.raw["fingerprint"] == "same-every-time"
-
-
-def test_manifest_can_reuse_the_graph_audit_already_built():
-    """audit() hands back its graph so a save need not build it a second time."""
-    model = build_model()
-    report = audit(model)
-    assert report.fgraph is not None
-
-    assert build_manifest(model, fgraph=report.fgraph)["n_nodes"] == report.n_nodes
+    assert load(target).manifest.raw["fingerprint"] == "same-every-time"
 
 
 @pytest.mark.parametrize(
@@ -1947,28 +1904,6 @@ def test_validate_in_another_process_agrees(tmp_path):
     )
     assert result.returncode == 0, result.stderr.strip().splitlines()[-1]
     assert result.stdout.strip().endswith("ok"), result.stdout
-
-
-def test_a_deep_graph_reports_depth_instead_of_recursing_out():
-    """``_stats`` used to recurse, so a deep graph aborted what it was measuring.
-
-    The depth is 1500, past the interpreter recursion limit. Such a model still
-    cannot be saved, but for a reason outside this module: cloudpickle refuses a
-    chain this long on its own. What has to hold is that we measure it rather
-    than fail on the way to measuring it.
-    """
-    x = pt.vector("x")
-    y = x
-    for _ in range(1500):
-        y = y + 1
-
-    with pm.Model() as model:
-        pm.Deterministic("y", y)
-
-    report = audit(model)
-
-    assert report.depth >= 1500
-    assert report.n_nodes > 1500
 
 
 def test_audit_finds_a_custom_dist_nested_in_a_mixture():

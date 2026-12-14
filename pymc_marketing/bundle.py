@@ -342,10 +342,9 @@ class DataRef:
     def _infer_format(location: str) -> str:
         """Read the format off the suffix, or refuse instead of guessing.
 
-        This used to default everything unrecognised to zarr, so ``run.h5`` and
-        ``run.parquet`` were recorded as zarr. The reader then reached for the
-        wrong library and failed somewhere later, in a traceback that named
-        neither this line nor the real mistake.
+        Guessing would record a wrong format in the manifest, and the reader
+        would then reach for the wrong library and fail somewhere later, in a
+        traceback that named neither this line nor the real mistake.
         """
         lowered = location.lower()
         if lowered.endswith(_NETCDF_SUFFIXES):
@@ -488,9 +487,6 @@ class Manifest:
     ``python``         as above. The pin most likely to matter on load,
                        since cloudpickle stores classes as bytecode.
     ``floatX``         precision the reference logp was taken at.
-    ``n_nodes``        graph size, informational. 0 when the graph could not
-                       be built, which is not a failure.
-    ``depth``          as above.
     ``fingerprint``    structural hash of names, roles, dims, transforms and
                        coord values. Change means one of those changed; it
                        does not hash the expressions, so a model rewritten
@@ -703,12 +699,6 @@ class AuditReport:
     #: Things worth saying that do not stop the save. A blocker demoted because
     #: the model turned out to round-trip anyway lands here.
     notes: list[str] = field(default_factory=list)
-    n_nodes: int = 0
-    depth: int = 0
-    #: The graph that was audited, so callers can reuse it instead of rebuilding.
-    #: None when the graph could not be built, which costs n_nodes and depth but
-    #: not the bundle, since the Model is what actually gets written.
-    fgraph: Any = field(default=None, repr=False, compare=False)
 
     @property
     def ok(self) -> bool:
@@ -720,8 +710,8 @@ class AuditReport:
         return {b.kind for b in self.blockers}
 
     def __str__(self) -> str:
-        """Return the report as lines: sizes, then any blocker and its remedy."""
-        lines = [f"nodes={self.n_nodes} depth={self.depth} ok={self.ok}"]
+        """Return the report as lines: the verdict, then any blocker and its remedy."""
+        lines = [f"ok={self.ok}"]
         lines.extend(f"  - {note}" for note in self.notes)
         lines.extend(
             f"  x {b.kind}: {b.detail}\n      remedy: {b.remedy}" for b in self.blockers
@@ -729,37 +719,13 @@ class AuditReport:
         return "\n".join(lines)
 
 
-def _fgraph_or_reason(model: pm.Model) -> tuple[Any, str | None]:
-    """Build the model's graph, or say why it cannot be built.
-
-    Shared so that auditing and describing a model agree on its size, since
-    ``fgraph_from_model`` is not free and two builds could differ. The graph is
-    informational: the Model is what gets written, so failing to build one costs
-    ``n_nodes`` and ``depth`` rather than the bundle, and the caller records the
-    reason as a note. A whole ``Blocker`` was built here before, with a remedy
-    that no one could ever be shown, because this is never a refusal.
-    """
-    from pymc.model.fgraph import fgraph_from_model
-
-    try:
-        fgraph, _ = fgraph_from_model(model)
-    except NotImplementedError as exc:
-        return None, f"fgraph: {exc}"
-    except ValueError as exc:
-        return None, f"fgraph: {exc}"
-    return fgraph, None
-
-
-def audit(model: pm.Model, *, fgraph: Any = None) -> AuditReport:
+def audit(model: pm.Model) -> AuditReport:
     """Check whether a Model can be serialized, without writing anything.
 
     Parameters
     ----------
     model : pm.Model
         The model to inspect.
-    fgraph : pytensor.graph.fg.FunctionGraph, optional
-        An already built graph, to avoid a second build. The report carries the
-        one it audited as ``report.fgraph``.
 
     Returns
     -------
@@ -775,12 +741,11 @@ def audit(model: pm.Model, *, fgraph: Any = None) -> AuditReport:
         its own is fine: its logp comes from the graph, so nothing is registered
         against the class.
 
-        Things that used to block, and now only note, because the Model is
-        pickled rather than rebuilt from a graph: a model that sets ``initval``,
-        which travels with the Model; a nested model, which is pickled together
-        with its parent and so makes a larger bundle; and a graph that cannot be
-        built, which costs ``n_nodes`` and ``depth`` rather than the bundle.
-        Their notes are worth reading, but none of them stops a save.
+        Notes, not blockers, because the Model is pickled rather than rebuilt
+        from a graph: a model that sets ``initval``, which travels with the
+        Model, and a nested model, which is pickled together with its parent
+        and so makes a larger bundle. The notes are worth reading, but neither
+        stops a save.
 
     Raises
     ------
@@ -823,16 +788,6 @@ def audit(model: pm.Model, *, fgraph: Any = None) -> AuditReport:
             "and data; export the top-level model if you do not want that"
         )
 
-    if fgraph is None:
-        fgraph, reason = _fgraph_or_reason(model)
-        if reason is not None:
-            # The graph is no longer what gets written, so failing to build one
-            # costs n_nodes and depth rather than the bundle. Note it and carry on.
-            report.notes.append(reason)
-
-    report.fgraph = fgraph
-    if fgraph is not None:
-        report.n_nodes, report.depth = _stats(fgraph)
     report.blockers.extend(_unserializable_logp_blockers(model))
     return report
 
@@ -1117,7 +1072,6 @@ def build_manifest(
     *,
     metadata: dict | None = None,
     idata: DataRef | str | Path | None = None,
-    fgraph: Any = None,
 ) -> dict:
     """Describe the model as a plain dict, without deciding where it goes.
 
@@ -1138,20 +1092,12 @@ def build_manifest(
         a manifest claiming embedded data that nobody wrote is a bundle that
         fails when it is read. Use :func:`save_model` for that; it writes the
         file.
-    fgraph : pytensor.graph.fg.FunctionGraph, optional
-        An already built graph, to avoid a second build.
 
     Returns
     -------
     dict
         JSON-serializable manifest.
     """
-    if fgraph is None:
-        fgraph, _ = _fgraph_or_reason(model)
-    # A graph we could not build costs n_nodes and depth, not the bundle: the
-    # Model is what gets written, and it pickles either way.
-    n_nodes, depth = _stats(fgraph) if fgraph is not None else (0, 0)
-
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "created": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
@@ -1162,8 +1108,6 @@ def build_manifest(
         "pymc_marketing": _version("pymc_marketing"),
         "python": _python_version(),
         "floatX": _floatX(),
-        "n_nodes": n_nodes,
-        "depth": depth,
         # change detection rather than a structural copy
         "fingerprint": _fingerprint(model),
         # one float, so validation needs no data store
@@ -1344,7 +1288,6 @@ def save_model(
         model,
         metadata=metadata,
         idata=ref,
-        fgraph=report.fgraph,
     )
     blob = serialize_model(model)
     # Render before creating anything, so a bad manifest leaves no half-built
@@ -1968,28 +1911,6 @@ def load_model(path: str | Path) -> pm.Model:
         model = load_model("runs/42/model")
     """
     return ModelBundle(path).model
-
-
-def _stats(fgraph) -> tuple[int, int]:
-    """Node count and graph depth.
-
-    Walked in topological order rather than recursed, because depth is exactly the
-    quantity that scales with graph size: a model with a few thousand chained
-    additions recursed until the stack ran out and took save_model with it, while
-    ``compile_logp`` handled the same graph without complaint.
-    """
-    depths: dict = {}
-    for node in fgraph.toposort():
-        # Inputs without an entry are leaves or graph inputs, which the recursive
-        # definition counted as 0.
-        node_depth = 1 + max((depths.get(inp, 0) for inp in node.inputs), default=0)
-        for output in node.outputs:
-            depths[output] = node_depth
-
-    return (
-        len(fgraph.apply_nodes),
-        max((depths.get(output, 0) for output in fgraph.outputs), default=0),
-    )
 
 
 def _names(sequence) -> list[str]:
