@@ -26,6 +26,8 @@ import xarray as xr
 from pymc_marketing.mmm.plot_interactive import MMMPlotlyFactory
 from pymc_marketing.mmm.summary import MMMSummaryFactory
 
+pytestmark = pytest.mark.narwhals
+
 
 def _create_saturation_mock_summary(
     df: pd.DataFrame,

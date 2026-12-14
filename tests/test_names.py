@@ -35,6 +35,8 @@ MODULE_LEVEL = {
         "RESERVED_DIMS",
         "ORIGINAL_SCALE_SUFFIX",
         "EFFECT_CONTRIBUTION_SUFFIX",
+        "LATENT_OBSERVATIONS_SUFFIX",
+        "LATENT_EQUATION_SUFFIX",
         "original_scale_name",
         "effect_contribution_name",
     },
@@ -149,6 +151,10 @@ EXPECTED = {
         "M_QUARTILE": "m_quartile",
         "RFM_SCORE": "rfm_score",
         "SEGMENT": "segment",
+        "TEST_FREQUENCY": "test_frequency",
+        "TEST_MONETARY_VALUE": "test_monetary_value",
+        "TEST_T": "test_T",
+        "LITT": "litt",
     },
     (clv, "Dim"): {
         "CUSTOMER_ID": "customer_id",
@@ -163,6 +169,7 @@ EXPECTED = {
         "RECENCY_FREQUENCY": "recency_frequency",
         "DROPOUT": "dropout",
         "PURCHASE_RATE": "purchase_rate",
+        "REGULARITY": "regularity",
         "MEAN_SPEND": "mean_spend",
         "ALPHA_SCALE": "alpha_scale",
         "BETA_SCALE": "beta_scale",
@@ -272,6 +279,8 @@ def test_mmm_module_level_names() -> None:
     assert mmm.RESERVED_DIMS == {"date", "channel", "control", "fourier_mode"}
     assert mmm.ORIGINAL_SCALE_SUFFIX == "_original_scale"
     assert mmm.EFFECT_CONTRIBUTION_SUFFIX == "_effect_contribution"
+    assert mmm.LATENT_OBSERVATIONS_SUFFIX == "_observations"
+    assert mmm.LATENT_EQUATION_SUFFIX == "_equation"
     assert mmm.original_scale_name("mu") == "mu_original_scale"
     assert mmm.effect_contribution_name("trend") == "trend_effect_contribution"
 

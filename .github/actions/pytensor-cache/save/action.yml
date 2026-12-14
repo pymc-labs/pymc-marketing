@@ -1,0 +1,38 @@
+name: Save PyTensor compile cache slice
+description:
+  Archive the files this job compiled fresh (newer than the pre-test
+  marker) and upload them as an artifact for the combine job to union.
+
+inputs:
+  toolchain-hash:
+    description: Toolchain hash the cache was keyed on
+    required: true
+  artifact-name:
+    description: Name for the uploaded artifact
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Snapshot PyTensor compile cache
+      shell: bash
+      env:
+        TOOLCHAIN_HASH: ${{ inputs.toolchain-hash }}
+      run: |
+        # Archive only what this job compiled (files newer than the
+        # pre-test marker); combine unions these slices on top of the
+        # previous entry, so re-uploading restored contents would
+        # multiply artifact size by 12
+        echo "$TOOLCHAIN_HASH" > toolchain-hash.txt
+        { find .pytensor -type f -newer compile-marker -print0
+          printf '%s\0' toolchain-hash.txt
+        } | tar czf pytensor-cache.tgz --null -T -
+
+    - name: Upload PyTensor compile cache slice
+      # Pin to the same commit the lockfile records for actions/upload-artifact@v7.0.2;
+      # zizmor does not extend the workflow lockfile's coverage into local actions
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: pytensor-cache.tgz
+        retention-days: 1

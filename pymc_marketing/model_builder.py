@@ -23,6 +23,7 @@ from inspect import signature
 from typing import Any, Literal, cast
 
 import arviz as az
+import narwhals.stable.v2 as nw
 import numpy as np
 import pandas as pd
 import pymc as pm
@@ -53,6 +54,38 @@ except ImportError:
     def check_array(X, **kwargs):
         """Check if the input data is valid for the model."""
         return X
+
+
+def _from_native_eager(data: Any, **kwargs: Any) -> Any:
+    """Wrap ``data`` with Narwhals, rejecting lazy frames.
+
+    A model reads its data more than once, so a lazy query would be run again
+    each time, with no guarantee of the same row order.
+    """
+    frame = nw.from_native(data, **kwargs)
+    if isinstance(frame, nw.LazyFrame):
+        raise TypeError(
+            f"Lazy frames ({type(data).__name__}) are not supported. Collect the "
+            "data first, e.g. `.collect()` for Polars or `.df()` for DuckDB."
+        )
+    return frame
+
+
+def _to_pandas(data: Any) -> Any:
+    """Return an eager dataframe or series of any Narwhals-supported library as pandas.
+
+    Lazy frames raise ``TypeError``. Anything Narwhals does not know (arrays,
+    xarray objects, ``None``) is returned unchanged.
+    """
+    if isinstance(data, (pd.DataFrame, pd.Series)):
+        return data
+    frame = _from_native_eager(data, pass_through=True, allow_series=True)
+    # Built from NumPy arrays: ``to_pandas`` needs pyarrow for some libraries.
+    if isinstance(frame, nw.DataFrame):
+        return pd.DataFrame({name: frame[name].to_numpy() for name in frame.columns})
+    if isinstance(frame, nw.Series):
+        return pd.Series(frame.to_numpy(), name=frame.name)
+    return data
 
 
 def create_idata_accessor(value: str, message: str):
@@ -344,6 +377,9 @@ class ModelIO:
               Library to use for writing netCDF files.
             - ``groups`` : list of str, optional
               Groups to save. If None, all groups are saved.
+            - ``mode`` : str, optional
+              For a Zarr store, ``"w"`` replaces an existing store; without it, saving to an existing store
+              raises. A netCDF file is always replaced.
 
         Returns
         -------
@@ -502,7 +538,9 @@ class ModelIO:
             model = MyModel.load(file_name)
 
         """
-        idata = load_idata(str(fname))
+        # read into memory and close the file, so the model doesn't hold it open and saving over it works
+        with load_idata(str(fname)) as tree:
+            idata = tree.load()
 
         try:
             return cls.load_from_idata(idata, check=check)
@@ -774,12 +812,8 @@ class ModelFitter:
             The training data as a Dataset, or ``None`` to omit the group entirely.
 
         """
-        data = getattr(self, "data", None)
-        if data is None:
-            return None
-        if isinstance(data, pd.DataFrame):
-            return data.to_xarray()
-        return data
+        data = _to_pandas(getattr(self, "data", None))
+        return data.to_xarray() if isinstance(data, pd.DataFrame) else data
 
     def _get_sampling_model(self) -> pm.Model:
         """Return the model handed to the sampler."""
@@ -1596,10 +1630,17 @@ class RegressionModelBuilder(ModelBuilder):
         """
         X, y = self._validate_fit_inputs(X, y)
 
-        if not hasattr(self, "model"):
-            self.build_model(X, y)
-
-        self._fit_data_group = self.create_fit_data(X, y)
+        built_here = not hasattr(self, "model")
+        try:
+            if built_here:
+                self.build_model(X, y)
+            self._fit_data_group = self.create_fit_data(X, y)
+        except Exception:
+            # build_model assigns self.model before it adds the likelihood, so a
+            # failed call can leave a partial model; the next fit must build its own.
+            if built_here and hasattr(self, "model"):
+                del self.model
+            raise
 
         return super().fit(
             method=method,

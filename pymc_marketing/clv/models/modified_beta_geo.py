@@ -37,7 +37,7 @@ class ModifiedBetaGeoModel(BetaGeoModel):
     and time between transactions follows a Gamma distribution while the customer is still active.
 
     This model requires data to be summarized by *recency*, *frequency*, and *T* for each customer,
-    using `clv.utils.rfm_summary()` or equivalent. Modeling assumptions require *T >= recency*.
+    using `clv.rfm_summary()` or equivalent. Modeling assumptions require *T >= recency*.
 
     Predictive methods have been adapted from the *ModifiedBetaGeoFitter* class in the legacy ``lifetimes`` library
     (see https://github.com/CamDavidsonPilon/lifetimes/).
@@ -89,6 +89,7 @@ class ModifiedBetaGeoModel(BetaGeoModel):
             [5, "2024-01-19"],
         ]
         raw_data = pd.DataFrame(data, columns=["id", "date"])
+        raw_data["date"] = pd.to_datetime(raw_data["date"])
 
         # preprocess data
         rfm_df = rfm_summary(raw_data, "id", "date")

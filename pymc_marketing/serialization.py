@@ -24,6 +24,7 @@ path). The ``TypeRegistry`` dispatches deserialization from that key alone.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import inspect
 from dataclasses import dataclass, fields, is_dataclass
@@ -146,6 +147,9 @@ class TypeRegistry:
         self._registry: dict[str, _RegistryEntry] = {}
         # Class -> key written under ``__type__``; see ``key_for``.
         self._keys: dict[type, str] = {}
+        # Class -> name of the attribute that holds a shared coupled
+        # parent; see ``parent_attr``.
+        self._parent_attrs: dict[type, str] = {}
 
     def register(
         self,
@@ -154,8 +158,18 @@ class TypeRegistry:
         *,
         serializer: Any = None,
         deserializer: Any = None,
+        parent_attr: str | None = None,
     ):
         """Register a class for serialization/deserialization.
+
+        ``parent_attr`` marks the class as a thin reference to a shared
+        coupled parent object (R2D2 splits, ``Splitable.split`` refs,
+        user factories): on load, the merge canonicalizes each ref's
+        parent by its serialized form so refs that shared one parent at
+        save time share one after ``save()`` / ``load()``.
+        Subclasses inherit the parent attribute of a registered parent
+        class.
+
 
         Can be used as a bare decorator, a decorator factory, or a direct call.
 
@@ -183,7 +197,10 @@ class TypeRegistry:
         """
         if cls_or_key is None:
             return lambda c: self.register(
-                c, serializer=serializer, deserializer=deserializer
+                c,
+                serializer=serializer,
+                deserializer=deserializer,
+                parent_attr=parent_attr,
             )
 
         if isinstance(cls_or_key, type):
@@ -203,7 +220,11 @@ class TypeRegistry:
             )
 
         self._add(
-            type_key, actual_cls, serializer=serializer, deserializer=deserializer
+            type_key,
+            actual_cls,
+            serializer=serializer,
+            deserializer=deserializer,
+            parent_attr=parent_attr,
         )
         self._keys.setdefault(actual_cls, type_key)
         return actual_cls
@@ -215,8 +236,11 @@ class TypeRegistry:
         *,
         serializer: Any = None,
         deserializer: Any = None,
+        parent_attr: str | None = None,
     ) -> None:
         """Make ``type_key`` load ``cls`` without choosing the key ``cls`` is written under."""
+        if parent_attr is not None:
+            self._parent_attrs.setdefault(cls, parent_attr)
         previous = self._registry.get(type_key)
         if (
             previous is not None
@@ -266,6 +290,26 @@ class TypeRegistry:
     def is_registered(self, obj: Any) -> bool:
         """Check whether an object's type is registered in the registry."""
         return self.key_for(obj.__class__) in self._registry
+
+    def parent_attr(self, cls: type) -> str | None:
+        """Return the registered coupled-parent attribute of ``cls``.
+
+        A class registered with ``parent_attr=...`` is a thin reference
+        to a shared parent object carried on that attribute (R2D2
+        splits, ``Splitable.split`` refs, user factories). Subclasses
+        inherit the parent attribute of a registered parent class.
+
+        Returns
+        -------
+        str or None
+            The attribute name, or None when ``cls`` is not a coupled
+            ref.
+        """
+        for klass in cls.__mro__:
+            attr = self._parent_attrs.get(klass)
+            if attr is not None:
+                return attr
+        return None
 
     def serialize(self, obj: Serializable) -> dict[str, Any]:
         """Serialize an object to a JSON-safe dict with ``__type__`` key."""
@@ -455,43 +499,65 @@ class TypeRegistry:
 
 
 def _merge_shared_decompositions(config: dict[str, Any]) -> dict[str, Any]:
-    """Merge identical R2D2 instances after deserialization.
+    """Merge identical coupled parents after deserialization.
 
-    When model_config contains both R2D2Split and R2D2Sigma entries,
-    each deserializes its own copy of the decomposition. This walks
-    the config tree and merges identical decompositions so that all
-    splits and sigmas share the same decomposition object.
+    Registry-driven: any registered class that declared
+    ``parent_attr=...`` is a thin reference to a shared parent object
+    (R2D2 splits, ``Splitable.split`` refs, user factories). JSON has
+    no object identity, so each ref deserializes its own copy of the
+    parent. This walk canonicalizes each parent by its serialized form
+    and reattaches refs to the first copy, restoring the sharing the
+    saved model had; without it the loaded model rebuilds independent
+    latents and is silently different (issue #3057).
+
+    Note: two parents with identical serialized configs are
+    indistinguishable after serialization. Configs that intend two
+    separate-but-identical parents must be avoided (or the sharing
+    made explicit). This is the same semantic as the original
+    R2D2-only merge this walk replaces.
     """
     import json
 
-    from pymc_marketing.r2d2 import R2D2, R2D2Sigma, R2D2Split
+    parents: dict[str, Any] = {}
 
-    decomps: dict[str, R2D2] = {}
+    def visit_parent(parent: Any) -> Any:
+        # Walk the parent first so nested refs merge before keying,
+        # then canonicalize by serialized form. Registered parents use
+        # the registry form; plain parents (no registry entry) use
+        # their own to_dict.
+        walk(parent)
+        form = (
+            serialization.serialize(parent)
+            if serialization.is_registered(parent)
+            else parent.to_dict()
+        )
+        key = json.dumps(form, sort_keys=True, default=str)
+        if key not in parents:
+            parents[key] = parent
+        return parents[key]
 
-    def walk(obj: Any) -> Any:
-        if isinstance(obj, R2D2):
-            key = json.dumps(serialization.serialize(obj), sort_keys=True)
-            if key not in decomps:
-                decomps[key] = obj
-            return decomps[key]
-        if isinstance(obj, R2D2Split):
-            obj.decomposition = walk(obj.decomposition)
-            return obj
-        if isinstance(obj, R2D2Sigma):
-            obj.decomposition = walk(obj.decomposition)
-            return obj
+    def set_field(obj: Any, name: str, value: Any) -> None:
+        if getattr(obj, name) is value:
+            return
+        try:
+            setattr(obj, name, value)
+        except dataclasses.FrozenInstanceError:
+            # Frozen dataclasses (e.g. term compositions) are updated
+            # in place via object.__setattr__ so identity is preserved
+            # and `replace()`'s pitfalls are avoided.
+            object.__setattr__(obj, name, value)
+
+    def descend(obj: Any, skip: str | None) -> Any:
         if is_dataclass(obj) and not isinstance(obj, type):
             # Term compositions (Sum, Product, Parameter, Dot, Transform)
-            # carry R2D2Split priors in their fields; descend so shared
-            # decompositions merge instead of duplicating per field.
-            # Frozen dataclasses are updated in place via object.__setattr__
-            # so identity is preserved and `replace()`'s pitfalls
-            # (init=False fields, __post_init__ re-runs) are avoided.
+            # carry coupled refs in their fields; descend so shared
+            # parents merge instead of duplicating per field.
             for dc_field in fields(obj):
+                if dc_field.name == skip:
+                    continue
                 current = getattr(obj, dc_field.name)
                 new = walk(current)
-                if new is not current:
-                    object.__setattr__(obj, dc_field.name, new)
+                set_field(obj, dc_field.name, new)
             return obj
         if isinstance(obj, dict):
             return {k: walk(v) for k, v in obj.items()}
@@ -508,6 +574,17 @@ def _merge_shared_decompositions(config: dict[str, Any]) -> dict[str, Any]:
                 obj.parameters[k] = walk(v)
             return obj
         return obj
+
+    def walk(obj: Any) -> Any:
+        if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
+            return obj
+        ref_attr = serialization.parent_attr(type(obj))
+        if ref_attr is not None:
+            parent = getattr(obj, ref_attr, None)
+            if parent is not None and not isinstance(parent, (str, bytes, dict, list)):
+                set_field(obj, ref_attr, visit_parent(parent))
+            return descend(obj, skip=ref_attr)
+        return descend(obj, skip=None)
 
     return walk(config)
 

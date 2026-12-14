@@ -86,6 +86,11 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "dropout_coefficient": (_CONFIG_KEY, 6),
         "purchase_coefficient": (_CONFIG_KEY, 2),
     },
+    "clv/models/pareto_ggg.py": {
+        "dropout": (_CONFIG_KEY, 2),
+        "purchase_rate": (_CONFIG_KEY, 2),
+        "regularity": (_CONFIG_KEY, 2),
+    },
     "clv/models/pareto_nbd.py": {
         "dropout_coefficient": (_CONFIG_KEY, 3),
         "purchase_coefficient": (_CONFIG_KEY, 3),
@@ -147,8 +152,11 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
     "data/fivetran.py": {
         "date": (_DEFAULT, 4),
     },
-    "experimental/terms/_graph.py": {
+    "terms/_graph.py": {
         "mu": (_PARAMETER, 5),
+    },
+    "experimental/terms/_latent.py": {
+        "mu": (_PARAMETER, 2),
     },
     "mlflow.py": {
         "model_type": ("name of an MLflow parameter", 1),
@@ -219,6 +227,9 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "channel": (_COLUMN, 13),
         "date": (_COLUMN + ", or " + _DEFAULT, 12),
         "y": (_DEFAULT, 1),
+    },
+    "mmm/nested_media.py": {
+        "saturation": ("field of the serialized effect", 3),
     },
     "mmm/optimization_variables.py": {
         "channel": (_DEFAULT, 1),
