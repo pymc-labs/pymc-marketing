@@ -33,11 +33,9 @@ every coupled ref needs and that are easy to get wrong:
 Register the ref class with ``parent_attr=...`` so the load-path merge
 finds the parent attribute (see :mod:`pymc_marketing.serialization`).
 
-References
-----------
-.. [1] :mod:`pymc_marketing.r2d2` ships the first coupled prior in
-       this package; its children (``R2D2Split``, ``R2D2Sigma``)
-       subclass :class:`CoupledRef`.
+For an example, :mod:`pymc_marketing.r2d2` ships the first coupled prior
+in this package; its children (``R2D2Split``, ``R2D2Sigma``) subclass
+:class:`CoupledRef`.
 """
 
 from __future__ import annotations
