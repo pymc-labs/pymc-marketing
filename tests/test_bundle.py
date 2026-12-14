@@ -667,34 +667,45 @@ def test_open_data_reads_a_zarr_pointer(tmp_path):
 def test_open_data_reads_a_netcdf_pointer(tmp_path):
     import xarray as xr
 
-    from pymc_marketing.bundle import _netcdf_engine
-
     draws = tmp_path / "run.nc"
     xr.DataTree.from_dict(
         {"/posterior": xr.Dataset({"b": (("chain", "draw"), np.zeros((2, 3)))})}
-    ).to_netcdf(draws, engine=_netcdf_engine("write"))
+    ).to_netcdf(draws)
     path = save_model(build_model(), tmp_path / "m", idata=draws)
     assert "b" in load(path).open_data("posterior").data_vars
 
 
-def test_netcdf_needs_a_group_capable_engine(monkeypatch, tmp_path):
-    """scipy cannot store groups, so the error must name the real requirement."""
-    import pytensor.tensor  # noqa: F401  (ensure pytensor imported before patching)
+def test_a_dataset_with_several_groups_is_refused(tmp_path):
+    """Regression: a Dataset with two group names recorded groups it never held."""
     import xarray as xr
 
-    from pymc_marketing.bundle import _netcdf_engine
-
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
-    with pytest.raises(ImportError, match="h5netcdf or netCDF4"):
-        _netcdf_engine("write")
-
-    with pytest.raises(ImportError, match="data_format='zarr'"):
+    with pytest.raises(ValueError, match="holds a single group"):
         save_model(
             build_model(),
-            tmp_path / "m",
-            idata=xr.Dataset({"b": 1.0}),
-            data_format="netcdf",
+            tmp_path / "model",
+            idata=xr.Dataset({"b": (("chain", "draw"), np.zeros((2, 3)))}),
+            data_groups=("posterior", "prior"),
         )
+
+
+def test_resaving_an_embedded_pointer_says_what_would_work(tmp_path):
+    """Regression: the error told the user to do exactly what they just did."""
+    path = save_model(build_model(), tmp_path / "model", idata=_scaled_idata(2.0))
+    bundle = load(path)
+
+    with pytest.raises(ValueError, match="open_data"):
+        save_model(bundle.model, tmp_path / "other", idata=bundle.data)
+
+
+def test_macos_junk_files_do_not_block_a_resave(tmp_path):
+    """Regression: Finder drops .DS_Store in the folder, and the save refused."""
+    path = save_model(build_model(), tmp_path / "model")
+    (path / ".DS_Store").write_bytes(b"junk")
+
+    save_model(build_model(), path, idata=_scaled_idata(3.0))
+
+    assert load(path).open_data(group="posterior")["b"].values[0, 0] == 3.0
+    assert not (path / ".DS_Store").exists()
 
 
 def test_pointer_does_not_affect_the_model(tmp_path):
@@ -1606,31 +1617,33 @@ def test_tilde_is_expanded_when_resolving(tmp_path):
     assert str(ref.expanded()) == str(Path("~/run.zarr").expanduser())
 
 
-def test_a_missing_zarr_says_how_to_install_it(tmp_path, monkeypatch):
+def test_a_missing_zarr_says_how_to_install_it(monkeypatch):
     """zarr is not declared, so the error is the only thing standing in for it."""
-    from pymc_marketing.bundle import _require_zarr
+    from pymc_marketing.data.idata.io import require_zarr
 
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    real_import = importlib.import_module
 
-    with pytest.raises(ImportError, match=r"pip install zarr"):
-        _require_zarr("read")
-    # The message must not offer netcdf as a way out, since h5netcdf and netCDF4
-    # are undeclared too and the alternative fails the same way.
-    with pytest.raises(ImportError, match="not declared either"):
-        _require_zarr("embed")
+    def without_zarr(name, *args, **kwargs):
+        if name == "zarr":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("importlib.import_module", without_zarr)
+
+    with pytest.raises(ImportError, match=r"pymc-marketing\[zarr\]"):
+        require_zarr(writing=True)
 
 
 def test_reading_zarr_data_checks_for_zarr_first(tmp_path, monkeypatch):
     """The guard runs before xarray is asked, so the message is ours."""
     path = save_model(build_model(), tmp_path / "model", idata=build_sampled_idata())
-    real = importlib.util.find_spec
 
-    def without_zarr(name):
-        return None if name == "zarr" else real(name)
+    def without_zarr(*args, **kwargs):
+        raise ImportError("zarr is required for Zarr stores")
 
-    monkeypatch.setattr("importlib.util.find_spec", without_zarr)
+    monkeypatch.setattr("pymc_marketing.data.idata.io.require_zarr", without_zarr)
 
-    with pytest.raises(ImportError, match=r"pip install zarr"):
+    with pytest.raises(ImportError, match="zarr is required"):
         load(path).open_data()
 
 
@@ -1737,37 +1750,64 @@ def test_a_failed_save_leaves_the_previous_bundle_intact(tmp_path, monkeypatch):
     assert [p.name for p in tmp_path.iterdir()] == ["model"]
 
 
-def test_a_bundle_stranded_between_renames_is_recovered(tmp_path):
-    """A save killed after moving the old bundle aside leaves it recoverable."""
-    path = save_model(build_model(), tmp_path / "model", idata=_scaled_idata(2.0))
+def test_a_leftover_from_a_killed_save_is_never_reclaimed(tmp_path):
+    """A save killed between the two renames leaves the old bundle hidden.
 
-    stranded = tmp_path / "model.previous"
-    os.replace(path, stranded)
-    assert not path.exists()
+    Nothing ever reclaims it: guessing which leftover is the live one is how a
+    hand-made backup used to get destroyed. The next save works regardless,
+    and the leftover stays for the caller to restore or delete.
+    """
+    path = save_model(build_model(), tmp_path / "model", idata=_scaled_idata(2.0))
+    crashed = tmp_path / ".model.previous.abc123"
+    crashed.mkdir()
+    (crashed / "manifest.json").write_text("{}")
+    (crashed / "model.cloudpickle").write_bytes(b"old")
 
     save_model(build_model(), path, idata=_scaled_idata(4.0))
 
+    assert (crashed / "model.cloudpickle").read_bytes() == b"old"
     assert load(path).open_data(group="posterior")["b"].values[0, 0] == 4.0
-    assert [p.name for p in tmp_path.iterdir()] == ["model"]
 
 
-def test_a_backup_and_a_new_bundle_left_behind_are_reconciled(tmp_path):
-    """A save killed after the second rename leaves both, and root is the newer.
+def test_a_hand_made_previous_folder_survives_a_resave(tmp_path):
+    """Regression: a re-save deleted whatever sat at ``model.previous``.
 
-    The next save then found a non-empty ``.previous`` and failed with
-    Errno 66: a save aborted by a file the previous save made.
+    The fixed names invited `cp -r model model.previous` as a manual backup,
+    and the next save wiped it. Staging and backup names are unique now, so a
+    save only touches directories it created itself.
     """
     path = save_model(build_model(), tmp_path / "model")
-    stranded = tmp_path / "model.previous"
-    stranded.mkdir()
-    (stranded / "manifest.json").write_text("{}")
-    (stranded / "model.cloudpickle").write_bytes(b"old")
+    keep = tmp_path / "model.previous"
+    keep.mkdir()
+    (keep / "report.csv").write_bytes(b"keep")
+    stale = tmp_path / "model.incomplete"
+    stale.mkdir()
+    (stale / "wip.csv").write_bytes(b"keep")
 
-    save_model(build_model(), path)
+    save_model(build_model(), path, idata=_scaled_idata(4.0))
 
-    assert not stranded.exists()
-    assert [p.name for p in tmp_path.iterdir()] == ["model"]
-    assert load(path).validate().ok
+    assert (keep / "report.csv").read_bytes() == b"keep"
+    assert (stale / "wip.csv").read_bytes() == b"keep"
+    assert load(path).open_data(group="posterior")["b"].values[0, 0] == 4.0
+
+
+def test_a_symlinked_destination_stays_a_symlink(tmp_path):
+    """The common ``latest -> runs/42/model`` link survives re-saves.
+
+    Renaming the link itself used to replace it with a real directory and
+    strand ``latest.previous`` as a symlink, so every later save failed.
+    """
+    real = tmp_path / "runs" / "42" / "model"
+    link = tmp_path / "latest"
+    link.symlink_to(real)
+
+    path = save_model(build_model(), link)
+    save_model(build_model(), path, idata=_scaled_idata(2.0))
+
+    assert path == real.resolve()
+    assert link.is_symlink() and link.resolve() == real.resolve()
+    assert load(link).open_data(group="posterior")["b"].values[0, 0] == 2.0
+    assert [p.name for p in real.parent.iterdir()] == ["model"]
 
 
 def test_a_failed_swap_cleans_up_staging_and_keeps_the_old_bundle(
@@ -1929,6 +1969,99 @@ def test_a_deep_graph_reports_depth_instead_of_recursing_out():
 
     assert report.depth >= 1500
     assert report.n_nodes > 1500
+
+
+def test_audit_finds_a_custom_dist_nested_in_a_mixture():
+    """Regression: audit only looked at top-level RVs, so this saved as broken.
+
+    A CustomDist with an explicit logp= loses that logp when cloudpickle
+    rebuilds its class, and it usually sits inside a Mixture or Censored
+    wrapper. Same-process validate cannot see it, because cloudpickle reuses
+    the live class there; the failure only appears in a fresh process.
+    """
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pm.Model() as model:
+            mu = pm.Normal("mu")
+            comp = pm.CustomDist.dist(
+                mu,
+                logp=lambda value: -pt.abs(value),
+                random=lambda mu, rng=None, size=None: pm.Normal.dist(mu).eval(
+                    size=size
+                ),
+            )
+            pm.Mixture("y", w=[0.5, 0.5], comp_dists=[comp, pm.Normal.dist()])
+
+    report = audit(model)
+
+    assert not report.ok
+    assert "logp_registration_lost" in report.kinds()
+
+
+def test_saving_a_bart_model_leaves_the_live_model_alone(tmp_path):
+    """Regression: the Manager-proxy swap was never undone after a save.
+
+    The swap put a plain list on the op's class and left it there, so a later
+    refit with ``cores=2`` wrote into copies and the parent silently predicted
+    from the previous fit. The swap must last exactly the length of the dump.
+    """
+    bart = pytest.importorskip("pymc_bart")
+
+    rng = np.random.default_rng(42)
+    X = rng.normal(size=(30, 2))
+    Y = X[:, 0] + rng.normal(scale=0.1, size=30)
+    with pm.Model() as model:
+        bart.BART("y", X=X, Y=Y, m=20)
+    op = next(
+        o
+        for rv in model.free_RVs
+        for o in [rv.owner.op]
+        if isinstance(o, bart.bart.BARTRV)
+    )
+    before = type(op).all_trees
+
+    save_model(model, tmp_path / "model")
+
+    assert type(op).all_trees is before
+
+
+def test_an_unfitted_bart_bundle_loads_in_a_fresh_process(tmp_path):
+    """Regression: the swap was skipped for an empty ensemble.
+
+    An unfitted BART model carries the Manager proxy with no trees in it, so
+    skipping the swap left the proxy in the pickle and the load died with an
+    authentication error in a fresh process.
+    """
+    bart = pytest.importorskip("pymc_bart")
+    import subprocess
+    import sys
+
+    X = np.random.default_rng(0).normal(size=(20, 2))
+    with pm.Model() as model:
+        bart.BART("y", X=X, Y=np.zeros(20), m=20)
+    op = next(
+        o
+        for rv in model.free_RVs
+        for o in [rv.owner.op]
+        if isinstance(o, bart.bart.BARTRV)
+    )
+    before = type(op).all_trees
+
+    path = save_model(model, tmp_path / "model")
+    assert type(op).all_trees is before
+
+    code = (
+        "from pymc_marketing.bundle import load; "
+        f"m = load({str(path)!r}).model; "
+        "print('ok' if m else 'fail')"
+    )
+    result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr.strip().splitlines()[-1]
+    assert result.stdout.strip().endswith("ok"), result.stdout
 
 
 def test_building_the_model_warns_that_it_is_unpickled(bundle_path):

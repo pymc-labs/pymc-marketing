@@ -77,7 +77,7 @@ Reading it back
     bundle = load("runs/42/model")  # Model plus metadata
 
     bundle.manifest.fingerprint  # structural hash, to detect drift
-    bundle.manifest.version_mismatch  # recorded pins vs this environment
+    bundle.manifest.version_mismatch()  # recorded pins vs this environment
     bundle.validate()  # recompile logp and compare
 
     bundle.data.location  # where the data is, embedded or not
@@ -151,7 +151,9 @@ create and that *you* would have to add to your own dependencies::
     manifest = build_manifest(model, idata="s3://bucket/runs/42/run.zarr")
     blob = serialize_model(model)
 
-    fs.pipe_file("s3://bucket/runs/42/model/manifest.json", json.dumps(manifest))
+    fs.pipe_file(
+        "s3://bucket/runs/42/model/manifest.json", json.dumps(manifest).encode()
+    )
     fs.pipe_file("s3://bucket/runs/42/model/model.cloudpickle", blob)
 
     # and back, from wherever you keep it
@@ -233,9 +235,10 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse, urlunparse
 
 if TYPE_CHECKING:
@@ -874,28 +877,39 @@ def _unserializable_logp_blockers(model: pm.Model) -> list[Blocker]:
     defined at the top level of an importable module is re-imported when the bundle
     is loaded, which re-runs the registration, so it is safe too.
 
-    Free and observed RVs are both inspected: a free one is what ``pm.sample``
-    trips over, and it is just as unserializable.
+    The whole graph is inspected, not only the top-level RVs: a
+    ``CustomDist`` usually hides inside a ``Mixture``, ``Censored`` or similar
+    wrapper, and it is just as unserializable there. A free RV is what
+    ``pm.sample`` trips over, an observed one what ``compile_logp`` does.
     """
     from pymc.logprob.abstract import _logprob
+    from pytensor.graph.traversal import ancestors
 
     found = []
-    for rv in list(model.free_RVs) + list(model.observed_RVs):
-        if not rv.owner:
+    seen: set[type] = set()
+    # The whole graph, not only the top-level RVs: a CustomDist with an
+    # explicit logp= loses that logp when cloudpickle rebuilds its class, and
+    # it usually sits nested inside Mixture, Censored and friends, reachable
+    # only through their owner ops. The blocker is about the class, so one
+    # entry per class no matter how many RVs use it.
+    for var in ancestors(model.free_RVs + model.observed_RVs):
+        if not var.owner:
             continue
-        cls = type(rv.owner.op)
-        if cls in _logprob.registry and not _pickled_by_reference(cls):
-            found.append(
-                Blocker(
-                    "logp_registration_lost",
-                    f"{rv.name}: pymc registered this Op's logprob on the class "
-                    f"{cls.__name__}, and {cls.__module__!r} cannot supply that "
-                    "class again, so loading would build a different class with "
-                    "no logprob and compile_logp would raise",
-                    "use a symbolic dist= and leave logp= unset, so the logp is "
-                    "derived from the graph instead of registered against the class",
-                )
+        cls = type(var.owner.op)
+        if cls in seen or cls not in _logprob.registry or _pickled_by_reference(cls):
+            continue
+        seen.add(cls)
+        found.append(
+            Blocker(
+                "logp_registration_lost",
+                f"{var.name}: pymc registered this Op's logprob on the class "
+                f"{cls.__name__}, and {cls.__module__!r} cannot supply that "
+                "class again, so loading would build a different class with "
+                "no logprob and compile_logp would raise",
+                "use a symbolic dist= and leave logp= unset, so the logp is "
+                "derived from the graph instead of registered against the class",
             )
+        )
     return found
 
 
@@ -925,22 +939,45 @@ def _ops_with_manager_proxy(model: pm.Model) -> list[Any]:
     return ops
 
 
-def _deproxy_manager_proxies(model: pm.Model) -> None:
-    """Convert Manager-backed ``all_trees`` proxies to plain lists.
+def _dump_without_manager_proxies(model: pm.Model) -> bytes:
+    """Pickle the model with Manager-backed state swapped out, then put back.
 
-    pymc-bart stores the sampled ensembles in a multiprocessing ``Manager``
-    list whose manager is a local in ``BART.__new__`` and gets GC'd, so a
-    cloudpickle of the model would silently dump the proxy by reference and
-    fail at load with ``BrokenPipeError``. Converting to a plain list while the
-    manager is still alive makes the trees travel with the bundle.
+    pymc-bart stores the sampled ensembles in ``op.all_trees``, a
+    multiprocessing ``Manager`` list whose manager is a local in
+    ``BART.__new__`` and gets GC'd, so a cloudpickle of the model would dump
+    the proxy by reference and fail at load. While the manager is still alive,
+    the trees are copied into a plain list on the class, the model is dumped,
+    and whatever was there before is restored in a ``finally``.
+
+    Two behaviors are deliberate here, each with a reproduction behind it:
+
+    - The swap happens for an empty ensemble too. Skipping it used to leave a
+      proxy on an unfitted model, whose bundle failed to load in a fresh
+      process.
+    - The restore happens even when the dump raises. Leaving the plain list in
+      place used to silently corrupt a refit with ``cores=2``: the workers add
+      their trees to their own copies, so the parent's posterior predictive
+      came from the previous fit.
     """
+    import cloudpickle
+
+    # type[op] is a plain type object at runtime, but mypy cannot know a
+    # dynamically-created Op class carries all_trees, so the class is held as
+    # Any and the attribute is set directly.
+    saved: list[tuple[Any, Any]] = []
     for op in _ops_with_manager_proxy(model):
         try:
             trees = list(op.all_trees)
         except (AttributeError, TypeError, BrokenPipeError, EOFError, OSError):
             continue
-        if trees:
-            type(op).all_trees = trees
+        cls: Any = type(op)
+        saved.append((cls, getattr(cls, "all_trees", None)))
+        cls.all_trees = trees
+    try:
+        return cloudpickle.dumps(model, protocol=-1)
+    finally:
+        for cls, trees in saved:
+            cls.all_trees = trees
 
 
 def serialize_model(model: pm.Model) -> bytes:
@@ -983,13 +1020,7 @@ def serialize_model(model: pm.Model) -> bytes:
 
     ``write_somewhere`` is yours; this function only produces bytes.
     """
-    # Not stdlib pickle: it cannot resolve pymc's dynamically-created Op classes
-    # (CustomDist and friends), which is why this is the pickler. Declared in
-    # pyproject because this module imports it directly.
-    import cloudpickle
-
-    _deproxy_manager_proxies(model)
-    return cloudpickle.dumps(model, protocol=-1)
+    return _dump_without_manager_proxies(model)
 
 
 #: File name for data embedded in a bundle, by format.
@@ -1015,61 +1046,39 @@ def _logp_close(actual: float, recorded: float, rtol: float, atol: float) -> boo
     return bool(np.isclose(actual, recorded, rtol=rtol, atol=atol))
 
 
-def _require_zarr(action: str) -> None:
-    """Raise with the install line if zarr is missing.
+def _idata_io():
+    """Import the shared inference-data IO lazily.
 
-    zarr is not a declared dependency, so a clean install does not have it and the
-    default ``data_format`` will not work until it is installed. That is a
-    deliberate trade: a bundle that stores only the Model never reaches this, and
-    a dependency nobody uses should not be forced on everyone. The error names
-    the fix, which xarray's own does not.
-
-    The alternative format is not free either, so say so rather than offering it
-    as a way out: h5netcdf and netCDF4 are undeclared too.
+    One implementation, not two: :mod:`pymc_marketing.data.idata.io` already
+    knows the two formats, checks for zarr with the right install hint, and
+    keeps root attributes when it filters groups. A bundle-local copy would
+    only drift away from it. Imported here rather than at module level, so a
+    bundle that stores only the Model pulls in neither xarray nor zarr.
     """
-    import importlib.util
+    from pymc_marketing.data.idata.io import load_idata, require_zarr, save_idata
 
-    if importlib.util.find_spec("zarr") is None:
-        raise ImportError(
-            f"cannot {action} zarr data: zarr is not installed, and pymc-marketing "
-            f"does not declare it. Install it with `pip install zarr` or "
-            f"`uv add zarr`. The other format, data_format='netcdf', needs h5netcdf "
-            f"or netCDF4, which are not declared either."
-        )
-
-
-def _netcdf_engine(action: str) -> Literal["h5netcdf", "netcdf4"]:
-    """Pick a netCDF engine that can handle groups, or say why none can.
-
-    A DataTree is a group, and xarray's default netCDF engine is scipy, which
-    cannot write or read groups. Both h5netcdf and netCDF4 can, so require one of
-    them rather than letting the failure surface from inside xarray.
-    """
-    import importlib.util
-
-    engines: tuple[tuple[Literal["h5netcdf", "netcdf4"], str], ...] = (
-        ("h5netcdf", "h5netcdf"),
-        ("netcdf4", "netCDF4"),
-    )
-    for engine, module in engines:
-        if importlib.util.find_spec(module) is not None:
-            return engine
-    raise ImportError(
-        f"cannot {action} netCDF data: it needs h5netcdf or netCDF4, because the "
-        f"bundle stores groups and xarray's default netCDF engine (scipy) cannot "
-        f"handle them. Install one, or use data_format='zarr'."
-    )
+    return load_idata, require_zarr, save_idata
 
 
 def _write_embedded(idata, dest: Path, fmt: str, groups) -> None:
-    """Write a Dataset or DataTree into ``dest`` using plain xarray.
+    """Write a Dataset or DataTree into ``dest``.
 
-    ``groups`` selects which groups to keep when ``idata`` is a DataTree; an empty
-    selection keeps all of them, so a full ``pm.sample`` result can be stored
-    whole.
+    The write itself goes through the shared inference-data IO, which already
+    handles both formats, checks for zarr with the right install hint, and
+    keeps root attributes when it filters groups.
+
+    ``groups`` selects which groups to keep when ``idata`` is a DataTree; an
+    empty selection keeps all of them, so a full ``pm.sample`` result can be
+    stored whole.
     """
     import xarray as xr
 
+    _, _, save_idata = _idata_io()
+
+    # The groups the store will actually hold, which is what the manifest must
+    # record. None keeps every group, the DataTree case of a full pm.sample
+    # result; a Dataset is wrapped into a single-group tree first.
+    wanted: list[str] | None
     if isinstance(idata, xr.DataTree):
         names = tuple(groups) if groups else tuple(idata.keys())
         missing = [g for g in names if g not in idata.keys()]
@@ -1077,40 +1086,30 @@ def _write_embedded(idata, dest: Path, fmt: str, groups) -> None:
             raise KeyError(
                 f"idata has no group(s) {missing}; available: {sorted(idata.keys())}"
             )
-        tree = xr.DataTree.from_dict({f"/{g}": idata[g].to_dataset() for g in names})
+        tree = idata
+        wanted = list(groups) if groups else None
     elif isinstance(idata, xr.Dataset):
         name = groups[0] if groups else "data"
         tree = xr.DataTree.from_dict({f"/{name}": idata})
+        wanted = None
     else:
         raise TypeError(
             f"cannot embed {type(idata).__name__}; pass a DataRef or a path instead"
         )
 
     if fmt == "netcdf":
-        # str() because xarray's to_netcdf overloads do not accept a Path here.
-        tree.to_netcdf(str(dest), engine=_netcdf_engine("write"))
+        save_idata(tree, dest, groups=wanted)
         return
 
-    _require_zarr("embed")
-    # No zarr_format: take xarray's default, which follows the zarr spec the
-    # installed zarr implements. Pinning 2 here wrote the legacy layout, which
-    # the tools this module exists to interoperate with have moved away from.
-    #
-    # consolidated=False for the same reason. The consolidated form is a
-    # .zarr_metadata sidecar that is not part of the zarr 3 specification, so
-    # writing it would trade one portability problem for another. zarr also
-    # warns about it on every write, and a reader cannot open the store faster
-    # if the sidecar is missing anyway.
-    tree.to_zarr(dest, consolidated=False)
-
-
-def _groups_of(idata) -> tuple[str, ...]:
-    """Group names of a DataTree or Dataset, without leading slashes."""
-    import xarray as xr
-
-    if isinstance(idata, xr.DataTree):
-        return tuple(idata.keys())
-    return ("data",)
+    # consolidated=False: the consolidated form is a .zarr_metadata sidecar
+    # that is not part of the zarr 3 specification, so writing it would trade
+    # one portability problem for another. zarr also warns about it on every
+    # write, and a reader cannot open the store faster if the sidecar is
+    # missing anyway. The format itself is xarray's default, which follows the
+    # zarr spec the installed zarr implements; pinning 2 here wrote the legacy
+    # layout, which the tools this module exists to interoperate with have
+    # moved away from.
+    save_idata(tree, dest, groups=wanted, consolidated=False)
 
 
 def build_manifest(
@@ -1247,12 +1246,20 @@ def save_model(
 
     Notes
     -----
-    Saving builds the bundle in a sibling directory and moves it into place at the
-    end, so an interrupted save cannot leave a mixture of two models. Saving over
-    an existing bundle replaces it wholesale, which means data the previous
-    bundle held is not carried over: passing no ``idata`` to a re-save drops the
-    old ``data.zarr`` rather than leaving it stranded next to a manifest that no
-    longer mentions it.
+    Saving builds the bundle in a hidden sibling directory and moves it into
+    place at the end, so an interrupted save cannot leave a mixture of two
+    models. Saving over an existing bundle replaces it wholesale, which means
+    data the previous bundle held is not carried over: passing no ``idata`` to
+    a re-save drops the old ``data.zarr`` rather than leaving it stranded next
+    to a manifest that no longer mentions it.
+
+    Both the staging directory and the backup of the bundle being replaced have
+    unique generated names (``.model.incomplete.*``, ``.model.previous.*``), so
+    a save never touches a directory it did not create. The cost is on the
+    other side: a save killed between the two renames leaves the old bundle in
+    a hidden ``.model.previous.*`` sibling, and nothing reclaims it, because
+    guessing which leftover is the live one is how data got destroyed before.
+    Restoring or deleting such a leftover is the caller's call.
 
     Overwriting is limited to an empty directory, or one holding exactly the files
     this module writes. A directory with anything else in it, a report, a log, a
@@ -1287,17 +1294,46 @@ def save_model(
 
     # Writing the file is this function's job, so embedding is decided here and
     # the manifest is handed a finished DataRef rather than the object itself.
-    if isinstance(idata, xr.Dataset | xr.DataTree):
+    if isinstance(idata, xr.Dataset):
+        # A Dataset is one group, so the manifest can only record one: naming
+        # two here while the store holds one group would make a consumer trust
+        # a groups list that fails when it opens the data.
+        if data_groups and len(data_groups) > 1:
+            raise ValueError(
+                f"a Dataset holds a single group, but data_groups names "
+                f"{len(data_groups)}: {data_groups}. Pass one group name, or "
+                "pass a DataTree when there is more than one."
+            )
+        name = data_groups[0] if data_groups else "data"
         ref = DataRef(
             EMBEDDED_NAMES[data_format],
             format=data_format,
-            groups=tuple(data_groups) if data_groups else _groups_of(idata),
+            groups=(name,),
+            embedded=True,
+        )
+    elif isinstance(idata, xr.DataTree):
+        ref = DataRef(
+            EMBEDDED_NAMES[data_format],
+            format=data_format,
+            groups=tuple(data_groups) if data_groups else tuple(idata.keys()),
             embedded=True,
         )
     elif idata is None:
         ref = None
     elif isinstance(idata, DataRef | str | Path):
         ref = DataRef.coerce(idata)
+        if ref.embedded:
+            # The ref says the data lives inside the bundle it was read from,
+            # so writing it again would claim a copy nobody made. Say how to
+            # do what the caller probably meant instead of how it failed.
+            raise ValueError(
+                "cannot embed this DataRef: it points at data embedded in the "
+                "bundle it was read from, so it is not data this save can "
+                "write. To copy the data into this bundle, pass "
+                "previous_bundle.open_data(); to keep pointing at it where it "
+                "lies, pass DataRef(str(previous_bundle.resolve())) or the "
+                "location itself."
+            )
     else:
         raise TypeError(
             "idata must be a DataRef, a path, a Dataset, or a DataTree, got "
@@ -1333,14 +1369,30 @@ def save_model(
     # /var to /private/var, and the directory we then write is no longer the
     # one asked for.
     root = Path(path).absolute()
-    staging = root.with_name(root.name + ".incomplete")
-    backup = root.with_name(root.name + ".previous")
+    if root.is_symlink():
+        # A symlinked destination, the common `latest -> runs/42/model` link,
+        # is saved through to its target. Renaming the link itself would
+        # replace it with a real directory, strand the real bundle where the
+        # link pointed, and leave a ``latest.previous`` symlink that every
+        # later save then fails on.
+        root = root.resolve()
+    root.parent.mkdir(parents=True, exist_ok=True)
     _check_destination_is_a_bundle(root)
-    _recover_interrupted_save(root, backup)
-    _clear_staging(staging)
+
+    # Unique names for both the staging directory and the backup of the bundle
+    # being replaced, so a save only ever touches directories it created
+    # itself. Fixed names (``model.incomplete``, ``model.previous``) meant the
+    # next save deleted whatever sat there, including a hand-made ``cp -r
+    # model model.previous`` backup, and two concurrent saves deleted each
+    # other's staging. mkdtemp for the backup reserves the name; the empty
+    # directory is removed again because ``os.replace`` needs a free target.
+    staging = Path(
+        tempfile.mkdtemp(dir=root.parent, prefix=f".{root.name}.incomplete.")
+    )
+    backup = Path(tempfile.mkdtemp(dir=root.parent, prefix=f".{root.name}.previous."))
+    backup.rmdir()
 
     try:
-        staging.mkdir(parents=True)
         (staging / MANIFEST_FILE).write_text(text)
         (staging / MODEL_FILE).write_bytes(blob)
         if ref is not None and ref.embedded:
@@ -1355,6 +1407,10 @@ def save_model(
         _swap_into_place(staging, root, backup)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
+        if backup.exists() and not root.exists():
+            # The swap itself renamed the old bundle aside and then failed;
+            # put it back so the caller is never left with nothing.
+            os.replace(backup, root)
         raise
     return root
 
@@ -1392,6 +1448,19 @@ def _warn_untrusted_blob() -> None:
 
 _BUNDLE_ENTRIES = frozenset({MANIFEST_FILE, MODEL_FILE, *EMBEDDED_NAMES.values()})
 
+# Files the operating system drops in any directory it opens. Not somebody's
+# data, so they do not make a directory "not a bundle".
+_OS_JUNK_FILES = frozenset(
+    {
+        ".DS_Store",
+        ".Spotlight-V100",
+        ".Trashes",
+        ".fseventsd",
+        "Thumbs.db",
+        "desktop.ini",
+    }
+)
+
 
 def _check_destination_is_a_bundle(root: Path) -> None:
     """Refuse to replace a directory this module did not write.
@@ -1415,7 +1484,14 @@ def _check_destination_is_a_bundle(root: Path) -> None:
     if not entries:
         return
 
-    foreign = sorted(p.name for p in entries if p.name not in _BUNDLE_ENTRIES)
+    # OS junk, not the user's: Finder drops .DS_Store in any folder it opens,
+    # and a re-save must not refuse because of it. The swap replaces the
+    # directory wholesale, so the junk goes with the old bundle.
+    foreign = sorted(
+        p.name
+        for p in entries
+        if p.name not in _BUNDLE_ENTRIES and p.name not in _OS_JUNK_FILES
+    )
     if foreign:
         raise ValueError(
             f"refusing to write a bundle to {root}: it is not empty, and "
@@ -1439,8 +1515,8 @@ def _swap_into_place(staging: Path, root: Path, backup: Path) -> None:
 
     ``os.replace`` cannot move a directory over a non-empty one, which is the
     re-save case, so the old bundle is renamed aside first. Same filesystem, so
-    these are renames and not copies. :func:`_recover_interrupted_save` ran
-    first and cleared any leftover, so ``backup`` is free here.
+    these are renames and not copies. ``backup`` is a name this save generated
+    and nothing else holds, so no leftover can be sitting on it.
     """
     if root.exists():
         os.replace(root, backup)
@@ -1452,37 +1528,10 @@ def _swap_into_place(staging: Path, root: Path, backup: Path) -> None:
             os.replace(backup, root)
         raise
     # Deliberately best-effort: the new bundle is in place, and raising here
-    # would report a failure after a successful save. The next save to the same
-    # path clears the leftover before it reuses the name.
+    # would report a failure after a successful save. A kill between the two
+    # renames leaves the backup behind under its unique hidden name, for the
+    # caller to restore or delete; see the :func:`save_model` notes.
     shutil.rmtree(backup, ignore_errors=True)
-
-
-def _recover_interrupted_save(root: Path, backup: Path) -> None:
-    """Clear a backup left by a save that was killed part-way through.
-
-    A save that died after the first rename left no ``root`` and the old bundle
-    as ``backup``; one that died after the second left a new bundle at ``root``
-    and the old one as ``backup``. ``backup`` only ever holds what sat at
-    ``root`` before this save started, so ``root`` is the newer of the two and
-    the old one is the one to drop.
-
-    Plain ``rmtree`` rather than ``ignore_errors``: a backup that survives is
-    still non-empty, and the next ``os.replace`` onto it fails anyway, only with
-    a message about a directory nobody chose.
-    """
-    if not backup.exists():
-        return
-
-    if root.exists():
-        shutil.rmtree(backup)
-    else:
-        os.replace(backup, root)
-
-
-def _clear_staging(staging: Path) -> None:
-    """Remove a leftover staging directory from an interrupted save."""
-    if staging.exists():
-        shutil.rmtree(staging)
 
 
 def _reference_logp(model: pm.Model) -> float | None:
@@ -1707,10 +1756,11 @@ class ModelBundle:
             )
 
         target = self.resolve(ref)
+        load_idata, require_zarr, _ = _idata_io()
         if ref.format == "netcdf":
-            tree = xr.open_datatree(target, engine=_netcdf_engine("read"))
+            tree = load_idata(target)
         else:
-            _require_zarr("read")
+            require_zarr()
             # consolidated=False because _write_embedded does not write the
             # .zarr_metadata sidecar. Asking for consolidated on a store that has
             # none buys no speed, only a failed attempt and a RuntimeWarning on
@@ -1771,6 +1821,12 @@ class ModelBundle:
 
             ``ok`` is False when no check could be performed at all, so a
             ``PASS`` always means something was actually verified.
+
+            One thing ``PASS`` cannot mean: that the bundle loads cleanly
+            elsewhere. cloudpickle reuses the live class inside this process,
+            so a defect that only appears when the class is rebuilt, such as a
+            lost logp registration, is invisible here. Only a fresh process
+            proves the load; :func:`audit` catches the known cases up front.
         """
         result = ValidationResult(path=self.path)
 
