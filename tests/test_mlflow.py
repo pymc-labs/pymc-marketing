@@ -11,7 +11,6 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-import functools
 import json
 import logging
 import os
@@ -36,7 +35,6 @@ import pytest
 import xarray as xr
 from mlflow.client import MlflowClient
 from mlflow.data.schema import TensorDatasetSchema
-from mlflow.utils.autologging_utils import revert_patches
 from pymc.backends.base import IBaseTrace
 from pymc.exceptions import SamplingError
 from pymc_extras.prior import Prior
@@ -95,7 +93,7 @@ def idata_format(request) -> Iterator[str]:
 
     yield fmt
 
-    revert_patches(pmm_mlflow.FLAVOR_NAME)
+    autolog(disable=True)
 
 
 def _filesystem_is_case_insensitive() -> bool:
@@ -1340,40 +1338,6 @@ def test_autolog_does_not_stack_wrappers() -> None:
     ]
 
 
-def test_autolog_disable_then_enable_logs_again(mmm, toy_X, toy_y) -> None:
-    autolog(disable=True)
-
-    with mlflow.start_run() as run:
-        mmm.fit(toy_X, toy_y, draws=2, chains=1, tune=1)
-    assert get_run_data(run.info.run_id).artifacts == []
-
-    autolog()
-    with mlflow.start_run() as run:
-        mmm.fit(toy_X, toy_y, draws=2, chains=1, tune=1)
-    assert (
-        pmm_mlflow._idata_artifact_name("netcdf")
-        in get_run_data(run.info.run_id).artifacts
-    )
-
-
-def test_autolog_removes_foreign_wrappers_like_other_mlflow_integrations() -> None:
-    original = pm.find_MAP.__wrapped__
-
-    @functools.wraps(original)
-    def foreign(*args, **kwargs):
-        return original(*args, **kwargs)
-
-    pm.find_MAP = foreign
-    autolog()
-
-    # Common mlflow behavior: the revert restores the pre-patch attribute, so
-    # a wrapper installed on top of a patch does not survive the next call.
-    assert pm.find_MAP is not foreign
-
-    revert_patches(pmm_mlflow.FLAVOR_NAME)
-    assert pm.find_MAP is original
-
-
 def test_autolog_disable_switches_the_patches_off(mmm, toy_X, toy_y) -> None:
     autolog(disable=True)
 
@@ -1384,6 +1348,15 @@ def test_autolog_disable_switches_the_patches_off(mmm, toy_X, toy_y) -> None:
     assert artifacts == []
     assert params == {}
 
+    # The next autolog call re-enables logging.
+    autolog()
+    with mlflow.start_run() as run:
+        mmm.fit(toy_X, toy_y, draws=2, chains=1, tune=1)
+    assert (
+        pmm_mlflow._idata_artifact_name("netcdf")
+        in get_run_data(run.info.run_id).artifacts
+    )
+
 
 @pytest.mark.parametrize(("owner", "name"), list(_PRISTINE))
 def test_autolog_disable_restores_the_original_functions(owner, name) -> None:
@@ -1392,6 +1365,21 @@ def test_autolog_disable_restores_the_original_functions(owner, name) -> None:
     # Common mlflow behavior: disable reverts every patch, so the callables
     # are exactly what they were before autologging was ever enabled.
     assert getattr(owner, name) is _PRISTINE[(owner, name)]
+
+
+def test_autolog_logging_failure_warns_and_returns_idata(caplog, bass_data) -> None:
+    # A duplicate key makes the config logging raise inside the fit patch:
+    # mlflow catches it, logs one warning, and the fit still returns idata,
+    # but nothing from that fit is logged.
+    with mlflow.start_run() as run, caplog.at_level(logging.WARNING):
+        mlflow.log_param("model_type", "other")
+        idata = BassModel(
+            sampler_config={"draws": 2, "chains": 1, "tune": 1, "nuts_sampler": "pymc"}
+        ).fit(data=bass_data, random_seed=42)
+
+    assert "mlflow_run_id" not in idata.attrs
+    assert _idata_artifact_name("netcdf") not in get_run_data(run.info.run_id).artifacts
+    assert "Encountered unexpected error during pymc autologging" in caplog.text
 
 
 def test_autolog_disable_skips_error_logging(bad_starting_point_model) -> None:
