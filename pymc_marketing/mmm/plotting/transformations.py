@@ -374,6 +374,16 @@ class TransformationPlots:
         if apply_cost_per_unit:
             x_scale *= data.get_avg_cost_per_unit()
         x_data = curves["x"].copy()
+        # Replace "x" with positional values for rendering, without touching
+        # the caller's array. The input may carry a multi-coordinate index on
+        # "x" (e.g. OriginalScaleIndex from sample_saturation_curve with
+        # original_scale=True), and xarray refuses to update a coordinate in
+        # place when such an index depends on it, so drop that index first on
+        # a copy. Spend values are supplied to the visuals separately.
+        curves = curves.copy()
+        if "x" in curves.xindexes:
+            index_coords = list(curves.xindexes.get_all_coords("x"))
+            curves = curves.drop_indexes(index_coords)
         curves["x"] = range(len(x_data))
         spend_data: xr.DataArray = x_data * x_scale
 
