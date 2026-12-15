@@ -33,6 +33,7 @@ import xarray as xr
 from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from xarray.core.indexes import PandasMultiIndex
 
 Values = Sequence[Any] | npt.NDArray[Any]
 Coords = dict[str, Values]
@@ -97,7 +98,10 @@ def _unstack_sample(curve: xr.DataArray) -> xr.DataArray:
     ``curve``.
 
     """
-    index = curve.indexes.get("sample")
+    # xindexes (not .indexes) so curves carrying a custom index, e.g.
+    # OriginalScaleIndex, do not raise in to_pandas_indexes
+    xindex = curve.xindexes.get("sample")
+    index = xindex.index if isinstance(xindex, PandasMultiIndex) else None
     if isinstance(index, pd.MultiIndex) and {"chain", "draw"} <= set(index.names):
         # chain/draw must lead so make_sample_selection's `.loc[idx, :]` resolves
         return curve.unstack("sample").transpose("chain", "draw", ...)

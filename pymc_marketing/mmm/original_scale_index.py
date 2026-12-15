@@ -169,7 +169,9 @@ class OriginalScaleIndex(Index):
             variables are derived from ``options["channel_scale"]``.
         options : dict, optional
             Must contain ``"channel_scale"``: an ``xr.DataArray`` with the per-channel
-            scale factors and whatever dims apply.
+            scale factors and whatever dims apply. Scale-dim labels are aligned to
+            the data's own coordinates, and a scale-dim coordinate on the data with
+            labels ``channel_scale`` does not cover raises ``ValueError``.
 
         Returns
         -------
@@ -187,7 +189,46 @@ class OriginalScaleIndex(Index):
                 "OriginalScaleIndex requires 'channel_scale' in options. "
                 "Pass it via set_xindex(..., channel_scale=da)."
             )
+        channel_scale = cls._align_scale_to_data(channel_scale, variables)
         return cls._from_x_and_scale(x_var.values, channel_scale)
+
+    @classmethod
+    def _align_scale_to_data(
+        cls,
+        channel_scale: xr.DataArray,
+        variables: dict[str, xr.Variable],
+    ) -> xr.DataArray:
+        """Align ``channel_scale`` to the data's own coordinate labels.
+
+        xarray aligns on labels, so a ``channel_scale`` whose label order
+        differs from the data's would otherwise flip which channel's data
+        each selection returns. Scale dimensions without a coordinate on the
+        data are left untouched.
+
+        Raises
+        ------
+        ValueError
+            If a scale-dim coordinate on the data has labels ``channel_scale``
+            does not cover.
+
+        """
+        for dim, var in variables.items():
+            if dim == "x" or dim not in channel_scale.dims:
+                continue
+            if dim not in channel_scale.coords:
+                continue
+            data_labels = pd.Index(np.asarray(var.values))
+            scale_labels = pd.Index(np.asarray(channel_scale.coords[dim].values))
+            if data_labels.equals(scale_labels):
+                continue
+            missing = data_labels.difference(scale_labels)
+            if len(missing):
+                raise ValueError(
+                    f"channel_scale is missing {dim} labels {list(missing)}; "
+                    f"it must cover every label on the data ({list(data_labels)})."
+                )
+            channel_scale = channel_scale.sel({dim: data_labels})
+        return channel_scale
 
     def create_variables(
         self,
