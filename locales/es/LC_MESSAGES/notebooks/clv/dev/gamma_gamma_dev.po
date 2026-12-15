@@ -22,7 +22,7 @@ msgstr ""
 
 #: ../source/notebooks/clv/dev/gamma_gamma_dev.ipynb:10002
 #: 9868d1f92a15495cb37023edeb99e635
-msgid "Developer Gamma-gamma model PyMC implementation"
+msgid "Developer Gamma-Gamma model PyMC implementation"
 msgstr "Implementación del modelo Gamma-gamma en PyMC por el desarrollador"
 
 #: ../source/notebooks/clv/dev/gamma_gamma_dev.ipynb:20002
@@ -94,7 +94,7 @@ msgstr "Modelo Gamma-Gamma condicionado a transacciones individuales $z$"
 #: 87e6f39792924203a2f8216084925e83
 #, python-brace-format
 msgid ""
-"Gamma-gamma model conditioned on average transactions per user "
+"Gamma-Gamma model conditioned on average transactions per user "
 "$\\overline{z}$"
 msgstr ""
 "Modelo gamma-gamma condicionado a las transacciones promedio por usuario "
