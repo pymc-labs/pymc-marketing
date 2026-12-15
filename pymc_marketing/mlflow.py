@@ -227,7 +227,6 @@ import threading
 import time
 import traceback
 import warnings
-import weakref
 from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from importlib import metadata
@@ -258,7 +257,7 @@ from mlflow.tracking.context.registry import resolve_tags
 from mlflow.types.schema import Schema, TensorSpec
 from mlflow.utils.autologging_utils import (
     autologging_integration,
-    autologging_is_disabled,
+    safe_patch,
 )
 from packaging import version
 
@@ -295,9 +294,6 @@ if version.parse(mlflow.__version__) < version.parse("2.11.0"):
     raise ImportError("pymc_marketing.mlflow requires mlflow>=2.11.0")
 
 FLAVOR_NAME = "pymc"
-
-# Wrappers installed by autolog, so a later call can strip them and leave other wrappers alone.
-_AUTOLOG_WRAPPERS: weakref.WeakSet[Callable] = weakref.WeakSet()
 
 
 def _exclude_tuning(func):
@@ -917,17 +913,6 @@ def _find_idata_artifact(run_id: str) -> str:
             "download the one you want and call MMM.load on it."
         )
     return found[0]
-
-
-def _autolog_wrapper(wrapper: Callable) -> Callable:
-    """Register ``wrapper`` as one that ``autolog`` installed."""
-    _AUTOLOG_WRAPPERS.add(wrapper)
-    return wrapper
-
-
-def _without_autolog_wrappers(func: Callable) -> Callable:
-    """Strip the wrappers ``autolog`` installed on ``func``. Other wrappers stay in place."""
-    return inspect.unwrap(func, stop=lambda f: f not in _AUTOLOG_WRAPPERS)
 
 
 def _check_idata_format(idata_format: IdataFormat | str, *, preflight: bool) -> None:
@@ -1925,7 +1910,8 @@ def autolog(
     disable : bool, optional
         Whether to disable autologging. Default is False.
     silent : bool, optional
-        Whether to suppress all warnings. Default is False.
+        Whether to suppress all warnings, including the autologging error
+        warning described below. Default is False.
 
     Notes
     -----
@@ -1947,12 +1933,19 @@ def autolog(
     warn about this; other downloads, such as
     ``mlflow.artifacts.download_artifacts``, do not. Logging is not affected.
 
+    Errors raised in the autologging or logging code do not reach the caller:
+    mlflow catches them and logs one warning, "Encountered unexpected error
+    during autologging". If the error happens before the fit, nothing from
+    that fit is logged. The fit itself still runs and its return value is
+    unchanged. ``silent=True`` suppresses that warning too.
+
     Calling ``autolog`` again replaces its earlier patches instead of stacking
     them, so the last call decides what is logged, and ``autolog(disable=True)``
-    switches the patches off until the next call. A wrapper that other code
-    installs on top of an ``autolog`` patch is left in place together with the
-    patch beneath it, so a later ``autolog`` call adds a second patch above it
-    and each fit is logged twice. The argument checks run before mlflow records
+    switches the patches off until the next call. The patches use mlflow's
+    standard autologging registry, so a wrapper that other code installs on
+    top of an ``autolog`` patch is removed by the next ``autolog`` call, the
+    same as for every other mlflow autologging integration. The argument
+    checks run before mlflow records
     the call, so a rejected call leaves the previous state in place, including
     ``disable=True``; with ``idata_format="zarr"`` they write a tiny probe store
     to the temporary directory.
@@ -2107,131 +2100,92 @@ def autolog(
     idata_artifact = _idata_artifact_name(idata_format)
     arviz_summary_kwargs = arviz_summary_kwargs or {}
 
-    def patch_sample(sample: Callable) -> Callable:
-        @wraps(sample)
-        def new_sample(*args, **kwargs):
-            log_versions()
+    def patched_sample(original: Callable, *args, **kwargs):
+        log_versions()
 
-            model = pm.modelcontext(kwargs.get("model"))
+        model = pm.modelcontext(kwargs.get("model"))
 
-            mlflow.log_param("nuts_sampler", kwargs.get("nuts_sampler", "pymc"))
+        mlflow.log_param("nuts_sampler", kwargs.get("nuts_sampler", "pymc"))
 
-            if log_model_info:
-                log_model_derived_info(model)
+        if log_model_info:
+            log_model_derived_info(model)
 
-            idata = sample(*args, **kwargs)
-            _attach_run_id(idata)
+        # Only errors from sampling itself go to sample-error.txt.
+        sample = (
+            log_error(original, sample_error_file) if sample_error_file else original
+        )
+        idata = sample(*args, **kwargs)
+        _attach_run_id(idata)
 
-            # Align with the default values in pymc.sample
-            tune = kwargs.get("tune", 1000)
+        # Align with the default values in pymc.sample
+        tune = kwargs.get("tune", 1000)
 
-            if log_sampler_info:
-                log_sample_diagnostics(idata, tune=tune)
-                log_arviz_summary(
-                    idata,
-                    "summary.html",
-                    var_names=summary_var_names,
-                    **arviz_summary_kwargs,
-                )
+        if log_sampler_info:
+            log_sample_diagnostics(idata, tune=tune)
+            log_arviz_summary(
+                idata,
+                "summary.html",
+                var_names=summary_var_names,
+                **arviz_summary_kwargs,
+            )
 
-            if log_metadata_info:
-                log_metadata(model=model, idata=idata)
+        if log_metadata_info:
+            log_metadata(model=model, idata=idata)
 
-            return idata
+        return idata
 
-        logged: Callable = new_sample
-        if sample_error_file:
-            logged = log_error(logged, sample_error_file)
+    safe_patch(FLAVOR_NAME, pm, "sample", patched_sample)
 
-        @wraps(sample)
-        def dispatch(*args, **kwargs):
-            # Outermost layer, so a disabled integration skips error logging too.
-            if autologging_is_disabled(FLAVOR_NAME):
-                return sample(*args, **kwargs)
-            return logged(*args, **kwargs)
+    def patched_find_MAP(original, *args, **kwargs):
+        model = pm.modelcontext(kwargs.get("model"))
 
-        return _autolog_wrapper(dispatch)
+        if log_model_info:
+            log_model_derived_info(model)
 
-    pm.sample = patch_sample(_without_autolog_wrappers(pm.sample))
+        return original(*args, **kwargs)
 
-    def patch_find_MAP(find_MAP):
-        @wraps(find_MAP)
-        def new_find_MAP(*args, **kwargs):
-            if autologging_is_disabled(FLAVOR_NAME):
-                return find_MAP(*args, **kwargs)
-            model = pm.modelcontext(kwargs.get("model"))
+    safe_patch(FLAVOR_NAME, pm, "find_MAP", patched_find_MAP)
 
-            if log_model_info:
-                log_model_derived_info(model)
+    def patched_mmm_fit(original, self, *args, **kwargs):
+        log_mmm_configuration(self)
 
-            return find_MAP(*args, **kwargs)
+        idata = original(self, *args, **kwargs)
+        _attach_run_id(idata)
 
-        return _autolog_wrapper(new_find_MAP)
+        log_inference_data(idata, save_file=idata_artifact)
 
-    pm.find_MAP = patch_find_MAP(_without_autolog_wrappers(pm.find_MAP))
+        return idata
 
-    def patch_mmm_fit(fit: Callable) -> Callable:
-        @wraps(fit)
-        def new_fit(self, *args, **kwargs):
-            if autologging_is_disabled(FLAVOR_NAME):
-                return fit(self, *args, **kwargs)
-            log_mmm_configuration(self)
-
-            idata = fit(self, *args, **kwargs)
-            _attach_run_id(idata)
-
-            log_inference_data(idata, save_file=idata_artifact)
-
-            return idata
-
-        return _autolog_wrapper(new_fit)
-
-    # Unwrap even when not re-patching, so autolog(log_mmm=False) removes an earlier patch.
-    MMM.fit = _without_autolog_wrappers(MMM.fit)
     if log_mmm:
-        MMM.fit = patch_mmm_fit(MMM.fit)
+        safe_patch(FLAVOR_NAME, MMM, "fit", patched_mmm_fit)
 
-    def patch_clv_fit(fit):
-        @wraps(fit)
-        def new_fit(self, data=None, method: str = "mcmc", **kwargs):
-            if autologging_is_disabled(FLAVOR_NAME):
-                return fit(self, data=data, method=method, **kwargs)
-            mlflow.log_param("model_type", self._model_type)
-            mlflow.log_param(
-                "fit_method",
-                method,
-            )
-            idata = fit(self, data=data, method=method, **kwargs)
-            mlflow.log_params(
-                idata.attrs,
-            )
-            _attach_run_id(idata)
-            log_inference_data(idata, save_file=idata_artifact)
+    def patched_clv_fit(original, self, data=None, method: str = "mcmc", **kwargs):
+        mlflow.log_param("model_type", self._model_type)
+        mlflow.log_param(
+            "fit_method",
+            method,
+        )
+        idata = original(self, data=data, method=method, **kwargs)
+        mlflow.log_params(
+            idata.attrs,
+        )
+        _attach_run_id(idata)
+        log_inference_data(idata, save_file=idata_artifact)
 
-            return idata
+        return idata
 
-        return _autolog_wrapper(new_fit)
-
-    CLVModel.fit = _without_autolog_wrappers(CLVModel.fit)
     if log_clv:
-        CLVModel.fit = patch_clv_fit(CLVModel.fit)
+        safe_patch(FLAVOR_NAME, CLVModel, "fit", patched_clv_fit)
 
-    def patch_bass_fit(fit: Callable) -> Callable:
-        @wraps(fit)
-        def new_fit(self, *args, **kwargs):
-            if autologging_is_disabled(FLAVOR_NAME):
-                return fit(self, *args, **kwargs)
-            log_bass_configuration(self)
+    def patched_bass_fit(original, self, *args, **kwargs):
+        log_bass_configuration(self)
 
-            idata = fit(self, *args, **kwargs)
-            _attach_run_id(idata)
+        idata = original(self, *args, **kwargs)
+        _attach_run_id(idata)
 
-            log_inference_data(idata, save_file=idata_artifact)
+        log_inference_data(idata, save_file=idata_artifact)
 
-            return idata
+        return idata
 
-        return _autolog_wrapper(new_fit)
-
-    BassModel.fit = _without_autolog_wrappers(BassModel.fit)  # type: ignore[method-assign]
     if log_bass:
-        BassModel.fit = patch_bass_fit(BassModel.fit)  # type: ignore[method-assign]
+        safe_patch(FLAVOR_NAME, BassModel, "fit", patched_bass_fit)
