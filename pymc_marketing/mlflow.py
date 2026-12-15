@@ -1910,7 +1910,8 @@ def autolog(
     disable : bool, optional
         Whether to disable autologging. Default is False.
     silent : bool, optional
-        Whether to suppress all warnings. Default is False.
+        Whether to suppress all warnings, including the autologging error
+        warning described below. Default is False.
 
     Notes
     -----
@@ -1931,6 +1932,12 @@ def autolog(
     data holds NaN in their place. :func:`load_mmm` and :func:`load_mmm_from_run`
     warn about this; other downloads, such as
     ``mlflow.artifacts.download_artifacts``, do not. Logging is not affected.
+
+    Errors raised in the autologging or logging code do not reach the caller:
+    mlflow catches them and logs one warning, "Encountered unexpected error
+    during autologging". If the error happens before the fit, nothing from
+    that fit is logged. The fit itself still runs and its return value is
+    unchanged. ``silent=True`` suppresses that warning too.
 
     Calling ``autolog`` again replaces its earlier patches instead of stacking
     them, so the last call decides what is logged, and ``autolog(disable=True)``
