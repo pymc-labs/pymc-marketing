@@ -27,6 +27,7 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
 from pymc_marketing.data.idata import MMMIDataWrapper
+from pymc_marketing.mmm.original_scale_index import OriginalScaleIndex
 from pymc_marketing.mmm.plotting._helpers import _ensure_chain_draw_dims
 from pymc_marketing.mmm.plotting.transformations import (
     _SCALED_SPACE_MAX_THRESHOLD,
@@ -656,6 +657,51 @@ class TestSaturationCurvesScaleWarning:
             simple_plots.saturation_curves(
                 curves=simple_curve_scaled, original_scale=False
             )
+
+
+# ============================================================================
+# OriginalScaleIndex input (as attached by mmm.sample_saturation_curve with
+# original_scale=True)
+# ============================================================================
+
+
+def _attach_original_scale_index(
+    curve: xr.DataArray, channel_scale: xr.DataArray
+) -> xr.DataArray:
+    """Attach an OriginalScaleIndex like mmm.sample_saturation_curve does."""
+    managed = ["x", *channel_scale.dims]
+    return curve.drop_indexes(managed).set_xindex(
+        managed, OriginalScaleIndex, channel_scale=channel_scale
+    )
+
+
+class TestSaturationCurvesOriginalScaleIndex:
+    def test_indexed_simple_curve_plots(self, simple_plots, simple_curve):
+        """Plotting must not try to update "x" under OriginalScaleIndex."""
+        curve = _attach_original_scale_index(
+            simple_curve, simple_plots._data.get_channel_scale()
+        )
+        fig, axes = simple_plots.saturation_curves(curves=curve, n_samples=2)
+        assert isinstance(fig, Figure)
+        assert axes.size == 3  # 3 channels
+
+    def test_indexed_panel_curve_plots(self, panel_plots, panel_curve):
+        curve = _attach_original_scale_index(
+            panel_curve, panel_plots._data.get_channel_scale()
+        )
+        fig, axes = panel_plots.saturation_curves(curves=curve, n_samples=2)
+        assert isinstance(fig, Figure)
+        assert axes.size == 4  # 2 channels x 2 countries
+
+    def test_input_curve_not_mutated(self, simple_plots, simple_curve):
+        """Caller's curve keeps its x coordinate and index after plotting."""
+        curve = _attach_original_scale_index(
+            simple_curve, simple_plots._data.get_channel_scale()
+        )
+        x_before = curve.coords["x"].values.copy()
+        simple_plots.saturation_curves(curves=curve, n_samples=2)
+        np.testing.assert_array_equal(curve.coords["x"].values, x_before)
+        assert isinstance(curve.xindexes["x"], OriginalScaleIndex)
 
 
 # ============================================================================
