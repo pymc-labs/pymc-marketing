@@ -461,6 +461,20 @@ def test_plot_curve_with_original_scale_index(
     plt.close(fig)
 
 
+@pytest.mark.parametrize(
+    "plot_func", [plot_curve, plot_samples, plot_hdi], ids=lambda f: f.__name__
+)
+def test_plot_functions_combined_sample_with_original_scale_index(
+    curve_with_original_scale_index, plot_func, auto_close_figures
+) -> None:
+    """Combined-sample input carrying OriginalScaleIndex must unstack and plot."""
+    combined = curve_with_original_scale_index.stack(sample=("chain", "draw"))
+    fig, axes = plot_func(combined, non_grid_names={"x"})
+    assert axes.size == combined.sizes["channel"]
+    assert isinstance(fig, plt.Figure)
+    plt.close(fig)
+
+
 def test_plot_curve_without_original_scale_index(auto_close_figures) -> None:
     """plot_curve shows scaled 0-1 x values when no OriginalScaleIndex is attached."""
     channels = np.array(["x1", "x2"])

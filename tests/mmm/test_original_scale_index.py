@@ -160,6 +160,68 @@ def test_from_variables_raises_without_x(channels, channel_scale) -> None:
         )
 
 
+def test_reordered_channel_scale_selects_the_right_data() -> None:
+    """A channel_scale in a different order must not flip which channel's data sel returns."""
+    channels = np.array(["TV", "Radio"])
+    x = np.linspace(0, 1, 3)
+    data = xr.DataArray(
+        [[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]],
+        dims=["channel", "x"],
+        coords={"channel": channels, "x": x},
+    )
+    scale = xr.DataArray(
+        [1200.0, 5000.0],  # Radio, TV order: opposite of the data
+        dims=["channel"],
+        coords={"channel": np.array(["Radio", "TV"])},
+    )
+    curve = data.drop_indexes(["x", "channel"]).set_xindex(
+        ["x", "channel"], OriginalScaleIndex, channel_scale=scale
+    )
+    tv = curve.sel(channel="TV")
+    np.testing.assert_allclose(tv.values, [1.0, 1.0, 1.0])
+    np.testing.assert_allclose(tv.coords["x"].values, x * 5000.0)
+
+
+def test_channel_scale_missing_label_raises() -> None:
+    """A scale-dim label on the data that channel_scale does not cover raises."""
+    channels = np.array(["TV", "Radio"])
+    x = np.linspace(0, 1, 3)
+    data = xr.DataArray(
+        np.ones((2, 3)),
+        dims=["channel", "x"],
+        coords={"channel": channels, "x": x},
+    )
+    scale = xr.DataArray(
+        [5000.0],
+        dims=["channel"],
+        coords={"channel": np.array(["TV"])},
+    )
+    with pytest.raises(ValueError, match="missing channel labels"):
+        data.drop_indexes(["x", "channel"]).set_xindex(
+            ["x", "channel"], OriginalScaleIndex, channel_scale=scale
+        )
+
+
+def test_channel_scale_surplus_label_is_dropped() -> None:
+    """A channel_scale label the data does not have is dropped at construction."""
+    channels = np.array(["TV", "Radio"])
+    x = np.linspace(0, 1, 3)
+    data = xr.DataArray(
+        np.ones((2, 3)),
+        dims=["channel", "x"],
+        coords={"channel": channels, "x": x},
+    )
+    scale = xr.DataArray(
+        [5000.0, 1200.0, 100.0],
+        dims=["channel"],
+        coords={"channel": np.array(["TV", "Radio", "Print"])},
+    )
+    curve = data.drop_indexes(["x", "channel"]).set_xindex(
+        ["x", "channel"], OriginalScaleIndex, channel_scale=scale
+    )
+    np.testing.assert_allclose(curve.sel(channel="TV").coords["x"].values, x * 5000.0)
+
+
 def test_from_variables_raises_without_channel_scale(x) -> None:
     variables = {"x": xr.Variable("x", x)}
     with pytest.raises(ValueError, match="requires 'channel_scale'"):
