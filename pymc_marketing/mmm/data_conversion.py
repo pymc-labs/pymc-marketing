@@ -404,9 +404,6 @@ def _reshape_flat_target(
     Uses pandas MultiIndex + sort_index to ensure correct alignment with
     xarray's sorted coordinate order.  The date column is normalised to
     the canonical name ``"date"`` to match ``_to_mmm_xarray``.
-
-    ``to_mmm_dataset`` rejects rows that repeat a date and *dims*
-    combination before this runs, so no row is dropped here.
     """
     dim_cols = [d for d in dims if d in X.columns]
     idx_cols = [date_column, *dim_cols]
@@ -415,7 +412,6 @@ def _reshape_flat_target(
     )
     y_df = y_df.rename(columns={date_column: Dim.DATE})
     index_cols = [Dim.DATE, *dim_cols]
-    y_df = y_df.drop_duplicates(subset=index_cols, keep="first")
     return y_df.set_index(index_cols).sort_index().to_xarray()[DatasetVar.TARGET]
 
 
@@ -579,9 +575,8 @@ def _pandas_columns_to_dataarrays(
     index_cols = [Dim.DATE, *dim_cols]
     result: dict[str, xr.DataArray] = {}
     for name in column_names:
-        pivot = data[[date_column, *dim_cols, name]].drop_duplicates(
-            subset=[date_column, *dim_cols], keep="first"
+        pivot = data[[date_column, *dim_cols, name]].rename(
+            columns={date_column: Dim.DATE}
         )
-        pivot = pivot.rename(columns={date_column: Dim.DATE})
         result[name] = pivot.set_index(index_cols).sort_index()[name].to_xarray()
     return result
