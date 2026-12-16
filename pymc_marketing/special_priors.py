@@ -1037,6 +1037,40 @@ class MaskedPrior:
         active_dim = payload.get("active_dim")
         return cls(prior=prior, mask=mask_da, active_dim=active_dim)
 
+    def _as_mask_layout_tensor(self, value: Any) -> TensorVariable:
+        """Return *value* as a plain tensor laid out over ``self.dims``.
+
+        ``XTensorVariable`` and ``xr.DataArray`` inputs carry their dims by
+        name, so they are transposed (and broadcast, when they carry a subset
+        of the mask dims) into the mask's layout first; the ravel-based
+        subsetting in :meth:`create_likelihood_variable` is positional and
+        would silently misalign any other layout.  Plain tensors and scalars
+        keep the existing positional broadcasting behaviour.
+        """
+        if isinstance(value, xr.DataArray):
+            aligned = value + xr.zeros_like(self.mask)
+            return pt.as_tensor_variable(aligned.transpose(*self.dims).values)
+        if isinstance(value, XTensorVariable):
+            dims = tuple(value.dims or ())
+            if set(dims) == set(self.dims):
+                return as_tensor(
+                    value.transpose(*self.dims), allow_xtensor_conversion=True
+                )
+            if set(dims).issubset(self.dims):
+                zeros = as_xtensor(
+                    pt.zeros(self.mask.shape, dtype=value.dtype), dims=self.dims
+                )
+                return as_tensor(
+                    (value + zeros).transpose(*self.dims),
+                    allow_xtensor_conversion=True,
+                )
+            raise ValueError(
+                f"MaskedPrior likelihood dims {self.dims} cannot take a "
+                f"variable with dims {dims}: the variable's dims must be a "
+                "subset of the mask dims, in any order."
+            )
+        return pt.as_tensor_variable(value)
+
     def create_likelihood_variable(
         self,
         name: str,
@@ -1044,7 +1078,7 @@ class MaskedPrior:
         mu: pt.TensorLike,
         observed: pt.TensorLike,
         xdist: bool = False,
-    ) -> TensorVariable:
+    ) -> TensorVariable | XTensorVariable:
         """Create an observed variable over the active subset and expand to full dims.
 
         Parameters
@@ -1055,21 +1089,25 @@ class MaskedPrior:
             Mean/location parameter broadcastable to the masked shape.
         observed : XTensorLike
             Observations broadcastable to the masked shape.
+        xdist : bool, default ``False``
+            Whether the returned Deterministic is an xtensor over the full
+            dims, mirroring :meth:`create_variable`.  The observed RV itself
+            is always over the active subset.
 
         Returns
         -------
-        XTensorVariable
+        TensorVariable or XTensorVariable
             Deterministic variable over the full dims with observed RV on active entries.
         """
-        if xdist:
-            raise NotImplementedError(f"{self!r} only supports xdist=False")
-
         model = pm.modelcontext(None)
         flat_mask = self.mask.values.ravel().astype(bool)
         n_active = int(flat_mask.sum())
 
         if n_active == 0:
-            return pm.Deterministic(name, pt.zeros(self.mask.shape), dims=self.dims)
+            zeros = pt.zeros(self.mask.shape)
+            if xdist:
+                return pmd.Deterministic(name, as_xtensor(zeros, dims=self.dims))
+            return pm.Deterministic(name, zeros, dims=self.dims)
 
         # Ensure the coord exists and has the right length
         if (
@@ -1083,12 +1121,11 @@ class MaskedPrior:
         reduced = self._remap_dims(self.prior.deepcopy())
 
         # Broadcast mu/observed to full mask shape via arithmetic broadcasting, then select active entries
-        mu_tensor = pt.as_tensor_variable(mu)
+        mu_tensor = self._as_mask_layout_tensor(mu)
         mu_full = mu_tensor + pt.zeros(self.mask.shape, dtype=mu_tensor.dtype)
         mu_active = mu_full.reshape((self.mask.size,))[flat_mask]
 
-        obs = observed.values if hasattr(observed, "values") else observed
-        obs_tensor = pt.as_tensor_variable(obs)
+        obs_tensor = self._as_mask_layout_tensor(observed)
         obs_full = obs_tensor + pt.zeros(self.mask.shape, dtype=obs_tensor.dtype)
         obs_active = obs_full.reshape((self.mask.size,))[flat_mask]
 
@@ -1101,6 +1138,8 @@ class MaskedPrior:
         # Expand back to full shape for user-friendly access
         flat_full = pt.zeros((self.mask.size,), dtype=active_rv.dtype)
         full = flat_full[flat_mask].set(active_rv).reshape(self.mask.shape)
+        if xdist:
+            return pmd.Deterministic(name, as_xtensor(full, dims=self.dims))
         return pm.Deterministic(name, full, dims=self.dims)
 
 
