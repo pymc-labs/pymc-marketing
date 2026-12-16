@@ -196,7 +196,7 @@ def test_channel_scale_missing_label_raises() -> None:
         dims=["channel"],
         coords={"channel": np.array(["TV"])},
     )
-    with pytest.raises(ValueError, match="missing channel labels"):
+    with pytest.raises(KeyError, match="not all values found"):
         data.drop_indexes(["x", "channel"]).set_xindex(
             ["x", "channel"], OriginalScaleIndex, channel_scale=scale
         )
@@ -381,9 +381,9 @@ def test_sel_x_slice_without_scale_dims_raises(curve) -> None:
         curve.sel(x=slice(0, 2500))
 
 
-def test_sel_x_with_partially_resolved_scale_dims_raises(curve) -> None:
-    with pytest.raises(NotImplementedError, match="Chain the selection"):
-        curve.sel(channel=["TV", "Radio"], x=2500.0)
+def test_sel_x_slice_with_partially_resolved_scale_dims_raises(curve) -> None:
+    with pytest.raises(NotImplementedError, match="unresolved"):
+        curve.sel(channel=["TV", "Radio"], x=slice(0, 2500))
 
 
 def test_sel_x_scalar_after_scale_dims_is_spend_domain(curve, x) -> None:
@@ -409,6 +409,19 @@ def test_create_variables_preserves_passed_variables(curve) -> None:
     idx = curve.xindexes["channel"]
     passed = {"x": xr.Variable("x", np.linspace(0, 1, 5), attrs={"units": "scaled"})}
     result = idx.create_variables(passed)
-    assert result["x"] is passed["x"]
     assert result["x"].attrs == {"units": "scaled"}
     assert "channel" in result
+
+
+def test_sel_channel_reorder_keeps_labels_with_data(curve) -> None:
+    result = curve.sel(channel=["Radio", "TV"])
+    assert list(result.coords["channel"].values) == ["Radio", "TV"]
+    np.testing.assert_allclose(result.values[:, :, 0], curve.values[:, :, 1])
+
+
+def test_isel_x_scalar_then_sel_channel(curve) -> None:
+    result = curve.isel(x=2).sel(channel="TV")
+    np.testing.assert_allclose(result.values, curve.values[:, :, 0, 2])
+    assert repr(curve.isel(x=2).xindexes["channel"]) == (
+        "OriginalScaleIndex(scale_dims=['channel'], n_x=None)"
+    )

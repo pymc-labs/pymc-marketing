@@ -33,7 +33,7 @@ import xarray as xr
 from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-from xarray.core.indexes import PandasMultiIndex
+from xarray.indexes import PandasMultiIndex
 
 Values = Sequence[Any] | npt.NDArray[Any]
 Coords = dict[str, Values]
