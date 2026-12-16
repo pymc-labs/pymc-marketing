@@ -1030,6 +1030,25 @@ class TestWindowedYearlyFourier:
         summer = np.isin(dates.month.to_numpy(), [6, 7, 8])
         assert np.abs(effect[summer]).mean() < 1e-9 * mean_inside
 
+    def test_windowed_daily_gram_condition_number(self):
+        # Deterministic (no sampling): on a daily grid the masked basis
+        # stays near-orthogonal for any window width. Sampled values are
+        # 1.30 for the wrap window and 1.56 for the short window (sigma=3);
+        # assert both stay below 2.0.
+        for start_date, end_date in [("11-01", "02-28"), ("06-01", "06-28")]:
+            fourier = WindowedYearlyFourier(
+                n_order=3, start_date=start_date, end_date=end_date
+            )
+            days = DataArray(np.arange(1, 366, dtype=float), dims=("date",))
+            phase, mask = fourier._local_phase_and_mask(days)
+            modes = generate_fourier_modes(
+                DataArray(np.asarray(phase.eval(), dtype=float), dims=("date",)),
+                n_order=3,
+            ).eval()
+            basis = modes * np.asarray(mask.eval(), dtype=float)[:, None]
+            gram = basis.T @ basis
+            assert np.linalg.cond(gram) < 2.0
+
     def test_windowed_edge_fade_below_one_percent(self):
         fourier = WindowedYearlyFourier(n_order=3, start_date="11-01", end_date="02-28")
         # mask = expit(sd / sigma) with sigma=3 (default): it equals 1% at
