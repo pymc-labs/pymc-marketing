@@ -241,9 +241,11 @@ conflicts.
 """
 
 import datetime
+import math
+import re
 import warnings
 from abc import abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Annotated, Any, Self
 
 import matplotlib.pyplot as plt
@@ -339,15 +341,15 @@ def _check_month_day(month_day: str) -> str:
     """Validate a ``"MM-DD"`` recurring month-day against a non-leap year."""
     if month_day == "02-29":
         raise ValueError(
-            "'02-29' is not supported as a recurring month-day; "
-            "use '02-28' or '03-01' instead"
+            'expected "MM-DD" like "11-01", got "02-29": February 29 does '
+            'not occur every year; use "02-28" or "03-01" instead'
         )
     month, day = _parse_month_day(month_day)
     try:
         datetime.date(2001, month, day)
     except ValueError:
         raise ValueError(
-            f"{month_day!r} is not a valid month-day in a non-leap year"
+            f'expected a valid month-day like "11-01", got {month_day!r}'
         ) from None
     return month_day
 
@@ -1083,35 +1085,74 @@ class WindowedYearlyFourier(FourierBase):
         description="Width of the sigmoid fade at the window edges, in days",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _require_window_dates(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and (
+            "start_date" not in data or "end_date" not in data
+        ):
+            raise ValueError(
+                'start_date and end_date are required, e.g. start_date="11-01", '
+                'end_date="02-28"'
+            )
+        return data
+
+    @field_validator("start_date", "end_date", mode="before")
+    @classmethod
+    def _validate_month_day_format(cls, value: Any) -> Any:
+        if not isinstance(value, str) or re.fullmatch(r"\d{2}-\d{2}", value) is None:
+            raise ValueError(f'expected "MM-DD" like "11-01", got {value!r}')
+        return value
+
     @field_validator("start_date", "end_date", mode="after")
     @classmethod
     def _validate_month_day(cls, value: str) -> str:
         return _check_month_day(value)
+
+    @field_validator("window_sigma", mode="before")
+    @classmethod
+    def _validate_window_sigma_value(cls, value: Any) -> Any:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(value))
+            or float(value) <= 0
+        ):
+            raise ValueError(
+                "window_sigma must be a positive finite number of days "
+                f"like window_sigma=3.0, got {value!r}"
+            )
+        return value
 
     @model_validator(mode="after")
     def _validate_window(self) -> Self:
         if self.days_in_period != DAYS_IN_YEAR:
             raise ValueError(
                 f"days_in_period must be {DAYS_IN_YEAR} for WindowedYearlyFourier, "
-                f"got {self.days_in_period}"
+                f"e.g. days_in_period={DAYS_IN_YEAR}, got {self.days_in_period}"
             )
         if self.start_date == self.end_date:
             raise ValueError(
-                "start_date and end_date must differ; "
-                "use YearlyFourier for a full-year seasonality"
+                'start_date and end_date must differ, e.g. start_date="11-01", '
+                'end_date="02-28" for a year-end window; use YearlyFourier '
+                "for a full-year seasonality"
             )
         width = self.window_width_days
         if self.window_sigma > width / 2:
+            suggestion = min(3.0, width / 4)
             raise ValueError(
-                f"window_sigma ({self.window_sigma} days) must not exceed half "
-                f"the window width ({width} days) for "
-                f"{self.start_date!r} to {self.end_date!r}"
+                f"window_sigma must be <= {width / 2:.2f} days (half the "
+                f"{width:.2f}-day window from {self.start_date!r} to "
+                f"{self.end_date!r}); try window_sigma={suggestion}, "
+                f"got {self.window_sigma:g} days"
             )
         if self.window_sigma > width / 4:
+            suggestion = min(3.0, width / 4)
             warnings.warn(
-                f"window_sigma ({self.window_sigma} days) exceeds a quarter of "
-                f"the window width ({width} days); the mask will dominate the "
-                f"seasonal shape and leak outside the window",
+                f"window_sigma ({self.window_sigma:g} days) exceeds a quarter "
+                f"of the window width ({width:.2f} days); try "
+                f"window_sigma={suggestion} or smaller, otherwise the mask "
+                f"will dominate the seasonal shape and leak outside the window",
                 UserWarning,
                 stacklevel=2,
             )
