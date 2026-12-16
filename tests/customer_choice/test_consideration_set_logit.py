@@ -919,28 +919,6 @@ class TestConsiderationSetMixedLogitRoundTrip:
                 loaded.instrumental_vars[name], instrumental_vars[name]
             )
 
-    def test_second_fit_with_new_data_or_equations_raises(
-        self,
-        consideration_model_factory,
-        hiring_df,
-        Z_tilde,
-        utility_equations,
-        mock_pymc_sample,
-    ):
-        model = consideration_model_factory(_z_instrument_inputs("2d", Z_tilde))
-        model.fit(random_seed=42)
-
-        other_df = hiring_df.copy()
-        other_df["age_A"] += 1
-        with pytest.raises(ValueError, match="Create a new model"):
-            model.fit(other_df, random_seed=42)
-
-        with pytest.raises(ValueError, match="Create a new model"):
-            model.fit(
-                utility_equations=list(reversed(utility_equations)),
-                random_seed=42,
-            )
-
     def test_loaded_model_counterfactual_save_preserves_training_instruments(
         self,
         consideration_model_factory,

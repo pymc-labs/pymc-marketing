@@ -674,7 +674,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
                 "the required Z_tilde array. Files saved by earlier versions do not "
                 "hold it, so fit the model again and save it."
             )
-        Z_tilde = np.array(consideration_node.dataset[Var.Z_TILDE].values, copy=True)
+        Z_tilde = consideration_node.dataset[Var.Z_TILDE].values
         instruments: ConsiderationInstruments = {Var.Z_TILDE: Z_tilde}
         if Z_tilde.ndim == 3:
             metadata = json.loads(idata.attrs["consideration_instruments"])

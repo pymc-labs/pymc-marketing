@@ -68,8 +68,8 @@ def _instrumental_vars_from_idata(idata: xr.DataTree) -> dict[str, Any]:
             f"complete {Group.INSTRUMENTS} node."
         )
     return {
-        Var.X_INSTRUMENTS: np.array(stored[Var.X_INSTRUMENTS].values, copy=True),
-        Var.Y_PRICE: np.array(stored[Var.Y_PRICE].values, copy=True),
+        Var.X_INSTRUMENTS: stored[Var.X_INSTRUMENTS].values,
+        Var.Y_PRICE: stored[Var.Y_PRICE].values,
         "diagonal": json.loads(stored.attrs["diagonal"]),
     }
 

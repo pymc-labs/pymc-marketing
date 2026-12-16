@@ -51,12 +51,9 @@ def choice_df_to_dataset(choice_df: pd.DataFrame) -> xr.Dataset:
         for name, dtype in choice_df.dtypes.items()
         if isinstance(dtype, pd.CategoricalDtype)
     }
-    if categorical_dtypes:
-        encoded_df = choice_df.copy()
-        for name in categorical_dtypes:
-            encoded_df[name] = choice_df[name].cat.codes
-    else:
-        encoded_df = choice_df.copy()
+    encoded_df = choice_df.copy()
+    for name in categorical_dtypes:
+        encoded_df[name] = choice_df[name].cat.codes
 
     dataset = encoded_df.rename_axis(Dim.OBS).to_xarray()
     dataset.attrs[Attr.CHOICE_DATA_COLUMNS] = json.dumps(list(choice_df.columns))
