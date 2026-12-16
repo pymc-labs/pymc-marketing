@@ -270,6 +270,135 @@ class TestParetoGGGModel:
             self.model.expected_probability_alive(),
         )
 
+    def test_build_model_from_dataset(self):
+        model = ParetoGGGModel()
+        model.build_model(self.data.set_index("customer_id").to_xarray())
+        pd.testing.assert_frame_equal(model.data, self.data)
+
+    def test_dataset_with_rfm_variable_as_coordinate(self):
+        # An RFM variable carried as a coordinate rather than a data
+        # variable: building works, so saving must not fail when the
+        # modeling dataset is merged into the fit_data group.
+        ds = xr.Dataset(
+            data_vars={
+                c: ("customer_id", self.data[c])
+                for c in ["frequency", "recency", "litt"]
+            },
+            coords={
+                "customer_id": self.data["customer_id"],
+                "T": ("customer_id", self.data["T"]),
+            },
+        )
+        model = ParetoGGGModel()
+        model.build_model(ds)
+        fit_data = model.create_fit_data_group()
+        # The coordinate form is preserved, so the saved dataset
+        # reloads as the dataset the model was built from.
+        assert "T" in fit_data.coords
+        xr.testing.assert_equal(fit_data["T"], ds["T"])
+
+    def test_dataset_with_indexed_rfm_coordinate(self):
+        # Same, with the RFM coordinate also an index (set_xindex).
+        ds = xr.Dataset(
+            data_vars={
+                c: ("customer_id", self.data[c])
+                for c in ["frequency", "recency", "litt"]
+            },
+            coords={
+                "customer_id": self.data["customer_id"],
+                "T": ("customer_id", self.data["T"]),
+            },
+        ).set_xindex("T")
+        model = ParetoGGGModel()
+        model.build_model(ds)
+        fit_data = model.create_fit_data_group()
+        assert "T" in fit_data.xindexes
+        xr.testing.assert_equal(fit_data["T"], ds["T"])
+
+    def test_dataset_with_missing_rfm_coordinate_value(self):
+        # A missing value in the RFM coordinate compares unequal to
+        # itself under ==, but must not stop the save merge.
+        t = self.data["T"].to_numpy(dtype=float, copy=True)
+        t[1] = np.nan
+        ds = xr.Dataset(
+            data_vars={
+                c: ("customer_id", self.data[c])
+                for c in ["frequency", "recency", "litt"]
+            },
+            coords={"customer_id": self.data["customer_id"], "T": ("customer_id", t)},
+        )
+        model = ParetoGGGModel()
+        model.build_model(ds)
+        fit_data = model.create_fit_data_group()
+        assert "T" in fit_data.coords
+        xr.testing.assert_equal(fit_data["T"], ds["T"])
+
+    @pytest.mark.parametrize(
+        "change, match",
+        [
+            (lambda ds: ds.drop_vars("litt"), r"missing the variables \['litt'\]"),
+            (lambda ds: ds.assign(T=40.0), "'T' variable of the dataset must have"),
+            (lambda ds: ds.drop_vars("customer_id"), "'customer_id' coordinate"),
+        ],
+    )
+    def test_build_model_from_invalid_dataset(self, change, match):
+        ds = change(self.data.set_index("customer_id").to_xarray())
+        with pytest.raises(ValueError, match=match):
+            ParetoGGGModel().build_model(ds)
+
+    def test_predictions_from_dataset(self):
+        subset = (
+            self.data.set_index("customer_id").to_xarray().isel(customer_id=[7, 3, 11])
+        )
+        xr.testing.assert_allclose(
+            self.model.expected_probability_alive(subset),
+            self.model.expected_probability_alive(self.data.iloc[[7, 3, 11]]),
+        )
+        # one future_t for all customers
+        xr.testing.assert_allclose(
+            self.model.expected_probability_alive(subset.assign(future_t=10)),
+            self.model.expected_probability_alive(subset, future_t=10),
+        )
+        xr.testing.assert_equal(
+            self.model.expected_purchases(subset.assign(future_t=10), random_seed=1),
+            self.model.expected_purchases(subset, future_t=10, random_seed=1),
+        )
+
+        with pytest.raises(ValueError, match="only predict for customers"):
+            self.model.expected_probability_alive(
+                xr.Dataset(coords={"customer_id": [3, 10_000]})
+            )
+        with pytest.raises(ValueError, match="'customer_id' coordinate"):
+            self.model.expected_probability_alive(subset.drop_vars("customer_id"))
+
+    def test_fit_save_load_dataset(self, tmp_path):
+        ds = self.data.set_index("customer_id").to_xarray()
+        # data the model does not use yet, such as covariates for terms
+        ds["covariate_data"] = (
+            ("customer_id", "covariate"),
+            np.random.default_rng(0).normal(size=(self.N, 2)),
+        )
+        ds = ds.assign_coords(covariate=["age", "income"])
+
+        model = ParetoGGGModel()
+        model.build_model(ds)
+        with pytest.raises(ValueError, match="built with different data"):
+            model.fit(ds.isel(customer_id=slice(1, None)), method="advi")
+        model.fit(ds, method="advi", n=50, draws=10, progressbar=False, random_seed=1)
+        model.save(tmp_path / "pareto_ggg.nc")
+        loaded = ParetoGGGModel.load(tmp_path / "pareto_ggg.nc")
+
+        assert loaded.model_config == model.model_config
+        xr.testing.assert_equal(loaded._modeling_data, ds)
+        xr.testing.assert_allclose(
+            loaded.expected_probability_alive(), model.expected_probability_alive()
+        )
+
+        loaded.save(tmp_path / "again.nc")
+        xr.testing.assert_equal(
+            ParetoGGGModel.load(tmp_path / "again.nc")._modeling_data, ds
+        )
+
 
 def test_simulated_purchases_match_pareto_nbd_expectation():
     """For k = 1 the expected number of purchases has a closed form."""
