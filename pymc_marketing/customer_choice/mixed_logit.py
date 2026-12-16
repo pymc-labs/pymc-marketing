@@ -178,6 +178,12 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
     _model_type = "Mixed Logit Model"
     version = "0.1.0"
 
+    #: Name of the ``pm.Data`` container holding the fixed covariates.
+    _fixed_data_name = Var.W
+
+    #: Attribute holding the design matrix stored by :meth:`build_model`.
+    _X_data_name = "X"
+
     def __init__(
         self,
         choice_df: pd.DataFrame,
@@ -1285,6 +1291,12 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         """
         # Allow updating data at fit time; reject changes to a built model.
         self._set_choice_inputs(choice_df, utility_equations)
+        if hasattr(self, "model"):
+            self._set_model_data(
+                *self.preprocess_model_data(
+                    self._require_choice_df(), self.utility_equations
+                )
+            )
 
         return super().fit(
             method=method,

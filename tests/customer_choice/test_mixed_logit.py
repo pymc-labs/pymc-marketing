@@ -1331,6 +1331,41 @@ def test_second_fit_with_new_data_or_equations_raises(
         )
 
 
+@pytest.mark.parametrize(
+    "predict_method",
+    ["sample_posterior_predictive", "apply_intervention"],
+)
+def test_refit_after_prediction_uses_training_data(
+    predict_method, mxl, sample_df, utility_eqs_basic, mock_pymc_sample
+):
+    mxl.fit(sample_df, random_seed=42)
+    expected_X, expected_F, expected_y = mxl.preprocess_model_data(
+        sample_df, utility_eqs_basic
+    )
+
+    prediction_df = sample_df.copy()
+    prediction_df["bus_price"] = prediction_df["bus_price"] * 2
+    prediction_df["income"] = prediction_df["income"] + 10_000
+    prediction_df["choice"] = ["car", "train", "car", "bus", "train"]
+
+    if predict_method == "sample_posterior_predictive":
+        mxl.sample_posterior_predictive(choice_df=prediction_df, extend_idata=False)
+    else:
+        mxl.apply_intervention(prediction_df)
+
+    mxl.fit(random_seed=42)
+
+    np.testing.assert_array_equal(mxl.model["X"].get_value(), expected_X)
+    np.testing.assert_array_equal(mxl.model["y"].get_value(), expected_y)
+    assert expected_F is not None
+    np.testing.assert_array_equal(mxl.model["W"].get_value(), expected_F)
+
+    fit_data = mxl.idata["fit_data"].dataset
+    assert list(fit_data.data_vars) == list(sample_df.columns)
+    for column in sample_df.columns:
+        np.testing.assert_array_equal(fit_data[column].values, sample_df[column].values)
+
+
 def test_instrumental_vars_are_copied_when_stored(
     sample_df,
     utility_eqs_basic,

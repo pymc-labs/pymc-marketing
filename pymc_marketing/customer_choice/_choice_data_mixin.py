@@ -121,11 +121,13 @@ class ChoiceDataMixin:
     utility_equations: list[str]
 
     #: Name of the model's fixed-covariate data container.
-    #: It is ``"F"`` on :class:`MNLogit` and ``"W"`` on :class:`NestedLogit`.
+    #: It is ``"F"`` on :class:`MNLogit`, and ``"W"`` on :class:`NestedLogit`
+    #: and :class:`MixedLogit`.
     _fixed_data_name: str
 
     #: Name of the attribute holding the model's design matrix.
-    #: It is ``"X"`` on :class:`MNLogit` and ``"X_data"`` on :class:`NestedLogit`.
+    #: It is ``"X"`` on :class:`MNLogit` and :class:`MixedLogit`, and
+    #: ``"X_data"`` on :class:`NestedLogit`.
     _X_data_name: str
 
     if TYPE_CHECKING:
