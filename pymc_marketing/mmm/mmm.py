@@ -226,6 +226,7 @@ from pymc_marketing.mmm.components.saturation import SaturationTransformation
 from pymc_marketing.mmm.constraints import Constraint
 from pymc_marketing.mmm.data_conversion import (
     _to_mmm_target,
+    _validate_unique_rows,
     has_embedded_target,
     to_mmm_dataset,
 )
@@ -5708,6 +5709,12 @@ class MMM(RegressionModelBuilder):
 
         if self.date_column not in X_df.columns:
             raise ValueError(f"'{self.date_column}' not in X columns")
+        # fit on a model built earlier skips to_mmm_dataset, which checks this.
+        _validate_unique_rows(
+            X_df.assign(**{self.date_column: pd.to_datetime(X_df[self.date_column])}),
+            self.date_column,
+            self.dims,
+        )
 
         # --- Coerce y to Series ---
         if y is None:

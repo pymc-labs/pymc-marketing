@@ -11362,3 +11362,28 @@ def test_sample_posterior_predictive_rejects_a_panel_column_missing_from_dims(
     )
     with pytest.raises(ValueError, match=r"4 rows repeat .*\('date', 'geo'\)"):
         mmm.sample_posterior_predictive(X_new)
+
+
+def test_fit_on_a_built_model_rejects_repeated_rows(mock_pymc_sample):
+    """#1753: fit skips build_model on a built model, so fit_data checks too."""
+    rng = np.random.default_rng(0)
+    dates = pd.date_range("2024-01-01", periods=20, freq="W-MON")
+    X = pd.concat(
+        [
+            pd.DataFrame({"date": dates, "market": m, "tv": rng.uniform(1, 10, 20)})
+            for m in ("US", "EU")
+        ],
+        ignore_index=True,
+    )
+    y = pd.Series(rng.uniform(10, 50, len(X)))
+    us = X["market"] == "US"
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["tv"],
+        target_column="y",
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    mmm.build_model(X[us].drop(columns="market"), y[us])
+    with pytest.raises(ValueError, match=r"20 rows repeat .*\('date',\)"):
+        mmm.fit(X, y)
