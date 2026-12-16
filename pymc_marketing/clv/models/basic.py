@@ -282,15 +282,20 @@ class CLVModel(ModelBuilder):
             return super().create_fit_data_group()
         customer_part = self.data.set_index(Col.CUSTOMER_ID).to_xarray()  # type: ignore[attr-defined]
         # The modeling dataset may carry a customer variable as a
-        # coordinate where the customer part has it as a data variable;
-        # xr.merge cannot reconcile the two forms, so normalize first.
-        as_data_vars = [
+        # coordinate where the customer part has it as a data variable.
+        # Keep the modeling form when the values agree, so the saved
+        # dataset reloads unchanged; xr.merge still raises below when
+        # they disagree.
+        agreeing = [
             name
             for name in modeling_data.coords
-            if name in customer_part.data_vars and name not in modeling_data.data_vars
+            if name in customer_part.data_vars
+            and name not in modeling_data.data_vars
+            and modeling_data[name].dims == customer_part[name].dims
+            and bool((modeling_data[name].values == customer_part[name].values).all())
         ]
-        if as_data_vars:
-            modeling_data = modeling_data.reset_coords(as_data_vars, drop=False)
+        if agreeing:
+            customer_part = customer_part.drop_vars(agreeing)
         return xr.merge([customer_part, modeling_data], compat="no_conflicts")
 
     def fit_summary(self, **kwargs):
