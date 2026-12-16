@@ -11387,3 +11387,27 @@ def test_fit_on_a_built_model_rejects_repeated_rows(mock_pymc_sample):
     mmm.build_model(X[us].drop(columns="market"), y[us])
     with pytest.raises(ValueError, match=r"20 rows repeat .*\('date',\)"):
         mmm.fit(X, y)
+
+
+def test_load_rejects_fit_data_with_repeated_dates(mock_pymc_sample):
+    """#1753: older versions stored repeated rows in fit_data and fit only one."""
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=10, freq="W-MON"),
+            "tv": rng.uniform(1, 10, 10),
+        }
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["tv"],
+        target_column="y",
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    mmm.fit(X, pd.Series(rng.uniform(10, 50, 10)))
+    idata = mmm.idata.copy()
+    fit_data = idata["fit_data"].dataset
+    idata["fit_data"] = xr.DataTree(xr.concat([fit_data, fit_data], dim="date"))
+    with pytest.raises(ValueError, match=r"fit_data repeats dates.*Refit"):
+        MMM.load_from_idata(idata)

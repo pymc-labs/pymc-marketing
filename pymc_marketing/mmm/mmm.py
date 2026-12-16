@@ -5820,7 +5820,8 @@ class MMM(RegressionModelBuilder):
         ------
         ValueError
             If the labels of a custom dimension in ``fit_data`` differ from those
-            of the posterior.
+            of the posterior, or if ``fit_data`` repeats a date, as files saved
+            from repeated rows by older versions can (#1753).
 
         Notes
         -----
@@ -5874,6 +5875,15 @@ class MMM(RegressionModelBuilder):
         fit_data = fit_data.assign_coords(
             {Dim.DATE: pd.to_datetime(fit_data.indexes[Dim.DATE])}
         )
+        if not fit_data.indexes[Dim.DATE].is_unique:
+            # fit used to keep the first row per date and dims but store every
+            # row in fit_data (#1753). Which row it kept cannot be told apart.
+            raise ValueError(
+                "fit_data repeats dates. The file was saved by a version that "
+                "dropped repeated rows at fit time, and the fitted rows cannot be "
+                "recovered from it. Refit the model on data with one row per date "
+                "and dims."
+            )
         controls = list(self.control_columns or [])
         data = {
             DatasetVar.CHANNEL: fit_data[self.channel_columns].to_dataarray(
