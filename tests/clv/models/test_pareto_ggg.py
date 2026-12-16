@@ -275,6 +275,28 @@ class TestParetoGGGModel:
         model.build_model(self.data.set_index("customer_id").to_xarray())
         pd.testing.assert_frame_equal(model.data, self.data)
 
+    def test_dataset_with_rfm_variable_as_coordinate(self):
+        # An RFM variable carried as a coordinate rather than a data
+        # variable: building works, so saving must not fail when the
+        # modeling dataset is merged into the fit_data group.
+        ds = xr.Dataset(
+            data_vars={
+                c: ("customer_id", self.data[c])
+                for c in ["frequency", "recency", "litt"]
+            },
+            coords={
+                "customer_id": self.data["customer_id"],
+                "T": ("customer_id", self.data["T"]),
+            },
+        )
+        model = ParetoGGGModel()
+        model.build_model(ds)
+        fit_data = model.create_fit_data_group()
+        assert "T" in fit_data.data_vars
+        xr.testing.assert_equal(
+            fit_data["T"], self.data.set_index("customer_id")["T"].to_xarray()
+        )
+
     @pytest.mark.parametrize(
         "change, match",
         [
