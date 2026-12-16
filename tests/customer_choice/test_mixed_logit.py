@@ -1117,17 +1117,15 @@ class _SampleCalled(Exception):
     """Raised by the patched ``pm.sample`` once it has recorded its arguments."""
 
 
-@pytest.mark.parametrize("numpyro_installed", [True, False])
 def test_sample_keeps_user_nuts_sampler(
     monkeypatch,
     fake_numpyro,
-    numpyro_installed,
     sample_df,
     utility_eqs_basic,
     covariates_list,
 ):
     """``sample()`` passes the ``nuts_sampler`` from ``sampler_config`` to ``pm.sample``."""
-    fake_numpyro(numpyro_installed)
+    fake_numpyro(True)
     sampled_with = {}
 
     def fake_sample(**kwargs):

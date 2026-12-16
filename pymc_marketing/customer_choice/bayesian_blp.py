@@ -134,8 +134,8 @@ class BayesianBLP(ModelBuilder):
         ``τ_α`` low and over-shrinks per-region coefficients.
     model_config, sampler_config : dict, optional
         Standard ``ModelBuilder`` overrides. The default sampler configuration
-        targets ``numpyro`` at ``target_accept=0.95`` because the
-        ``ξ̃_jt`` block is funnel-prone.
+        targets ``numpyro`` (when installed) at ``target_accept=0.95`` because
+        the ``ξ̃_jt`` block is funnel-prone.
 
     Notes
     -----
