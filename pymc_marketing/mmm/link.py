@@ -37,6 +37,7 @@ from scipy.special import erfcx
 from scipy.stats import truncnorm
 
 from pymc_marketing.names.mmm import Dim, Var
+from pymc_marketing.special_priors import MaskedPrior
 
 if TYPE_CHECKING:
     import pymc as pm
@@ -134,56 +135,6 @@ MU_ORIGINAL_SCALE = Var.MU_ORIGINAL_SCALE
 WRAPPER_LIKELIHOODS: tuple[type, ...] = (Censored, Scaled)
 
 
-def _check_studentt_mean_exists(
-    posterior: xr.Dataset,
-    likelihood: Prior,
-    output_var: str,
-) -> None:
-    """Raise if the StudentT degrees of freedom leave the mean undefined.
-
-    ``E[y]`` exists only for ``nu > 1``.  ``nu`` may be fixed or sampled, so
-    check whichever applies.  A single draw at or below 1 is enough: ``E[y]``
-    does not exist for that draw, so the posterior of the mean-scale
-    contributions has a hole in it and cannot be summarised.  The message
-    reports how many draws are affected, since one stray draw and a posterior
-    concentrated below 1 need different fixes.
-
-    A hierarchical ``nu`` carries dimensions beyond ``(chain, draw)``, so the
-    count reduces over those first: a draw is unusable as soon as any one of
-    its cells is at or below 1, and reporting the raw number of cells would
-    overstate how much of the posterior is affected.
-    """
-    nu = likelihood.parameters.get("nu")
-    if nu is None:
-        return
-
-    if isinstance(nu, Prior):
-        nu_name = f"{output_var}_nu"
-        # Sampled but absent from the posterior: nothing to check against.
-        # This is the pre-sampling path, where the caller has no draws yet.
-        if nu_name not in posterior:
-            return
-        nu_values = posterior[nu_name]
-        smallest = float(nu_values.min())
-        below = nu_values <= 1
-        sample_dims = [dim for dim in ("chain", "draw") if dim in below.dims]
-        extra_dims = [dim for dim in below.dims if dim not in sample_dims]
-        if sample_dims and extra_dims:
-            below = below.any(extra_dims)
-        unit = "draws" if sample_dims else "posterior values"
-        share = f" {int(below.sum())} of {below.size} {unit} are at or below 1, and the"
-    else:
-        smallest = float(np.min(nu))
-        share = " The"
-
-    if smallest <= 1:
-        raise ValueError(
-            f"A StudentT likelihood has no mean when nu <= 1, so mean-scale "
-            f"contributions are undefined.{share} smallest value found is "
-            f"{smallest:.4g}. Use central_tendency='median', or keep nu above 1."
-        )
-
-
 def _response_scale_likelihoods_display() -> str:
     """Render ``RESPONSE_SCALE_LIKELIHOODS`` for user-facing messages.
 
@@ -204,22 +155,22 @@ def _response_scale_likelihoods_display() -> str:
 
 def _is_masked_likelihood(likelihood: object) -> bool:
     """Whether *likelihood* is a ``MaskedPrior`` wrapping another prior."""
-    return hasattr(likelihood, "mask") and hasattr(likelihood, "prior")
+    return isinstance(likelihood, MaskedPrior)
 
 
-def _unwrap_masked(likelihood: Any) -> Any:
+def _unwrap_masked(likelihood: Prior | MaskedPrior) -> Prior:
     """Return the prior inside any ``MaskedPrior`` layers of *likelihood*.
 
     A masked likelihood observes only the active cells of its mask, but the
     distribution it wraps still decides the scale of ``mu``, its support and
     its mean correction, so those checks dispatch on the inner prior.
     """
-    while _is_masked_likelihood(likelihood):
+    while isinstance(likelihood, MaskedPrior):
         likelihood = likelihood.prior
     return likelihood
 
 
-def _masked_values(likelihood: Any) -> np.ndarray | None:
+def _masked_values(likelihood: Prior | MaskedPrior) -> np.ndarray | None:
     """Boolean mask values of a masked likelihood, or ``None`` if unmasked."""
     if _is_masked_likelihood(likelihood):
         return np.asarray(likelihood.mask.values, dtype=bool)
@@ -845,8 +796,7 @@ class LinkSpec(ABC):
         Raises
         ------
         ValueError
-            If ``E[y]`` is undefined for *likelihood*, or if the correction for
-            this link and likelihood is additive.
+            If the correction for this link and likelihood is additive.
 
         Warns
         -----
@@ -1212,11 +1162,13 @@ class IdentityLinkSpec(LinkSpec):
         Parameters
         ----------
         posterior : xr.Dataset
-            Posterior group of the fitted model's ``DataTree``.
+            Posterior group of the fitted model's ``DataTree``; unused, kept
+            for the signature shared with the other links.
         likelihood : Prior
             The likelihood prior to check.
         output_var : str
-            Name of the observed variable.
+            Name of the observed variable; unused, kept for the signature
+            shared with the other links.
         as_factor : bool, default ``False``
             Whether the caller needs a multiplicative factor, which the
             likelihoods with an additive correction cannot provide.
@@ -1224,8 +1176,8 @@ class IdentityLinkSpec(LinkSpec):
         Raises
         ------
         ValueError
-            If *likelihood* is a wrapper, has ``mu`` off the response scale,
-            has no mean, or (when *as_factor*) needs an additive correction.
+            If *likelihood* is a wrapper, has ``mu`` off the response scale, or
+            (when *as_factor*) needs an additive correction.
 
         Warns
         -----
@@ -1255,11 +1207,7 @@ class IdentityLinkSpec(LinkSpec):
                 f"scale. Use central_tendency='median'."
             )
 
-        if dist_name == "StudentT":
-            _check_studentt_mean_exists(
-                posterior, _unwrap_masked(likelihood), output_var
-            )
-        elif dist_name not in RESPONSE_SCALE_LIKELIHOODS:
+        if dist_name not in RESPONSE_SCALE_LIKELIHOODS:
             warnings.warn(
                 f"No mean correction is known for likelihood '{dist_name}' under "
                 f"link='identity', so the contributions are returned on the median "
