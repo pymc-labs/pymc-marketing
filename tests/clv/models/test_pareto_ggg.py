@@ -315,6 +315,24 @@ class TestParetoGGGModel:
         assert "T" in fit_data.xindexes
         xr.testing.assert_equal(fit_data["T"], ds["T"])
 
+    def test_dataset_with_missing_rfm_coordinate_value(self):
+        # A missing value in the RFM coordinate compares unequal to
+        # itself under ==, but must not stop the save merge.
+        t = self.data["T"].to_numpy(dtype=float, copy=True)
+        t[1] = np.nan
+        ds = xr.Dataset(
+            data_vars={
+                c: ("customer_id", self.data[c])
+                for c in ["frequency", "recency", "litt"]
+            },
+            coords={"customer_id": self.data["customer_id"], "T": ("customer_id", t)},
+        )
+        model = ParetoGGGModel()
+        model.build_model(ds)
+        fit_data = model.create_fit_data_group()
+        assert "T" in fit_data.coords
+        xr.testing.assert_equal(fit_data["T"], ds["T"])
+
     @pytest.mark.parametrize(
         "change, match",
         [
