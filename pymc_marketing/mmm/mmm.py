@@ -5645,6 +5645,7 @@ class MMM(RegressionModelBuilder):
         ------
         ValueError
             - If ``self.date_column`` is missing in ``X``.
+            - If two rows of a DataFrame ``X`` share the date and every dim.
             - If ``y`` is ``None`` and ``X`` does not carry the target.
             - If ``y`` is a ``np.ndarray`` and its length does not match ``X``.
             - If ``y`` has ``date`` labels and dims other than ``date`` and the
