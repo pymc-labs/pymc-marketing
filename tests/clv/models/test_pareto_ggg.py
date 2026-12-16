@@ -292,10 +292,28 @@ class TestParetoGGGModel:
         model = ParetoGGGModel()
         model.build_model(ds)
         fit_data = model.create_fit_data_group()
-        assert "T" in fit_data.data_vars
-        xr.testing.assert_equal(
-            fit_data["T"], self.data.set_index("customer_id")["T"].to_xarray()
-        )
+        # The coordinate form is preserved, so the saved dataset
+        # reloads as the dataset the model was built from.
+        assert "T" in fit_data.coords
+        xr.testing.assert_equal(fit_data["T"], ds["T"])
+
+    def test_dataset_with_indexed_rfm_coordinate(self):
+        # Same, with the RFM coordinate also an index (set_xindex).
+        ds = xr.Dataset(
+            data_vars={
+                c: ("customer_id", self.data[c])
+                for c in ["frequency", "recency", "litt"]
+            },
+            coords={
+                "customer_id": self.data["customer_id"],
+                "T": ("customer_id", self.data["T"]),
+            },
+        ).set_xindex("T")
+        model = ParetoGGGModel()
+        model.build_model(ds)
+        fit_data = model.create_fit_data_group()
+        assert "T" in fit_data.xindexes
+        xr.testing.assert_equal(fit_data["T"], ds["T"])
 
     @pytest.mark.parametrize(
         "change, match",
