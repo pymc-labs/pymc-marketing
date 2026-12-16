@@ -11,7 +11,6 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-import functools
 import json
 import logging
 import os
@@ -69,20 +68,20 @@ from pymc_marketing.version import __version__
 seed = sum(map(ord, "mlflow-with-pymc"))
 rng = np.random.default_rng(seed)
 
+# The unpatched callables, captured before any test enables autologging.
+_PRISTINE = {
+    (pm, "sample"): pm.sample,
+    (pm, "find_MAP"): pm.find_MAP,
+    (MMM, "fit"): MMM.fit,
+    (CLVModel, "fit"): CLVModel.fit,
+    (BassModel, "fit"): BassModel.fit,
+}
+
 
 def parsed_schema(dataset) -> list[tuple[str, tuple[int, ...]]]:
     """The schema as MLflow stores it, i.e. through JSON and back."""
     schema = TensorDatasetSchema.from_dict(json.loads(dataset.schema))
     return [(spec.name, spec.shape) for spec in schema.features.inputs]
-
-
-def _unwrap_autolog() -> None:
-    """Remove the wrappers ``autolog`` installed on every patched callable."""
-    pm.sample = pmm_mlflow._without_autolog_wrappers(pm.sample)
-    pm.find_MAP = pmm_mlflow._without_autolog_wrappers(pm.find_MAP)
-    MMM.fit = pmm_mlflow._without_autolog_wrappers(MMM.fit)
-    CLVModel.fit = pmm_mlflow._without_autolog_wrappers(CLVModel.fit)
-    BassModel.fit = pmm_mlflow._without_autolog_wrappers(BassModel.fit)
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -94,7 +93,7 @@ def idata_format(request) -> Iterator[str]:
 
     yield fmt
 
-    _unwrap_autolog()
+    autolog(disable=True)
 
 
 def _filesystem_is_case_insensitive() -> bool:
@@ -1339,23 +1338,6 @@ def test_autolog_does_not_stack_wrappers() -> None:
     ]
 
 
-def test_autolog_keeps_wrappers_it_did_not_install() -> None:
-    original = pmm_mlflow._without_autolog_wrappers(pm.find_MAP)
-
-    @functools.wraps(original)
-    def foreign(*args, **kwargs):
-        return original(*args, **kwargs)
-
-    pm.find_MAP = foreign
-    try:
-        autolog()
-
-        assert pm.find_MAP.__wrapped__ is foreign
-        assert pmm_mlflow._without_autolog_wrappers(pm.find_MAP) is foreign
-    finally:
-        pm.find_MAP = original
-
-
 def test_autolog_disable_switches_the_patches_off(mmm, toy_X, toy_y) -> None:
     autolog(disable=True)
 
@@ -1366,30 +1348,38 @@ def test_autolog_disable_switches_the_patches_off(mmm, toy_X, toy_y) -> None:
     assert artifacts == []
     assert params == {}
 
+    # The next autolog call re-enables logging.
+    autolog()
+    with mlflow.start_run() as run:
+        mmm.fit(toy_X, toy_y, draws=2, chains=1, tune=1)
+    assert (
+        pmm_mlflow._idata_artifact_name("netcdf")
+        in get_run_data(run.info.run_id).artifacts
+    )
 
-@pytest.mark.parametrize(
-    ("owner", "name"),
-    [(pm, "find_MAP"), (CLVModel, "fit"), (BassModel, "fit")],
-    ids=["find_MAP", "clv-fit", "bass-fit"],
-)
-def test_autolog_disable_passes_straight_through(monkeypatch, owner, name) -> None:
-    calls = []
 
-    def original(*args, **kwargs):
-        calls.append((args, kwargs))
-        return "result"
-
-    monkeypatch.setattr(owner, name, original)
-    autolog()  # wraps `original`
+@pytest.mark.parametrize(("owner", "name"), list(_PRISTINE))
+def test_autolog_disable_restores_the_original_functions(owner, name) -> None:
     autolog(disable=True)
 
-    with mlflow.start_run() as run:
-        assert getattr(owner, name)(object()) == "result"
+    # Common mlflow behavior: disable reverts every patch, so the callables
+    # are exactly what they were before autologging was ever enabled.
+    assert getattr(owner, name) is _PRISTINE[(owner, name)]
 
-    assert len(calls) == 1
-    _, params, _, _, artifacts = get_run_data(run.info.run_id)
-    assert params == {}
-    assert artifacts == []
+
+def test_autolog_logging_failure_warns_and_returns_idata(caplog, bass_data) -> None:
+    # A duplicate key makes the config logging raise inside the fit patch:
+    # mlflow catches it, logs one warning, and the fit still returns idata,
+    # but nothing from that fit is logged.
+    with mlflow.start_run() as run, caplog.at_level(logging.WARNING):
+        mlflow.log_param("model_type", "other")
+        idata = BassModel(
+            sampler_config={"draws": 2, "chains": 1, "tune": 1, "nuts_sampler": "pymc"}
+        ).fit(data=bass_data, random_seed=42)
+
+    assert "mlflow_run_id" not in idata.attrs
+    assert _idata_artifact_name("netcdf") not in get_run_data(run.info.run_id).artifacts
+    assert "Encountered unexpected error during pymc autologging" in caplog.text
 
 
 def test_autolog_disable_skips_error_logging(bad_starting_point_model) -> None:
