@@ -1018,12 +1018,15 @@ class WindowedYearlyFourier(FourierBase):
         import numpy as np
 
         from pymc_marketing.mmm import WindowedYearlyFourier
+        from pymc_extras.prior import Prior
 
         seed = sum(map(ord, "WindowedYearly"))
         rng = np.random.default_rng(seed)
 
+        mu = np.array([0.5, 0, -0.25, 0, 0.25, 0])
+        dist = Prior("Laplace", mu=mu, b=0.15, dims="fourier")
         windowed = WindowedYearlyFourier(
-            n_order=3, start_date="11-01", end_date="02-28"
+            n_order=3, start_date="11-01", end_date="02-28", prior=dist
         )
         prior = windowed.sample_prior(random_seed=rng)
         curve = windowed.sample_curve(prior, use_dates=True)
