@@ -40,7 +40,7 @@ from pymc_extras.prior import (
     sample_prior,
 )
 from pytensor import function
-from pytensor.xtensor.type import as_xtensor
+from pytensor.xtensor.type import XTensorVariable, as_xtensor
 
 from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
 from pymc_marketing.mmm.builders.yaml import build_mmm_from_yaml
@@ -674,6 +674,51 @@ def test_masked_prior_create_likelihood_active_branch_suffix_and_broadcast(
         # Active positions are finite and not all zeros (given our observed has non-zeros)
         assert np.all(np.isfinite(eval_y[mask_vals]))
         assert np.any(eval_y[mask_vals] != 0.0)
+
+
+def test_masked_prior_create_likelihood_xtensor_xdist():
+    """An xtensor mu in a different dim order is laid out over the mask dims.
+
+    ``xdist=True`` callers (such as ``MMM.build_model``) hand over xtensor
+    variables whose axis order need not match the mask's; the active subset
+    must still be the masked cells, and the returned Deterministic is an
+    xtensor over the full mask dims.
+    """
+    coords = {
+        "date": pd.date_range("2024-01-01", periods=3, freq="D"),
+        "country": ["CO", "VE"],
+    }
+    mask_vals = np.array(
+        [
+            [True, False],
+            [True, True],
+            [False, True],
+        ]
+    )
+    mask = xr.DataArray(mask_vals, dims=["date", "country"], coords=coords)
+    like = Prior(
+        "Normal",
+        sigma=Prior("HalfNormal", sigma=1),
+        dims=("date", "country"),
+    )
+    observed = xr.DataArray(
+        np.arange(mask_vals.size, dtype=float).reshape(mask_vals.shape),
+        dims=["date", "country"],
+        coords=coords,
+    )
+
+    with pm.Model(coords=coords) as model:
+        mu = Prior("Normal", mu=0, sigma=1, dims=("country", "date")).create_variable(
+            "mu", xdist=True
+        )
+        result = MaskedPrior(like, mask).create_likelihood_variable(
+            "y", mu=mu, observed=observed, xdist=True
+        )
+
+        assert "y_active" in model.named_vars
+        assert len(model.coords["non_null_dims:date_country"]) == int(mask_vals.sum())
+        assert isinstance(result, XTensorVariable)
+        assert tuple(result.dims) == ("date", "country")
 
 
 def test_special_prior_serialization_round_trip():

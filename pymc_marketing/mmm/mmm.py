@@ -300,7 +300,7 @@ from pymc_marketing.serialization import (
     SerializationError,
     serialization,
 )
-from pymc_marketing.special_priors import LogNormalPrior
+from pymc_marketing.special_priors import LogNormalPrior, MaskedPrior
 from pymc_marketing.version import __version__
 
 if TYPE_CHECKING:
@@ -656,7 +656,12 @@ class MMM(RegressionModelBuilder):
         Additional panel dimensions for the model (e.g. ``("geo",)``).
         One categorical column per dimension must be present in the dataset.
         Data must be rectangular across these dimensions (i.e. the same
-        dates for every combination).
+        dates for every combination).  Cells that do not exist yet (a geo
+        that launches late, a brand that enters mid-panel) can be excluded
+        from the likelihood by wrapping it in
+        :class:`~pymc_marketing.special_priors.MaskedPrior` with a boolean
+        mask over ``("date", *dims)``; the grid stays rectangular, but only
+        the active cells are observed or enter the scaling statistics.
     scaling : Scaling or dict or None
         Scaling methods for the target variable and the marketing channels.
         Defaults to ``DataDerivedScaling(method="max")`` for both, a signed
@@ -2306,6 +2311,7 @@ class MMM(RegressionModelBuilder):
             target_column=self.target_column,
         ).fillna(0)
         self.xarray_dataset = self._reindex_custom_dims(self.xarray_dataset)
+        self._align_masked_likelihood()
 
         self.xarray_dataset[DatasetVar.CHANNEL] = self.xarray_dataset[
             DatasetVar.CHANNEL
@@ -2326,6 +2332,86 @@ class MMM(RegressionModelBuilder):
             dates = pd.DatetimeIndex(self.xarray_dataset.coords[Dim.DATE].values)
             self._time_index = xr.DataArray(np.arange(len(dates)), dims=(Dim.DATE,))
             self._time_resolution = (dates[1] - dates[0]).days
+
+    def _likelihood_mask(self) -> xr.DataArray | None:
+        """Return the mask of a masked likelihood, or ``None`` if unmasked."""
+        likelihood = self.model_config.get("likelihood")
+        if isinstance(likelihood, MaskedPrior):
+            return likelihood.mask
+        return None
+
+    def _align_masked_likelihood(self) -> None:
+        """Align a masked likelihood's mask to the data coordinates.
+
+        The masked likelihood subsets its inputs positionally, so its mask
+        must be laid out ``("date", *dims)`` and its labels must be the
+        data's labels in the data's order.  Masks carrying coordinates are
+        reindexed by label (and rejected when a label set differs, instead
+        of silently misaligning cells); a mask without coordinates for a
+        dim is taken positionally, as deserialized masks are.
+        """
+        likelihood = self.model_config.get("likelihood")
+        if not isinstance(likelihood, MaskedPrior):
+            return
+
+        expected_dims = (Dim.DATE, *self.dims)
+        if tuple(likelihood.mask.dims) != expected_dims:
+            raise ValueError(
+                f"A masked likelihood in MMM must have mask dims "
+                f"{expected_dims!r} ('date' first, then the model dims); "
+                f"got {tuple(likelihood.mask.dims)!r}. Transpose the mask "
+                "(and give its inner prior the same dims) and rebuild."
+            )
+
+        mask = likelihood.mask
+        indexers: dict[str, Any] = {}
+        expected_shape: list[int] = []
+        for dim in expected_dims:
+            target_labels = self.xarray_dataset.coords[dim].values
+            expected_shape.append(len(target_labels))
+            if dim not in mask.coords:
+                continue
+            present_labels = mask.coords[dim].values
+            if dim == Dim.DATE:
+                present_cmp = pd.to_datetime(present_labels)
+                target_cmp = pd.to_datetime(target_labels)
+            else:
+                present_cmp = np.asarray(present_labels)
+                target_cmp = np.asarray(target_labels)
+            if len(present_cmp) != len(target_cmp) or set(present_cmp.tolist()) != set(
+                target_cmp.tolist()
+            ):
+                raise ValueError(
+                    f"The masked likelihood's mask labels for {dim!r} "
+                    f"({present_cmp.tolist()}) do not match the data labels "
+                    f"({target_cmp.tolist()}). The mask is aligned to the "
+                    "data's coordinates by label; fix the mismatch or drop "
+                    "the mask's coordinates to align positionally."
+                )
+            if not np.array_equal(np.asarray(present_cmp), np.asarray(target_cmp)):
+                indexers[dim] = target_labels
+
+        if tuple(mask.shape) != tuple(expected_shape):
+            raise ValueError(
+                f"The masked likelihood's mask has shape {tuple(mask.shape)} "
+                f"over dims {expected_dims!r}, but the data grid is "
+                f"{tuple(expected_shape)}. A mask without coordinates is "
+                "aligned positionally, so its shape must match the data grid."
+            )
+
+        if indexers:
+            mask = mask.reindex(indexers)
+            if bool(mask.isnull().any()):
+                raise ValueError(
+                    "Aligning the masked likelihood's mask to the data "
+                    "coordinates introduced missing cells; its labels do "
+                    "not match the data's."
+                )
+            self.model_config["likelihood"] = MaskedPrior(
+                likelihood.prior,
+                mask.astype(bool),
+                active_dim=likelihood.active_dim,
+            )
 
     @property
     def y(self) -> npt.NDArray[np.floating]:
@@ -2386,12 +2472,26 @@ class MMM(RegressionModelBuilder):
         """Compute and save scaling factors for channels and target."""
         self.scalers = xr.Dataset()
 
+        # A masked likelihood never observes the masked-out cells, so their
+        # values (commonly zero-filled, possibly anything) must not enter
+        # the scale statistics either.  Setting them NaN excludes them from
+        # the xarray reductions, which skip NaN by default.  The stored
+        # dataset itself is untouched: the graph reads it, and the masked
+        # cells' scaled values are discarded by the likelihood.
+        dataset = self.xarray_dataset
+        mask = self._likelihood_mask()
+        if mask is not None:
+            dataset = dataset.copy(deep=False)
+            for var in (DatasetVar.CHANNEL, DatasetVar.TARGET):
+                if var in dataset.data_vars:
+                    dataset[var] = dataset[var].where(mask, drop=False)
+
         self.scalers[DatasetVar.CHANNEL] = self._compute_scale_for_variable(
-            self.xarray_dataset[DatasetVar.CHANNEL],
+            dataset[DatasetVar.CHANNEL],
             self.scaling.channel,
         )
         self.scalers[DatasetVar.TARGET] = self._compute_scale_for_variable(
-            self.xarray_dataset[DatasetVar.TARGET],
+            dataset[DatasetVar.TARGET],
             self.scaling.target,
         )
 
@@ -2984,18 +3084,28 @@ class MMM(RegressionModelBuilder):
 
         likelihood = self.model_config["likelihood"]
         if DatasetVar.TARGET in self.xarray_dataset.data_vars:
+            # A masked likelihood observes only its active cells, so the
+            # target checks below run on those cells alone: inactive cells
+            # hold zero-filled (or arbitrary) values by construction.
+            target_values = self.xarray_dataset[DatasetVar.TARGET].values
+            likelihood_mask = self._likelihood_mask()
+            if likelihood_mask is not None and (
+                target_values.shape == likelihood_mask.shape
+            ):
+                target_values = target_values.ravel()[
+                    np.asarray(likelihood_mask.values, dtype=bool).ravel()
+                ]
             # Link-independent: every link and likelihood would fit an
             # infinite target as 0 after the clamp below.
-            _reject_infinite_target(self.xarray_dataset[DatasetVar.TARGET].values)
-            self._link_spec.validate_target(
-                self.xarray_dataset[DatasetVar.TARGET].values
-            )
+            _reject_infinite_target(target_values)
+            self._link_spec.validate_target(target_values)
             # LogNormalPrior observes the raw target on the strictly positive
             # support, which the link-level validate_target cannot know about.
-            if isinstance(likelihood, LogNormalPrior):
-                likelihood.validate_observed(
-                    self.xarray_dataset[DatasetVar.TARGET].values
-                )
+            inner_likelihood = (
+                likelihood.prior if isinstance(likelihood, MaskedPrior) else likelihood
+            )
+            if isinstance(inner_likelihood, LogNormalPrior):
+                inner_likelihood.validate_observed(target_values)
         LinkSpec.validate_likelihood_compatibility(self.link, likelihood)
 
         if self.link == LinkFunction.LOG and self.mu_effects:
