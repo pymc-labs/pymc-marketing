@@ -27,15 +27,8 @@ from xarray.indexes import PandasIndex
 from pymc_marketing.names.mmm import Var
 
 
-def _is_scalar_indexer(idx: Any) -> bool:
-    """Check whether an integer indexer reduces its dimension to a scalar."""
-    if isinstance(idx, slice | xr.Variable):
-        return False
-    return np.ndim(idx) == 0
-
-
 def _is_scalar_label(label: Any) -> bool:
-    """Check whether a label-based indexer selects a single position."""
+    """Check whether an indexer selects a single position."""
     return not isinstance(label, slice) and np.ndim(label) == 0
 
 
@@ -64,8 +57,9 @@ class OriginalScaleIndex(Index):
         curve.sel(channel="TV").sel(x=2500)
 
     ``"x"`` **slices and lists** may be combined with scale labels in a single
-    call — the scale dimensions are resolved first and the ``"x"`` label is
-    applied to the resolved spend axis:
+    call when that call resolves every scale dimension to a scalar — the scale
+    dimensions are resolved first and the ``"x"`` label is applied to the
+    resolved spend axis:
 
     .. code-block:: python
 
@@ -170,8 +164,8 @@ class OriginalScaleIndex(Index):
         options : dict, optional
             Must contain ``"channel_scale"``: an ``xr.DataArray`` with the per-channel
             scale factors and whatever dims apply. Scale-dim labels are aligned to
-            the data's own coordinates, and a scale-dim coordinate on the data with
-            labels ``channel_scale`` does not cover raises ``ValueError``.
+            the data's own coordinates, and a scale-dim label on the data that
+            ``channel_scale`` does not cover raises ``KeyError``.
 
         Returns
         -------
@@ -189,46 +183,14 @@ class OriginalScaleIndex(Index):
                 "OriginalScaleIndex requires 'channel_scale' in options. "
                 "Pass it via set_xindex(..., channel_scale=da)."
             )
-        channel_scale = cls._align_scale_to_data(channel_scale, variables)
+        # Reorder to the data's own coordinate labels: a ``channel_scale`` whose
+        # label order differs from the data's would otherwise flip which
+        # channel's data each selection returns. A scale-dim label on the data
+        # that ``channel_scale`` does not cover raises ``KeyError`` here.
+        channel_scale = channel_scale.sel(
+            {d: v.values for d, v in variables.items() if d in channel_scale.dims}
+        )
         return cls._from_x_and_scale(x_var.values, channel_scale)
-
-    @classmethod
-    def _align_scale_to_data(
-        cls,
-        channel_scale: xr.DataArray,
-        variables: dict[str, xr.Variable],
-    ) -> xr.DataArray:
-        """Align ``channel_scale`` to the data's own coordinate labels.
-
-        xarray aligns on labels, so a ``channel_scale`` whose label order
-        differs from the data's would otherwise flip which channel's data
-        each selection returns. Scale dimensions without a coordinate on the
-        data are left untouched.
-
-        Raises
-        ------
-        ValueError
-            If a scale-dim coordinate on the data has labels ``channel_scale``
-            does not cover.
-
-        """
-        for dim, var in variables.items():
-            if dim == "x" or dim not in channel_scale.dims:
-                continue
-            if dim not in channel_scale.coords:
-                continue
-            data_labels = pd.Index(np.asarray(var.values))
-            scale_labels = pd.Index(np.asarray(channel_scale.coords[dim].values))
-            if data_labels.equals(scale_labels):
-                continue
-            missing = data_labels.difference(scale_labels)
-            if len(missing):
-                raise ValueError(
-                    f"channel_scale is missing {dim} labels {list(missing)}; "
-                    f"it must cover every label on the data ({list(data_labels)})."
-                )
-            channel_scale = channel_scale.sel({dim: data_labels})
-        return channel_scale
 
     def create_variables(
         self,
@@ -239,10 +201,9 @@ class OriginalScaleIndex(Index):
         Parameters
         ----------
         variables : dict, optional
-            Variables already created by the caller. Entries for the dimensions
-            managed by this index are passed through unchanged, preserving any
-            ``attrs`` or dtype; missing entries are rebuilt from the underlying
-            coordinates.
+            Variables already created by the caller. Only their ``attrs`` are
+            borrowed: every entry is rebuilt from the underlying coordinates so
+            the labels always match the data after selections.
 
         Returns
         -------
@@ -254,10 +215,12 @@ class OriginalScaleIndex(Index):
         else:
             names = list(self._scale_dims)
         for name in names:
-            if variables is not None and name in variables:
-                result[name] = variables[name]
-            else:
-                result[name] = xr.Variable(name, self.x_original.coords[name].values)
+            old = (variables or {}).get(name)
+            result[name] = xr.Variable(
+                name,
+                self.x_original.coords[name].values,
+                attrs=None if old is None else old.attrs,
+            )
         return result
 
     def sel(
@@ -275,10 +238,11 @@ class OriginalScaleIndex(Index):
         :class:`~xarray.indexes.PandasIndex`.
 
         ``"x"`` labels are in the original (spend) domain. They are accepted
-        alongside scale labels as slices or lists, in which case the scale
-        dimensions are resolved first and the ``"x"`` label is applied to the
-        resolved axis. A scalar ``"x"`` label, or any ``"x"`` label with a scale
-        dimension still unresolved, raises :class:`NotImplementedError`.
+        alongside scale labels as slices or lists when the call resolves every
+        scale dimension to a scalar, in which case the scale dimensions are
+        resolved first and the ``"x"`` label is applied to the resolved axis.
+        A scalar ``"x"`` label, or any ``"x"`` label with a scale dimension
+        still unresolved, raises :class:`NotImplementedError`.
 
         Parameters
         ----------
@@ -303,50 +267,51 @@ class OriginalScaleIndex(Index):
                 f"OriginalScaleIndex does not support labels: {sorted(unknown)}"
             )
 
-        if x_labels:
-            if not scale_labels:
-                raise NotImplementedError(
-                    "OriginalScaleIndex cannot resolve an 'x' label while the "
-                    f"scale dimensions {list(self._scale_dims)} are unresolved: "
-                    "'x' labels are in the original (spend) domain, which differs "
-                    "per channel. Select the scale dimensions first, e.g. "
-                    ".sel(channel=...).sel(x=...) or .sel(channel=..., x=...)."
-                )
-            if any(_is_scalar_label(val) for val in x_labels.values()):
-                # A scalar 'x' label would reduce every managed dimension in one
-                # call; xarray then drops the index and the original-domain x
-                # coordinate cannot be carried over (it would silently fall back
-                # to the scaled value).
-                raise NotImplementedError(
-                    "OriginalScaleIndex cannot apply a scalar 'x' label in the "
-                    "same .sel() call as scale dimensions. Chain the selection "
-                    "instead: .sel(channel=...).sel(x=...) — or select an 'x' "
-                    "slice or list, which keeps the 'x' dimension."
-                )
+        if (
+            x_labels
+            and scale_labels
+            and any(_is_scalar_label(val) for val in x_labels.values())
+        ):
+            # A scalar 'x' label would reduce every managed dimension in one
+            # call; xarray then drops the index and the original-domain x
+            # coordinate cannot be carried over (it would silently fall back
+            # to the scaled value).
+            raise NotImplementedError(
+                "OriginalScaleIndex cannot apply a scalar 'x' label in the "
+                "same .sel() call as scale dimensions. Chain the selection "
+                "instead: .sel(channel=...).sel(x=...) — or select an 'x' "
+                "slice or list, which keeps the 'x' dimension."
+            )
 
         dim_indexers: dict = {}
-        if scale_labels:
-            for dim, val in scale_labels.items():
-                res = self._scale_indexes[dim].sel(
-                    {dim: val}, method=method, tolerance=tolerance
-                )
-                dim_indexers[dim] = res.dim_indexers[dim]
+        for dim, val in scale_labels.items():
+            res = self._scale_indexes[dim].sel(
+                {dim: val}, method=method, tolerance=tolerance
+            )
+            dim_indexers[dim] = res.dim_indexers[dim]
 
-            selected = self.x_original.isel(dim_indexers)
-            remaining = [d for d in self._scale_dims if d in selected.dims]
-
-            if remaining:
-                return IndexSelResult(
-                    dim_indexers=dim_indexers,
-                    indexes={
-                        "x": OriginalScaleIndex(selected),
-                        **{d: OriginalScaleIndex(selected) for d in remaining},
-                    },
+        selected = self.x_original.isel(dim_indexers)
+        remaining = [d for d in self._scale_dims if d in selected.dims]
+        if remaining:
+            if x_labels:
+                raise NotImplementedError(
+                    "OriginalScaleIndex cannot resolve an 'x' label while the scale "
+                    f"dimensions {remaining} are unresolved: 'x' labels are in the "
+                    "original (spend) domain, which differs per channel. Reduce them "
+                    "to scalars first, e.g. .sel(channel='TV', x=slice(...))."
                 )
-        else:
-            selected = self.x_original
+            return IndexSelResult(
+                dim_indexers=dim_indexers,
+                indexes={
+                    "x": OriginalScaleIndex(selected),
+                    **{d: OriginalScaleIndex(selected) for d in remaining},
+                },
+            )
 
         # All scale dims resolved: selected is 1-D over the original-domain axis
+        if "x" not in selected.dims:
+            return IndexSelResult(dim_indexers=dim_indexers)
+
         spend = np.asarray(selected.values)
         spend_index = PandasIndex(pd.Index(spend), "x")
 
@@ -358,12 +323,18 @@ class OriginalScaleIndex(Index):
                 dim_indexers=dim_indexers,
                 variables={"x": xr.Variable("x", spend[x_pos])},
                 indexes={"x": PandasIndex(pd.Index(spend[x_pos]), "x")},
+                # The scale dims are gone; tell xarray to drop their index entry
+                # instead of leaving it attached to the surviving coordinate.
+                drop_indexes=list(self._scale_dims),
             )
 
         return IndexSelResult(
             dim_indexers=dim_indexers,
             variables={"x": xr.Variable("x", spend)},
             indexes={"x": spend_index},
+            # See the scalar-x branch above: without this, xarray keeps the old
+            # multi-dim index registered on the scale-dim coordinates.
+            drop_indexes=list(self._scale_dims),
         )
 
     def isel(self, indexers: dict) -> OriginalScaleIndex | PandasIndex | None:
@@ -386,6 +357,8 @@ class OriginalScaleIndex(Index):
         x_idx = indexers.get("x", slice(None))
         scale_indexers = {d: indexers[d] for d in self._scale_dims if d in indexers}
         all_indexers = {"x": x_idx, **scale_indexers}
+        if "x" not in self.x_original.dims:
+            all_indexers.pop("x")
 
         for dim, idx in all_indexers.items():
             if isinstance(idx, xr.Variable) and idx.dims != (dim,):
@@ -400,7 +373,7 @@ class OriginalScaleIndex(Index):
             if "x" in selected.dims:
                 return PandasIndex(pd.Index(selected.values), "x")
             return None
-        if _is_scalar_indexer(x_idx):
+        if _is_scalar_label(x_idx):
             # 'x' reduced to a scalar position: keep managing only the scale
             # dims; the scalar x coordinate is carried by positional indexing.
             selected = selected.drop_vars("x")
@@ -415,5 +388,5 @@ class OriginalScaleIndex(Index):
     def __repr__(self) -> str:  # noqa: D105
         return (
             f"OriginalScaleIndex(scale_dims={list(self._scale_dims)}, "
-            f"n_x={self.x_original.sizes['x']})"
+            f"n_x={self.x_original.sizes.get('x')})"
         )
