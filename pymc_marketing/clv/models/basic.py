@@ -281,6 +281,16 @@ class CLVModel(ModelBuilder):
         if modeling_data is None or getattr(self, "data", None) is None:
             return super().create_fit_data_group()
         customer_part = self.data.set_index(Col.CUSTOMER_ID).to_xarray()  # type: ignore[attr-defined]
+        # The modeling dataset may carry a customer variable as a
+        # coordinate where the customer part has it as a data variable;
+        # xr.merge cannot reconcile the two forms, so normalize first.
+        as_data_vars = [
+            name
+            for name in modeling_data.coords
+            if name in customer_part.data_vars and name not in modeling_data.data_vars
+        ]
+        if as_data_vars:
+            modeling_data = modeling_data.reset_coords(as_data_vars, drop=False)
         return xr.merge([customer_part, modeling_data], compat="no_conflicts")
 
     def fit_summary(self, **kwargs):
