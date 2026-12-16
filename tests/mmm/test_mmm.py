@@ -15,6 +15,10 @@ import copy
 import io
 import json
 import os
+import shutil
+import subprocess
+import sys
+import tarfile
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -79,7 +83,7 @@ from pymc_marketing.mmm.scaling import (
 from pymc_marketing.mmm.transformers import ConvMode
 from pymc_marketing.model_builder import DifferentModelError
 from pymc_marketing.serialization import serialization
-from pymc_marketing.special_priors import LogNormalPrior
+from pymc_marketing.special_priors import LogNormalPrior, MaskedPrior
 
 
 @pytest.fixture
@@ -11358,3 +11362,440 @@ def test_cost_per_target_persistence_object_selectors(
         np.testing.assert_allclose(
             loaded_grad(p), original_grad(p), rtol=1e-11, atol=1e-8
         )
+
+
+# ---------------------------------------------------------------------------
+# Masked (unbalanced-panel) likelihoods
+#
+# The panel grid stays rectangular, but a MaskedPrior likelihood observes only
+# the active cells: a geo that launches late, or a brand that enters a geo
+# panel mid-way, contributes no observation for its pre-launch cells instead
+# of a fitted zero.
+# ---------------------------------------------------------------------------
+
+MASKED_DATES = pd.date_range("2025-01-06", periods=4, freq="W-MON")
+MASKED_GEOS = ["A", "B"]
+# Geo A is observed in weeks 1-3, geo B in weeks 2-4 (staggered entry).
+MASKED_MASK_VALS = np.array(
+    [
+        [True, False],
+        [True, True],
+        [True, True],
+        [False, True],
+    ]
+)
+
+MASKED_SPEND = {
+    ("A", 0): (100, 80),
+    ("A", 1): (120, 70),
+    ("A", 2): (90, 95),
+    ("A", 3): (110, 85),
+    ("B", 0): (95, 75),
+    ("B", 1): (80, 60),
+    ("B", 2): (95, 75),
+    ("B", 3): (85, 65),
+}
+MASKED_TARGET = {
+    ("A", 0): 230,
+    ("A", 1): 260,
+    ("A", 2): 220,
+    ("A", 3): 240,
+    ("B", 0): 215,
+    ("B", 1): 200,
+    ("B", 2): 240,
+    ("B", 3): 215,
+}
+
+
+def _masked_panel_mask(geo_order=MASKED_GEOS) -> xr.DataArray:
+    order = [MASKED_GEOS.index(geo) for geo in geo_order]
+    return xr.DataArray(
+        MASKED_MASK_VALS[:, order],
+        dims=("date", "geo"),
+        coords={"date": MASKED_DATES, "geo": list(geo_order)},
+    )
+
+
+def _masked_panel_frame(
+    *, garbage_masked_cells: bool = False, garbage_spend: bool = False
+) -> pd.DataFrame:
+    """Panel frame over observed cells, or the full grid with masked garbage.
+
+    Garbage rows carry zero spend (as absent rows do after zero-filling), so
+    only their target is garbage unless ``garbage_spend`` is set; spend in a
+    masked cell legitimately carries into later active cells via adstock.
+    """
+    rows = []
+    for geo in MASKED_GEOS:
+        for week, date in enumerate(MASKED_DATES):
+            active = MASKED_MASK_VALS[week, MASKED_GEOS.index(geo)]
+            if not active and not garbage_masked_cells:
+                continue
+            c1, c2 = MASKED_SPEND[(geo, week)] if active else (0, 0)
+            if not active and garbage_spend:
+                c1, c2 = 99999, 99999
+            rows.append(
+                {
+                    "date": date,
+                    "geo": geo,
+                    "C1": c1,
+                    "C2": c2,
+                    "y": MASKED_TARGET[(geo, week)] if active else 100000,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _masked_panel_mmm(mask: xr.DataArray) -> MMM:
+    return MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        dims=("geo",),
+        model_config={
+            "likelihood": MaskedPrior(
+                Prior(
+                    "Normal",
+                    sigma=Prior("HalfNormal", sigma=2),
+                    dims=("date", "geo"),
+                ),
+                mask,
+            )
+        },
+    )
+
+
+def _masked_panel_logp_at(mmm: MMM, point: dict) -> float:
+    return float(np.asarray(mmm.model.compile_logp()(point)).ravel()[0])
+
+
+def test_masked_likelihood_builds_without_response_scale_warning():
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    assert not any("response-scale" in str(w.message) for w in caught)
+    assert "y_active" in mmm.model.named_vars
+    active_coord = next(
+        name for name in mmm.model.coords if name.startswith("non_null_dims:")
+    )
+    assert len(mmm.model.coords[active_coord]) == int(MASKED_MASK_VALS.sum())
+
+
+def test_masked_cells_do_not_affect_logp_or_scales():
+    clean = _masked_panel_mmm(_masked_panel_mask())
+    df = _masked_panel_frame()
+    clean.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    garbage = _masked_panel_mmm(_masked_panel_mask())
+    df_garbage = _masked_panel_frame(garbage_masked_cells=True)
+    garbage.build_model(df_garbage.drop(columns="y"), df_garbage["y"].rename("y"))
+
+    point = clean.model.initial_point()
+    assert _masked_panel_logp_at(garbage, point) == _masked_panel_logp_at(clean, point)
+    xr.testing.assert_equal(garbage.scalers["_target"], clean.scalers["_target"])
+    xr.testing.assert_equal(garbage.scalers["_channel"], clean.scalers["_channel"])
+
+
+def test_masked_spend_does_not_affect_scales():
+    clean = _masked_panel_mmm(_masked_panel_mask())
+    df = _masked_panel_frame()
+    clean.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    garbage = _masked_panel_mmm(_masked_panel_mask())
+    df_garbage = _masked_panel_frame(garbage_masked_cells=True, garbage_spend=True)
+    garbage.build_model(df_garbage.drop(columns="y"), df_garbage["y"].rename("y"))
+
+    xr.testing.assert_equal(garbage.scalers["_target"], clean.scalers["_target"])
+    xr.testing.assert_equal(garbage.scalers["_channel"], clean.scalers["_channel"])
+
+
+def test_mask_label_order_is_aligned_by_label():
+    canonical = _masked_panel_mmm(_masked_panel_mask())
+    df = _masked_panel_frame()
+    canonical.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    reversed_mask = _masked_panel_mmm(_masked_panel_mask(geo_order=["B", "A"]))
+    reversed_mask.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    point = canonical.model.initial_point()
+    assert _masked_panel_logp_at(reversed_mask, point) == _masked_panel_logp_at(
+        canonical, point
+    )
+
+
+def test_mask_unknown_label_raises():
+    df = _masked_panel_frame()
+    mask = xr.DataArray(
+        MASKED_MASK_VALS,
+        dims=("date", "geo"),
+        coords={"date": MASKED_DATES, "geo": ["A", "C"]},
+    )
+    mmm = _masked_panel_mmm(mask)
+    with pytest.raises(ValueError, match="do not match the data labels"):
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
+def test_mask_wrong_dim_order_raises():
+    df = _masked_panel_frame()
+    mask = xr.DataArray(
+        MASKED_MASK_VALS.T,
+        dims=("geo", "date"),
+        coords={"geo": MASKED_GEOS, "date": MASKED_DATES},
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        dims=("geo",),
+        model_config={
+            "likelihood": MaskedPrior(
+                Prior(
+                    "Normal",
+                    sigma=Prior("HalfNormal", sigma=2),
+                    dims=("geo", "date"),
+                ),
+                mask,
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="must have mask dims"):
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
+def test_new_brand_panel_builds_with_staggered_entry():
+    dates = MASKED_DATES[:3]
+    geos = ["A", "B"]
+    brands = ["old", "new"]
+    # The new brand enters geo A in week 2 and geo B in week 3.
+    observed = np.array(
+        [
+            [[True, False], [True, False]],
+            [[True, True], [True, False]],
+            [[True, True], [True, True]],
+        ]
+    )  # (date, geo, brand)
+    mask = xr.DataArray(
+        observed,
+        dims=("date", "geo", "brand"),
+        coords={"date": dates, "geo": geos, "brand": brands},
+    )
+
+    rows = []
+    for week, date in enumerate(dates):
+        for gi, geo in enumerate(geos):
+            for bi, brand in enumerate(brands):
+                if not observed[week, gi, bi]:
+                    continue
+                rows.append(
+                    {
+                        "date": date,
+                        "geo": geo,
+                        "brand": brand,
+                        "C1": 100 + 10 * week + gi,
+                        "C2": 80 + 5 * week + bi,
+                        "y": 200 + 10 * week + gi + bi,
+                    }
+                )
+    df = pd.DataFrame(rows)
+
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        dims=("geo", "brand"),
+        model_config={
+            "likelihood": MaskedPrior(
+                Prior(
+                    "Normal",
+                    sigma=Prior("HalfNormal", sigma=2),
+                    dims=("date", "geo", "brand"),
+                ),
+                mask,
+            )
+        },
+    )
+    mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    assert "y_active" in mmm.model.named_vars
+    active_coord = next(
+        name for name in mmm.model.coords if name.startswith("non_null_dims:")
+    )
+    assert len(mmm.model.coords[active_coord]) == int(observed.sum())
+
+
+def test_mock_fit_posterior_predictive_and_contributions():
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    full_grid = _masked_panel_frame(garbage_masked_cells=True)
+    mmm.sample_posterior_predictive(full_grid.drop(columns="y"))
+    posterior_predictive = mmm.idata.posterior_predictive
+    assert "y_active" in posterior_predictive.data_vars
+
+    contributions = mmm.summary.contributions()
+    assert not contributions.empty
+
+
+def test_save_load_roundtrip_preserves_masked_likelihood(tmp_path):
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    path = tmp_path / "masked_mmm.nc"
+    mmm.save(path)
+    loaded = MMM.load(path)
+
+    assert "y_active" in loaded.model.named_vars
+    mask = loaded._likelihood_mask()
+    assert mask is not None
+    assert tuple(mask.dims) == ("date", "geo")
+    assert int(np.asarray(mask.values, dtype=bool).sum()) == int(MASKED_MASK_VALS.sum())
+
+
+def _graph_signature_json() -> str:
+    """Subprocess script that builds the small standard model and dumps its graph."""
+    return r"""
+import json
+
+import numpy as np
+import pandas as pd
+
+import pymc_marketing
+from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
+from pymc_marketing.mmm.mmm import MMM
+
+dates = pd.date_range("2025-01-06", periods=6, freq="W-MON")
+rows = []
+for geo in ["A", "B"]:
+    for week, date in enumerate(dates):
+        rows.append(
+            {
+                "date": date,
+                "geo": geo,
+                "C1": 100.0 + 10 * week + (0 if geo == "A" else 7),
+                "C2": 80.0 + 5 * week + (0 if geo == "A" else 3),
+                "y": 200.0 + 12 * week + (0 if geo == "A" else 15),
+            }
+        )
+df = pd.DataFrame(rows)
+mmm = MMM(
+    date_column="date",
+    channel_columns=["C1", "C2"],
+    adstock=GeometricAdstock(l_max=2),
+    saturation=LogisticSaturation(),
+    dims=("geo",),
+)
+mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+point = mmm.model.initial_point()
+logp = mmm.model.compile_logp()(point)
+print(
+    "GRAPH_SIGNATURE:"
+    + json.dumps(
+        {
+            "package": pymc_marketing.__file__,
+            "named_vars": list(mmm.model.named_vars),
+            "deterministics": [d.name for d in mmm.model.deterministics],
+            "logp": float(np.asarray(logp).ravel()[0]),
+            "initial_point": {
+                k: np.asarray(v).ravel().tolist() for k, v in point.items()
+            },
+        }
+    )
+)
+"""
+
+
+def _run_git(*args: str) -> subprocess.CompletedProcess:
+    """Run ``git`` in the repository, with bytes stdout (archives are binary)."""
+    repo_root = Path(__file__).resolve().parents[2]
+    git = shutil.which("git")
+    assert git is not None, "git is required to compare against the pre-feature code"
+    return subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [git, *args], cwd=repo_root, capture_output=True
+    )
+
+
+def test_unmasked_model_graph_is_invariant_to_the_masked_likelihood_feature(
+    tmp_path,
+):
+    """A standard MMM (no mask) builds the exact graph it built pre-feature.
+
+    The masked-likelihood feature changed how ``MMM.build_model`` aligns the
+    likelihood mask and which cells enter the scaling statistics.  Those
+    changes must be invisible when no mask is given: an unmasked model has to
+    produce the same named variables in the same order, the same
+    deterministics, and the same point-wise logp values as the pre-feature
+    code, so the feature is purely additive for existing models.
+
+    The pre-feature build path is reconstructed from the parent of the commit
+    that introduced ``tests/mmm/test_masked_likelihood.py`` via ``git archive``
+    into a temporary tree, and the model is built there in a subprocess with a
+    fixed dataset.  The test skips when that commit is not available, e.g. in
+    a shallow CI checkout.
+    """
+    feature = _run_git(
+        "log",
+        "--diff-filter=A",
+        "--format=%H",
+        "-1",
+        "--",
+        "tests/mmm/test_masked_likelihood.py",
+    )
+    feature_sha = feature.stdout.decode().strip()
+    if feature.returncode != 0 or not feature_sha:
+        pytest.skip("the commit that added the masked-likelihood tests is not found")
+    base = _run_git("rev-parse", f"{feature_sha}^")
+    if base.returncode != 0:
+        pytest.skip("the pre-feature commit object is unavailable (shallow checkout)")
+
+    legacy = tmp_path / "legacy_pymc_marketing"
+    legacy.mkdir()
+    archive = _run_git("archive", base.stdout.decode().strip(), "pymc_marketing")
+    assert archive.returncode == 0, archive.stderr
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        tar.extractall(legacy, filter="data")
+
+    env = dict(os.environ, PYTHONPATH=str(legacy))
+    proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [sys.executable, "-c", _graph_signature_json()],
+        cwd=legacy,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert proc.returncode == 0, proc.stderr
+    prefix = "GRAPH_SIGNATURE:"
+    line = next(line for line in proc.stdout.splitlines() if line.startswith(prefix))
+    legacy_signature = json.loads(line[len(prefix) :])
+    # The subprocess must have built the model on the extracted legacy tree,
+    # not on the installed package.
+    assert str(legacy) in legacy_signature["package"]
+
+    current = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [sys.executable, "-c", _graph_signature_json()],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert current.returncode == 0, current.stderr
+    line = next(line for line in current.stdout.splitlines() if line.startswith(prefix))
+    current_signature = json.loads(line[len(prefix) :])
+    assert str(legacy) not in current_signature["package"]
+
+    assert current_signature["named_vars"] == legacy_signature["named_vars"]
+    assert current_signature["deterministics"] == legacy_signature["deterministics"]
+    assert current_signature["logp"] == legacy_signature["logp"]
+    assert current_signature["initial_point"] == legacy_signature["initial_point"]
