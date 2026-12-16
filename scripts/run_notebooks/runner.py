@@ -43,48 +43,38 @@ Run notebooks from index 2 to 5 (3rd to 5th notebook) in notebooks/mmm directory
 ```terminal
 python scripts/run_notebooks/runner.py --notebooks mmm --start-idx 2 --end-idx 5
 ```
+
+Print the notebooks a selection resolves to, without running them:
+
+```terminal
+python scripts/run_notebooks/runner.py --notebooks mmm --list
+```
 """
-
-# Monkey-patch nbclient to handle display_id=None for widget updates.
-# This fixes an issue where ipywidgets/tqdm progress bars cause
-# "assert display_id is not None" errors in nbclient.
-import nbclient.client
-
-_original_output = nbclient.client.NotebookClient.output
-
-
-def _patched_output(self, outs, msg, display_id, cell_index):
-    """Patched output method that catches assertion errors from widget updates."""
-    try:
-        return _original_output(self, outs, msg, display_id, cell_index)
-    except AssertionError:
-        # Silently skip messages that cause display_id assertion errors
-        # (typically from ipywidgets/tqdm progress bar updates)
-        return None
-
-
-nbclient.client.NotebookClient.output = _patched_output
 
 import argparse
 import logging
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import gettempdir
 from typing import TypedDict
 from uuid import uuid4
 
-import papermill
+import nbclient
+import nbformat
 from joblib import Parallel, delayed
+from nbclient.exceptions import CellExecutionError
 from nbformat.notebooknode import NotebookNode
-from papermill.iorw import load_notebook_node, write_ipynb
 
 HERE = Path(__file__).parent
 
 KERNEL_NAME: str = "python3"
 DOC_SOURCE = Path("docs/source")
 NOTEBOOKS_PATH = DOC_SOURCE / "notebooks"
-_NOTEBOOKS: list[Path] = list(NOTEBOOKS_PATH.glob("*/*.ipynb"))
-_NOTEBOOKS.append(DOC_SOURCE / "guide" / "benefits" / "model_deployment.ipynb")
-_NOTEBOOKS.append(DOC_SOURCE / "guide" / "mmm" / "mmm_learning_path.ipynb")
+
+# Guide notebooks live outside `notebooks/` but are rendered on the website
+GUIDE_NOTEBOOKS: list[Path] = [
+    DOC_SOURCE / "guide" / "benefits" / "model_deployment.ipynb",
+    DOC_SOURCE / "guide" / "mmm" / "mmm_learning_path.ipynb",
+]
 
 # Notebooks to exclude from testing (relative to repo root)
 BLACKLIST: set[str] = {
@@ -102,7 +92,25 @@ def filter_blacklist(notebooks: list[Path]) -> list[Path]:
     return [nb for nb in notebooks if str(nb) not in BLACKLIST]
 
 
-NOTEBOOKS: list[Path] = filter_blacklist(_NOTEBOOKS)
+def filter_dev_notebooks(notebooks: list[Path]) -> list[Path]:
+    """Remove dev drafts, which are not part of the rendered website."""
+    return [nb for nb in notebooks if "dev" not in nb.parts[:-1]]
+
+
+def discover_notebooks() -> list[Path]:
+    """All website notebooks the runner could test, before exclusions.
+
+    Searches recursively so notebooks in new subdirectories are picked up,
+    unlike the previous one-level glob that silently skipped `dev/`.
+    """
+    notebooks = [
+        nb
+        for nb in NOTEBOOKS_PATH.rglob("*.ipynb")
+        if ".ipynb_checkpoints" not in nb.parts
+    ]
+    notebooks.extend(GUIDE_NOTEBOOKS)
+    return filter_dev_notebooks(sorted(notebooks))
+
 
 INJECTED_CODE_FILE = HERE / "injected.py"
 INJECTED_CODE = INJECTED_CODE_FILE.read_text()
@@ -120,7 +128,7 @@ def generate_random_id() -> str:
 
 
 def clear_cell_outputs(cells: list) -> None:
-    """Clear all outputs from cells to avoid widget state issues with nbclient."""
+    """Clear saved outputs from cells so stale widget state is not replayed."""
     for cell in cells:
         if cell.get("cell_type") == "code":
             cell["outputs"] = []
@@ -128,8 +136,8 @@ def clear_cell_outputs(cells: list) -> None:
 
 
 def inject_pymc_sample_mock_code(cells: list) -> None:
-    # Clear outputs first to avoid nbclient display_id assertion errors
-    # caused by saved widget state from ipywidgets/tqdm progress bars
+    # Clear outputs first so saved widget state from ipywidgets/tqdm
+    # progress bars is not replayed
     clear_cell_outputs(cells)
 
     cells.insert(
@@ -145,29 +153,45 @@ def inject_pymc_sample_mock_code(cells: list) -> None:
     )
 
 
+# Per-cell execution cap in seconds. Bounds a hung kernel instead of
+# letting it stall the job until CI reaps it. Generous against the
+# slowest legit cells (the mocked MMM cross-validation loops run a few
+# minutes per cell).
+CELL_TIMEOUT_SECONDS: int = 900
+
+
+def execute_notebook(nb, notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
+    """Execute an in-memory notebook with nbclient, in the notebook's directory."""
+    # store_widget_state stays at its default (True): setting it to False
+    # crashes nbclient 0.11 on widget updates (KeyError in the widget
+    # output hook, which assumes widget_state was populated)
+    client = nbclient.NotebookClient(
+        nb,
+        kernel_name=kernel_name,
+        timeout=CELL_TIMEOUT_SECONDS,
+        resources={"metadata": {"path": str(notebook_path.parent)}},
+    )
+    try:
+        client.execute()
+    except CellExecutionError:
+        # Keep the partially executed notebook (outputs up to the failing
+        # cell) for debugging; nbclient mutates the node in place
+        # gettempdir() returns str, so wrap it for the / operator
+        failed_path = Path(gettempdir()) / f"failed-{notebook_path.name}"
+        nbformat.write(nb, failed_path)
+        logging.error(f"Partially executed notebook written to {failed_path}")
+        raise
+
+
 def mock_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
-    nb = load_notebook_node(str(notebook_path))
+    nb = nbformat.read(notebook_path, as_version=4)
     inject_pymc_sample_mock_code(nb.cells)
-    with NamedTemporaryFile(suffix=".ipynb") as f:
-        write_ipynb(nb, f.name)
-        desc = f"Mocked {notebook_path.name}"
-        papermill.execute_notebook(
-            input_path=f.name,
-            output_path=None,
-            progress_bar=dict(desc=desc),
-            kernel_name=kernel_name,
-            cwd=notebook_path.parent,
-        )
+    execute_notebook(nb, notebook_path, kernel_name=kernel_name)
 
 
 def actual_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
-    papermill.execute_notebook(
-        input_path=notebook_path,
-        output_path=None,
-        kernel_name=kernel_name,
-        progress_bar={"desc": f"Running {notebook_path.name}"},
-        cwd=notebook_path.parent,
-    )
+    nb = nbformat.read(notebook_path, as_version=4)
+    execute_notebook(nb, notebook_path, kernel_name=kernel_name)
 
 
 def run_notebook(
@@ -200,7 +224,7 @@ def run_parameters(
     return [to_mock(notebook_path) for notebook_path in notebook_paths]
 
 
-def parse_args():
+def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description="Run notebooks.")
     parser.add_argument(
         "--notebooks",
@@ -233,12 +257,17 @@ def parse_args():
         help=f"Jupyter kernel name to use (default: {KERNEL_NAME}).",
     )
     parser.add_argument(
+        "--list",
+        action="store_true",
+        help="Print the resolved notebooks, one per line, and exit.",
+    )
+    parser.add_argument(
         "--parallel/no-parallel",
         dest="parallel",
         action="store_true",
         default=False,
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def expand_directories(notebooks):
@@ -257,25 +286,36 @@ def expand_directories(notebooks):
     return expanded
 
 
+def select_notebooks(
+    notebooks: list[str | Path] | None = None,
+    exclude_dirs: list[str] | None = None,
+    start_idx: int = 0,
+    end_idx: int | None = None,
+) -> list[Path]:
+    """Resolve a CLI-style selection to the final list of notebooks to run."""
+    to_run = [Path(nb) for nb in notebooks] if notebooks else discover_notebooks()
+    to_run = expand_directories(to_run)
+    to_run = filter_blacklist(to_run)
+    to_run = filter_dev_notebooks(to_run)
+    if exclude_dirs:
+        excluded_paths = {NOTEBOOKS_PATH / directory for directory in exclude_dirs}
+        to_run = [nb for nb in to_run if nb.parent not in excluded_paths]
+    return sorted(to_run)[start_idx:end_idx]
+
+
 if __name__ == "__main__":
-    notebooks_to_run = NOTEBOOKS
-
     args = parse_args()
-    if args.notebooks:
-        notebooks_to_run = [Path(notebook) for notebook in args.notebooks]
+    notebooks_to_run = select_notebooks(
+        notebooks=args.notebooks,
+        exclude_dirs=args.exclude_dirs,
+        start_idx=args.start_idx,
+        end_idx=args.end_idx,
+    )
 
-    notebooks_to_run = expand_directories(notebooks_to_run)
-    notebooks_to_run = filter_blacklist(notebooks_to_run)
-
-    if args.exclude_dirs:
-        excluded_paths = {NOTEBOOKS_PATH / directory for directory in args.exclude_dirs}
-        notebooks_to_run = [
-            nb for nb in notebooks_to_run if nb.parent not in excluded_paths
-        ]
-
-    notebooks_to_run = sorted(notebooks_to_run)
-
-    notebooks_to_run = notebooks_to_run[args.start_idx : args.end_idx]
+    if args.list:
+        for notebook in notebooks_to_run:
+            print(notebook)
+        raise SystemExit(0)
 
     def parallel_run():
         return Parallel(n_jobs=-1)(
