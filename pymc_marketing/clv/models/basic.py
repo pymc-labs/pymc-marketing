@@ -19,6 +19,7 @@ from typing import Any
 
 import arviz as az
 import narwhals.stable.v2 as nw
+import numpy as np
 import xarray as xr
 from narwhals.stable.v2.typing import IntoFrame
 from pydantic import ConfigDict, InstanceOf, validate_call
@@ -292,7 +293,11 @@ class CLVModel(ModelBuilder):
             if name in customer_part.data_vars
             and name not in modeling_data.data_vars
             and modeling_data[name].dims == customer_part[name].dims
-            and bool((modeling_data[name].values == customer_part[name].values).all())
+            and np.array_equal(
+                modeling_data[name].values,
+                customer_part[name].values,
+                equal_nan=True,
+            )
         ]
         if agreeing:
             customer_part = customer_part.drop_vars(agreeing)
