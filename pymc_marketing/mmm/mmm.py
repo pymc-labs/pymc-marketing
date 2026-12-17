@@ -5525,7 +5525,9 @@ class MMM(RegressionModelBuilder):
             raise NotImplementedError(
                 f"Total-effect {calibration} needs every path from channel spend "
                 f"to mu to be deterministic, but it passes through the random "
-                f"variable(s) {names}. Write a mediator as a deterministic "
+                f"variable(s) {names}. The counterfactual recomputes mu from all "
+                "of the channel data, so this also applies to a channel the "
+                "variable does not depend on. Write a mediator as a deterministic "
                 "function of spend plus a noise term that does not depend on "
                 "spend, or calibrate with paths='direct'."
             )
@@ -5887,7 +5889,9 @@ class MMM(RegressionModelBuilder):
           from the model (``mmm.channel_data_scaled`` or
           ``mmm.scaled_channel``) in such an effect.
         * Every path from spend to ``mu`` has to be deterministic.  A mediator
-          written ``Normal(f(spend), sigma)`` is refused.
+          written ``Normal(f(spend), sigma)`` is refused, also for a channel
+          it does not read, because the counterfactual recomputes ``mu`` from
+          all of the channel data.
         * The calibration constrains the sum of the paths.  How the sum splits
           between the direct and the mediated path is set by the mediator's
           own likelihood when the mediator is observed, and by the priors
