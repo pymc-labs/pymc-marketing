@@ -33,7 +33,12 @@ from pymc_marketing.mmm.additive_effect import (
 )
 from pymc_marketing.mmm.components.adstock import GeometricAdstock
 from pymc_marketing.mmm.components.saturation import LogisticSaturation
-from pymc_marketing.mmm.fourier import MonthlyFourier, WeeklyFourier, YearlyFourier
+from pymc_marketing.mmm.fourier import (
+    MonthlyFourier,
+    WeeklyFourier,
+    WindowedYearlyFourier,
+    YearlyFourier,
+)
 from pymc_marketing.mmm.linear_trend import LinearTrend
 from pymc_marketing.mmm.media_transformation import MediaTransformation
 from pymc_marketing.serialization import DeserializationContext, serialization
@@ -226,6 +231,61 @@ def test_fourier_components_sum_to_contribution(
 
     # Align dims just in case ordering differs (should not) and compare
     xr.testing.assert_allclose(summed, contribution)
+
+
+def test_windowed_fourier_effect_inside_outside_window(
+    create_mock_mmm,
+    create_fourier_model,
+    new_dates,
+) -> None:
+    """A windowed fourier effect is active inside its window and ~0 outside."""
+    rng = np.random.default_rng(0)
+    fourier = WindowedYearlyFourier(
+        n_order=3,
+        start_date="11-01",
+        end_date="02-28",
+        window_sigma=3.0,
+    )
+    effect = FourierEffect(fourier=fourier)
+
+    mmm = create_mock_mmm(dims=(), model=create_fourier_model(coords={}))
+
+    with mmm.model:
+        effect.create_data(mmm)
+        effect.create_effect(mmm)
+
+    assert set(mmm.model.named_vars) == {
+        "fourier_day",
+        "fourier_beta",
+        "fourier_components",
+        "fourier_contribution",
+    }
+
+    with mmm.model:
+        idata = pm.sample_prior_predictive(draws=50, random_seed=rng)
+
+    components = idata.prior["fourier_components"]
+    contribution = idata.prior["fourier_contribution"]
+    xr.testing.assert_allclose(components.sum(dim="fourier"), contribution)
+
+    months = pd.DatetimeIndex(contribution.date.values).month.to_numpy()
+    values = np.abs(contribution.transpose("chain", "draw", "date").values)
+    inside = values[:, :, np.isin(months, [11, 12, 1, 2])].mean()
+    outside = values[:, :, np.isin(months, [6, 7, 8])].mean()
+    assert inside > 0
+    assert outside < 1e-3 * inside
+
+    with mmm.model:
+        set_new_model_dates(new_dates)
+        effect.set_data(mmm, mmm.model, None)
+        predictions = pm.sample_posterior_predictive(
+            idata.prior,
+            var_names=["fourier_contribution"],
+            random_seed=rng,
+        ).posterior_predictive["fourier_contribution"]
+
+    np.testing.assert_allclose(predictions.notnull().mean().item(), 1.0)
+    pd.testing.assert_index_equal(predictions.date.to_index(), new_dates)
 
 
 @pytest.fixture(scope="function")

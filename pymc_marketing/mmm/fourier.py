@@ -17,11 +17,13 @@ This modules provides Fourier seasonality transformations for use in
 Marketing Mix Models. The Fourier seasonality is a set of sine and cosine
 functions that can be used to model periodic patterns in the data.
 
-There are three types of Fourier seasonality transformations available:
+There are four types of Fourier seasonality transformations available:
 
 - Yearly Fourier: A yearly seasonality with a period of 365.25 days
 - Monthly Fourier: A monthly seasonality with a period of 365.25 / 12 days
 - Weekly Fourier: A weekly seasonality with a period of 7 days
+- Windowed Yearly Fourier: A yearly seasonality restricted to a recurring
+  calendar window, such as a November-February holiday window
 
 .. plot::
     :context: close-figs
@@ -241,6 +243,7 @@ conflicts.
 """
 
 import datetime
+import re
 from abc import abstractmethod
 from collections.abc import Iterable
 from typing import Any, Self
@@ -260,6 +263,7 @@ from pydantic import (
     Field,
     InstanceOf,
     field_serializer,
+    field_validator,
     model_validator,
 )
 from pymc_extras.deserialize import deserialize
@@ -317,6 +321,19 @@ def generate_fourier_modes(
         ],
         dim=fourier_dim,
     )
+
+
+def _parse_month_day(month_day: str) -> tuple[int, int]:
+    """Parse a ``"MM-DD"`` string into a ``(month, day)`` pair."""
+    month, day = month_day.split("-")
+    return int(month), int(day)
+
+
+def _month_day_to_dayofyear0(month_day: str) -> float:
+    """Map a ``"MM-DD"`` string to its 0-based day-of-year in a non-leap year."""
+    month, day = _parse_month_day(month_day)
+    reference = datetime.date(2001, 1, 1)
+    return float((datetime.date(2001, month, day) - reference).days)
 
 
 class FourierBase(BaseModel):
@@ -962,6 +979,246 @@ class YearlyFourier(FourierBase):
             The relevant period within the characteristic periodicity
         """
         return dates.dayofyear
+
+
+@serialization.register
+class WindowedYearlyFourier(FourierBase):
+    """Yearly Fourier seasonality restricted to a recurring calendar window.
+
+    The Fourier modes are evaluated on a local phase that runs from 0 at
+    ``start_date`` to 1 at ``end_date`` across the window, and multiplied
+    by a smooth sigmoid mask based on the signed distance to the window
+    interval. The mask is 0.5 at both edge dates and decays outside the
+    window, so the effect fades smoothly instead of cutting off abruptly.
+    A window that wraps the year end (``start_date > end_date``, e.g.
+    ``"11-01"`` to ``"02-28"``) is valid and treated as crossing January 1.
+    The basis is the windowed sine/cosine modes followed by a level column
+    (the mask itself), so a constant lift inside the window is representable.
+
+    .. plot::
+        :context: close-figs
+
+        import matplotlib.pyplot as plt
+        import numpy as np
+
+        from pymc_marketing.mmm import WindowedYearlyFourier
+        from pymc_extras.prior import Prior
+
+        seed = sum(map(ord, "WindowedYearly"))
+        rng = np.random.default_rng(seed)
+
+        mu = np.array([0.5, 0, -0.25, 0, 0.25, 0, 1.0])
+        dist = Prior("Laplace", mu=mu, b=0.15, dims="fourier")
+        windowed = WindowedYearlyFourier(
+            n_order=3, start_date="11-01", end_date="02-28", prior=dist
+        )
+        prior = windowed.sample_prior(random_seed=rng)
+        curve = windowed.sample_curve(prior, use_dates=True)
+
+        _, axes = windowed.plot_curve(curve)
+        axes[0].set(title="Windowed Yearly Fourier Seasonality (Nov-Feb)")
+        plt.show()
+
+    Parameters
+    ----------
+    n_order : int
+        Number of fourier modes to use.
+    start_date : str
+        First date of the active window as a recurring month-day ``"MM-DD"``
+        in a non-leap year. ``"02-29"`` is not supported.
+    end_date : str
+        Last date of the active window as a recurring month-day ``"MM-DD"``
+        in a non-leap year. The fade-out is centred on this date. Must differ
+        from ``start_date``; values earlier in the calendar than
+        ``start_date`` wrap across the year end.
+    window_sigma : float, default 3.0
+        Width of the sigmoid fade at the window edges, in days. Must be
+        positive and no larger than half the window width.
+    days_in_period : float, default 365.25
+        Fixed at ``DAYS_IN_YEAR``; the month-day geometry is defined on the
+        yearly cycle.
+    prefix : str, optional
+        Alternative prefix for the fourier seasonality, by default None or
+        "fourier"
+    prior : Prior | VariableFactory, optional
+        Prior distribution or VariableFactory for the fourier seasonality beta parameters, by
+        default `Prior("Laplace", mu=0, b=1)`
+    variable_name : str, optional
+        Name of the variable that multiplies the fourier modes, by default None
+
+    Notes
+    -----
+    - The basis has ``2 * n_order + 1`` columns in the order
+      ``sin_1, ..., sin_n, cos_1, ..., cos_n, level``, where the level column
+      is the mask itself. Prior parameters (e.g. ``mu``) must broadcast to
+      this length.
+    - Narrow windows sampled at low frequency (e.g. a 27-day window with
+      weekly data) see very few distinct phases per year; prefer a small
+      ``n_order`` in that case.
+
+    """
+
+    days_in_period: float = DAYS_IN_YEAR
+    start_date: str = Field(
+        description='Start of the active window as a recurring month-day "MM-DD"'
+    )
+    end_date: str = Field(
+        description='End of the active window as a recurring month-day "MM-DD"'
+    )
+    window_sigma: float = Field(
+        3.0,
+        strict=True,
+        gt=0,
+        allow_inf_nan=False,
+        description="Width of the sigmoid fade at the window edges, in days",
+    )
+
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def _validate_month_day(cls, value: str) -> str:
+        if re.fullmatch(r"\d{2}-\d{2}", value) is None:
+            raise ValueError(f'expected "MM-DD" like "11-01", got {value!r}')
+        month, day = _parse_month_day(value)
+        try:
+            datetime.date(2001, month, day)
+        except ValueError:
+            raise ValueError(f'expected "MM-DD" like "11-01", got {value!r}') from None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_window(self) -> Self:
+        if self.days_in_period != DAYS_IN_YEAR:
+            raise ValueError(
+                f"days_in_period must be {DAYS_IN_YEAR} for WindowedYearlyFourier, "
+                f"e.g. days_in_period={DAYS_IN_YEAR}, got {self.days_in_period}"
+            )
+        if self.start_date == self.end_date:
+            raise ValueError(
+                'start_date and end_date must differ, e.g. start_date="11-01", '
+                'end_date="02-28" for a year-end window; use YearlyFourier '
+                "for a full-year seasonality"
+            )
+        width = self.window_width_days
+        if self.window_sigma > width / 2:
+            suggestion = min(3.0, width / 4)
+            raise ValueError(
+                f"window_sigma must be <= {width / 2:.2f} days (half the "
+                f"{width:.2f}-day window from {self.start_date!r} to "
+                f"{self.end_date!r}); try window_sigma={suggestion}, "
+                f"got {self.window_sigma:g} days"
+            )
+        return self
+
+    @property
+    def nodes(self) -> list[str]:
+        """Fourier node names, with a trailing level (mask) column."""
+        return [*super().nodes, "level"]
+
+    @property
+    def _start_dayofyear0(self) -> float:
+        """0-based day-of-year of ``start_date`` in a non-leap year."""
+        return _month_day_to_dayofyear0(self.start_date)
+
+    @property
+    def _end_dayofyear0(self) -> float:
+        """0-based day-of-year of ``end_date`` in a non-leap year."""
+        return _month_day_to_dayofyear0(self.end_date)
+
+    @property
+    def window_width_days(self) -> float:
+        """Width of the active window in days on the 365.25-day cycle."""
+        return float((self._end_dayofyear0 - self._start_dayofyear0) % DAYS_IN_YEAR)
+
+    def _local_phase_and_mask(
+        self, dayofperiod: XTensorLike
+    ) -> tuple[XTensorVariable, XTensorVariable]:
+        """Signed local phase and sigmoid mask for a day-of-period input.
+
+        The phase is 0 at ``start_date`` and 1 at ``end_date`` and varies
+        continuously across both edges; the mask is the sigmoid of the
+        signed distance to the window interval divided by ``window_sigma``.
+        """
+        period = float(DAYS_IN_YEAR)
+        width = self.window_width_days
+        start0 = self._start_dayofyear0
+
+        x0 = as_xtensor(dayofperiod) - 1.0
+        u = ptx.math.mod(x0 - start0, period)
+        signed = ptx.math.switch(u < (period + width) / 2, u, u - period)
+        signed_distance = ptx.math.switch(
+            u <= width,
+            ptx.math.minimum(u, width - u),
+            -ptx.math.minimum(u - width, period - u),
+        )
+        mask = ptx.math.expit(signed_distance / self.window_sigma)
+        phase = signed / width
+        return phase, mask
+
+    def apply(
+        self,
+        dayofperiod: XTensorLike,
+        sum: bool = True,
+    ) -> XTensorVariable:
+        """Apply windowed fourier seasonality to day of year.
+
+        Must be used within a PyMC model context. The mask is applied to
+        each fourier mode before multiplication by the beta parameters, and
+        appended as a level column, so ``sum=False`` components (including
+        the level) are already windowed.
+
+        Parameters
+        ----------
+        dayofperiod : XTensorLike
+            Day of year (1-based), as returned by ``_get_days_in_period``
+        sum : bool, default True
+            Whether to sum the fourier contributions.
+
+        Returns
+        -------
+        XTensorVariable
+            Fourier seasonality
+
+        """
+        phase, mask = self._local_phase_and_mask(dayofperiod)
+
+        model = pm.modelcontext(None)
+        model.add_coord(self.prefix, self.nodes)
+
+        beta = self.prior.create_variable(self.variable_name, xdist=True)
+
+        modes = generate_fourier_modes(
+            periods=phase, n_order=self.n_order, fourier_dim=self.prefix
+        )
+
+        basis = ptx.concat(
+            [modes * mask, mask.expand_dims(self.prefix)], dim=self.prefix
+        )
+        result = basis * beta
+        return result.sum(dim=self.prefix) if sum else result
+
+    def _get_default_start_date(self) -> datetime.datetime:
+        """Get the default start date for windowed yearly seasonality.
+
+        Returns the window ``start_date`` in the current year, so a
+        year-wrapping window plots contiguously.
+
+        """
+        month, day = _parse_month_day(self.start_date)
+        current_year = datetime.datetime.now().year
+        return datetime.datetime(year=current_year, month=month, day=day)
+
+    def _get_days_in_period(self, dates: pd.DatetimeIndex) -> pd.Index:
+        """Return the dayofyear within the yearly periodicity.
+
+        Dates after February in leap years are shifted back one day so a
+        given month-day maps to the same position as in a non-leap year.
+
+        Returns
+        -------
+        int or float
+            The relevant period within the characteristic periodicity
+        """
+        return dates.dayofyear - (dates.is_leap_year & (dates.month > 2))
 
 
 @serialization.register
