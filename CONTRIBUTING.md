@@ -164,6 +164,56 @@ The skill is stored once in `.agents/skills/`, which Codex and Cursor discover d
 Update the canonical skill when changing this policy so all three agents use the same instructions.
 Existing unrelated skills keep their current locations.
 
+## Releasing
+
+Release cuts are maintainer work. The PyPI publish is fully automated from the GitHub release; the manual parts are the version bump and making sure the generated release notes classify each merged pull request correctly.
+
+### 1. Audit pull request labels for the notes
+
+Release notes are generated from pull request labels, using the categories configured in [`.github/release.yml`](.github/release.yml) (`major`, `deprecation`, `enhancement`, `bug`, `docs`, everything else under Maintenance; `no releasenotes` is excluded). Labels are read at generation time, so merged pull requests can still be relabeled before a release is cut.
+
+Before cutting:
+
+1. List the pull requests merged since the previous tag, for example from `git log --oneline <previous-tag>..origin/main`.
+2. Fix clear misclassifications: `feat` titles without `enhancement`, `fix` titles without `bug`, `docs` titles without `docs`. A pull request with labels from several categories appears under the first matching category in `.github/release.yml`, so check that landing spot is the intended one.
+3. Keep `no releasenotes` for dependency bumps, CI and other maintenance pull requests that should not appear in the notes. User-facing features and documentation should not carry it.
+
+### 2. Open the version bump pull request
+
+Branch from `main` as `bump-version-X.Y.Z`, for example `bump-version-1.6.0`. It changes exactly two files:
+
+- `pymc_marketing/version.py`: set `__version__` to the new version. This is the only place the version is defined; the build reads it dynamically, so the bump alone does not change `uv.lock`.
+- `uv.lock`: relock with `uv lock --upgrade` so the lockfile pins the latest versions compatible with `pyproject.toml`, then confirm `uv lock --check` passes. Use a current `uv` (for example `uvx uv@latest lock --upgrade`): an older `uv` can generate different resolution markers in the lockfile than CI resolves with.
+
+The pull request is titled `Bump version to X.Y.Z` and its body lists the dependency changes from the relock (package, previous version, new version), collapsed in a `<details>` block when the list is long. Label it `no releasenotes` plus `bump-minor` or `bump-patch`, matching the bump. Because the relock moves dependencies, let the full CI run, notebooks included, before merging.
+
+### 3. Dry run the release notes
+
+Preview the generated notes without creating anything, pointing `tag_name` at the next version and `target_commitish` at the current `main`:
+
+```bash
+gh api repos/pymc-labs/pymc-marketing/releases/generate-notes \
+  -f tag_name=1.6.0 \
+  -f previous_tag_name=1.5.0 \
+  -f target_commitish="$(git rev-parse origin/main)"
+```
+
+Check the category counts and that the pull requests you relabeled land where intended. Fix labels and repeat if needed. The `target_commitish` can be the bump commit: the bump pull request itself is excluded by its `no releasenotes` label, so the preview matches what the real release will contain.
+
+### 4. Create the release
+
+Verify `origin/main` is at the bump commit and the new tag does not exist yet, then create the release, tagged at that commit:
+
+```bash
+gh release create 1.6.0 \
+  --target "$(git rev-parse origin/main)" \
+  --title "1.6.0" \
+  --generate-notes \
+  --notes-start-tag 1.5.0
+```
+
+Diff the created release body against the dry run (`gh release view 1.6.0 --json body`) to confirm they match. Publishing the release triggers [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml): it builds the source distribution and wheel, checks that both install and import with the tag's version number, uploads to test PyPI, verifies the install from there, and then publishes to PyPI from the `release` environment. Watch that workflow run to completion and confirm the new version on [PyPI](https://pypi.org/project/pymc-marketing/).
+
 ## Translations
 
 ### For translators
