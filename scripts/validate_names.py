@@ -237,7 +237,7 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "sampler_config": (_KEYWORD, 1),
         "time_varying_intercept": (_KEYWORD, 1),
         "time_varying_media": (_KEYWORD, 1),
-        "channel": (_COLUMN, 15),
+        "channel": (_COLUMN, 16),
         "date": (_COLUMN + ", or " + _DEFAULT, 12),
         "y": (_DEFAULT, 1),
     },

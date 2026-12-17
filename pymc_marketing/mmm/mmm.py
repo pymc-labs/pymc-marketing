@@ -306,7 +306,7 @@ from pymc_marketing.names.mmm import (
     lift_test_dim_name,
     original_scale_name,
 )
-from pymc_marketing.pytensor_utils import blocked_between
+from pymc_marketing.pytensor_utils import _positions_read, blocked_between
 from pymc_marketing.serialization import (
     DeserializationContext,
     SerializationError,
@@ -975,8 +975,9 @@ class MMM(RegressionModelBuilder):
             )
 
         self.mu_effects: list[MuEffect] = []
-        # Whether a mu_effect's term depends on channel spend, set by build_model.
-        self._effects_read_spend = False
+        # Positions of the channels whose spend a mu_effect's term depends on,
+        # set by build_model.
+        self._spend_read_channels: frozenset[int] = frozenset()
         self._lift_test_calibrations: list[dict[str, Any]] = []
         self._cost_per_target_calibrations: list[dict[str, Any]] = []
         self._cost_per_target_spend: dict[str, xr.DataArray] = {}
@@ -3221,14 +3222,18 @@ class MMM(RegressionModelBuilder):
                 term = mu_effect.create_effect(self)
                 terms.append(term)
                 mu_var += term
-            # A total-effect calibration needs to know whether spend reaches mu
-            # through an effect, whether it reads channel_data or a node
-            # computed from it such as channel_contribution. The answer is
-            # kept as a flag, because a copy of the MMM has other variables
-            # than these terms. A term that is a plain number has no graph to
-            # search.
-            self._effects_read_spend = _channel_data in set(
-                ancestors([term for term in terms if isinstance(term, Variable)])
+            # A total-effect calibration needs to know which channels' spend
+            # reaches mu through an effect, whether it reads channel_data or a
+            # node computed from it such as channel_contribution. The answer
+            # is kept as positions, because a copy of the MMM has other
+            # variables than these terms. A term that is a plain number has no
+            # graph to search.
+            self._spend_read_channels = _positions_read(
+                [term for term in terms if isinstance(term, Variable)],
+                _channel_data,
+                [self.channel_data_scaled],
+                Dim.CHANNEL,
+                len(self.model.coords[Dim.CHANNEL]),
             )
 
             if self.link == LinkFunction.LOG:
@@ -4804,7 +4809,7 @@ class MMM(RegressionModelBuilder):
         name: str = "lift_measurements",
         *,
         dist: type[pmd.DimDistribution] | None = None,
-        paths: CalibrationPaths = "total",
+        paths: CalibrationPaths | None = None,
         central_tendency: CentralTendency = "mean",
     ) -> Self:
         """Add lift tests to the model.
@@ -4853,9 +4858,9 @@ class MMM(RegressionModelBuilder):
 
         The ``x``/``delta_x`` table is a steady-state point on the saturation
         curve, with no window and no carryover. It is accepted under
-        ``paths="total"`` only when no ``mu_effect`` reads spend, where the
-        curve is the whole response to the channel, and it is what
-        ``paths="direct"`` calibrates.
+        ``paths="total"`` only for a channel whose spend no ``mu_effect``
+        reads, where the curve is the whole response to the channel, and it is
+        what ``paths="direct"`` calibrates.
 
         The model has to be built before adding the lift tests.
         The ``x``/``delta_x`` table requires the identity link: with
@@ -4948,12 +4953,17 @@ class MMM(RegressionModelBuilder):
             The name of the likelihood of the lift test contribution(s),
             by default "lift_measurements". Name change required if calling
             this method multiple times.
-        paths : {"total", "direct"}, default ``"total"``
-            Which response the tests measured. ``"total"`` is what an
-            experiment measures, the direct path plus every ``mu_effect`` that
-            reads the channel's spend; ``"direct"`` calibrates the saturation
-            curve alone and takes only the ``x``/``delta_x`` table. The name
-            follows the ``paths`` argument of
+        paths : {"total", "direct"}, optional
+            Which response the tests measured. ``"total"``, the default, is
+            what an experiment measures, the direct path plus every
+            ``mu_effect`` that reads the channel's spend; ``"direct"``
+            calibrates the saturation curve alone and takes only the
+            ``x``/``delta_x`` table. Earlier releases calibrated the
+            saturation curve whatever the model. With ``paths`` unset, an
+            ``x``/``delta_x`` table with a test on a channel whose spend a
+            ``mu_effect`` reads still does, and emits a ``FutureWarning``; a
+            future release will refuse it, as ``paths="total"`` does now. The
+            name follows the ``paths`` argument of
             :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
         central_tendency : {"median", "mean"}, default ``"mean"``
             Scale of a window table's ``delta_y``. ``"mean"`` is the scale of
@@ -4975,7 +4985,8 @@ class MMM(RegressionModelBuilder):
             If ``paths`` is neither ``"total"`` nor ``"direct"``; if the table
             has both ``x`` and ``start_date``; if a window table is given with
             ``paths="direct"``; if the ``x``/``delta_x`` table is given with
-            ``paths="total"`` to a model in which a ``mu_effect`` reads spend;
+            ``paths="total"`` and has a test on a channel whose spend a
+            ``mu_effect`` reads;
             or if a window table has no rows, its dates are not model dates in
             order, a counterfactual spend is negative or equal to the model's
             spend in the window, or the likelihood is ``Gamma``; or if
@@ -5098,6 +5109,9 @@ class MMM(RegressionModelBuilder):
                     f"The {dim} column is required to map the lift measurements to the model."
                 )
 
+        default_paths = paths is None
+        if paths is None:
+            paths = "total"
         _validate_calibration_paths(paths)
         if central_tendency not in ("mean", "median"):
             raise ValueError(
@@ -5109,16 +5123,37 @@ class MMM(RegressionModelBuilder):
                 "total-effect tests. paths='direct' takes the steady-state "
                 "table with 'x' and 'delta_x'."
             )
-        if not windowed and paths == "total" and self._effects_read_spend:
-            raise ValueError(
-                "A mu_effect of this model reads channel spend, so a lift test "
-                "measures more than the saturation curve that the 'x'/'delta_x' "
-                "table calibrates. Describe each test by its window "
-                "('start_date', 'end_date', optional 'measurement_end') and the "
-                "spend it is compared with ('delta_x' per period or "
-                "'counterfactual_spend_factor'), so the model computes the total "
-                "effect, or pass paths='direct' to calibrate the direct path only."
+        channels = self.model.coords[Dim.CHANNEL]
+        mediated = sorted(
+            {str(channels[position]) for position in self._spend_read_channels}
+            & set(df_lift_test["channel"].astype(str))
+        )
+        if not windowed and paths == "total" and mediated:
+            reason = (
+                f"A mu_effect of this model reads the spend of {mediated}, so a "
+                "lift test on these channels measures more than the saturation "
+                "curve that the 'x'/'delta_x' table calibrates."
             )
+            advice = (
+                "Describe each test by its window ('start_date', 'end_date', "
+                "optional 'measurement_end') and the spend it is compared with "
+                "('delta_x' per period or 'counterfactual_spend_factor'), so the "
+                "model computes the total effect"
+            )
+            if not default_paths:
+                raise ValueError(
+                    f"{reason} {advice}, or pass paths='direct' to calibrate "
+                    "the direct path only."
+                )
+            # Earlier releases fitted this likelihood, so it stays for a release.
+            warnings.warn(
+                f"{reason} This call calibrates the direct path, as earlier "
+                f"releases did, and a future release will refuse it. {advice}, "
+                "or pass paths='direct' to keep this likelihood.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            paths = "direct"
 
         likelihood = _resolve_likelihood(likelihood, dist)
 
@@ -5676,16 +5711,17 @@ class MMM(RegressionModelBuilder):
         * **Total effect.** A channel whose spend also feeds a ``mu_effect``
           (a funnel mediator, for example) moves the response through that
           effect as well, and an experiment on it measures both paths.  With
-          the default ``paths="total"`` the increment of such a model is the
+          the default ``paths="total"`` the increment of such a channel is the
           response with the observed spend minus the response with the
           channel's spend set to zero in every cell, both computed from the
           whole linear predictor:
           :math:`\Delta_{t,c} = s\,(\text{inv}(\mu_t) - \text{inv}(\mu^{(-c)}_t))`.
           ``paths="direct"`` calibrates the ``channel_contribution`` term
           alone, which double counts the mediated part of a total-effect
-          experiment.  In a model where no ``mu_effect`` reads spend the two
-          paths are the same and the direct graph is used.  The Notes say
-          what the total effect covers, what it leaves out and what it costs.
+          experiment.  Where no ``mu_effect`` reads the spend of a calibrated
+          channel the two paths are the same and the direct graph is used.
+          The Notes say what the total effect covers, what it leaves out and
+          what it costs.
 
         Parameters
         ----------
@@ -5763,11 +5799,15 @@ class MMM(RegressionModelBuilder):
             default, is what an experiment on the channel measures: the direct
             path plus every ``mu_effect`` that reads the channel's spend (see
             **Total effect** above). ``"direct"`` constrains
-            ``channel_contribution`` alone. The two differ only in a model
-            where a ``mu_effect`` reads spend. Earlier releases calibrated the
-            direct path there, so leaving ``paths`` unset on such a model
-            emits a ``FutureWarning``. The name follows the ``paths`` argument
-            of :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
+            ``channel_contribution`` alone. The two differ only for a channel
+            whose spend a ``mu_effect`` reads. Earlier releases calibrated the
+            direct path there, so leaving ``paths`` unset when such a channel
+            is calibrated emits a ``FutureWarning``. ``LogNormal`` cannot
+            calibrate the total effect of such a channel: with ``paths`` unset
+            the call warns and calibrates the direct path, as earlier releases
+            did, and with ``paths="total"`` it raises. The name follows the
+            ``paths`` argument of
+            :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
 
         Raises
         ------
@@ -5792,7 +5832,9 @@ class MMM(RegressionModelBuilder):
             if ``name_prefix`` is the name of the increment node or of any
             model variable other than a prior calibration with that prefix;
             if a calibration value or ``sigma`` is not numeric, or a
-            calibration value is not positive under ``LogNormal``; if the
+            calibration value is not positive under ``LogNormal``; if
+            ``likelihood`` is ``LogNormal`` and ``paths="total"`` calibrates a
+            channel whose spend a ``mu_effect`` reads; if the
             spend labels differ from the model's or the spend is not finite;
             if ``central_tendency="mean"`` with a wrapped likelihood, or under
             the log link with a likelihood scale that is fixed rather than a
@@ -5811,10 +5853,19 @@ class MMM(RegressionModelBuilder):
         Every error is raised before the increment node is registered, so a
         refused call leaves the model unchanged.
 
-        The following holds for ``paths="total"`` on a model in which a
-        ``mu_effect`` reads spend, and for a table of test windows in
+        The following holds for ``paths="total"`` when a ``mu_effect`` reads
+        the spend of a calibrated channel, and for a table of test windows in
         :meth:`add_lift_test_measurements`:
 
+        * Which channels an effect reads is taken from the graph.  An effect
+          that selects channels by position from the model's spend, with
+          ``mmm.scaled_channel("x")`` or
+          ``mmm.channel_data_scaled.isel(channel=[0, 2])``, reads those
+          channels.  Any other read, of the whole spend or of
+          ``channel_contribution`` for example, counts as every channel.
+          When one calibrated channel is read, every channel of the call is
+          calibrated on the counterfactual; calibrate the others in a call of
+          their own to keep their cheaper direct graph.
         * The counterfactual response is ``mu`` recomputed from the channel
           data, so the change runs through every effect that reads
           ``channel_data`` or a node computed from it, such as
@@ -5950,26 +6001,10 @@ class MMM(RegressionModelBuilder):
             raise ValueError(
                 f"central_tendency must be 'median' or 'mean', got {central_tendency!r}"
             )
+        default_paths = paths is None
         if paths is None:
             paths = "total"
-            if self._effects_read_spend:
-                warnings.warn(
-                    "add_cost_per_target_calibration calibrates the total effect "
-                    "by default. A mu_effect of this model reads channel spend, so "
-                    "this is not the direct-path likelihood that earlier releases "
-                    "fitted. Pass paths='total' to keep the total effect or "
-                    "paths='direct' for the earlier behaviour; either one silences "
-                    "this warning, which a future release will remove.",
-                    FutureWarning,
-                    stacklevel=2,
-                )
         _validate_calibration_paths(paths)
-        # Where spend reaches mu only through channel_contribution, the total
-        # and direct increments are equal, draw for draw, so the direct graph
-        # is kept.
-        total = paths == "total" and self._effects_read_spend
-        if total:
-            self._refuse_random_spend_paths("cost-per-target calibration")
         if target_column in {"channel", "sigma", *self.dims}:
             raise ValueError(
                 f"target_column {target_column!r} collides with a label or sigma "
@@ -6023,6 +6058,52 @@ class MMM(RegressionModelBuilder):
             target_column=target_column,
             likelihood=likelihood,
         )
+
+        # For a channel whose spend reaches mu only through channel_contribution
+        # the total and direct increments are equal, draw for draw, so the
+        # direct graph is kept unless an effect reads a calibrated channel.
+        mediated = [
+            str(self.model.coords[Dim.CHANNEL][position])
+            for position in sorted(
+                self._spend_read_channels & set(map(int, indices[Dim.CHANNEL]))
+            )
+        ]
+        total = paths == "total" and bool(mediated)
+        if total and likelihood.distribution == "LogNormal":
+            reason = (
+                "LogNormal needs a positive model ratio in every draw, and the "
+                f"total increment of {mediated}, whose spend a mu_effect reads, "
+                "is the difference of two runs of the model, whose sign no prior "
+                "fixes."
+            )
+            if not default_paths:
+                raise ValueError(
+                    f"{reason} Use Prior('Normal') or Prior('StudentT', nu=...), "
+                    "or pass paths='direct'."
+                )
+            # Earlier releases fitted this likelihood, so it stays for a release.
+            warnings.warn(
+                f"{reason} This call calibrates the direct path, as earlier "
+                "releases did, and a future release will refuse it. Pass "
+                "paths='direct' to keep this likelihood.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            paths, total = "direct", False
+        if total:
+            self._refuse_random_spend_paths("cost-per-target calibration")
+            if default_paths:
+                warnings.warn(
+                    "add_cost_per_target_calibration calibrates the total effect "
+                    "by default. A mu_effect of this model reads the spend of "
+                    f"{mediated}, so for these channels this is not the "
+                    "direct-path likelihood that earlier releases fitted. Pass "
+                    "paths='total' to keep the total effect or paths='direct' "
+                    "for the earlier behaviour; either one silences this "
+                    "warning, which a future release will remove.",
+                    FutureWarning,
+                    stacklevel=2,
+                )
 
         channel_data_dims = self.model.named_vars_to_dims[Var.CHANNEL_DATA]
 

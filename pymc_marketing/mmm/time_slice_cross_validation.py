@@ -884,9 +884,11 @@ class TimeSliceCrossValidator:
         lift_test_paths : {"total", "direct"}, optional
             ``paths`` passed to ``MMM.add_lift_test_measurements`` for every
             fold. Defaults to the template MMM's ``paths`` when its lift tests
-            agree on one, and to the method's default, ``"total"``, when it
-            has none; lift tests with different ``paths`` raise. A table of
-            test windows (``start_date``, ...) is filtered by
+            agree on one, and to the method's default when it has none:
+            ``"total"``, or ``"direct"`` with a ``FutureWarning`` for an
+            ``x``/``delta_x`` table with a test on a channel whose spend a
+            ``mu_effect`` reads. Lift tests with different ``paths`` raise. A
+            table of test windows (``start_date``, ...) is filtered by
             ``lift_test_date_column`` like any other; pass its
             ``measurement_end`` (or ``end_date``) so a test enters a fold only
             when its window lies in the fold's training dates.
