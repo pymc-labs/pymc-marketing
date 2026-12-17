@@ -663,7 +663,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
     ) -> ConsiderationInstruments:
         """Restore the stored training array and its instrument names."""
         consideration_node = idata[Group.FIT_DATA].children.get(Group.CONSIDERATION)
-        if consideration_node is None or Var.Z_TILDE not in consideration_node.dataset:
+        if consideration_node is None:
             raise ValueError(
                 "Cannot load ConsiderationSetMixedLogit because fit_data is missing "
                 "the required Z_tilde array. Files saved by earlier versions do not "

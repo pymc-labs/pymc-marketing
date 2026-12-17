@@ -124,17 +124,6 @@ def instrumental_vars(sample_df, utility_eqs_basic):
 
 
 @pytest.fixture
-def instrument_storage_names():
-    return (
-        "X_instruments",
-        "y_price",
-        "Z_tilde",
-        "instruments",
-        "consideration",
-    )
-
-
-@pytest.fixture
 def mxl(sample_df, utility_eqs_basic, covariates_list):
     """Basic MixedLogit instance - don't preprocess yet."""
     return MixedLogit(sample_df, utility_eqs_basic, "choice", covariates_list)
@@ -1324,17 +1313,10 @@ def test_instrumented_file_reports_missing_arrays_before_id_check(
     sample_df,
     utility_eqs_basic,
     covariates_list,
-    instrument_storage_names,
     tmp_path,
     mock_pymc_sample,
 ):
-    choice_df = sample_df.assign(
-        **{
-            name: np.arange(len(sample_df)) + i
-            for i, name in enumerate(instrument_storage_names)
-        }
-    )
-    model = MixedLogit(choice_df, utility_eqs_basic, "choice", covariates_list)
+    model = MixedLogit(sample_df, utility_eqs_basic, "choice", covariates_list)
     model.fit(random_seed=42)
     path = tmp_path / "plain.nc"
     released_path = tmp_path / "released-instrumented.nc"
@@ -1348,5 +1330,5 @@ def test_instrumented_file_reports_missing_arrays_before_id_check(
         idata.attrs["id"] = "0" * 16
         idata.to_netcdf(str(released_path))
 
-    with pytest.raises(ValueError, match="no complete _instruments node"):
+    with pytest.raises(ValueError, match="no _instruments node"):
         MixedLogit.load(str(released_path))

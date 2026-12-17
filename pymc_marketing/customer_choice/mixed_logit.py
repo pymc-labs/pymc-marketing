@@ -56,12 +56,12 @@ def _copy_instrumental_vars(
 def _instrumental_vars_from_idata(idata: xr.DataTree) -> dict[str, Any]:
     """Restore arrays from ``_instruments`` and ``diagonal`` from the root attr."""
     instruments_node = idata[Group.FIT_DATA].children.get(Group.INSTRUMENTS)
-    stored = instruments_node.dataset if instruments_node is not None else None
-    if stored is None or Var.X_INSTRUMENTS not in stored or Var.Y_PRICE not in stored:
+    if instruments_node is None:
         raise ValueError(
             "Cannot load the model with instrumental_vars because fit_data has no "
-            f"complete {Group.INSTRUMENTS} node."
+            f"{Group.INSTRUMENTS} node."
         )
+    stored = instruments_node.dataset
     return {
         Var.X_INSTRUMENTS: stored[Var.X_INSTRUMENTS].values,
         Var.Y_PRICE: stored[Var.Y_PRICE].values,
@@ -894,7 +894,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
 
         X_instruments = self.instrumental_vars[Var.X_INSTRUMENTS]
         y_price = self.instrumental_vars[Var.Y_PRICE]
-        diagonal = self.instrumental_vars.get("diagonal", True)
+        diagonal = self.instrumental_vars["diagonal"]
 
         X_inst_data = pm.Data(Var.X_INSTRUMENTS, X_instruments)
         y_price_data = pm.Data(Var.Y_PRICE, y_price)
@@ -1121,19 +1121,17 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         Raises
         ------
         ValueError
-            If ``fit_data`` is missing or stored instrument data is incomplete.
+            If ``fit_data`` is missing, or the model uses instruments and
+            ``fit_data`` has no ``_instruments`` node.
         """
         if Group.FIT_DATA not in idata:
             raise ValueError(
                 f"Cannot load {cls.__name__} because the fit_data group is missing. "
                 "Save the model with its fit_data group before loading it."
             )
-        instrumental_vars = None
-        if json.loads(idata.attrs["instrumental_vars"]) is not None:
-            instrumental_vars = _instrumental_vars_from_idata(idata)
         init_kwargs = cls.attrs_to_init_kwargs(idata.attrs)
-        if instrumental_vars is not None:
-            init_kwargs["instrumental_vars"] = instrumental_vars
+        if json.loads(idata.attrs["instrumental_vars"]) is not None:
+            init_kwargs["instrumental_vars"] = _instrumental_vars_from_idata(idata)
         init_kwargs["choice_df"] = _choice_df_from_idata(idata)
         return init_kwargs
 
