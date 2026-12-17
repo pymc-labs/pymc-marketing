@@ -13,13 +13,13 @@
 #   limitations under the License.
 """Tests for the notebook runner script."""
 
+import json
 import shlex
 import sys
 from pathlib import Path
 
 import impulso.samplers
 import pymc as pm
-import yaml
 
 # Add scripts to path for import
 sys.path.insert(
@@ -42,14 +42,14 @@ from runner import (
 
 ROOT = Path(__file__).parent.parent.parent
 WORKFLOW_FILE = ROOT / ".github" / "workflows" / "test_notebook.yml"
+CI_MATRIX_FILE = ROOT / "scripts" / "run_notebooks" / "ci_matrix.json"
 
 
-def _workflow_splits() -> list[list[str]]:
-    """Parse the notebook matrix from the CI workflow."""
-    with WORKFLOW_FILE.open() as f:
-        workflow = yaml.safe_load(f)
-    include = workflow["jobs"]["notebooks"]["strategy"]["matrix"]["include"]
-    return [shlex.split(entry["split"]) for entry in include]
+def _ci_splits() -> list[list[str]]:
+    """Parse the notebook matrix used by the CI workflow."""
+    with CI_MATRIX_FILE.open() as f:
+        matrix = json.load(f)
+    return [shlex.split(entry["split"]) for entry in matrix["include"]]
 
 
 class TestFilterBlacklist:
@@ -162,7 +162,7 @@ class TestWebsiteCoverage:
     def test_union_of_ci_splits_covers_all_website_notebooks(self):
         """Test every website notebook is run by exactly the union of splits."""
         covered: set[Path] = set()
-        for tokens in _workflow_splits():
+        for tokens in _ci_splits():
             args = parse_args(tokens)
             covered.update(
                 select_notebooks(
