@@ -117,6 +117,11 @@ jobs:
     - name: Run notebooks
       # --jobs 4 matches the 4 vCPUs of ubuntu-latest runners; each job
       # runs up to 4 notebook kernels concurrently instead of sequentially.
+      # Thread caps keep 4 kernels from oversubscribing BLAS threads.
+      env:
+        OMP_NUM_THREADS: "1"
+        OPENBLAS_NUM_THREADS: "1"
+        MKL_NUM_THREADS: "1"
       run: uv run scripts/run_notebooks/runner.py ${{ matrix.split }} --jobs 4 --durations-file notebook-durations.json
 
     - name: Upload notebook durations
@@ -126,6 +131,8 @@ jobs:
         name: notebook-durations-${{ strategy.job-index }}
         path: notebook-durations.json
         if-no-files-found: ignore
+        overwrite: true
+        retention-days: 14
 
   # The matrix splits notebooks by directory and index ranges, so nothing in
   # the matrix itself guarantees every website notebook is run somewhere.

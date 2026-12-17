@@ -276,6 +276,19 @@ class TestCellDurations:
         )
         assert cell_durations(nb) == [{"cell": 2, "seconds": 0.25}]
 
+    def test_skips_malformed_timestamps(self):
+        nb = self._nb(
+            [
+                {
+                    "execution": {
+                        "iopub.status.busy": "not-a-timestamp",
+                        "iopub.status.idle": "2026-01-01T00:00:01.000000Z",
+                    }
+                }
+            ]
+        )
+        assert cell_durations(nb) == []
+
 
 class TestEffectiveNJobs:
     """Tests for --parallel/--jobs resolution and parsing."""
@@ -301,7 +314,7 @@ class TestEffectiveNJobs:
         assert args.jobs == 4
         assert args.durations_file == "out.json"
 
-    def test_parse_args_rejects_zero_jobs(self, capsys):
+    def test_parse_args_rejects_zero_jobs(self):
         with pytest.raises(SystemExit):
             parse_args(["--jobs", "0"])
 

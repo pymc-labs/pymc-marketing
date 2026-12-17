@@ -181,7 +181,10 @@ def cell_durations(nb) -> list[dict]:
         idle = execution.get("iopub.status.idle")
         if busy is None or idle is None:
             continue
-        seconds = (parse(idle) - parse(busy)).total_seconds()
+        try:
+            seconds = (parse(idle) - parse(busy)).total_seconds()
+        except (TypeError, ValueError):
+            continue
         durations.append({"cell": index, "seconds": round(seconds, 3)})
     return durations
 
@@ -230,6 +233,9 @@ def run_notebook(
     notebook_path: Path, mock: bool = True, kernel_name: str = KERNEL_NAME
 ) -> dict:
     """Run one notebook; return wall-clock seconds plus per-cell durations."""
+    # Parallel workers (loky) do not inherit the main process's logging
+    # config; basicConfig is a no-op when already configured.
+    setup_logging()
     logging.info(f"Running notebook: {notebook_path.name}")
     run = mock_run if mock else actual_run
 
@@ -314,9 +320,9 @@ def parse_args(argv: list[str] | None = None):
         type=int,
         default=None,
         help=(
-            "Number of notebooks to run concurrently (1 = sequential). "
-            "Preferred over --parallel: bounds kernel count/memory on "
-            "fixed-size CI runners."
+            "Number of notebooks to run concurrently (1 = sequential, "
+            "-1 = all cores). Preferred over --parallel: bounds kernel "
+            "count/memory on fixed-size CI runners."
         ),
     )
     parser.add_argument(
@@ -385,48 +391,71 @@ if __name__ == "__main__":
             print(notebook)
         raise SystemExit(0)
 
-    def run_all(n_jobs: int) -> list[dict]:
+    def collect_results(n_jobs: int, results: list[dict]) -> None:
+        """Append each completed notebook's result to ``results`` as it finishes."""
         params = run_parameters(notebooks_to_run, kernel_name=args.kernel)
         if n_jobs == 1:
-            return [run_notebook(**run_params) for run_params in params]
-        return Parallel(n_jobs=n_jobs)(
-            delayed(run_notebook)(**run_params) for run_params in params
+            for run_params in params:
+                results.append(run_notebook(**run_params))
+        else:
+            completed = Parallel(n_jobs=n_jobs, return_as="generator_unordered")(
+                delayed(run_notebook)(**run_params) for run_params in params
+            )
+            for result in completed:
+                results.append(result)
+
+    def write_durations(results: list[dict]) -> None:
+        if args.durations_file is None:
+            return
+        by_notebook = {result["notebook"]: result for result in results}
+        Path(args.durations_file).write_text(json.dumps(by_notebook, indent=2))
+        logging.info(f"Wrote notebook durations to {args.durations_file}")
+
+    def log_summary(results: list[dict], wall: float, n_jobs: int) -> None:
+        total = sum(result["seconds"] for result in results)
+        logging.info(
+            f"Completed {len(results)}/{len(notebooks_to_run)} notebooks in "
+            f"{wall:.1f}s wall ({total:.1f}s sum of per-notebook wall times; "
+            f"inflated by contention when n_jobs>1; n_jobs={n_jobs})"
         )
+        slowest_notebooks = sorted(
+            results, key=lambda result: result["seconds"], reverse=True
+        )[:10]
+        for result in slowest_notebooks:
+            logging.info(
+                f"Slowest notebook: {result['notebook']} took {result['seconds']:.1f}s"
+            )
+        slowest_cells = sorted(
+            (
+                (cell["seconds"], result["notebook"], cell["cell"])
+                for result in results
+                for cell in result["cells"]
+            ),
+            reverse=True,
+        )[:10]
+        for seconds, notebook, cell_index in slowest_cells:
+            logging.info(
+                f"Slowest cell: {notebook} cell#{cell_index} took {seconds:.1f}s"
+            )
 
     setup_logging()
     logging.info("Starting notebook runner")
     logging.info(f"Notebooks to run: {notebooks_to_run}")
     n_jobs = effective_n_jobs(args.parallel, args.jobs)
+    results: list[dict] = []
     start = time.perf_counter()
-    results = run_all(n_jobs)
+    try:
+        collect_results(n_jobs, results)
+    except Exception:
+        # Partial durations matter most on failure: record what finished.
+        log_summary(results, time.perf_counter() - start, n_jobs)
+        write_durations(results)
+        raise
     wall = time.perf_counter() - start
     import gc
 
     gc.collect()
 
-    by_notebook = {result["notebook"]: result for result in results}
-    sequential_equivalent = sum(result["seconds"] for result in results)
-    logging.info(
-        f"Notebooks run successfully in {wall:.1f}s wall "
-        f"({sequential_equivalent:.1f}s sequential-equivalent, n_jobs={n_jobs})"
-    )
-    slowest_notebooks = sorted(
-        results, key=lambda result: result["seconds"], reverse=True
-    )[:10]
-    for result in slowest_notebooks:
-        logging.info(
-            f"Slowest notebook: {result['notebook']} took {result['seconds']:.1f}s"
-        )
-    slowest_cells = sorted(
-        (
-            (cell["seconds"], result["notebook"], cell["cell"])
-            for result in results
-            for cell in result["cells"]
-        ),
-        reverse=True,
-    )[:10]
-    for seconds, notebook, cell_index in slowest_cells:
-        logging.info(f"Slowest cell: {notebook} cell#{cell_index} took {seconds:.1f}s")
-    if args.durations_file is not None:
-        Path(args.durations_file).write_text(json.dumps(by_notebook, indent=2))
-        logging.info(f"Wrote notebook durations to {args.durations_file}")
+    log_summary(results, wall, n_jobs)
+    write_durations(results)
+    logging.info("Notebooks run successfully!")
