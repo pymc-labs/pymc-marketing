@@ -11491,8 +11491,12 @@ def _mean_scale_ratio(mmm, point, central_tendency) -> xr.DataArray | float:
     )
 
 
-def _window_lift_table(mmm, **change) -> pd.DataFrame:
-    """Two tests: one with a cooldown, one that runs to the last date without one."""
+def _window_lift_table(mmm, **columns) -> pd.DataFrame:
+    """Two tests: one with a cooldown, one that runs to the last date without one.
+
+    *columns* gives the counterfactual spend, and ``delta_y`` where the spend
+    in the data is not above it.
+    """
     dates = pd.DatetimeIndex(mmm.model.coords["date"])
     return pd.DataFrame(
         {
@@ -11501,15 +11505,19 @@ def _window_lift_table(mmm, **change) -> pd.DataFrame:
             "start_date": [dates[2], dates[-3]],
             "end_date": [dates[4], dates[-1]],
             "measurement_end": [dates[7], pd.NaT],
-            **change,
-            "delta_y": [-1.0, -0.5],
+            "delta_y": [1.0, 0.5],
             "sigma": [0.3, 0.3],
+            **columns,
         }
     )
 
 
 def _window_lift_oracle(mmm, table, point, central_tendency) -> np.ndarray:
-    """Lift of each test from a recompute of ``mu``, with its window selected by label."""
+    """Lift of each test from a recompute of ``mu``, with its window selected by label.
+
+    The response under the spend in the data minus the response under the
+    counterfactual spend of the row.
+    """
     spend = _channel_spend(mmm)
     response = _response_under(mmm, point)
     observed = response(spend)
@@ -11522,12 +11530,14 @@ def _window_lift_oracle(mmm, table, point, central_tendency) -> np.ndarray:
             "channel": row["channel"],
             **cell,
         }
-        test_spend = spend.copy()
-        if "spend_factor" in row:
-            test_spend.loc[window] = test_spend.loc[window] * row["spend_factor"]
+        counterfactual = spend.copy()
+        if "counterfactual_spend_factor" in row:
+            counterfactual.loc[window] = (
+                counterfactual.loc[window] * row["counterfactual_spend_factor"]
+            )
         else:
-            test_spend.loc[window] = test_spend.loc[window] + row["delta_x"]
-        change = (response(test_spend) - observed) * ratio
+            counterfactual.loc[window] = counterfactual.loc[window] - row["delta_x"]
+        change = (observed - response(counterfactual)) * ratio
         measured_end = (
             row["end_date"]
             if pd.isna(row["measurement_end"])
@@ -11541,14 +11551,14 @@ def _window_lift_oracle(mmm, table, point, central_tendency) -> np.ndarray:
 @pytest.mark.parametrize(
     "model, change, central_tendency",
     [
-        ("funnel", {"spend_factor": [0.0, 0.5]}, "mean"),
-        ("funnel", {"delta_x": [0.1, -0.05]}, "mean"),
-        ("halo", {"spend_factor": [0.0, 0.5]}, "mean"),
-        ("funnel-log", {"spend_factor": [0.0, 0.5]}, "mean"),
-        ("funnel-log", {"spend_factor": [0.0, 0.5]}, "median"),
-        ("geo-log", {"spend_factor": [0.0, 0.5]}, "mean"),
+        ("funnel", {"counterfactual_spend_factor": [0.0, 0.5]}, "mean"),
+        ("funnel", {"delta_x": [0.1, -0.05], "delta_y": [1.0, -0.5]}, "mean"),
+        ("halo", {"counterfactual_spend_factor": [0.0, 0.5]}, "mean"),
+        ("funnel-log", {"counterfactual_spend_factor": [0.0, 0.5]}, "mean"),
+        ("funnel-log", {"counterfactual_spend_factor": [0.0, 0.5]}, "median"),
+        ("geo-log", {"counterfactual_spend_factor": [0.0, 0.5]}, "mean"),
     ],
-    ids=["spend-factor", "delta-x", "halo", "log-mean", "log-median", "geo-log-mean"],
+    ids=["factor", "delta-x", "halo", "log-mean", "log-median", "geo-log-mean"],
 )
 def test_window_lift_matches_counterfactual_oracle(
     funnel_mmm_data, model, change, central_tendency
@@ -11596,6 +11606,67 @@ def test_window_lift_tests_refuse_a_model_with_unordered_dates(funnel_mmm_data):
         mmm.add_lift_test_measurements(_window_lift_table(mmm, spend_factor=[0.0, 0.0]))
 
 
+def test_window_lift_of_a_go_dark_test_that_is_in_the_data(funnel_mmm_data):
+    """The data holds the dark weeks, so the row gives the plan they replaced."""
+    X = funnel_mmm_data["X"].copy(deep=True)
+    plan = float(X["media"].isel(channel=0).mean())
+    X["media"].values[8:12, 0] = 0.0
+    mmm = _funnel_calibration_mmm(
+        {"X": X, "y": funnel_mmm_data["y"]}, [_funnel_effect()]
+    )
+    dates = pd.DatetimeIndex(mmm.model.coords["date"])
+    table = pd.DataFrame(
+        {
+            "channel": ["channel_1"],
+            "start_date": [dates[8]],
+            "end_date": [dates[11]],
+            "measurement_end": [dates[14]],
+            "delta_x": [-plan],
+            "delta_y": [-1.0],
+            "sigma": [0.3],
+        }
+    )
+    mmm.add_lift_test_measurements(table)
+
+    lift = _compile(mmm, "lift_measurements_model_estimated_lift")
+    point = _shifted_point(mmm)
+    (at_point,) = lift(point)
+    np.testing.assert_allclose(
+        at_point, _window_lift_oracle(mmm, table, point, "mean"), rtol=1e-10
+    )
+    # Dark minus plan is a loss, and it moves with the parameters: the test
+    # carries information about them, which a lift of zero would not.
+    assert at_point[0] < 0
+    (elsewhere,) = lift({k: np.asarray(v) + 0.4 for k, v in point.items()})
+    assert not np.isclose(at_point[0], elsewhere[0], rtol=1e-3)
+
+    # Compared with no spend, a window without spend has nothing to measure.
+    holdout = table.drop(columns="delta_x").assign(
+        counterfactual_spend_factor=0.0, delta_y=1.0
+    )
+    with pytest.raises(ValueError, match="no spend in the window"):
+        mmm.add_lift_test_measurements(holdout, name="holdout")
+    assert "holdout" not in mmm.model.named_vars
+
+
+def test_window_lift_warns_when_delta_y_opposes_the_difference_in_spend(
+    funnel_calibration_mmm,
+):
+    """A loss measured against no spend is a row written the other way round."""
+    mmm = funnel_calibration_mmm
+    table = _window_lift_table(
+        mmm, counterfactual_spend_factor=[0.0, 0.0], delta_y=[-1.0, 0.5]
+    )
+    with pytest.warns(UserWarning, match=r"Lift tests \[0\] have a 'delta_y'"):
+        mmm.add_lift_test_measurements(table)
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*have a 'delta_y'.*")
+        mmm.add_lift_test_measurements(
+            table.assign(delta_y=[1.0, 0.5]), name="consistent"
+        )
+
+
 def test_steady_state_table_refused_on_mediated_model(funnel_calibration_mmm):
     table = pd.DataFrame(
         {
@@ -11617,7 +11688,12 @@ def test_steady_state_table_refused_on_mediated_model(funnel_calibration_mmm):
 @pytest.mark.parametrize(
     "mutate, kwargs, error, match",
     [
-        (lambda t: t.drop(columns="spend_factor"), {}, KeyError, "exactly one of"),
+        (
+            lambda t: t.drop(columns="counterfactual_spend_factor"),
+            {},
+            KeyError,
+            "exactly one of",
+        ),
         (lambda t: t.assign(delta_x=1.0), {}, KeyError, "exactly one of"),
         (
             lambda t: t.assign(end_date=pd.Timestamp("1999-01-04")),
@@ -11631,13 +11707,32 @@ def test_steady_state_table_refused_on_mediated_model(funnel_calibration_mmm):
             ValueError,
             "start_date <= end_date <= measurement_end",
         ),
-        (lambda t: t.assign(spend_factor=-1.0), {}, ValueError, "non-negative"),
-        (lambda t: t.drop(columns="sigma"), {}, KeyError, "sigma"),
         (
-            lambda t: t.drop(columns="spend_factor").assign(delta_x=-100.0),
+            lambda t: t.assign(counterfactual_spend_factor=-1.0),
             {},
             ValueError,
-            "counterfactual spend negative",
+            "non-negative",
+        ),
+        (lambda t: t.drop(columns="sigma"), {}, KeyError, "sigma"),
+        (
+            lambda t: t.drop(columns="counterfactual_spend_factor").assign(
+                delta_x=100.0
+            ),
+            {},
+            ValueError,
+            "counterfactual spend would be negative",
+        ),
+        (
+            lambda t: t.assign(counterfactual_spend_factor=1.0),
+            {},
+            ValueError,
+            "equals the model's spend",
+        ),
+        (
+            lambda t: t.drop(columns="counterfactual_spend_factor").assign(delta_x=0.0),
+            {},
+            ValueError,
+            "equals the model's spend",
         ),
         (lambda t: t.iloc[:0], {}, ValueError, "has no rows"),
         (lambda t: t.assign(x=1.0), {}, ValueError, "both 'x' and 'start_date'"),
@@ -11664,6 +11759,8 @@ def test_steady_state_table_refused_on_mediated_model(funnel_calibration_mmm):
         "negative-factor",
         "no-sigma",
         "negative-spend",
+        "factor-of-one",
+        "no-difference",
         "no-rows",
         "both-formats",
         "gamma",
@@ -11674,7 +11771,7 @@ def test_steady_state_table_refused_on_mediated_model(funnel_calibration_mmm):
 )
 def test_window_table_validation(funnel_calibration_mmm, mutate, kwargs, error, match):
     mmm = funnel_calibration_mmm
-    table = mutate(_window_lift_table(mmm, spend_factor=[0.0, 0.0]))
+    table = mutate(_window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0]))
     with pytest.raises(error, match=match):
         mmm.add_lift_test_measurements(table, **kwargs)
     assert "lift_measurements" not in mmm.model.named_vars
@@ -11825,7 +11922,7 @@ def test_total_effect_refuses_random_spend_path(funnel_mmm_data, method):
     with pytest.raises(NotImplementedError, match="latent_demand"):
         if method == "lift":
             mmm.add_lift_test_measurements(
-                _window_lift_table(mmm, spend_factor=[0.0, 0.0])
+                _window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0])
             )
         else:
             mmm.add_cost_per_target_calibration(
@@ -11941,8 +12038,8 @@ def test_window_lift_matches_incrementality(
             "start_date": [dates[start]],
             "end_date": [dates[end]],
             "measurement_end": [dates[measure_end]],
-            "spend_factor": [factor],
-            "delta_y": [1.0],
+            "counterfactual_spend_factor": [factor],
+            "delta_y": [1.0 if factor <= 1 else -1.0],
             "sigma": [1.0],
         }
     )
@@ -11968,8 +12065,8 @@ def test_window_lift_matches_incrementality(
     )
     # Incrementality reports actual minus counterfactual for a factor of one or
     # below, and counterfactual minus actual above it; the lift is always
-    # counterfactual minus actual.
-    sign = 1.0 if factor > 1 else -1.0
+    # actual minus counterfactual.
+    sign = -1.0 if factor > 1 else 1.0
     np.testing.assert_allclose(lift.values, (sign * through).values, rtol=1e-9)
 
     # The total differs from the direct path: a regression to direct-only

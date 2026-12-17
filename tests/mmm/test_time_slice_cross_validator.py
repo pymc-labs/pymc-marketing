@@ -1517,8 +1517,8 @@ def test_run_with_window_lift_tests_keeps_the_templates_options(mock_pymc_sample
             "country": ["A"],
             "start_date": [dates[1]],
             "end_date": [dates[2]],
-            "spend_factor": [0.0],
-            "delta_y": [-10.0],
+            "counterfactual_spend_factor": [0.0],
+            "delta_y": [10.0],
             "sigma": [5.0],
         }
     )

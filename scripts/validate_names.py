@@ -217,6 +217,7 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "induced_spend": ("name of the argument, in the message that refuses it", 2),
         "paths": ("key of the description of a decomposition", 1),
         "central_tendency": ("key of the description of a decomposition", 1),
+        "counterfactual_spend_factor": ("key of the reported assumptions", 1),
     },
     "mmm/lift_test.py": {
         "channel": (_COLUMN, 1),

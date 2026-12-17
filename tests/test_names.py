@@ -137,7 +137,7 @@ EXPECTED = {
         "START_DATE": "start_date",
         "END_DATE": "end_date",
         "MEASUREMENT_END": "measurement_end",
-        "SPEND_FACTOR": "spend_factor",
+        "COUNTERFACTUAL_SPEND_FACTOR": "counterfactual_spend_factor",
         "PATHS": "paths",
         "CENTRAL_TENDENCY": "central_tendency",
     },

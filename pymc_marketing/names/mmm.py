@@ -160,16 +160,17 @@ class IncrementalityResult:
 class Calibration:
     """Names of the lift-test and cost-per-target calibrations.
 
-    ``START_DATE``, ``END_DATE``, ``MEASUREMENT_END`` and ``SPEND_FACTOR`` are
-    columns of the table of test windows that ``MMM.add_lift_test_measurements``
-    takes. ``PATHS`` and ``CENTRAL_TENDENCY`` are keys of a calibration record in
-    ``idata.attrs``, which the MMM writes and the cross-validator reads.
+    ``START_DATE``, ``END_DATE``, ``MEASUREMENT_END`` and
+    ``COUNTERFACTUAL_SPEND_FACTOR`` are columns of the table of test windows
+    that ``MMM.add_lift_test_measurements`` takes. ``PATHS`` and
+    ``CENTRAL_TENDENCY`` are keys of a calibration record in ``idata.attrs``,
+    which the MMM writes and the cross-validator reads.
     """
 
     START_DATE: Final = "start_date"
     END_DATE: Final = "end_date"
     MEASUREMENT_END: Final = "measurement_end"
-    SPEND_FACTOR: Final = "spend_factor"
+    COUNTERFACTUAL_SPEND_FACTOR: Final = "counterfactual_spend_factor"
     PATHS: Final = "paths"
     CENTRAL_TENDENCY: Final = "central_tendency"
 

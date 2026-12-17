@@ -4827,14 +4827,21 @@ class MMM(RegressionModelBuilder):
         path together, while the saturation curve is the direct path alone.
         Calibrating the curve to such a test double counts the mediated part.
         With the default ``paths="total"``, describe each test by its window
-        instead; the model then computes what the test measured:
+        and by the spend it is compared with instead; the model then computes
+        what the test measured:
 
         .. code-block:: python
 
-            mu_test = mu(spend with the test's change in its window and cell)
-            response_change = inverse_link(mu_test) - inverse_link(mu)
+            mu_counterfactual = mu(counterfactual spend in the test's window and cell)
+            response_change = inverse_link(mu) - inverse_link(mu_counterfactual)
             model_estimated_lift = sum(response_change, over the measurement window)
             likelihood(model_estimated_lift, sigma=sigma, observed=delta_y)
+
+        The model's spend is the spend that ran. A test that ran in a cell and
+        on dates of the model is already in that spend, so its counterfactual
+        is what would have been spent without the test. A holdout study leaves
+        the spend as it was and measures what it earned, so its counterfactual
+        is no spend.
 
         Both sides are compared in the model's scaled target units: ``delta_y``
         and ``sigma`` are divided by the target scale of the test's cell, and
@@ -4891,18 +4898,31 @@ class MMM(RegressionModelBuilder):
                 * `measurement_end`: optional, last date the lift is summed
                   over, for a cooldown; defaults to `end_date`, also in a row
                   that leaves it empty.
-                * exactly one of `delta_x`, the change in spend in each period
-                  of the window in original spend units, and `spend_factor`,
-                  the factor the window's spend is multiplied by (0 for a
-                  go-dark test). The test's spend may not go negative.
-                * `delta_y`: change in the target summed over
-                  `start_date` to `measurement_end`, test minus
-                  business-as-usual. This is the opposite sign of what
-                  :class:`~pymc_marketing.mmm.incrementality.Incrementality`
-                  reports for a factor at or below one (actual minus
-                  counterfactual), so negate a go-dark number taken from
-                  ``compute_incremental_contribution``.
+                * exactly one of `delta_x` and `counterfactual_spend_factor`,
+                  which give the counterfactual spend, the spend the test is
+                  compared with. `delta_x` is the model's spend minus the
+                  counterfactual spend in each period of the window, in
+                  original spend units: what a scale-up test added per
+                  period, or minus the planned spend per period for a go-dark
+                  test, whose window has no spend in the model's data.
+                  `counterfactual_spend_factor` multiplies the model's spend
+                  in the window to give the counterfactual spend: 0 for a
+                  holdout study, which measures what the spend that ran
+                  earned, or 0.5 for a test that doubled the spend. The
+                  counterfactual spend may not be negative and has to differ
+                  from the model's spend in the window.
+                * `delta_y`: the target under the model's spend minus the
+                  target under the counterfactual spend, summed over
+                  `start_date` to `measurement_end`. For a factor at or below
+                  one this is the sign of ``compute_incremental_contribution``
+                  in :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
+                  The method warns when the sign of `delta_y` is opposite to
+                  the difference in spend.
                 * `sigma`: standard error of `delta_y`.
+
+            ``delta_x`` is one number per test. A counterfactual plan that
+            varied over the window is described by its mean per period, which
+            is a poor description of a flighted plan.
 
             The window must lie inside the model's dates; a date outside them
             is refused. A ``start_date`` column marks the table as one of test
@@ -4957,9 +4977,10 @@ class MMM(RegressionModelBuilder):
             ``paths="direct"``; if the ``x``/``delta_x`` table is given with
             ``paths="total"`` to a model in which a ``mu_effect`` reads spend;
             or if a window table has no rows, its dates are not model dates in
-            order, its spend change would make spend negative, or the
-            likelihood is ``Gamma``; or if ``central_tendency="mean"`` cannot
-            be built for the model's likelihood.
+            order, a counterfactual spend is negative or equal to the model's
+            spend in the window, or the likelihood is ``Gamma``; or if
+            ``central_tendency="mean"`` cannot be built for the model's
+            likelihood.
         NotImplementedError
             If ``link='log'`` with the ``x``/``delta_x`` table, or if a window
             table is given and a random variable lies on a path from spend to
@@ -5017,25 +5038,31 @@ class MMM(RegressionModelBuilder):
             model.add_lift_test_measurements(df_lift_test)
 
         In a funnel model, where a ``mu_effect`` reads ``x1``'s spend, give
-        each test its window. Here ``x1`` went dark in FIN for four weeks and
-        the lift is measured over four more weeks of cooldown:
+        each test its window and the spend it is compared with. Here a holdout
+        study measured what four weeks of ``x1``'s spend in FIN earned,
+        counted over four more weeks of carryover:
 
         .. code-block:: python
 
-            df_geo_test = pd.DataFrame(
+            df_holdout = pd.DataFrame(
                 {
                     "channel": ["x1"],
                     "geo": ["FIN"],
                     "start_date": [pd.Timestamp("2025-02-02")],
                     "end_date": [pd.Timestamp("2025-02-23")],
                     "measurement_end": [pd.Timestamp("2025-03-23")],
-                    "spend_factor": [0.0],
-                    "delta_y": [-0.4],
+                    "counterfactual_spend_factor": [0.0],
+                    "delta_y": [0.4],
                     "sigma": [0.1],
                 }
             )
 
-            funnel_model.add_lift_test_measurements(df_geo_test, name="geo_test")
+            funnel_model.add_lift_test_measurements(df_holdout, name="holdout")
+
+        Had ``x1`` gone dark in FIN in those weeks, the data would have no
+        spend in the window. Such a test is described by the spend it
+        replaced, ``"delta_x": [-0.5]`` for a plan of 0.5 per week, and its
+        ``delta_y`` is negative.
 
         """
         if not hasattr(self, "model"):
@@ -5087,10 +5114,10 @@ class MMM(RegressionModelBuilder):
                 "A mu_effect of this model reads channel spend, so a lift test "
                 "measures more than the saturation curve that the 'x'/'delta_x' "
                 "table calibrates. Describe each test by its window "
-                "('start_date', 'end_date', optional 'measurement_end') and its "
-                "spend change ('delta_x' per period or 'spend_factor'), so the "
-                "model computes the total effect, or pass paths='direct' to "
-                "calibrate the direct path only."
+                "('start_date', 'end_date', optional 'measurement_end') and the "
+                "spend it is compared with ('delta_x' per period or "
+                "'counterfactual_spend_factor'), so the model computes the total "
+                "effect, or pass paths='direct' to calibrate the direct path only."
             )
 
         likelihood = _resolve_likelihood(likelihood, dist)
@@ -5213,21 +5240,23 @@ class MMM(RegressionModelBuilder):
 
         Returns the table with ``start_date``, ``end_date`` and
         ``measurement_end`` as dates, the last one filled with ``end_date``
-        where the table gives none, and the name of its spend-change column.
-        Every check runs before the graph changes.
+        where the table gives none, and the name of the column that gives its
+        counterfactual spend. Every check runs before the graph changes.
         """
         if df_lift_test.empty:
             raise ValueError("df_lift_test has no rows.")
         changes = [
             column
-            for column in ("delta_x", Calibration.SPEND_FACTOR)
+            for column in ("delta_x", Calibration.COUNTERFACTUAL_SPEND_FACTOR)
             if column in df_lift_test
         ]
         if len(changes) != 1:
             raise KeyError(
                 "A lift table with test windows needs exactly one of 'delta_x' "
-                "(change in spend per period of the window) and 'spend_factor' "
-                "(spend in the window multiplied by it; 0 for a go-dark test)."
+                "(the model's spend minus the counterfactual spend, per period "
+                "of the window) and 'counterfactual_spend_factor' (the model's "
+                "spend in the window times it is the counterfactual spend; 0 "
+                "for a holdout study)."
             )
         spend_change = changes[0]
         assert_is_subset(
@@ -5235,10 +5264,10 @@ class MMM(RegressionModelBuilder):
         )
         _validate_window_lift_data(df_lift_test, likelihood, spend_change)
         if (
-            spend_change == Calibration.SPEND_FACTOR
+            spend_change == Calibration.COUNTERFACTUAL_SPEND_FACTOR
             and (df_lift_test[spend_change] < 0).any()
         ):
-            raise ValueError("'spend_factor' must be non-negative.")
+            raise ValueError("'counterfactual_spend_factor' must be non-negative.")
 
         df_lift_test = df_lift_test.copy()
         model_dates = pd.DatetimeIndex(self.model.coords[Dim.DATE])
@@ -5277,17 +5306,58 @@ class MMM(RegressionModelBuilder):
 
         # Raises UnalignedValuesError for a channel or dim label the model lacks.
         indexers = self._window_lift_indexers(df_lift_test)
-        if spend_change == "delta_x":
-            media = self.model[Var.CHANNEL_DATA]
-            spend = xr.DataArray(media.get_value(), dims=media.type.dims)
-            for (window, _), delta_x in zip(
-                indexers, df_lift_test[spend_change], strict=True
-            ):
-                if (spend.isel(window) + delta_x < 0).any():
-                    raise ValueError(
-                        "A lift test's spend change makes the counterfactual spend "
-                        "negative; for a go-dark test use 'spend_factor' = 0."
-                    )
+        media = self.model[Var.CHANNEL_DATA]
+        spend = xr.DataArray(media.get_value(), dims=media.type.dims)
+        opposite_sign = []
+        for row, (window, _), change, delta_y in zip(
+            df_lift_test.index,
+            indexers,
+            df_lift_test[spend_change],
+            df_lift_test["delta_y"],
+            strict=True,
+        ):
+            observed = spend.isel(window)
+            counterfactual = (
+                observed * change
+                if spend_change == Calibration.COUNTERFACTUAL_SPEND_FACTOR
+                else observed - change
+            )
+            if (counterfactual < 0).any():
+                raise ValueError(
+                    f"Lift test {row!r}: 'delta_x' is larger than the spend in "
+                    "the window, so the counterfactual spend would be negative. "
+                    "'delta_x' is the model's spend minus the counterfactual "
+                    "spend, per period."
+                )
+            difference = observed - counterfactual
+            if not (difference != 0).any():
+                # A window without spend is what a go-dark test leaves in the data.
+                hint = (
+                    ""
+                    if (observed != 0).any()
+                    else " The channel has no spend in the window. For a go-dark "
+                    "test that ran on these dates, give the spend it replaced as "
+                    "a negative 'delta_x'."
+                )
+                raise ValueError(
+                    f"Lift test {row!r}: the counterfactual spend equals the "
+                    "model's spend in the window, so the model-implied lift is "
+                    f"zero whatever the parameters.{hint}"
+                )
+            if float(difference.sum()) * delta_y < 0:
+                opposite_sign.append(row)
+        if opposite_sign:
+            warnings.warn(
+                f"Lift tests {opposite_sign} have a 'delta_y' whose sign is "
+                "opposite to their difference in spend: the model's data has "
+                "more spend than the counterfactual and 'delta_y' is negative, "
+                "or the reverse. 'delta_y' is the target under the model's spend "
+                "minus the target under the counterfactual spend. Check the "
+                "direction of these rows unless the channel is expected to "
+                "lower the target.",
+                UserWarning,
+                stacklevel=3,
+            )
         return df_lift_test, spend_change
 
     def _window_lift_indexers(
@@ -5334,10 +5404,11 @@ class MMM(RegressionModelBuilder):
     ) -> XTensorVariable:
         """Model-implied total lift of each test, in model-scaled target units.
 
-        For each test, the response under the test's spend minus the response
-        under the observed spend, ``inv(mu_test) - inv(mu)``, summed over the
-        test's cell and measurement window. ``mu_test`` is ``mu`` recomputed
-        from the channel data with the test's change set in its window; see
+        For each test, the response under the model's spend minus the response
+        under the test's counterfactual spend, ``inv(mu) - inv(mu_counterfactual)``,
+        summed over the test's cell and measurement window. ``mu_counterfactual``
+        is ``mu`` recomputed from the channel data with the counterfactual
+        spend set in the test's window; see
         :meth:`_mu_under_spend`. *mean_ratio* takes the lift from the median
         to the mean scale where the link needs it (``exp(sigma**2 / 2)`` under
         the log link). The caller divides ``delta_y`` and ``sigma`` by the
@@ -5354,12 +5425,12 @@ class MMM(RegressionModelBuilder):
             strict=True,
         ):
             spend = media.isel(window)
-            test_spend = (
+            counterfactual = (
                 spend * change
-                if spend_change == Calibration.SPEND_FACTOR
-                else spend + change
+                if spend_change == Calibration.COUNTERFACTUAL_SPEND_FACTOR
+                else spend - change
             )
-            lift = inverse(self._mu_under_spend(spend.set(test_spend))) - response
+            lift = response - inverse(self._mu_under_spend(spend.set(counterfactual)))
             if mean_ratio is not None:
                 # Before the cell is picked, because the ratio can carry model dims.
                 lift = lift * mean_ratio
