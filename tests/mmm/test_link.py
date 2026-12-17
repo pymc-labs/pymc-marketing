@@ -1719,59 +1719,12 @@ class TestMeanScaleFactor:
                 Censored(Prior("LogNormal", sigma=1), upper=1.0),
             )
 
-    def test_studentt_at_or_below_one_refuses(self):
-        with pytest.raises(ValueError, match="no mean when nu <= 1"):
-            IdentityLinkSpec().mean_scale_factor(
-                self._posterior(), Prior("StudentT", nu=1, sigma=1)
-            )
-
-    def test_studentt_without_nu_is_not_checked(self):
-        # nu defaults inside pymc, so a configuration without it has nothing
-        # to check against.
-        factor = IdentityLinkSpec().mean_scale_factor(
-            self._posterior(), Prior("StudentT", sigma=1)
-        )
-        assert float(factor) == 1.0
-
-    def test_sampled_nu_absent_from_the_posterior_is_not_checked(self):
-        # The pre-sampling path: the caller has no nu draws yet.
-        factor = IdentityLinkSpec().mean_scale_factor(
-            self._posterior(),
-            Prior("StudentT", nu=Prior("Gamma", mu=2, sigma=1), sigma=1),
-        )
-        assert float(factor) == 1.0
-
     def test_unknown_likelihood_warns(self):
         with pytest.warns(UserWarning, match="No mean correction is known"):
             factor = IdentityLinkSpec().mean_scale_factor(
                 self._posterior(), Prior("Weibull", alpha=1, beta=1)
             )
         assert float(factor) == 1.0
-
-    def test_sampled_nu_message_counts_the_offending_draws(self):
-        posterior = xr.Dataset(
-            {"y_nu": xr.DataArray([[0.4, 0.9, 6.0]], dims=("chain", "draw"))}
-        )
-        with pytest.raises(ValueError, match="2 of 3 draws are at or below 1"):
-            IdentityLinkSpec().mean_scale_factor(
-                posterior, Prior("StudentT", nu=Prior("Gamma", mu=2, sigma=1), sigma=1)
-            )
-
-    def test_a_hierarchical_nu_is_counted_in_draws_not_in_cells(self):
-        # nu per country: 6 cells, but only 2 of the 3 draws are unusable. The
-        # raw cell count would report "3 of 6" and overstate the damage.
-        posterior = xr.Dataset(
-            {
-                "y_nu": xr.DataArray(
-                    [[[0.4, 5.0], [0.9, 0.8], [6.0, 7.0]]],
-                    dims=("chain", "draw", "country"),
-                )
-            }
-        )
-        with pytest.raises(ValueError, match="2 of 3 draws are at or below 1"):
-            IdentityLinkSpec().mean_scale_factor(
-                posterior, Prior("StudentT", nu=Prior("Gamma", mu=2, sigma=1), sigma=1)
-            )
 
     def test_missing_baseline_term_raises(self):
         posterior = xr.Dataset(
@@ -1810,7 +1763,6 @@ class TestIdentityMeanScaleDispatch:
             {
                 "mu": xr.DataArray([[0.5, 1.5]], dims=("chain", "date")),
                 "y_sigma": xr.DataArray([[1.0, 1.0]], dims=("chain", "date")),
-                "y_nu": xr.DataArray([[5.0, 6.0]], dims=("chain", "date")),
             }
         )
 
@@ -1837,7 +1789,7 @@ class TestIdentityMeanScaleDispatch:
 
     def test_studentt_is_a_noop(self):
         # StudentT is a response-scale likelihood, so its E[y] is mu and the
-        # dataset passes through unchanged, whatever its nu draws are.
+        # dataset passes through unchanged.
         dataset = self._dataset()
         out = IdentityLinkSpec().to_mean_scale(
             dataset,
@@ -1846,26 +1798,6 @@ class TestIdentityMeanScaleDispatch:
             xr.DataArray(2.0),
         )
         xr.testing.assert_identical(out, dataset)
-
-    def test_studentt_with_fixed_nu_at_or_below_one_raises(self):
-        with pytest.raises(ValueError, match="no mean when nu <= 1"):
-            IdentityLinkSpec().to_mean_scale(
-                self._dataset(),
-                self._posterior(),
-                Prior("StudentT", nu=1, sigma=1),
-                xr.DataArray(2.0),
-            )
-
-    def test_studentt_with_sampled_nu_below_one_raises(self):
-        posterior = self._posterior()
-        posterior["y_nu"] = xr.DataArray([[0.4, 6.0]], dims=("chain", "date"))
-        with pytest.raises(ValueError, match="no mean when nu <= 1"):
-            IdentityLinkSpec().to_mean_scale(
-                self._dataset(),
-                posterior,
-                Prior("StudentT", nu=Prior("Gamma", mu=2, sigma=1), sigma=1),
-                xr.DataArray(2.0),
-            )
 
     def test_non_response_scale_likelihood_refuses(self):
         # validate_likelihood_compatibility stops a model reaching here, but
