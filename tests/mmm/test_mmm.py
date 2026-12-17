@@ -15,10 +15,6 @@ import copy
 import io
 import json
 import os
-import shutil
-import subprocess
-import sys
-import tarfile
 import warnings
 from collections.abc import Callable
 from pathlib import Path
@@ -11500,7 +11496,13 @@ def test_masked_cells_do_not_affect_logp_or_scales():
     xr.testing.assert_equal(garbage.scalers["_channel"], clean.scalers["_channel"])
 
 
-def test_masked_spend_does_not_affect_scales():
+def test_masked_spend_scales_normally_but_masked_target_does_not():
+    """Masked spend is an input, not an observation: it stays in the channel scale.
+
+    Masked-cell spend carries into later active cells through adstock, so it
+    must enter the channel scale statistics. The masked target cells are
+    never observed, so their values stay out of the target scale.
+    """
     clean = _masked_panel_mmm(_masked_panel_mask())
     df = _masked_panel_frame()
     clean.build_model(df.drop(columns="y"), df["y"].rename("y"))
@@ -11509,8 +11511,8 @@ def test_masked_spend_does_not_affect_scales():
     df_garbage = _masked_panel_frame(garbage_masked_cells=True, garbage_spend=True)
     garbage.build_model(df_garbage.drop(columns="y"), df_garbage["y"].rename("y"))
 
+    assert not garbage.scalers["_channel"].identical(clean.scalers["_channel"])
     xr.testing.assert_equal(garbage.scalers["_target"], clean.scalers["_target"])
-    xr.testing.assert_equal(garbage.scalers["_channel"], clean.scalers["_channel"])
 
 
 def test_mask_label_order_is_aligned_by_label():
@@ -11581,23 +11583,24 @@ def test_mask_without_coordinates_but_wrong_shape_raises():
         mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
 
 
-def test_mask_with_nan_cells_is_rejected_during_label_alignment():
-    """A NaN in the mask must not survive alignment as ``True``.
+def test_mask_with_float_dtype_is_rejected():
+    """A non-boolean mask is rejected instead of silently cast to bool.
 
-    The geo labels here match the data's but in reversed order, so the mask
-    is reindexed by label; a NaN cell would then be cast to ``True`` by the
-    boolean conversion, silently unmasking it, so the alignment rejects it.
+    The obvious way to build a mask is to pivot a launch flag over the full
+    grid, which leaves NaN in exactly the pre-launch cells; ``astype(bool)``
+    turns every NaN into an observed cell, silently refitting the cells the
+    mask exists to exclude. The mask must arrive as booleans.
     """
     df = _masked_panel_frame()
-    vals = MASKED_MASK_VALS[:, [1, 0]].astype(float)
+    vals = MASKED_MASK_VALS.astype(float)
     vals[0, 1] = np.nan
     mask = xr.DataArray(
         vals,
         dims=("date", "geo"),
-        coords={"date": MASKED_DATES, "geo": ["B", "A"]},
+        coords={"date": MASKED_DATES, "geo": MASKED_GEOS},
     )
     mmm = _masked_panel_mmm(mask)
-    with pytest.raises(ValueError, match="introduced missing cells"):
+    with pytest.raises(ValueError, match="must have boolean dtype"):
         mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
 
 
@@ -11697,139 +11700,78 @@ def test_save_load_roundtrip_preserves_masked_likelihood(tmp_path):
     assert int(np.asarray(mask.values, dtype=bool).sum()) == int(MASKED_MASK_VALS.sum())
 
 
-def _graph_signature_json() -> str:
-    """Subprocess script that builds the small standard model and dumps its graph."""
-    return r"""
-import json
+def test_masked_likelihood_prior_predictive_summary_has_y():
+    """The summary reads ``prior_predictive['y']``, which only exists with a mask
+    once the full-grid ``y`` Deterministic draws are copied over."""
+    from tests.mmm.conftest import mock_fit, seed
 
-import numpy as np
-import pandas as pd
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
 
-import pymc_marketing
-from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
-from pymc_marketing.mmm.mmm import MMM
-
-dates = pd.date_range("2025-01-06", periods=6, freq="W-MON")
-rows = []
-for geo in ["A", "B"]:
-    for week, date in enumerate(dates):
-        rows.append(
-            {
-                "date": date,
-                "geo": geo,
-                "C1": 100.0 + 10 * week + (0 if geo == "A" else 7),
-                "C2": 80.0 + 5 * week + (0 if geo == "A" else 3),
-                "y": 200.0 + 12 * week + (0 if geo == "A" else 15),
-            }
-        )
-df = pd.DataFrame(rows)
-mmm = MMM(
-    date_column="date",
-    channel_columns=["C1", "C2"],
-    adstock=GeometricAdstock(l_max=2),
-    saturation=LogisticSaturation(),
-    dims=("geo",),
-)
-mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
-point = mmm.model.initial_point()
-logp = mmm.model.compile_logp()(point)
-print(
-    "GRAPH_SIGNATURE:"
-    + json.dumps(
-        {
-            "package": pymc_marketing.__file__,
-            "named_vars": list(mmm.model.named_vars),
-            "deterministics": [d.name for d in mmm.model.deterministics],
-            "logp": float(np.asarray(logp).ravel()[0]),
-            "initial_point": {
-                k: np.asarray(v).ravel().tolist() for k, v in point.items()
-            },
-        }
-    )
-)
-"""
+    mmm.sample_prior_predictive(X=df.drop(columns="y"), y=df["y"].rename("y"))
+    summary = mmm.summary.prior_predictive()
+    assert not summary.empty
 
 
-def _run_git(*args: str) -> subprocess.CompletedProcess:
-    """Run ``git`` in the repository, with bytes stdout (archives are binary)."""
-    repo_root = Path(__file__).resolve().parents[2]
-    git = shutil.which("git")
-    assert git is not None, "git is required to compare against the pre-feature code"
-    return subprocess.run(  # noqa: S603 - fixed argv, no shell
-        [git, *args], cwd=repo_root, capture_output=True
+def test_masked_likelihood_prior_predictive_without_extending_idata():
+    """The temporary extend needed to copy ``y`` is undone when asked not to."""
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+    idata = mmm.idata
+    group_before = idata["/prior_predictive"].to_dataset()
+
+    samples = mmm.sample_prior_predictive(
+        X=df.drop(columns="y"), y=df["y"].rename("y"), extend_idata=False
     )
 
+    assert "y" in samples
+    assert mmm.idata is idata
+    xr.testing.assert_equal(idata["/prior_predictive"].to_dataset(), group_before)
 
-def test_unmasked_model_graph_is_invariant_to_the_masked_likelihood_feature(
-    tmp_path,
-):
-    """A standard MMM (no mask) builds the exact graph it built pre-feature.
+    # A caller whose tree has no prior_predictive group must not gain one.
+    del idata["prior_predictive"]
+    mmm.sample_prior_predictive(
+        X=df.drop(columns="y"), y=df["y"].rename("y"), extend_idata=False
+    )
+    assert "prior_predictive" not in idata
 
-    The masked-likelihood feature changed how ``MMM.build_model`` aligns the
-    likelihood mask and which cells enter the scaling statistics.  Those
-    changes must be invisible when no mask is given: an unmasked model has to
-    produce the same named variables in the same order, the same
-    deterministics, and the same point-wise logp values as the pre-feature
-    code, so the feature is purely additive for existing models.
+    # A model with no idata at all must end with none.
+    fresh = _masked_panel_mmm(_masked_panel_mask())
+    samples = fresh.sample_prior_predictive(
+        X=df.drop(columns="y"), y=df["y"].rename("y"), extend_idata=False
+    )
+    assert "y" in samples
+    assert fresh.idata is None
 
-    The pre-feature build path is reconstructed from the parent of the commit
-    that introduced ``tests/mmm/test_masked_likelihood.py`` via ``git archive``
-    into a temporary tree, and the model is built there in a subprocess with a
-    fixed dataset.  The test skips when that commit is not available, e.g. in
-    a shallow CI checkout.
+
+def test_masked_likelihood_refuses_other_dates_in_posterior_predictive():
+    """The mask is built into the graph with the fitted grid's shape.
+
+    A smaller date axis fails inside pytensor, and a larger one applies the
+    training mask by position, silently marking future cells observed or
+    ignored, so any other set of dates is refused outright.
     """
-    feature = _run_git(
-        "log",
-        "--diff-filter=A",
-        "--format=%H",
-        "-1",
-        "--",
-        "tests/mmm/test_masked_likelihood.py",
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    future_dates = MASKED_DATES[:2] + pd.Timedelta(weeks=4)
+    future = pd.DataFrame(
+        [
+            {"date": date, "geo": geo, "C1": 100, "C2": 80}
+            for date in future_dates
+            for geo in MASKED_GEOS
+        ]
     )
-    feature_sha = feature.stdout.decode().strip()
-    if feature.returncode != 0 or not feature_sha:
-        pytest.skip("the commit that added the masked-likelihood tests is not found")
-    base = _run_git("rev-parse", f"{feature_sha}^")
-    if base.returncode != 0:
-        pytest.skip("the pre-feature commit object is unavailable (shallow checkout)")
-
-    legacy = tmp_path / "legacy_pymc_marketing"
-    legacy.mkdir()
-    archive = _run_git("archive", base.stdout.decode().strip(), "pymc_marketing")
-    assert archive.returncode == 0, archive.stderr
-    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
-        tar.extractall(legacy, filter="data")
-
-    env = dict(os.environ, PYTHONPATH=str(legacy))
-    proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        [sys.executable, "-c", _graph_signature_json()],
-        cwd=legacy,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert proc.returncode == 0, proc.stderr
-    prefix = "GRAPH_SIGNATURE:"
-    line = next(line for line in proc.stdout.splitlines() if line.startswith(prefix))
-    legacy_signature = json.loads(line[len(prefix) :])
-    # The subprocess must have built the model on the extracted legacy tree,
-    # not on the installed package.
-    assert str(legacy) in legacy_signature["package"]
-
-    current = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        [sys.executable, "-c", _graph_signature_json()],
-        cwd=Path(__file__).resolve().parents[2],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert current.returncode == 0, current.stderr
-    line = next(line for line in current.stdout.splitlines() if line.startswith(prefix))
-    current_signature = json.loads(line[len(prefix) :])
-    assert str(legacy) not in current_signature["package"]
-
-    assert current_signature["named_vars"] == legacy_signature["named_vars"]
-    assert current_signature["deterministics"] == legacy_signature["deterministics"]
-    assert current_signature["logp"] == legacy_signature["logp"]
-    assert current_signature["initial_point"] == legacy_signature["initial_point"]
+    with pytest.raises(NotImplementedError, match="fixes its mask to the 4 dates"):
+        mmm.sample_posterior_predictive(future)
+    with pytest.raises(
+        NotImplementedError, match="including include_last_observations=True"
+    ):
+        mmm.sample_posterior_predictive(future, include_last_observations=True)

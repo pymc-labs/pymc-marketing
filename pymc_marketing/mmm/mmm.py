@@ -255,6 +255,7 @@ from pymc_marketing.mmm.link import (
     BASELINE_PART,
     LinkFunction,
     LinkSpec,
+    _unwrap_masked,
     get_link_spec,
 )
 from pymc_marketing.mmm.optimization_variables import reject_unknown_coords
@@ -2360,11 +2361,10 @@ class MMM(RegressionModelBuilder):
         """Align a masked likelihood's mask to the data coordinates.
 
         The masked likelihood subsets its inputs positionally, so its mask
-        must be laid out ``("date", *dims)`` and its labels must be the
-        data's labels in the data's order.  Masks carrying coordinates are
-        reindexed by label (and rejected when a label set differs, instead
-        of silently misaligning cells); a mask without coordinates for a
-        dim is taken positionally, as deserialized masks are.
+        must be laid out ``("date", *dims)`` and its shape must match the
+        data grid.  Masks carrying coordinates are selected by label (so
+        their label order does not matter); a mask without coordinates for
+        a dim is taken positionally, as deserialized masks are.
         """
         likelihood = self.model_config.get("likelihood")
         if not isinstance(likelihood, MaskedPrior):
@@ -2380,52 +2380,45 @@ class MMM(RegressionModelBuilder):
             )
 
         mask = likelihood.mask
-        indexers: dict[str, Any] = {}
-        expected_shape: list[int] = []
-        for dim in expected_dims:
-            target_labels = self.xarray_dataset.coords[dim].values
-            expected_shape.append(len(target_labels))
-            if dim not in mask.coords:
-                continue
-            present_labels = mask.coords[dim].values
-            if dim == Dim.DATE:
-                present_cmp = pd.to_datetime(present_labels)
-                target_cmp = pd.to_datetime(target_labels)
-            else:
-                present_cmp = np.asarray(present_labels)
-                target_cmp = np.asarray(target_labels)
-            if len(present_cmp) != len(target_cmp) or set(present_cmp.tolist()) != set(
-                target_cmp.tolist()
-            ):
-                raise ValueError(
-                    f"The masked likelihood's mask labels for {dim!r} "
-                    f"({present_cmp.tolist()}) do not match the data labels "
-                    f"({target_cmp.tolist()}). The mask is aligned to the "
-                    "data's coordinates by label; fix the mismatch or drop "
-                    "the mask's coordinates to align positionally."
-                )
-            if not np.array_equal(np.asarray(present_cmp), np.asarray(target_cmp)):
-                indexers[dim] = target_labels
+        if mask.dtype != bool:
+            raise ValueError(
+                f"The masked likelihood's mask must have boolean dtype, got "
+                f"{mask.dtype}. A float mask's NaN cells (as when pivoting a "
+                "launch flag over the full grid) would become True under a "
+                "boolean conversion, silently unmasking them. Build the mask "
+                "as booleans, e.g. with `.notnull()` on the pivoted flag, and "
+                "rebuild."
+            )
 
-        if tuple(mask.shape) != tuple(expected_shape):
+        indexers = {
+            dim: self.xarray_dataset.coords[dim].values
+            for dim in expected_dims
+            if dim in mask.indexes
+        }
+        if indexers:
+            try:
+                mask = mask.sel(indexers)
+            except KeyError as e:
+                raise ValueError(
+                    "The masked likelihood's mask labels do not match the "
+                    f"data labels ({e}). The mask is aligned to the data's "
+                    "coordinates by label; fix the mismatch or drop the "
+                    "mask's coordinates to align positionally."
+                ) from e
+
+        expected_shape = tuple(self.xarray_dataset.sizes[d] for d in expected_dims)
+        if tuple(mask.shape) != expected_shape:
             raise ValueError(
                 f"The masked likelihood's mask has shape {tuple(mask.shape)} "
                 f"over dims {expected_dims!r}, but the data grid is "
-                f"{tuple(expected_shape)}. A mask without coordinates is "
-                "aligned positionally, so its shape must match the data grid."
+                f"{expected_shape}. A mask without coordinates is aligned "
+                "positionally, so its shape must match the data grid."
             )
 
-        if indexers:
-            mask = mask.reindex(indexers)
-            if bool(mask.isnull().any()):
-                raise ValueError(
-                    "Aligning the masked likelihood's mask to the data "
-                    "coordinates introduced missing cells; its labels do "
-                    "not match the data's."
-                )
+        if mask is not likelihood.mask:
             self.model_config["likelihood"] = MaskedPrior(
                 likelihood.prior,
-                mask.astype(bool),
+                mask,
                 active_dim=likelihood.active_dim,
             )
 
@@ -2489,25 +2482,25 @@ class MMM(RegressionModelBuilder):
         self.scalers = xr.Dataset()
 
         # A masked likelihood never observes the masked-out cells, so their
-        # values (commonly zero-filled, possibly anything) must not enter
-        # the scale statistics either.  Setting them NaN excludes them from
-        # the xarray reductions, which skip NaN by default.  The stored
+        # target values (commonly zero-filled, possibly anything) must not
+        # enter the target scale statistics.  Setting them NaN excludes them
+        # from the xarray reductions, which skip NaN by default.  The stored
         # dataset itself is untouched: the graph reads it, and the masked
-        # cells' scaled values are discarded by the likelihood.
-        dataset = self.xarray_dataset
+        # cells' scaled values are discarded by the likelihood.  Spend is an
+        # input, not an observation: masked-cell spend still carries into
+        # later active cells through adstock, so it stays in the channel
+        # scale.
+        target = self.xarray_dataset[DatasetVar.TARGET]
         mask = self._likelihood_mask()
         if mask is not None:
-            dataset = dataset.copy(deep=False)
-            for var in (DatasetVar.CHANNEL, DatasetVar.TARGET):
-                if var in dataset.data_vars:
-                    dataset[var] = dataset[var].where(mask, drop=False)
+            target = target.where(mask, drop=False)
 
         self.scalers[DatasetVar.CHANNEL] = self._compute_scale_for_variable(
-            dataset[DatasetVar.CHANNEL],
+            self.xarray_dataset[DatasetVar.CHANNEL],
             self.scaling.channel,
         )
         self.scalers[DatasetVar.TARGET] = self._compute_scale_for_variable(
-            dataset[DatasetVar.TARGET],
+            target,
             self.scaling.target,
         )
 
@@ -3102,12 +3095,12 @@ class MMM(RegressionModelBuilder):
         if DatasetVar.TARGET in self.xarray_dataset.data_vars:
             # A masked likelihood observes only its active cells, so the
             # target checks below run on those cells alone: inactive cells
-            # hold zero-filled (or arbitrary) values by construction.
+            # hold zero-filled (or arbitrary) values by construction.  The
+            # mask is aligned to the data grid in
+            # `_generate_and_preprocess_model_data`, so the shapes match.
             target_values = self.xarray_dataset[DatasetVar.TARGET].values
             likelihood_mask = self._likelihood_mask()
-            if likelihood_mask is not None and (
-                target_values.shape == likelihood_mask.shape
-            ):
+            if likelihood_mask is not None:
                 target_values = target_values.ravel()[
                     np.asarray(likelihood_mask.values, dtype=bool).ravel()
                 ]
@@ -3117,9 +3110,7 @@ class MMM(RegressionModelBuilder):
             self._link_spec.validate_target(target_values)
             # LogNormalPrior observes the raw target on the strictly positive
             # support, which the link-level validate_target cannot know about.
-            inner_likelihood = (
-                likelihood.prior if isinstance(likelihood, MaskedPrior) else likelihood
-            )
+            inner_likelihood = _unwrap_masked(likelihood)
             if isinstance(inner_likelihood, LogNormalPrior):
                 inner_likelihood.validate_observed(target_values)
         LinkSpec.validate_likelihood_compatibility(self.link, likelihood)
@@ -4203,7 +4194,9 @@ class MMM(RegressionModelBuilder):
         elif (
             y is None
             and not hasattr(self, "model")
-            and isinstance(self.model_config["likelihood"], LogNormalPrior)
+            and isinstance(
+                _unwrap_masked(self.model_config["likelihood"]), LogNormalPrior
+            )
         ):
             # The base class only builds when no model exists, so the
             # placeholder is needed only then. Observed values enter prior
@@ -4229,11 +4222,23 @@ class MMM(RegressionModelBuilder):
                 UserWarning,
                 stacklevel=2,
             )
+        # With a mask the observed RV is ``y_active``, so PyMC stores the
+        # draws under ``prior_predictive['y_active']`` and the full-grid
+        # ``y`` Deterministic under ``prior``.  The summary and plotting
+        # paths read ``prior_predictive['y']``, so the tree is extended
+        # temporarily (even when the caller asked not to) and ``y`` is
+        # copied into the ``prior_predictive`` group and the returned
+        # samples.
+        masked = self._likelihood_mask() is not None
+        idata_before = self.idata if masked else None
+        prior_predictive_before = None
+        if masked and idata_before is not None and "prior_predictive" in idata_before:
+            prior_predictive_before = idata_before["/prior_predictive"].to_dataset()
         prior_predictive_samples = super().sample_prior_predictive(
             X,
             y=y,
             samples=samples,
-            extend_idata=extend_idata,
+            extend_idata=True if masked else extend_idata,
             combined=combined,
             **kwargs,
         )
@@ -4241,6 +4246,30 @@ class MMM(RegressionModelBuilder):
             # Set after delegating: build_model, which runs inside the base
             # call, resets the flag.
             self._target_is_placeholder = True
+        if masked and self.idata is not None:
+            prior_group = self.idata["/prior"].to_dataset()
+            pp_group = self.idata["/prior_predictive"].to_dataset()
+            if self.output_var in prior_group and self.output_var not in pp_group:
+                pp_group[self.output_var] = prior_group[self.output_var]
+                self.idata["/prior_predictive"] = pp_group
+            if self.output_var not in prior_predictive_samples:
+                prior_predictive_samples[self.output_var] = az.extract(
+                    self.idata,
+                    "prior_predictive",
+                    combined=combined,
+                    keep_dataset=True,
+                )[self.output_var]
+            if not extend_idata:
+                # The temporary extend above mutated the caller's tree in
+                # place, so undo it: put the caller's group back, drop the
+                # merged group when the caller had none, and reset a tree
+                # the base class created.
+                if idata_before is None:
+                    self.idata = None
+                elif prior_predictive_before is None:
+                    del self.idata["prior_predictive"]
+                else:
+                    self.idata["/prior_predictive"] = prior_predictive_before
         self._warn_on_degenerate_lognormal_draws(
             prior_predictive_samples, group_label="prior-predictive"
         )
@@ -4275,6 +4304,45 @@ class MMM(RegressionModelBuilder):
             f"was fitted on, {fitted_dates[0]:%Y-%m-%d} to "
             f"{fitted_dates[-1]:%Y-%m-%d}, so prediction on any other set of dates "
             "is not supported."
+        )
+
+    def _validate_masked_likelihood_support_dates(self, dataset: xr.Dataset) -> None:
+        """Refuse dates other than the fitted ones when the likelihood is masked.
+
+        A masked likelihood's mask is built into the graph with the shape of
+        the fitted grid, and the observed variable subsets its inputs
+        positionally (see ``MaskedPrior.create_likelihood_variable``), so the
+        graph cannot be evaluated on other dates: a smaller date axis fails
+        inside pytensor, and a larger one applies the training mask by
+        position, silently marking future cells observed or ignored. This
+        limit applies to every masked model, not only to a mu effect with
+        ``supports_new_dates=False``.
+
+        Parameters
+        ----------
+        dataset : xr.Dataset
+            The data to predict on, as the model will receive it.
+
+        Raises
+        ------
+        NotImplementedError
+            If the dates of ``dataset`` are not the dates the MMM was fitted on.
+        """
+        if not isinstance(self.model_config.get("likelihood"), MaskedPrior):
+            return
+
+        fitted_dates = safe_to_datetime(self.model_coords[Dim.DATE], Dim.DATE)
+        dates = safe_to_datetime(dataset.coords[Dim.DATE].values, Dim.DATE)
+        if dates.equals(fitted_dates):
+            return
+
+        raise NotImplementedError(
+            f"A masked likelihood fixes its mask to the {len(fitted_dates)} dates the "
+            f"MMM was fitted on, {fitted_dates[0]:%Y-%m-%d} to "
+            f"{fitted_dates[-1]:%Y-%m-%d}, so prediction on other dates (including "
+            "include_last_observations=True) is not supported: the mask is applied "
+            "positionally, which would leave future cells mis-masked. Predict on "
+            "the fitted dates only."
         )
 
     def sample_posterior_predictive(
@@ -4321,8 +4389,9 @@ class MMM(RegressionModelBuilder):
             If ``X`` is ``None``, or has custom-dim labels the model was not fit on.
         NotImplementedError
             If ``X`` is not on the dates the MMM was fitted on and a mu effect takes
-            only those dates (``supports_new_dates=False``). With
-            ``include_last_observations=True`` the dates always differ.
+            only those dates (``supports_new_dates=False``), or when the likelihood
+            is masked (any other set of dates is refused; with
+            ``include_last_observations=True`` the dates always differ).
         """
         # Update model data with xarray
         if X is None:
@@ -4332,6 +4401,7 @@ class MMM(RegressionModelBuilder):
             include_last_observations=include_last_observations,
         )
         self._validate_mu_effects_support_dates(dataset_xarray)
+        self._validate_masked_likelihood_support_dates(dataset_xarray)
         if names := self.frozen_deterministics:
             # This always clone
             model = deterministics_to_flat(self.model, names=names)
