@@ -1098,3 +1098,12 @@ class TestModelConfig:
         assert "depvar" in attrs
         assert "utility_equations" in attrs
         assert "group_id" in attrs
+
+
+def test_prior_predictive_var_names_without_observed(mxl):
+    mxl.build_model()
+    name = mxl.model.free_RVs[0].name
+    prior_pred = mxl.sample_prior_predictive(samples=5, var_names=[name])
+    assert "prior_predictive" not in prior_pred.children
+    assert name in prior_pred["prior"]
+    assert "prior_predictive" not in mxl.idata.children
