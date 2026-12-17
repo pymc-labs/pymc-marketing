@@ -12,7 +12,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-"""Tests for pymc_marketing.terms_gp."""
+"""Tests for pymc_marketing.terms.gp."""
 
 import json
 from dataclasses import dataclass
@@ -44,7 +44,7 @@ from pymc_marketing.terms import (
     register_data,
     set_data,
 )
-from pymc_marketing.terms_gp import HSGPPeriodicTerm, HSGPTerm, SoftPlusHSGPTerm
+from pymc_marketing.terms.gp import HSGPPeriodicTerm, HSGPTerm, SoftPlusHSGPTerm
 
 
 @pytest.fixture

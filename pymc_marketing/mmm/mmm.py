@@ -6117,7 +6117,11 @@ class BudgetOptimizerWrapper(OptimizerCompatibleModelWrapper):
     ):
         warnings.warn(
             "BudgetOptimizerWrapper is deprecated. "
-            "Use mmm.budget_optimizer(start_date, end_date, ...) instead.",
+            "Use mmm.budget_optimizer(start_date, end_date, ...) instead. "
+            "To build response samples for BudgetPlots or BudgetSummaryFactory "
+            "from BudgetOptimizer.evaluate_response_distribution, see "
+            "https://www.pymc-marketing.io/en/stable/guide/mmm/data_export.html"
+            "#budget-allocation-samples",
             DeprecationWarning,
             stacklevel=2,
         )
@@ -6159,7 +6163,7 @@ class BudgetOptimizerWrapper(OptimizerCompatibleModelWrapper):
         --------
         .. code-block:: python
 
-            samples = optimizer.allocate_budget(...)
+            samples = optimizer.sample_response_distribution(...)
             df = optimizer.summary.allocation_roas(samples=samples)
             records = df.to_dict(orient="records")
 

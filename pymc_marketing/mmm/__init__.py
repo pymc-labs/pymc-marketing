@@ -78,6 +78,9 @@ from pymc_marketing.mmm.mmm import (
     BudgetOptimizerWrapper,
     WindowLayout,
 )
+from pymc_marketing.mmm.nested_media import (
+    NestedMediaEffect,
+)
 from pymc_marketing.mmm.optimization_variables import (
     OptimizationVariable,
     OptimizationVariables,
@@ -143,6 +146,7 @@ __all__ = [
     "MediatorSpec",
     "MichaelisMentenSaturation",
     "MonthlyFourier",
+    "NestedMediaEffect",
     "NoAdstock",
     "NoSaturation",
     "OptimizationVariable",

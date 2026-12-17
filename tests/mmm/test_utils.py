@@ -21,7 +21,6 @@ import pandas as pd
 import pymc as pm
 import pytest
 import xarray as xr
-from pytensor.compile.mode import Mode
 from sklearn.preprocessing import MaxAbsScaler
 
 from pymc_marketing.mmm.additive_effect import IncrementalitySpec
@@ -1117,15 +1116,10 @@ class TestEffectDataInTheOptimizationWindow:
         fix is *for*. Scored against the objective that sees the mediated path,
         so the plan reflects the demand the upper funnel creates rather than the
         direct path alone.
-
-        `cvm` because the numba backend cannot compile the gradient of this
-        effect's second, sample-batched adstock (pytensor#2360); that is
-        upstream and unrelated to the window.
         """
         optimizer = funnel_identity_fitted_mmm.budget_optimizer(
             **self.WINDOW,
             response_variable="total_response_original_scale",
-            compile_kwargs={"mode": Mode(linker="cvm")},
         )
 
         result = optimizer.allocate_budget(total_budget=10.0)
@@ -1175,7 +1169,6 @@ class TestEffectDataInTheOptimizationWindow:
             adstock_periods=lags,
             carry_in_periods=lags,
             response_variable="total_response_original_scale",
-            compile_kwargs={"mode": Mode(linker="cvm")},
         )
         result = optimizer.allocate_budget(total_budget=10.0)
 
@@ -1186,7 +1179,6 @@ class TestEffectDataInTheOptimizationWindow:
         substituted = function(
             [optimizer._budgets_flat],
             optimizer._pymc_model["channel_data"],
-            mode=Mode(linker="cvm"),
         )(result.scipy_result.x)
         substituted = np.asarray(substituted)
         history = np.asarray(model["channel_data"].get_value())[:lags]
@@ -1517,7 +1509,6 @@ class TestAdstockCarryIn:
             start_date=start,
             end_date=end,
             response_variable="total_response_original_scale",
-            compile_kwargs={"mode": Mode(linker="cvm")},
         )
 
         assert optimizer.num_periods == self.N_PERIODS
