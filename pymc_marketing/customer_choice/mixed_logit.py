@@ -1288,8 +1288,6 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         idata : xr.DataTree
             Loaded inference data
         """
-        if self.choice_df is None:
-            self.choice_df = _choice_df_from_idata(idata)
         if not hasattr(self, "model"):
             self.build_model()
 
@@ -1451,9 +1449,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
                         ),
                     )
             finally:
-                self.preprocess_model_data(
-                    self._require_choice_df(), self.utility_equations
-                )
+                self._training_arrays()
 
             self.intervention_idata = idata_new_policy
 

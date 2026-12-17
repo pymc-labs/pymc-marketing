@@ -137,7 +137,6 @@ class ConsiderationSetMixedLogit(MixedLogit):
 
     _fit_data_nodes: ClassVar[frozenset[str]] = frozenset({Group.CONSIDERATION})
     _multi_instrument: bool
-    _n_z_instruments: int
     _z_instrument_names: list[str] | None
 
     def __init__(
@@ -469,12 +468,10 @@ class ConsiderationSetMixedLogit(MixedLogit):
         Z = consideration_instruments[Var.Z_TILDE]
         self._multi_instrument = Z.ndim == 3
         if self._multi_instrument:
-            self._n_z_instruments = Z.shape[2]
             self._z_instrument_names = list(
                 consideration_instruments["z_instrument_names"]
             )
         else:
-            self._n_z_instruments = 1
             self._z_instrument_names = None
         self.consideration_instruments = consideration_instruments
 
@@ -640,9 +637,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
                         ),
                     )
             finally:
-                self.preprocess_model_data(
-                    self._require_choice_df(), self.utility_equations
-                )
+                self._training_arrays()
                 if new_consideration_instruments is not None:
                     self._store_consideration_instruments(training_instruments)
 
