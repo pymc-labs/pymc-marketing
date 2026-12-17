@@ -11908,6 +11908,9 @@ def test_cost_per_target_total_matches_counterfactual_oracle(
         stats.norm.logpdf(table["cost_per_target"], ratios, table["sigma"]).sum(),
         rtol=1e-10,
     )
+    # The posterior holds the ratio that the likelihood compares with the table.
+    (registered,) = _compile(mmm, "cpt_calibration_model_estimated_ratio")(point)
+    np.testing.assert_allclose(registered, ratios, rtol=1e-10)
 
     # The direct path, the response with the channel's term minus the response
     # without it, gives another ratio, so a calibration that fell back to it
@@ -11917,6 +11920,34 @@ def test_cost_per_target_total_matches_counterfactual_oracle(
     direct = (inverse(mu)[:, None] - inverse(mu[:, None] - contribution)) * float(scale)
     direct_ratios = spend.values.mean(axis=0) / direct.mean(axis=0)
     assert not np.allclose(ratios, direct_ratios[: len(ratios)], rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "likelihood, target_per_cost",
+    [(None, False), (None, True), (Prior("LogNormal"), False)],
+    ids=["cost-per-target", "target-per-cost", "lognormal"],
+)
+def test_cost_per_target_registers_the_ratio_it_calibrates(
+    funnel_calibration_mmm, funnel_mmm_data, likelihood, target_per_cost
+):
+    """Under ``paths="direct"`` it is the ratio of the registered increment node."""
+    mmm = funnel_calibration_mmm
+    mmm.add_cost_per_target_calibration(
+        data=funnel_mmm_data["X_df"],
+        calibration_data=_funnel_cpt_table(),
+        likelihood=likelihood,
+        target_per_cost=target_per_cost,
+        paths="direct",
+    )
+    ratio, increment = _compile(
+        mmm,
+        "cpt_calibration_model_estimated_ratio",
+        "channel_contribution_original_scale",
+    )(_shifted_point(mmm))
+    cost_per_target = _channel_spend(mmm).values.mean(axis=0) / increment.mean(axis=0)
+    np.testing.assert_allclose(
+        ratio, 1 / cost_per_target if target_per_cost else cost_per_target, rtol=1e-10
+    )
 
 
 @pytest.mark.parametrize(
@@ -12100,6 +12131,13 @@ def test_total_effect_calibrations_round_trip(mock_pymc_sample, tmp_path):
     np.testing.assert_allclose(
         loaded.model.compile_logp()(point), mmm.model.compile_logp()(point)
     )
+    # The calibrated ratio is a posterior variable, and the replay registers it.
+    assert mmm.idata.posterior["cpt_calibration_model_estimated_ratio"].dims == (
+        "chain",
+        "draw",
+        "_cpt_calibration",
+    )
+    assert "cpt_calibration_model_estimated_ratio" in loaded.model.named_vars
 
     # Fewer dates than the model was fitted on: nothing in either calibration
     # has the length of the fitted date axis.

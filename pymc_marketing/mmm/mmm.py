@@ -5661,6 +5661,13 @@ class MMM(RegressionModelBuilder):
         the period; averaging per-date ratios would estimate a different
         quantity.
 
+        The ratio :math:`r` is registered as
+        ``<name_prefix>_model_estimated_ratio``, one entry per row of
+        ``calibration_data`` in its order.  It is in the units of the table,
+        on the scale of ``central_tendency`` and for the path that ``paths``
+        calibrates, so its posterior is what to compare with the calibration
+        values to check a fit.
+
         The model side of the ratio is the per-channel level change on the
         original scale of the target: the response with the channel's term in
         the linear predictor minus the response without it,
@@ -5897,11 +5904,18 @@ class MMM(RegressionModelBuilder):
           and each row is its own counterfactual.  A test that changed several
           channels or cells at once is not the sum of such rows where an
           effect pools their spend.
-        * The total increment is not registered as a node.  The direct one
-          is, as under ``paths="direct"``, so the posterior carries
-          ``channel_contribution_original_scale`` (identity link) or
-          ``channel_incremental_contribution`` (log link) whichever path is
-          calibrated.
+        * The total increment is not registered as a node.  The node that is
+          registered, ``channel_contribution_original_scale`` (identity link)
+          or ``channel_incremental_contribution`` (log link), is the direct
+          path whatever ``paths`` is.  For a channel whose spend an effect
+          reads, a ratio computed from it is not the calibrated one; read
+          ``<name_prefix>_model_estimated_ratio``.
+        * ``<name_prefix>_model_estimated_ratio`` uses the spend passed as
+          ``data``, which covers the fitted dates.  In a
+          :meth:`sample_posterior_predictive` call on new dates it divides
+          that spend by the contribution on the new dates, as the observed
+          variable does, so it describes the calibration on the fitted dates
+          only.
 
         Calibration rows and options are saved in ``idata.attrs`` and the spend
         in the ``cost_per_target_spend`` group when fitting, and restored by

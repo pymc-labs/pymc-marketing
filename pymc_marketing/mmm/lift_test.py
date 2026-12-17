@@ -1257,7 +1257,9 @@ def add_cost_per_target_observations(
     One observed likelihood term is added per calibration row, centred on
     the model ratio ``r`` and matched to the table's ``sigma``, which is the
     standard error of the calibration value ``t`` in the units the table
-    states it in, under every family:
+    states it in, under every family. The ratio is registered as
+    ``{name_prefix}_model_estimated_ratio``, one entry per row of the table
+    in its order:
 
     ==============  ==============  ================  ============  =================================
     ``likelihood``  ``mu``          ``sigma``         ``observed``  penalty as the ratio goes to zero
@@ -1484,6 +1486,10 @@ def _add_cost_per_target_likelihood(
     clipped at :data:`_RATIO_DENOMINATOR_FLOOR`, taken at each row of
     *indices*; under ``LogNormal`` both means are floored there before the
     log. See :func:`add_cost_per_target_observations` for the family mapping.
+
+    The ratio is registered as ``f"{name_prefix}_model_estimated_ratio"`` on
+    the dim of the observed variable, so that a posterior holds the quantity
+    the calibration values are compared with, whatever *target_value* is.
     """
     dim = f"_{name_prefix}"
     indices_xr = {k: as_xtensor(v, dims=(dim,)) for k, v in indices.items()}
@@ -1507,17 +1513,22 @@ def _add_cost_per_target_likelihood(
             ptx.math.log(ptx.math.clip(numerator, _RATIO_DENOMINATOR_FLOOR, np.inf))
             - ptx.math.log(ptx.math.clip(denominator, _RATIO_DENOMINATOR_FLOOR, np.inf))
         ).isel(indices_xr, missing_dims="raise")
+        ratio = ptx.math.exp(mu)
         sigma = sigmas / targets
     else:
         # Divided before the rows are gathered, so the default Normal term is
         # the same computation as before the likelihood became configurable.
-        mu = (
+        ratio = (
             numerator / ptx.math.clip(denominator, _RATIO_DENOMINATOR_FLOOR, np.inf)
         ).isel(indices_xr, missing_dims="raise")
         sigma = sigmas
 
     with model:
         model.add_coord(dim, length=len(target_values))
+        ratio = pmd.Deterministic(f"{name_prefix}_model_estimated_ratio", ratio)
+        if likelihood.distribution != "LogNormal":
+            # Normal and StudentT are centred on the ratio itself.
+            mu = ratio
         likelihood = likelihood.deepcopy()
         likelihood.parameters["sigma"] = sigma
         likelihood.create_likelihood_variable(
