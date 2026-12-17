@@ -127,6 +127,7 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "sampler_config": (_KEYWORD, 1),
     },
     "customer_choice/mixed_logit.py": {
+        "X": ("name of the instance attribute that holds the data", 1),
         "likelihood": (_CONFIG_KEY, 3),
     },
     "customer_choice/mnl_logit.py": {
