@@ -20,7 +20,7 @@ Use any of these methods directly while working with the `MMM` class.
 
 import warnings
 from collections.abc import Callable, Collection, Sequence
-from typing import Any, Concatenate, ParamSpec
+from typing import Any, Concatenate, Literal, ParamSpec, get_args
 
 import numpy as np
 import pandas as pd
@@ -36,7 +36,10 @@ from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.mmm.components.saturation import SaturationTransformation
-from pymc_marketing.names.mmm import Dim, Var
+from pymc_marketing.names.mmm import Dim, Var, lift_test_dim_name
+
+CalibrationPaths = Literal["total", "direct"]
+"""Paths from spend to the response that a calibration constrains."""
 
 Index = Sequence[int] | npt.NDArray[np.integer]
 Indices = dict[str, Index]
@@ -284,6 +287,14 @@ def _validate_lift_likelihood_data(
                 f"{likelihood.distribution} lift likelihood is only valid when "
                 "the spend changes and model-implied lifts are positive."
             )
+
+
+def _validate_calibration_paths(paths: str) -> None:
+    """Refuse a ``paths`` that is not one of :data:`CalibrationPaths`."""
+    if paths not in get_args(CalibrationPaths):
+        raise ValueError(
+            f"paths must be one of {get_args(CalibrationPaths)}, got {paths!r}"
+        )
 
 
 def _validate_window_lift_data(
@@ -751,7 +762,7 @@ def add_saturation_observations(
         }
     )
 
-    lift_dim = f"_{name}_dim"
+    lift_dim = lift_test_dim_name(name)
     assert_is_subset(set(required_dims), set(df_lift_test.columns))
     indices = get_indices(df_lift_test[required_dims], current_model)
     indices_xr = {k: as_xtensor(v, dims=(lift_dim,)) for k, v in indices.items()}
@@ -772,7 +783,7 @@ def add_saturation_observations(
 
     model_estimated_lift = saturation_curve(x_after) - saturation_curve(x_before)
 
-    add_lift_likelihood(
+    _add_lift_likelihood(
         current_model,
         model_estimated_lift,
         delta_y=df_lift_test["delta_y"].to_numpy(),
@@ -782,7 +793,7 @@ def add_saturation_observations(
     )
 
 
-def add_lift_likelihood(
+def _add_lift_likelihood(
     model: pm.Model,
     model_estimated_lift: XTensorVariable,
     *,
@@ -794,8 +805,9 @@ def add_lift_likelihood(
     """Condition a model-implied lift on the observed lift of each test.
 
     Registers ``model_estimated_lift`` as ``f"{name}_model_estimated_lift"``
-    and adds the observed variable *name*, both on the ``f"_{name}_dim"``
-    coordinate, one entry per test.  Shared by the direct-path lift of
+    and adds the observed variable *name*, both on the dim
+    :func:`~pymc_marketing.names.mmm.lift_test_dim_name` gives, one entry per
+    test.  Shared by the direct-path lift of
     :func:`add_saturation_observations` and the total-effect lift of
     :meth:`~pymc_marketing.mmm.mmm.MMM.add_lift_test_measurements`, which only
     differ in how the model-implied lift is computed.
@@ -805,8 +817,7 @@ def add_lift_likelihood(
     model : pm.Model
         The model to add the likelihood to.
     model_estimated_lift : XTensorVariable
-        Model-implied lift on the ``f"_{name}_dim"`` dimension, in the units
-        of *delta_y*.
+        Model-implied lift on that dim, in the units of *delta_y*.
     delta_y, sigma : np.ndarray
         Observed lifts and their standard errors, one per test.
     likelihood : Prior
@@ -814,7 +825,7 @@ def add_lift_likelihood(
     name : str
         Name of the observed variable.
     """
-    lift_dim = f"_{name}_dim"
+    lift_dim = lift_test_dim_name(name)
     with model:
         model.add_coord(lift_dim, length=len(delta_y))
         _validate_positive_model_lift(model, model_estimated_lift, likelihood)

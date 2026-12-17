@@ -941,27 +941,6 @@ def _lift_frame(dates):
     )
 
 
-def test_prepare_fold_model_passes_lift_test_paths():
-    class PathsFoldModel:
-        def add_lift_test_measurements(self, df_lift_test, paths="total"):
-            self._paths = paths
-
-    dates = pd.date_range("2025-01-01", periods=2, freq="D")
-    cv = TimeSliceCrossValidator(
-        n_init=1, forecast_horizon=1, date_column="date", step_size=1
-    )
-
-    fold_model = cv._prepare_fold_model(
-        PathsFoldModel(),
-        X_train=pd.DataFrame({"date": dates}),
-        df_lift_test=_lift_frame(dates),
-        lift_test_date_column="date",
-        lift_test_paths="direct",
-    )
-
-    assert fold_model._paths == "direct"
-
-
 def test_run_rejects_lift_paths_without_lift_tests():
     dates = pd.date_range("2025-01-01", periods=4, freq="D")
     cv = TimeSliceCrossValidator(
@@ -1522,6 +1501,52 @@ def test_run_provides_original_scale_predictive_draws(
                 got.sel(date=train_dates).transpose(*median.dims).values,
                 median.values,
             )
+
+
+def test_run_with_window_lift_tests_keeps_the_templates_options(mock_pymc_sample):
+    """Each fold predicts on more dates than it was built with.
+
+    The folds also take ``paths`` and ``central_tendency`` from the template,
+    which under the log link decides the scale of the model-implied lift.
+    """
+    X, y = _positive_panel()
+    dates = pd.DatetimeIndex(sorted(X["date"].unique()))
+    table = pd.DataFrame(
+        {
+            "channel": ["C1"],
+            "country": ["A"],
+            "start_date": [dates[1]],
+            "end_date": [dates[2]],
+            "spend_factor": [0.0],
+            "delta_y": [-10.0],
+            "sigma": [5.0],
+        }
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        dims=("country",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        link="log",
+    )
+    mmm.build_model(X, y)
+    mmm.add_lift_test_measurements(table, central_tendency="median")
+
+    cv = TimeSliceCrossValidator(n_init=4, forecast_horizon=1, date_column="date")
+    _, models = cv.run(
+        X,
+        y,
+        mmm=mmm,
+        df_lift_test=table,
+        lift_test_date_column="end_date",
+        return_models=True,
+    )
+
+    assert len(models) == 2
+    for model in models:
+        (record,) = model._lift_test_calibrations
+        assert (record["paths"], record["central_tendency"]) == ("total", "median")
 
 
 @pytest.mark.parametrize("link", ["identity", "log"])

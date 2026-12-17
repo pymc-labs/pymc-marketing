@@ -157,6 +157,23 @@ class IncrementalityResult:
     COMPLETE: Final = "complete"
 
 
+class Calibration:
+    """Names of the lift-test and cost-per-target calibrations.
+
+    ``START_DATE``, ``END_DATE``, ``MEASUREMENT_END`` and ``SPEND_FACTOR`` are
+    columns of the table of test windows that ``MMM.add_lift_test_measurements``
+    takes. ``PATHS`` and ``CENTRAL_TENDENCY`` are keys of a calibration record in
+    ``idata.attrs``, which the MMM writes and the cross-validator reads.
+    """
+
+    START_DATE: Final = "start_date"
+    END_DATE: Final = "end_date"
+    MEASUREMENT_END: Final = "measurement_end"
+    SPEND_FACTOR: Final = "spend_factor"
+    PATHS: Final = "paths"
+    CENTRAL_TENDENCY: Final = "central_tendency"
+
+
 ORIGINAL_SCALE_SUFFIX: Final = "_original_scale"
 """Suffix of the original-scale copy of a variable, see :func:`original_scale_name`."""
 
@@ -184,6 +201,32 @@ def original_scale_name(name: str) -> str:
         # 'channel_contribution_original_scale'
     """
     return f"{name}{ORIGINAL_SCALE_SUFFIX}"
+
+
+def lift_test_dim_name(name: str) -> str:
+    """Return the name of the dim that holds the lift tests of one calibration.
+
+    Parameters
+    ----------
+    name : str
+        Name of the lift-test likelihood, the ``name`` argument of
+        ``MMM.add_lift_test_measurements``.
+
+    Returns
+    -------
+    str
+        The dim of the observed variable ``name``, one entry per test.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        from pymc_marketing.names.mmm import lift_test_dim_name
+
+        lift_test_dim_name("lift_measurements")
+        # '_lift_measurements_dim'
+    """
+    return f"_{name}_dim"
 
 
 EFFECT_CONTRIBUTION_SUFFIX: Final = "_effect_contribution"
