@@ -40,7 +40,7 @@ from pymc_marketing.mmm.link import (
 from pymc_marketing.mmm.mmm import MMM, BudgetOptimizerWrapper
 from pymc_marketing.mmm.scaling import DataDerivedScaling, FixedScaling, Scaling
 from pymc_marketing.serialization import serialization
-from pymc_marketing.special_priors import LogNormalPrior
+from pymc_marketing.special_priors import LogNormalPrior, MaskedPrior
 
 
 def _make_positive_panel(
@@ -2254,6 +2254,50 @@ class TestLikelihoodSupport:
         assert "'Gamma'" in message
         assert "strictly positive" in message
         assert "2 of 4 values" in message
+
+    def test_masked_out_cells_are_not_checked(self):
+        """Only active cells are observed, so only they can violate the support.
+
+        The masked-out cell here holds the zero fill that the
+        masked-likelihood path produces, which is outside ``Gamma``'s
+        support; rejecting it would fail every masked build.
+        """
+        mask = xr.DataArray(
+            np.array([[True, False], [True, True]]),
+            dims=("date", "geo"),
+            coords={
+                "date": pd.date_range("2025-01-06", periods=2, freq="W-MON"),
+                "geo": ["A", "B"],
+            },
+        )
+        likelihood = MaskedPrior(
+            Prior("Gamma", sigma=Prior("HalfNormal", sigma=1), dims=("date", "geo")),
+            mask,
+        )
+        observed = np.array([[1.0, 0.0], [2.0, 3.0]])
+        LinkSpec.validate_likelihood_support(likelihood, observed)
+
+    def test_active_cell_violation_is_still_counted_over_active_cells(self):
+        """A violation in an observed cell still raises, counted over active cells.
+
+        The count must reflect the filtered values (3 active of 4), not the
+        full grid, so the report matches what the likelihood actually sees.
+        """
+        mask = xr.DataArray(
+            np.array([[True, False], [True, True]]),
+            dims=("date", "geo"),
+            coords={
+                "date": pd.date_range("2025-01-06", periods=2, freq="W-MON"),
+                "geo": ["A", "B"],
+            },
+        )
+        likelihood = MaskedPrior(
+            Prior("Gamma", sigma=Prior("HalfNormal", sigma=1), dims=("date", "geo")),
+            mask,
+        )
+        observed = np.array([[1.0, 0.0], [-2.0, 3.0]])
+        with pytest.raises(ValueError, match="1 of 3 values"):
+            LinkSpec.validate_likelihood_support(likelihood, observed)
 
 
 class TestOutputVarOriginalScale:
