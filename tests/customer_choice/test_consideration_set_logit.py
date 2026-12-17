@@ -500,8 +500,8 @@ class TestConsiderationSetMixedLogitInference:
         assert "/posterior" in idata_cf.groups
         assert "p" in idata_cf["posterior_predictive"]
         assert hasattr(model, "intervention_idata")
-        # Confirm the refit actually rebuilt the design matrix.
-        assert not np.allclose(model.X, baseline_X)
+        # The refit branch restores the training design matrix after the intervention.
+        np.testing.assert_array_equal(model.X, baseline_X)
 
 
 class TestConsiderationSetMixedLogitStability:
@@ -740,6 +740,57 @@ def consideration_model_factory(hiring_df, utility_equations):
         )
 
     return build
+
+
+@pytest.mark.parametrize(
+    "prediction",
+    [
+        pytest.param("posterior_predictive", id="posterior-predictive"),
+        pytest.param("intervention_new_rows", id="intervention"),
+        pytest.param("intervention_z_only", id="intervention-z-only"),
+    ],
+)
+def test_prediction_restores_training_instruments(
+    prediction,
+    consideration_model_factory,
+    hiring_df,
+    Z_tilde,
+    mock_pymc_sample,
+):
+    model = consideration_model_factory({"Z_tilde": Z_tilde})
+    model.fit(random_seed=42)
+
+    if prediction == "intervention_z_only":
+        new_df = hiring_df
+        new_Z = Z_tilde + 1.0
+    else:
+        new_df = pd.concat([hiring_df, hiring_df], ignore_index=True)
+        new_Z = np.concatenate([Z_tilde, Z_tilde + 1.0])
+
+    if prediction == "posterior_predictive":
+        model.sample_posterior_predictive(
+            choice_df=new_df,
+            consideration_instruments={"Z_tilde": new_Z},
+            extend_idata=False,
+            random_seed=42,
+        )
+    else:
+        model.apply_intervention(
+            new_df,
+            new_consideration_instruments={"Z_tilde": new_Z},
+            random_seed=42,
+        )
+
+    np.testing.assert_array_equal(model.model["Z"].get_value(), Z_tilde)
+    assert len(model.model.coords["obs"]) == len(hiring_df)
+    np.testing.assert_array_equal(model.consideration_instruments["Z_tilde"], Z_tilde)
+
+    model.fit(random_seed=42)
+
+    np.testing.assert_array_equal(model.model["Z"].get_value(), Z_tilde)
+    np.testing.assert_array_equal(
+        model.idata["fit_data"]["_consideration"].dataset["Z_tilde"], Z_tilde
+    )
 
 
 def _assert_loaded_model_matches(model, loaded):

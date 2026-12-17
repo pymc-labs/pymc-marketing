@@ -14,7 +14,8 @@
 """Consideration Set Mixed Logit with optional random consideration intercepts."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any, ClassVar, TypedDict
 
 import numpy as np
@@ -164,11 +165,12 @@ class ConsiderationSetMixedLogit(MixedLogit):
                 "with a mean-centred (N, J) or (N, J, K_z) array."
             )
 
-        self._update_consideration_instruments(
+        consideration_instruments = self._validate_consideration_instruments(
             consideration_instruments,
             expected_n_rows=len(choice_df),
             expected_n_alts=len(utility_equations),
         )
+        self._store_consideration_instruments(consideration_instruments)
 
         super().__init__(
             choice_df=choice_df,
@@ -380,17 +382,13 @@ class ConsiderationSetMixedLogit(MixedLogit):
 
         return model
 
-    def _update_consideration_instruments(
+    def _validate_consideration_instruments(
         self,
         consideration_instruments: ConsiderationInstruments,
         expected_n_rows: int | None = None,
         expected_n_alts: int | None = None,
-    ) -> None:
-        """Update consideration instruments and refresh internal state.
-
-        The stored mapping is new: ``Z_tilde`` is copied and, for
-        multi-instrument arrays, the instrument names are normalised, so later
-        changes to the caller's array or names do not affect the model.
+    ) -> ConsiderationInstruments:
+        """Validate consideration instruments and return a normalised copy.
 
         Parameters
         ----------
@@ -400,6 +398,11 @@ class ConsiderationSetMixedLogit(MixedLogit):
             If provided, ``Z_tilde.shape[0]`` must equal this value.
         expected_n_alts : int, optional
             If provided, ``Z_tilde.shape[1]`` must equal this value.
+
+        Returns
+        -------
+        ConsiderationInstruments
+            Copied instruments with the instrument names normalised.
 
         Raises
         ------
@@ -430,7 +433,10 @@ class ConsiderationSetMixedLogit(MixedLogit):
             )
 
         new_multi = Z.ndim == 3
-
+        normalized: ConsiderationInstruments = {
+            **consideration_instruments,
+            Var.Z_TILDE: np.array(Z, copy=True),
+        }
         if new_multi:
             k_z = Z.shape[2]
             names = consideration_instruments.get("z_instrument_names")
@@ -439,6 +445,11 @@ class ConsiderationSetMixedLogit(MixedLogit):
                     f"z_instrument_names has {len(names)} entries but Z_tilde has "
                     f"{k_z} instrument(s) along axis 2."
                 )
+            normalized["z_instrument_names"] = list(
+                names if names is not None else [f"z_{k}" for k in range(k_z)]
+            )
+        else:
+            normalized.pop("z_instrument_names", None)
 
         if hasattr(self, "model") and self._multi_instrument != new_multi:
             old_dim = "3-D" if self._multi_instrument else "2-D"
@@ -449,50 +460,46 @@ class ConsiderationSetMixedLogit(MixedLogit):
                 "Rebuild the model with the new dimensionality."
             )
 
-        self._multi_instrument = new_multi
-        if new_multi:
+        return normalized
+
+    def _store_consideration_instruments(
+        self, consideration_instruments: ConsiderationInstruments
+    ) -> None:
+        """Store validated instruments and refresh the derived instrument state."""
+        Z = consideration_instruments[Var.Z_TILDE]
+        self._multi_instrument = Z.ndim == 3
+        if self._multi_instrument:
             self._n_z_instruments = Z.shape[2]
             self._z_instrument_names = list(
-                consideration_instruments.get(
-                    "z_instrument_names",
-                    [f"z_{k}" for k in range(self._n_z_instruments)],
-                )
+                consideration_instruments["z_instrument_names"]
             )
         else:
             self._n_z_instruments = 1
             self._z_instrument_names = None
+        self.consideration_instruments = consideration_instruments
 
-        stored_instruments: ConsiderationInstruments = {
-            **consideration_instruments,
-            Var.Z_TILDE: np.array(Z, copy=True),
-        }
-        if self._z_instrument_names is not None:
-            stored_instruments["z_instrument_names"] = list(self._z_instrument_names)
-        else:
-            stored_instruments.pop("z_instrument_names", None)
-        self.consideration_instruments = stored_instruments
-
-    def _build_prediction_data_dict(
+    @contextmanager
+    def _prediction_model_data(
         self,
-        new_X: np.ndarray | None,
-        new_F: np.ndarray | None,
-        new_y: np.ndarray | None,
-    ) -> dict[str, np.ndarray]:
-        """Assemble the ``pm.set_data`` payload for prediction/intervention.
-
-        The ``Z`` entry is always included (the current
-        ``consideration_instruments['Z_tilde']``). ``X``, ``y`` and the
-        optional ``W`` fixed-covariate block are included only when a new
-        design matrix is provided.
-        """
-        data_dict: dict[str, np.ndarray] = {}
-        if new_X is not None and new_y is not None:
-            data_dict[Var.X] = new_X
-            data_dict[Var.Y] = new_y
-            if new_F is not None and len(new_F) > 0:
-                data_dict[Var.W] = new_F
-        data_dict["Z"] = self.consideration_instruments[Var.Z_TILDE]
-        return data_dict
+        choice_df: pd.DataFrame | None,
+        consideration_instruments: ConsiderationInstruments | None = None,
+    ) -> Iterator[None]:
+        """Point the model at prediction data, including a new Z, and restore on exit."""
+        prediction_Z = (
+            None
+            if consideration_instruments is None
+            else consideration_instruments[Var.Z_TILDE]
+        )
+        try:
+            with super()._prediction_model_data(choice_df):
+                if prediction_Z is not None:
+                    with self.model:
+                        pm.set_data({"Z": prediction_Z})
+                yield
+        finally:
+            if prediction_Z is not None:
+                with self.model:
+                    pm.set_data({"Z": self.consideration_instruments[Var.Z_TILDE]})
 
     def sample_posterior_predictive(  # type: ignore[override]  # consideration_instruments param extends parent signature
         self,
@@ -528,36 +535,20 @@ class ConsiderationSetMixedLogit(MixedLogit):
                 if choice_df is not None
                 else len(self._require_choice_df())
             )
-            self._update_consideration_instruments(
+            consideration_instruments = self._validate_consideration_instruments(
                 consideration_instruments,
                 expected_n_rows=expected_rows,
                 expected_n_alts=len(self.utility_equations),
             )
 
-        # Build the data dict for pm.set_data — we always update Z when
-        # either the choice_df or the instruments change.
-        needs_data_update = (
-            choice_df is not None or consideration_instruments is not None
-        )
-
-        if needs_data_update:
-            if choice_df is not None:
-                new_X, new_F, new_y = self.preprocess_model_data(
-                    choice_df, self.utility_equations
-                )
-            else:
-                new_X, new_F, new_y = None, None, None
-
-            with self.model:
-                pm.set_data(self._build_prediction_data_dict(new_X, new_F, new_y))
-
         if self.idata is None:
             raise RuntimeError("self.idata must be initialized before extending")
 
-        with self.model:
-            post_pred = pm.sample_posterior_predictive(
-                self.idata, var_names=[Var.LIKELIHOOD, Var.P], **kwargs
-            )
+        with self._prediction_model_data(choice_df, consideration_instruments):
+            with self.model:
+                post_pred = pm.sample_posterior_predictive(
+                    self.idata, var_names=[Var.LIKELIHOOD, Var.P], **kwargs
+                )
 
         if extend_idata:
             self.idata.update(post_pred)
@@ -603,7 +594,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
             )
 
         if new_consideration_instruments is not None:
-            self._update_consideration_instruments(
+            new_consideration_instruments = self._validate_consideration_instruments(
                 new_consideration_instruments,
                 expected_n_rows=len(new_choice_df),
                 expected_n_alts=len(self.utility_equations),
@@ -617,36 +608,43 @@ class ConsiderationSetMixedLogit(MixedLogit):
             }
 
         if new_utility_equations is None:
-            new_X, new_F, new_y = self.preprocess_model_data(
-                new_choice_df, self.utility_equations
-            )
-
-            with self.model:
-                pm.set_data(self._build_prediction_data_dict(new_X, new_F, new_y))
-
-                idata_new_policy = pm.sample_posterior_predictive(
-                    self.idata,
-                    var_names=[Var.P, Var.LIKELIHOOD],
-                    return_inferencedata=True,
-                    extend_inferencedata=False,
-                    random_seed=random_seed,
-                )
+            with self._prediction_model_data(
+                new_choice_df, new_consideration_instruments
+            ):
+                with self.model:
+                    idata_new_policy = pm.sample_posterior_predictive(
+                        self.idata,
+                        var_names=[Var.P, Var.LIKELIHOOD],
+                        return_inferencedata=True,
+                        extend_inferencedata=False,
+                        random_seed=random_seed,
+                    )
 
             self.intervention_idata = idata_new_policy
         else:
-            new_X, new_F, new_y = self.preprocess_model_data(
-                new_choice_df, new_utility_equations
-            )
-            new_model = self.make_model(new_X, new_F, new_y)
-
-            with new_model:
-                idata_new_policy = pm.sample_prior_predictive()
-                idata_new_policy.update(pm.sample(**fit_kwargs))
-                idata_new_policy.update(
-                    pm.sample_posterior_predictive(
-                        idata_new_policy, var_names=[Var.P, Var.LIKELIHOOD]
-                    ),
+            training_instruments = self.consideration_instruments
+            try:
+                if new_consideration_instruments is not None:
+                    self._store_consideration_instruments(new_consideration_instruments)
+                new_X, new_F, new_y = self.preprocess_model_data(
+                    new_choice_df, new_utility_equations
                 )
+                new_model = self.make_model(new_X, new_F, new_y)
+
+                with new_model:
+                    idata_new_policy = pm.sample_prior_predictive()
+                    idata_new_policy.update(pm.sample(**fit_kwargs))
+                    idata_new_policy.update(
+                        pm.sample_posterior_predictive(
+                            idata_new_policy, var_names=[Var.P, Var.LIKELIHOOD]
+                        ),
+                    )
+            finally:
+                self.preprocess_model_data(
+                    self._require_choice_df(), self.utility_equations
+                )
+                if new_consideration_instruments is not None:
+                    self._store_consideration_instruments(training_instruments)
 
             self.intervention_idata = idata_new_policy
 

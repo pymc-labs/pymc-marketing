@@ -15,7 +15,7 @@
 
 import json
 from collections.abc import Mapping
-from typing import Any, ClassVar, Self
+from typing import Any, Self
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -132,7 +132,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         If ``None``, no control function is used.
         The arrays are copied and stored under the ``fit_data/_instruments``
         node, so with instruments the choice-data columns may use any name
-        except ``_instruments``.
+        except ``_instruments`` and ``obs``.
 
     non_centered : bool, optional
         Whether to use non-centered parameterization for random coefficients.
@@ -165,10 +165,6 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
     - Random coefficients: price varies across individuals
 
     """
-
-    #: Child nodes of ``fit_data`` that this class writes. A choice-data
-    #: column with one of these names would collide with the stored node.
-    _fit_data_nodes: ClassVar[frozenset[str]] = frozenset()
 
     #: Deterministics on these models span the full (obs, alts) panel, so the
     #: vectorized recompute would spike transient memory. Keep them streaming
@@ -210,32 +206,13 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
 
         super().__init__(model_config=model_config, sampler_config=sampler_config)
 
-    def _set_choice_inputs(
-        self,
-        choice_df: pd.DataFrame | None = None,
-        utility_equations: list[str] | None = None,
-    ) -> None:
-        """Store choice data and utility equations, rejecting reserved column names.
-
-        A choice-data column may not be named like a child node that
-        :meth:`create_fit_data_group` writes, because the column would be lost
-        when the node is restored on load.
-
-        Raises
-        ------
-        ValueError
-            If a choice-data column collides with a written ``fit_data`` child
-            node name.
-        """
-        reserved = type(self)._fit_data_nodes
+    @property
+    def _reserved_columns(self) -> frozenset[str]:
+        """Also reserve the instruments child node when instruments are stored."""
+        reserved = super()._reserved_columns
         if self.instrumental_vars is not None:
             reserved = reserved | {Group.INSTRUMENTS}
-        if choice_df is not None and (clashes := reserved & set(choice_df.columns)):
-            raise ValueError(
-                f"Choice-data columns {sorted(clashes)} are reserved for "
-                "fit_data child nodes"
-            )
-        super()._set_choice_inputs(choice_df, utility_equations)
+        return reserved
 
     @property
     def default_model_config(self) -> dict:
@@ -660,6 +637,12 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         )
 
         return X, F, y
+
+    def _training_arrays(self) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+        """Re-preprocess the stored choice data so a restore puts back every training attribute."""
+        return self.preprocess_model_data(
+            self._require_choice_df(), self.utility_equations
+        )
 
     def build_model(self, **kwargs) -> None:
         """
@@ -1291,12 +1274,6 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         """
         # Allow updating data at fit time; reject changes to a built model.
         self._set_choice_inputs(choice_df, utility_equations)
-        if hasattr(self, "model"):
-            self._set_model_data(
-                *self.preprocess_model_data(
-                    self._require_choice_df(), self.utility_equations
-                )
-            )
 
         return super().fit(
             method=method,
@@ -1344,24 +1321,14 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         xr.DataTree
             Posterior predictive samples
         """
-        if choice_df is not None:
-            # Update data in existing model
-            new_X, new_F, new_y = self.preprocess_model_data(
-                choice_df, self.utility_equations
-            )
-            with self.model:
-                data_dict = {Var.X: new_X, Var.Y: new_y}
-                if new_F is not None and len(new_F) > 0:
-                    data_dict[Var.W] = new_F
-                pm.set_data(data_dict)
-
         if self.idata is None:
             raise RuntimeError("self.idata must be initialized before extending")
 
-        with self.model:
-            post_pred = pm.sample_posterior_predictive(
-                self.idata, var_names=[Var.LIKELIHOOD, Var.P], **kwargs
-            )
+        with self._prediction_model_data(choice_df):
+            with self.model:
+                post_pred = pm.sample_posterior_predictive(
+                    self.idata, var_names=[Var.LIKELIHOOD, Var.P], **kwargs
+                )
 
         if extend_idata:
             self.idata.update(post_pred)
@@ -1460,40 +1427,37 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
 
         if new_utility_equations is None:
             # Intervention type 1: Change observable attributes only
-            new_X, new_F, new_y = self.preprocess_model_data(
-                new_choice_df, self.utility_equations
-            )
-
-            with self.model:
-                data_dict = {Var.X: new_X, Var.Y: new_y}
-                if new_F is not None:
-                    data_dict[Var.W] = new_F
-                pm.set_data(data_dict)
-
-                # Use existing random coefficient draws for counterfactual
-                idata_new_policy = pm.sample_posterior_predictive(
-                    self.idata,
-                    var_names=[Var.P, Var.LIKELIHOOD],
-                    return_inferencedata=True,
-                    extend_inferencedata=False,
-                    random_seed=100,
-                )
+            with self._prediction_model_data(new_choice_df):
+                with self.model:
+                    # Use existing random coefficient draws for counterfactual
+                    idata_new_policy = pm.sample_posterior_predictive(
+                        self.idata,
+                        var_names=[Var.P, Var.LIKELIHOOD],
+                        return_inferencedata=True,
+                        extend_inferencedata=False,
+                        random_seed=100,
+                    )
 
             self.intervention_idata = idata_new_policy
         else:
             # Intervention type 2: Change market structure (refit model)
-            new_X, new_F, new_y = self.preprocess_model_data(
-                new_choice_df, new_utility_equations
-            )
-            new_model = self.make_model(new_X, new_F, new_y)
+            try:
+                new_X, new_F, new_y = self.preprocess_model_data(
+                    new_choice_df, new_utility_equations
+                )
+                new_model = self.make_model(new_X, new_F, new_y)
 
-            with new_model:
-                idata_new_policy = pm.sample_prior_predictive()
-                idata_new_policy.update(pm.sample(**fit_kwargs))
-                idata_new_policy.update(
-                    pm.sample_posterior_predictive(
-                        idata_new_policy, var_names=[Var.P, Var.LIKELIHOOD]
-                    ),
+                with new_model:
+                    idata_new_policy = pm.sample_prior_predictive()
+                    idata_new_policy.update(pm.sample(**fit_kwargs))
+                    idata_new_policy.update(
+                        pm.sample_posterior_predictive(
+                            idata_new_policy, var_names=[Var.P, Var.LIKELIHOOD]
+                        ),
+                    )
+            finally:
+                self.preprocess_model_data(
+                    self._require_choice_df(), self.utility_equations
                 )
 
             self.intervention_idata = idata_new_policy

@@ -17,7 +17,7 @@ import json
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 import numpy as np
 import pandas as pd
@@ -117,6 +117,15 @@ class ChoiceDataMixin:
     choice_df: pd.DataFrame | None
     utility_equations: list[str]
 
+    #: Child nodes of ``fit_data`` that this class writes. A choice-data
+    #: column with one of these names would collide with the stored node.
+    _fit_data_nodes: ClassVar[frozenset[str]] = frozenset()
+
+    @property
+    def _reserved_columns(self) -> frozenset[str]:
+        """Choice-data column names reserved by the model."""
+        return frozenset({Dim.OBS}) | type(self)._fit_data_nodes
+
     #: Name of the model's fixed-covariate data container.
     #: It is ``"F"`` on :class:`MNLogit`, and ``"W"`` on :class:`NestedLogit`
     #: and :class:`MixedLogit`.
@@ -190,11 +199,11 @@ class ChoiceDataMixin:
         """Point the model at prediction data, resetting it to the training data on exit.
 
         The ``None`` case leaves the model untouched. Otherwise the new data is
-        preprocessed and set on the model, and the training arrays stored by
-        :meth:`build_model` are reset on exit without re-preprocessing, even
-        when the body fails. If the reset fails too, the original error is re-raised
-        with the reset failure attached as a note, so the traceback does not
-        claim the reset caused it.
+        preprocessed and set on the model, and the training data from
+        :meth:`_training_arrays` is reset on exit, even when the body fails. If
+        the reset fails too, the original error is re-raised with the reset
+        failure attached as a note, so the traceback does not claim the reset
+        caused it.
         """
         if choice_df is None:
             yield
@@ -351,9 +360,16 @@ class ChoiceDataMixin:
         Raises
         ------
         ValueError
-            If the model was already built with different choice data or
-            different utility equations.
+            If a choice-data column is reserved, or the model was already built
+            with different choice data or different utility equations.
         """
+        if choice_df is not None and (
+            clashes := self._reserved_columns & set(choice_df.columns)
+        ):
+            raise ValueError(
+                f"Choice-data columns {sorted(clashes)} are reserved for "
+                "fit_data child nodes"
+            )
         if (
             choice_df is not None
             and hasattr(self, "model")
