@@ -43,6 +43,7 @@ jobs:
               - "tests/**"
               - "data/**"
               - "pymc_marketing/**"
+              - "scripts/run_notebooks/**"
 
   test:
     needs: changes

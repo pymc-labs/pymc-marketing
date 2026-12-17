@@ -14,18 +14,21 @@
 """Tests for the notebook runner script."""
 
 import json
+import re
 import shlex
 import sys
 from pathlib import Path
 
 import impulso.samplers
 import pymc as pm
+import pytest
 
 # Add scripts to path for import
 sys.path.insert(
     0, str(Path(__file__).parent.parent.parent / "scripts" / "run_notebooks")
 )
 
+from ci_changes import classify, write_outputs
 from runner import (
     BLACKLIST,
     DOC_SOURCE,
@@ -41,7 +44,6 @@ from runner import (
 )
 
 ROOT = Path(__file__).parent.parent.parent
-WORKFLOW_FILE = ROOT / ".github" / "workflows" / "test_notebook.yml"
 CI_MATRIX_FILE = ROOT / "scripts" / "run_notebooks" / "ci_matrix.json"
 
 
@@ -183,14 +185,82 @@ class TestWebsiteCoverage:
         )
 
 
-class TestCIMatrixWiring:
-    """The workflow builds its matrix from the committed matrix file."""
+class TestClassifyChanges:
+    """The classifier that picks the notebook CI matrix mode."""
 
-    def test_workflow_uses_the_matrix_file(self):
-        """Test test_notebook.yml resolves its matrix via the changes job."""
-        text = WORKFLOW_FILE.read_text()
-        assert "scripts/run_notebooks/ci_matrix.json" in text
-        assert "fromJSON(needs.changes.outputs.matrix)" in text
+    @pytest.mark.parametrize(
+        ("event", "changed", "runnable", "expected"),
+        [
+            pytest.param("push", [], [], "full", id="push"),
+            pytest.param(
+                "pull_request",
+                ["pymc_marketing/x.py"],
+                ["pymc_marketing/x.py"],
+                "full",
+                id="package-code",
+            ),
+            pytest.param(
+                "pull_request",
+                [".github/workflows/test_notebook.yml"],
+                [".github/workflows/test_notebook.yml"],
+                "full",
+                id="workflow-edit",
+            ),
+            pytest.param(
+                "pull_request",
+                ["data/some_dataset.csv"],
+                ["data/some_dataset.csv"],
+                "full",
+                id="data-file",
+            ),
+            pytest.param(
+                "pull_request",
+                ["docs/source/notebooks/mmm/mmm_example.ipynb"],
+                ["docs/source/notebooks/mmm/mmm_example.ipynb"],
+                "selective",
+                id="one-notebook",
+            ),
+            pytest.param(
+                "pull_request",
+                ["docs/source/notebooks/mmm/mmm_example.ipynb"],
+                [],
+                "skip",
+                id="delete-only",
+            ),
+        ],
+    )
+    def test_mode(self, event, changed, runnable, expected):
+        """Test the mode picked for a triggering event and changed files."""
+        mode, _ = classify(event, changed, runnable)
+        assert mode == expected
+
+    def test_selective_matrix_runs_the_changed_notebook(self):
+        """Test the selective matrix names the changed notebook."""
+        _, matrix = classify(
+            "pull_request",
+            ["docs/source/notebooks/mmm/mmm_example.ipynb"],
+            ["docs/source/notebooks/mmm/mmm_example.ipynb"],
+        )
+        parsed = json.loads(matrix)
+        assert parsed["include"][0]["split"] == (
+            "--notebooks docs/source/notebooks/mmm/mmm_example.ipynb"
+        )
+
+    def test_full_matrix_is_a_single_line(self):
+        """Test the full matrix is one line, as every output line must be."""
+        _, matrix = classify("push", [], [])
+        assert matrix == json.dumps(json.loads(matrix))
+
+    def test_write_outputs_lines_are_key_value(self, tmp_path, monkeypatch):
+        """Test the job outputs are single key=value lines."""
+        output = tmp_path / "github_output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+
+        write_outputs("selective", '{"include": []}')
+
+        lines = output.read_text().splitlines()
+        assert lines == ["mode=selective", 'matrix={"include": []}']
+        assert all(re.fullmatch(r"\w+=.*", line) for line in lines)
 
 
 class TestClearCellOutputs:

@@ -5,11 +5,10 @@ on:
     branches: [main]
     paths:
      - "pyproject.toml"
-     - "uv.lock"
      - "tests/**.py"
      - "pymc_marketing/**"
      - ".github/workflows/test_notebook.yml"
-     - "scripts/run_notebooks/**.py"
+     - "scripts/run_notebooks/**"
      - "docs/source/notebooks/**.ipynb"
      - "docs/source/notebooks/**.nc"
      - ".gitattributes"
@@ -19,11 +18,10 @@ on:
     branches: [main]
     paths:
      - "pyproject.toml"
-     - "uv.lock"
      - "tests/**.py"
      - "pymc_marketing/**"
      - ".github/workflows/test_notebook.yml"
-     - "scripts/run_notebooks/**.py"
+     - "scripts/run_notebooks/**"
      - "docs/source/notebooks/**.ipynb"
      - "docs/source/notebooks/**.nc"
      - ".gitattributes"
@@ -58,83 +56,14 @@ jobs:
     - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
-        # Full history so the merge base with the PR base branch is available
-        fetch-depth: 0
+        # Depth 2: on pull_request, HEAD is GitHub's merge commit and HEAD^1
+        # is the tip of the base branch, which is all the diff in
+        # ci_changes.py needs. Pushes run the full matrix and never diff.
+        fetch-depth: 2
 
     - name: Compute notebook matrix
       id: classify
-      env:
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        MATRIX_FILE: scripts/run_notebooks/ci_matrix.json
-      run: |
-        python3 - <<'PY' >> "$GITHUB_OUTPUT"
-        import json
-        import os
-        import re
-        import subprocess
-
-        def git(*args: str) -> list[str]:
-            out = subprocess.run(
-                ["git", *args], capture_output=True, text=True, check=True
-            ).stdout
-            return out.splitlines()
-
-        # Website notebooks the runner executes, both under notebooks/ and the
-        # guide notebooks rendered on the website.
-        notebook_re = re.compile(r"^docs/source/(notebooks|guide)/.*\.ipynb$")
-        # Changes that affect how notebooks run, so they always get the full
-        # matrix.
-        env_re = re.compile(
-            r"^(?:pymc_marketing/|tests/|scripts/run_notebooks/)"
-            r"|^(?:pyproject\.toml|uv\.lock|\.gitattributes)$"
-            r"|\.nc$"
-        )
-
-        with open(os.environ["MATRIX_FILE"]) as f:
-            full_matrix = f.read().strip()
-
-        event = os.environ["GITHUB_EVENT_NAME"]
-        if event == "pull_request":
-            base = os.environ["BASE_SHA"]
-            merge_base = git("merge-base", base, "HEAD")[0]
-            all_changed = git("diff", "--name-only", merge_base, "HEAD")
-            # --diff-filter=d drops deleted files: a deleted notebook cannot run
-            runnable = git(
-                "diff", "--name-only", "--diff-filter=d", merge_base, "HEAD"
-            )
-            notebooks = sorted(f for f in runnable if notebook_re.match(f))
-            env_changed = [f for f in all_changed if env_re.search(f)]
-        else:
-            notebooks, env_changed = [], []
-
-        if event != "pull_request" or env_changed:
-            mode = "full"
-            if env_changed:
-                print(f"Environment-affecting changes: {env_changed}")
-            else:
-                print(f"Event is {event}: full matrix")
-        elif notebooks:
-            mode = "selective"
-            print(f"Notebook-only PR, running: {notebooks}")
-            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-                f.write("## Selective notebook run\n")
-                f.write("This PR changes only notebooks, so CI runs just the changed notebooks:\n")
-                for nb in notebooks:
-                    f.write(f"- `{nb}`\n")
-        else:
-            mode = "skip"
-            print("Nothing to run: no environment changes and no runnable notebooks")
-
-        if mode == "selective":
-            matrix = json.dumps(
-                {"include": [{"split": "--notebooks " + " ".join(notebooks), "lfs": True}]}
-            )
-        else:
-            matrix = full_matrix
-
-        print(f"mode={mode}")
-        print(f"matrix={matrix}")
-        PY
+      run: python3 scripts/run_notebooks/ci_changes.py
 
   notebooks:
     name: notebooks (${{ matrix.split }})
@@ -218,32 +147,19 @@ jobs:
   # the matrix itself guarantees every website notebook is run somewhere.
   # This job parses the matrix, unions the splits, and fails if any notebook
   # on the website (everything under docs/source/notebooks plus the guide
-  # notebooks, minus dev drafts and BLACKLIST) is not covered. It applies to
-  # full-matrix runs only: a selective PR run intentionally covers less.
+  # notebooks, minus dev drafts and BLACKLIST) is not covered.
   coverage:
     name: notebook coverage check
-    needs: changes
-    if: always() && needs.changes.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
-    - name: Explain selective skip
-      if: needs.changes.outputs.mode == 'selective'
-      run: |
-        echo "Coverage check skipped: this PR changes only notebooks, so the"
-        echo "notebook matrix ran only the changed notebooks instead of the"
-        echo "full matrix. The coverage check applies to full-matrix runs."
-
     - uses: actions/checkout@v7.0.1
-      if: needs.changes.outputs.mode != 'selective'
       with:
         persist-credentials: false
 
     - uses: astral-sh/setup-uv@v10.4.2
-      if: needs.changes.outputs.mode != 'selective'
 
     - name: Verify CI splits cover all website notebooks
-      if: needs.changes.outputs.mode != 'selective'
       run: uv run --extra test pytest tests/scripts/test_runner.py
