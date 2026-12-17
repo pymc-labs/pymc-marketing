@@ -19,6 +19,7 @@ from pathlib import Path
 
 import impulso.samplers
 import pymc as pm
+import pytest
 import yaml
 
 # Add scripts to path for import
@@ -31,8 +32,10 @@ from runner import (
     DOC_SOURCE,
     INJECTED_CODE,
     NOTEBOOKS_PATH,
+    cell_durations,
     clear_cell_outputs,
     discover_notebooks,
+    effective_n_jobs,
     filter_blacklist,
     filter_dev_notebooks,
     parse_args,
@@ -233,6 +236,74 @@ class TestRunParameters:
         """Test run_parameters with an empty list."""
         result = run_parameters([])
         assert result == []
+
+
+class TestCellDurations:
+    """Tests for harvesting nbclient per-cell timing metadata."""
+
+    def _nb(self, cells_metadata):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            cells=[SimpleNamespace(metadata=m) for m in cells_metadata]
+        )
+
+    def test_busy_to_idle_span(self):
+        nb = self._nb(
+            [
+                {
+                    "execution": {
+                        "iopub.status.busy": "2026-01-01T00:00:00.000000Z",
+                        "iopub.status.idle": "2026-01-01T00:00:02.500000Z",
+                    }
+                }
+            ]
+        )
+        assert cell_durations(nb) == [{"cell": 0, "seconds": 2.5}]
+
+    def test_skips_cells_without_timestamps(self):
+        nb = self._nb(
+            [
+                {},
+                {"execution": {"iopub.status.busy": "2026-01-01T00:00:00.000000Z"}},
+                {
+                    "execution": {
+                        "iopub.status.busy": "2026-01-01T00:00:01.000000Z",
+                        "iopub.status.idle": "2026-01-01T00:00:01.250000Z",
+                    }
+                },
+            ]
+        )
+        assert cell_durations(nb) == [{"cell": 2, "seconds": 0.25}]
+
+
+class TestEffectiveNJobs:
+    """Tests for --parallel/--jobs resolution and parsing."""
+
+    def test_sequential_by_default(self):
+        assert effective_n_jobs(parallel=False, jobs=None) == 1
+
+    def test_parallel_uses_all_cores(self):
+        assert effective_n_jobs(parallel=True, jobs=None) == -1
+
+    def test_jobs_overrides_parallel(self):
+        assert effective_n_jobs(parallel=True, jobs=4) == 4
+        assert effective_n_jobs(parallel=False, jobs=2) == 2
+
+    def test_parse_args_defaults(self):
+        args = parse_args([])
+        assert args.jobs is None
+        assert args.parallel is False
+        assert args.durations_file is None
+
+    def test_parse_args_jobs_and_durations_file(self):
+        args = parse_args(["--jobs", "4", "--durations-file", "out.json"])
+        assert args.jobs == 4
+        assert args.durations_file == "out.json"
+
+    def test_parse_args_rejects_zero_jobs(self, capsys):
+        with pytest.raises(SystemExit):
+            parse_args(["--jobs", "0"])
 
 
 class TestInjectedCode:

@@ -115,7 +115,17 @@ jobs:
         uv pip list
 
     - name: Run notebooks
-      run: uv run scripts/run_notebooks/runner.py ${{ matrix.split }}
+      # --jobs 4 matches the 4 vCPUs of ubuntu-latest runners; each job
+      # runs up to 4 notebook kernels concurrently instead of sequentially.
+      run: uv run scripts/run_notebooks/runner.py ${{ matrix.split }} --jobs 4 --durations-file notebook-durations.json
+
+    - name: Upload notebook durations
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: notebook-durations-${{ strategy.job-index }}
+        path: notebook-durations.json
+        if-no-files-found: ignore
 
   # The matrix splits notebooks by directory and index ranges, so nothing in
   # the matrix itself guarantees every website notebook is run somewhere.

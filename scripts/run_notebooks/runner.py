@@ -52,7 +52,10 @@ python scripts/run_notebooks/runner.py --notebooks mmm --list
 """
 
 import argparse
+import json
 import logging
+import time
+from datetime import datetime
 from pathlib import Path
 from tempfile import gettempdir
 from typing import TypedDict
@@ -160,8 +163,36 @@ def inject_pymc_sample_mock_code(cells: list) -> None:
 CELL_TIMEOUT_SECONDS: int = 900
 
 
-def execute_notebook(nb, notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
-    """Execute an in-memory notebook with nbclient, in the notebook's directory."""
+def cell_durations(nb) -> list[dict]:
+    """Per-cell execution seconds from nbclient's recorded timing metadata.
+
+    nbclient stamps each executed cell with iopub/shell timestamps in
+    ``cell.metadata.execution``; busy -> idle spans execution plus output
+    flush. Cells without both timestamps (e.g. never executed) are skipped.
+    """
+
+    def parse(ts: str):
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+    durations = []
+    for index, cell in enumerate(nb.cells):
+        execution = cell.metadata.get("execution", {})
+        busy = execution.get("iopub.status.busy")
+        idle = execution.get("iopub.status.idle")
+        if busy is None or idle is None:
+            continue
+        seconds = (parse(idle) - parse(busy)).total_seconds()
+        durations.append({"cell": index, "seconds": round(seconds, 3)})
+    return durations
+
+
+def execute_notebook(
+    nb, notebook_path: Path, kernel_name: str = KERNEL_NAME
+) -> list[dict]:
+    """Execute an in-memory notebook with nbclient, in the notebook's directory.
+
+    Returns per-cell durations (see :func:`cell_durations`).
+    """
     # store_widget_state stays at its default (True): setting it to False
     # crashes nbclient 0.11 on widget updates (KeyError in the widget
     # output hook, which assumes widget_state was populated)
@@ -181,30 +212,40 @@ def execute_notebook(nb, notebook_path: Path, kernel_name: str = KERNEL_NAME) ->
         nbformat.write(nb, failed_path)
         logging.error(f"Partially executed notebook written to {failed_path}")
         raise
+    return cell_durations(nb)
 
 
-def mock_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
+def mock_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> list[dict]:
     nb = nbformat.read(notebook_path, as_version=4)
     inject_pymc_sample_mock_code(nb.cells)
-    execute_notebook(nb, notebook_path, kernel_name=kernel_name)
+    return execute_notebook(nb, notebook_path, kernel_name=kernel_name)
 
 
-def actual_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
+def actual_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> list[dict]:
     nb = nbformat.read(notebook_path, as_version=4)
-    execute_notebook(nb, notebook_path, kernel_name=kernel_name)
+    return execute_notebook(nb, notebook_path, kernel_name=kernel_name)
 
 
 def run_notebook(
     notebook_path: Path, mock: bool = True, kernel_name: str = KERNEL_NAME
-) -> None:
+) -> dict:
+    """Run one notebook; return wall-clock seconds plus per-cell durations."""
     logging.info(f"Running notebook: {notebook_path.name}")
     run = mock_run if mock else actual_run
 
+    start = time.perf_counter()
     try:
-        run(notebook_path, kernel_name=kernel_name)
+        cells = run(notebook_path, kernel_name=kernel_name)
     except Exception as e:
         logging.error(f"Error running notebook: {notebook_path.name}")
         raise e
+    elapsed = time.perf_counter() - start
+    logging.info(f"Finished notebook: {notebook_path.name} in {elapsed:.1f}s")
+    return {
+        "notebook": str(notebook_path),
+        "seconds": round(elapsed, 3),
+        "cells": cells,
+    }
 
 
 class RunParams(TypedDict):
@@ -266,8 +307,35 @@ def parse_args(argv: list[str] | None = None):
         dest="parallel",
         action="store_true",
         default=False,
+        help="Run notebooks in parallel using all cores (overridden by --jobs).",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help=(
+            "Number of notebooks to run concurrently (1 = sequential). "
+            "Preferred over --parallel: bounds kernel count/memory on "
+            "fixed-size CI runners."
+        ),
+    )
+    parser.add_argument(
+        "--durations-file",
+        type=str,
+        default=None,
+        help="Write per-notebook durations (seconds) as JSON to this path.",
+    )
+    args = parser.parse_args(argv)
+    if args.jobs is not None and args.jobs != -1 and args.jobs < 1:
+        parser.error("--jobs must be >= 1, or -1 for all cores")
+    return args
+
+
+def effective_n_jobs(parallel: bool, jobs: int | None) -> int:
+    """Resolve --parallel/--jobs to a joblib n_jobs value (1 = sequential)."""
+    if jobs is not None:
+        return jobs
+    return -1 if parallel else 1
 
 
 def expand_directories(notebooks):
@@ -317,27 +385,48 @@ if __name__ == "__main__":
             print(notebook)
         raise SystemExit(0)
 
-    def parallel_run():
-        return Parallel(n_jobs=-1)(
-            delayed(run_notebook)(**run_params)
-            for run_params in run_parameters(notebooks_to_run, kernel_name=args.kernel)
+    def run_all(n_jobs: int) -> list[dict]:
+        params = run_parameters(notebooks_to_run, kernel_name=args.kernel)
+        if n_jobs == 1:
+            return [run_notebook(**run_params) for run_params in params]
+        return Parallel(n_jobs=n_jobs)(
+            delayed(run_notebook)(**run_params) for run_params in params
         )
-
-    def sequential_run():
-        return [
-            run_notebook(**run_params)
-            for run_params in run_parameters(notebooks_to_run, kernel_name=args.kernel)
-        ]
-
-    run = parallel_run if args.parallel else sequential_run
 
     setup_logging()
     logging.info("Starting notebook runner")
     logging.info(f"Notebooks to run: {notebooks_to_run}")
-    results = run()
-    del results
+    n_jobs = effective_n_jobs(args.parallel, args.jobs)
+    start = time.perf_counter()
+    results = run_all(n_jobs)
+    wall = time.perf_counter() - start
     import gc
 
     gc.collect()
 
-    logging.info("Notebooks run successfully!")
+    by_notebook = {result["notebook"]: result for result in results}
+    sequential_equivalent = sum(result["seconds"] for result in results)
+    logging.info(
+        f"Notebooks run successfully in {wall:.1f}s wall "
+        f"({sequential_equivalent:.1f}s sequential-equivalent, n_jobs={n_jobs})"
+    )
+    slowest_notebooks = sorted(
+        results, key=lambda result: result["seconds"], reverse=True
+    )[:10]
+    for result in slowest_notebooks:
+        logging.info(
+            f"Slowest notebook: {result['notebook']} took {result['seconds']:.1f}s"
+        )
+    slowest_cells = sorted(
+        (
+            (cell["seconds"], result["notebook"], cell["cell"])
+            for result in results
+            for cell in result["cells"]
+        ),
+        reverse=True,
+    )[:10]
+    for seconds, notebook, cell_index in slowest_cells:
+        logging.info(f"Slowest cell: {notebook} cell#{cell_index} took {seconds:.1f}s")
+    if args.durations_file is not None:
+        Path(args.durations_file).write_text(json.dumps(by_notebook, indent=2))
+        logging.info(f"Wrote notebook durations to {args.durations_file}")
