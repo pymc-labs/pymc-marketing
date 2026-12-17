@@ -54,15 +54,10 @@ def _copy_instrumental_vars(
 
 
 def _instrumental_vars_from_idata(idata: xr.DataTree) -> dict[str, Any]:
-    """Restore instrument arrays from their own child node under ``fit_data``."""
+    """Restore arrays from ``_instruments`` and ``diagonal`` from the root attr."""
     instruments_node = idata[Group.FIT_DATA].children.get(Group.INSTRUMENTS)
     stored = instruments_node.dataset if instruments_node is not None else None
-    if (
-        stored is None
-        or Var.X_INSTRUMENTS not in stored
-        or Var.Y_PRICE not in stored
-        or "diagonal" not in stored.attrs
-    ):
+    if stored is None or Var.X_INSTRUMENTS not in stored or Var.Y_PRICE not in stored:
         raise ValueError(
             "Cannot load the model with instrumental_vars because fit_data has no "
             f"complete {Group.INSTRUMENTS} node."
@@ -70,7 +65,7 @@ def _instrumental_vars_from_idata(idata: xr.DataTree) -> dict[str, Any]:
     return {
         Var.X_INSTRUMENTS: stored[Var.X_INSTRUMENTS].values,
         Var.Y_PRICE: stored[Var.Y_PRICE].values,
-        "diagonal": json.loads(stored.attrs["diagonal"]),
+        "diagonal": json.loads(idata.attrs["instrumental_vars"])["diagonal"],
     }
 
 
@@ -1081,7 +1076,7 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         attrs[Attr.UTILITY_EQUATIONS] = json.dumps(self.utility_equations)
         attrs["group_id"] = json.dumps(self.group_id)
         attrs["instrumental_vars"] = json.dumps(
-            "Placeholder for instrumental_vars"
+            {"diagonal": self.instrumental_vars["diagonal"]}
             if self.instrumental_vars is not None
             else None
         )
@@ -1204,8 +1199,8 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         -------
         xr.Dataset or xr.DataTree
             Choice data with an ``obs`` dimension. When instrumental variables
-            are used, the instrument arrays and the diagonal setting live in a
-            separate ``_instruments`` child node.
+            are used, the instrument arrays live in a separate ``_instruments``
+            child node.
         """
         fit_data = choice_df_to_dataset(self._require_choice_df())
         if self.instrumental_vars is None:
@@ -1215,15 +1210,14 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
             {
                 Var.X_INSTRUMENTS: (
                     (Dim.OBS, Dim.INSTRUMENT_COLUMNS),
-                    np.array(self.instrumental_vars[Var.X_INSTRUMENTS], copy=True),
+                    self.instrumental_vars[Var.X_INSTRUMENTS],
                 ),
                 Var.Y_PRICE: (
                     (Dim.OBS, Dim.ALTS),
-                    np.array(self.instrumental_vars[Var.Y_PRICE], copy=True),
+                    self.instrumental_vars[Var.Y_PRICE],
                 ),
             }
         )
-        instruments.attrs["diagonal"] = json.dumps(self.instrumental_vars["diagonal"])
         return xr.DataTree(
             dataset=fit_data,
             children={Group.INSTRUMENTS: xr.DataTree(dataset=instruments)},
@@ -1294,7 +1288,8 @@ class MixedLogit(ChoiceDataMixin, ModelBuilder):
         idata : xr.DataTree
             Loaded inference data
         """
-        self.choice_df = _choice_df_from_idata(idata)
+        if self.choice_df is None:
+            self.choice_df = _choice_df_from_idata(idata)
         if not hasattr(self, "model"):
             self.build_model()
 

@@ -367,8 +367,7 @@ class ChoiceDataMixin:
             clashes := self._reserved_columns & set(choice_df.columns)
         ):
             raise ValueError(
-                f"Choice-data columns {sorted(clashes)} are reserved for "
-                "fit_data child nodes"
+                f"Choice-data columns {sorted(clashes)} are reserved names; rename them."
             )
         if (
             choice_df is not None

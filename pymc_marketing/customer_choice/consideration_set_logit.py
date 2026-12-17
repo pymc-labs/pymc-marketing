@@ -675,8 +675,9 @@ class ConsiderationSetMixedLogit(MixedLogit):
         Z_tilde = consideration_node.dataset[Var.Z_TILDE].values
         instruments: ConsiderationInstruments = {Var.Z_TILDE: Z_tilde}
         if Z_tilde.ndim == 3:
-            metadata = json.loads(idata.attrs["consideration_instruments"])
-            instruments["z_instrument_names"] = metadata["z_instrument_names"]
+            instruments["z_instrument_names"] = consideration_node.dataset[
+                Dim.Z_INSTRUMENTS
+            ].values.tolist()
         return instruments
 
     @classmethod
@@ -697,15 +698,12 @@ class ConsiderationSetMixedLogit(MixedLogit):
     def create_fit_data_group(self) -> xr.Dataset | xr.DataTree:
         """Add the training consideration array to the inherited ``fit_data``."""
         fit_data = super().create_fit_data_group()
-        Z_tilde = np.array(self.consideration_instruments[Var.Z_TILDE], copy=True)
-        dims = (
-            (Dim.OBS, Dim.ALTS)
-            if Z_tilde.ndim == 2
-            else (Dim.OBS, Dim.ALTS, Dim.Z_INSTRUMENTS)
+        Z_tilde = self.consideration_instruments[Var.Z_TILDE]
+        dims = (Dim.OBS, Dim.ALTS, Dim.Z_INSTRUMENTS)[: Z_tilde.ndim]
+        coords = (
+            {Dim.Z_INSTRUMENTS: self._z_instrument_names} if Z_tilde.ndim == 3 else None
         )
-        consideration = xr.Dataset(
-            {Var.Z_TILDE: (dims, Z_tilde)},
-        )
+        consideration = xr.Dataset({Var.Z_TILDE: (dims, Z_tilde)}, coords=coords)
         node = (
             fit_data
             if isinstance(fit_data, xr.DataTree)
@@ -717,22 +715,13 @@ class ConsiderationSetMixedLogit(MixedLogit):
     def create_idata_attrs(self) -> dict[str, str]:
         """Create attributes for the DataTree.
 
-        ``Z_tilde`` is not serialized into the attrs dict because it is a large numeric array.
-        It is stored in the ``fit_data/_consideration`` child node and restored
-        automatically by :meth:`load`. Shape and instrument-name metadata
-        describe the training array.
+        ``Z_tilde`` is stored in the ``fit_data/_consideration`` child node and
+        restored automatically by :meth:`load`. The ``consideration_instruments``
+        attr stays ``null`` because :meth:`ModelBuilder.set_idata_attrs` requires
+        a key for every constructor argument.
         """
         attrs = super().create_idata_attrs()
-        instruments = self.consideration_instruments
-        Z_tilde = instruments[Var.Z_TILDE]
         attrs["consideration_intercept"] = json.dumps(self.consideration_intercept)
         attrs["random_consideration"] = json.dumps(self.random_consideration)
-        attrs["consideration_instruments"] = json.dumps(
-            {
-                "note": f"Z_tilde array stored under fit_data/{Group.CONSIDERATION}; restored automatically on load",
-                "Z_tilde_shape": list(Z_tilde.shape),
-                "multi_instrument": Z_tilde.ndim == 3,
-                "z_instrument_names": instruments.get("z_instrument_names"),
-            }
-        )
+        attrs["consideration_instruments"] = json.dumps(None)
         return attrs
