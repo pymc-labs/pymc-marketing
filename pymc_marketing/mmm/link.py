@@ -135,56 +135,6 @@ MU_ORIGINAL_SCALE = Var.MU_ORIGINAL_SCALE
 WRAPPER_LIKELIHOODS: tuple[type, ...] = (Censored, Scaled)
 
 
-def _check_studentt_mean_exists(
-    posterior: xr.Dataset,
-    likelihood: Prior,
-    output_var: str,
-) -> None:
-    """Raise if the StudentT degrees of freedom leave the mean undefined.
-
-    ``E[y]`` exists only for ``nu > 1``.  ``nu`` may be fixed or sampled, so
-    check whichever applies.  A single draw at or below 1 is enough: ``E[y]``
-    does not exist for that draw, so the posterior of the mean-scale
-    contributions has a hole in it and cannot be summarised.  The message
-    reports how many draws are affected, since one stray draw and a posterior
-    concentrated below 1 need different fixes.
-
-    A hierarchical ``nu`` carries dimensions beyond ``(chain, draw)``, so the
-    count reduces over those first: a draw is unusable as soon as any one of
-    its cells is at or below 1, and reporting the raw number of cells would
-    overstate how much of the posterior is affected.
-    """
-    nu = likelihood.parameters.get("nu")
-    if nu is None:
-        return
-
-    if isinstance(nu, Prior):
-        nu_name = f"{output_var}_nu"
-        # Sampled but absent from the posterior: nothing to check against.
-        # This is the pre-sampling path, where the caller has no draws yet.
-        if nu_name not in posterior:
-            return
-        nu_values = posterior[nu_name]
-        smallest = float(nu_values.min())
-        below = nu_values <= 1
-        sample_dims = [dim for dim in ("chain", "draw") if dim in below.dims]
-        extra_dims = [dim for dim in below.dims if dim not in sample_dims]
-        if sample_dims and extra_dims:
-            below = below.any(extra_dims)
-        unit = "draws" if sample_dims else "posterior values"
-        share = f" {int(below.sum())} of {below.size} {unit} are at or below 1, and the"
-    else:
-        smallest = float(np.min(nu))
-        share = " The"
-
-    if smallest <= 1:
-        raise ValueError(
-            f"A StudentT likelihood has no mean when nu <= 1, so mean-scale "
-            f"contributions are undefined.{share} smallest value found is "
-            f"{smallest:.4g}. Use central_tendency='median', or keep nu above 1."
-        )
-
-
 def _response_scale_likelihoods_display() -> str:
     """Render ``RESPONSE_SCALE_LIKELIHOODS`` for user-facing messages.
 
@@ -1255,11 +1205,7 @@ class IdentityLinkSpec(LinkSpec):
                 f"scale. Use central_tendency='median'."
             )
 
-        if dist_name == "StudentT":
-            _check_studentt_mean_exists(
-                posterior, _unwrap_masked(likelihood), output_var
-            )
-        elif dist_name not in RESPONSE_SCALE_LIKELIHOODS:
+        if dist_name not in RESPONSE_SCALE_LIKELIHOODS:
             warnings.warn(
                 f"No mean correction is known for likelihood '{dist_name}' under "
                 f"link='identity', so the contributions are returned on the median "
