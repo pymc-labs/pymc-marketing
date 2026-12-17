@@ -183,6 +183,16 @@ class TestWebsiteCoverage:
         )
 
 
+class TestCIMatrixWiring:
+    """The workflow builds its matrix from the committed matrix file."""
+
+    def test_workflow_uses_the_matrix_file(self):
+        """Test test_notebook.yml resolves its matrix via the changes job."""
+        text = WORKFLOW_FILE.read_text()
+        assert "scripts/run_notebooks/ci_matrix.json" in text
+        assert "fromJSON(needs.changes.outputs.matrix)" in text
+
+
 class TestClearCellOutputs:
     """Tests for the clear_cell_outputs function."""
 
