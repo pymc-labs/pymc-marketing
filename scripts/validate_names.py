@@ -205,6 +205,8 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
     },
     "mmm/fourier.py": {
         "fourier_mode": (_DEFAULT, 1),
+        "start_date": ("field of WindowedYearlyFourier", 1),
+        "end_date": ("field of WindowedYearlyFourier", 1),
     },
     "mmm/incrementality.py": {
         "adstock": ("name of the component passed to a check", 2),
