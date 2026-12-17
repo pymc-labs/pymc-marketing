@@ -11567,6 +11567,40 @@ def test_mask_wrong_dim_order_raises():
         mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
 
 
+def test_mask_without_coordinates_but_wrong_shape_raises():
+    """A coordinate-free mask is aligned positionally, so its shape must match.
+
+    Deserialized masks carry no coordinates and are trusted positionally; a
+    grid of the wrong size cannot be aligned that way and is rejected instead
+    of silently shifting cells.
+    """
+    df = _masked_panel_frame()
+    mask = xr.DataArray(MASKED_MASK_VALS[:3], dims=("date", "geo"))
+    mmm = _masked_panel_mmm(mask)
+    with pytest.raises(ValueError, match="but the data grid is"):
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
+def test_mask_with_nan_cells_is_rejected_during_label_alignment():
+    """A NaN in the mask must not survive alignment as ``True``.
+
+    The geo labels here match the data's but in reversed order, so the mask
+    is reindexed by label; a NaN cell would then be cast to ``True`` by the
+    boolean conversion, silently unmasking it, so the alignment rejects it.
+    """
+    df = _masked_panel_frame()
+    vals = MASKED_MASK_VALS[:, [1, 0]].astype(float)
+    vals[0, 1] = np.nan
+    mask = xr.DataArray(
+        vals,
+        dims=("date", "geo"),
+        coords={"date": MASKED_DATES, "geo": ["B", "A"]},
+    )
+    mmm = _masked_panel_mmm(mask)
+    with pytest.raises(ValueError, match="introduced missing cells"):
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
 def test_new_brand_panel_builds_with_staggered_entry():
     dates = MASKED_DATES[:3]
     geos = ["A", "B"]
