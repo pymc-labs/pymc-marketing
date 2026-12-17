@@ -169,6 +169,10 @@ class ConsiderationSetMixedLogit(MixedLogit):
             expected_n_rows=len(choice_df),
             expected_n_alts=len(utility_equations),
         )
+        # Own copy, so later edits to the caller's array can't change the saved Z_tilde.
+        consideration_instruments[Var.Z_TILDE] = np.array(
+            consideration_instruments[Var.Z_TILDE], copy=True
+        )
         self._store_consideration_instruments(consideration_instruments)
 
         super().__init__(
@@ -387,7 +391,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
         expected_n_rows: int | None = None,
         expected_n_alts: int | None = None,
     ) -> ConsiderationInstruments:
-        """Validate consideration instruments and return a normalised copy.
+        """Validate consideration instruments and return them with normalised names.
 
         Parameters
         ----------
@@ -401,7 +405,8 @@ class ConsiderationSetMixedLogit(MixedLogit):
         Returns
         -------
         ConsiderationInstruments
-            Copied instruments with the instrument names normalised.
+            A new dict with the instrument names normalised. ``Z_tilde`` is not
+            copied.
 
         Raises
         ------
@@ -432,10 +437,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
             )
 
         new_multi = Z.ndim == 3
-        normalized: ConsiderationInstruments = {
-            **consideration_instruments,
-            Var.Z_TILDE: np.array(Z, copy=True),
-        }
+        normalized: ConsiderationInstruments = {**consideration_instruments}
         if new_multi:
             k_z = Z.shape[2]
             names = consideration_instruments.get("z_instrument_names")
