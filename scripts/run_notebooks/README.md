@@ -56,11 +56,11 @@ python scripts/run_notebooks/runner.py --notebooks mmm --start-idx 2 --end-idx 5
 # Exclude directories
 python scripts/run_notebooks/runner.py --exclude-dirs mmm clv
 
-# Run in parallel (all cores)
-python scripts/run_notebooks/runner.py --parallel
-
 # Run with bounded parallelism (e.g. 4 kernels, as in CI)
 python scripts/run_notebooks/runner.py --jobs 4
+
+# Run with one kernel per core
+python scripts/run_notebooks/runner.py --jobs -1
 
 # Record per-notebook and per-cell durations as JSON
 python scripts/run_notebooks/runner.py --jobs 4 --durations-file durations.json

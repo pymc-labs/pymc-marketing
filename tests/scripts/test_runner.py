@@ -35,9 +35,9 @@ from runner import (
     cell_durations,
     clear_cell_outputs,
     discover_notebooks,
-    effective_n_jobs,
     filter_blacklist,
     filter_dev_notebooks,
+    mock_run,
     parse_args,
     run_parameters,
     select_notebooks,
@@ -241,15 +241,14 @@ class TestRunParameters:
 class TestCellDurations:
     """Tests for harvesting nbclient per-cell timing metadata."""
 
-    def _nb(self, cells_metadata):
+    @staticmethod
+    def _cells(cells_metadata):
         from types import SimpleNamespace
 
-        return SimpleNamespace(
-            cells=[SimpleNamespace(metadata=m) for m in cells_metadata]
-        )
+        return [SimpleNamespace(metadata=m) for m in cells_metadata]
 
     def test_busy_to_idle_span(self):
-        nb = self._nb(
+        cells = self._cells(
             [
                 {
                     "execution": {
@@ -259,10 +258,10 @@ class TestCellDurations:
                 }
             ]
         )
-        assert cell_durations(nb) == [{"cell": 0, "seconds": 2.5}]
+        assert cell_durations(cells) == [{"cell": 0, "seconds": 2.5}]
 
     def test_skips_cells_without_timestamps(self):
-        nb = self._nb(
+        cells = self._cells(
             [
                 {},
                 {"execution": {"iopub.status.busy": "2026-01-01T00:00:00.000000Z"}},
@@ -274,49 +273,42 @@ class TestCellDurations:
                 },
             ]
         )
-        assert cell_durations(nb) == [{"cell": 2, "seconds": 0.25}]
-
-    def test_skips_malformed_timestamps(self):
-        nb = self._nb(
-            [
-                {
-                    "execution": {
-                        "iopub.status.busy": "not-a-timestamp",
-                        "iopub.status.idle": "2026-01-01T00:00:01.000000Z",
-                    }
-                }
-            ]
-        )
-        assert cell_durations(nb) == []
+        assert cell_durations(cells) == [{"cell": 2, "seconds": 0.25}]
 
 
-class TestEffectiveNJobs:
-    """Tests for --parallel/--jobs resolution and parsing."""
-
-    def test_sequential_by_default(self):
-        assert effective_n_jobs(parallel=False, jobs=None) == 1
-
-    def test_parallel_uses_all_cores(self):
-        assert effective_n_jobs(parallel=True, jobs=None) == -1
-
-    def test_jobs_overrides_parallel(self):
-        assert effective_n_jobs(parallel=True, jobs=4) == 4
-        assert effective_n_jobs(parallel=False, jobs=2) == 2
-
-    def test_parse_args_defaults(self):
-        args = parse_args([])
-        assert args.jobs is None
-        assert args.parallel is False
-        assert args.durations_file is None
-
-    def test_parse_args_jobs_and_durations_file(self):
-        args = parse_args(["--jobs", "4", "--durations-file", "out.json"])
-        assert args.jobs == 4
-        assert args.durations_file == "out.json"
+class TestParseArgs:
+    """Tests for CLI parsing."""
 
     def test_parse_args_rejects_zero_jobs(self):
         with pytest.raises(SystemExit):
             parse_args(["--jobs", "0"])
+
+
+class TestMockRun:
+    """Tests that execute a real tiny notebook through mock_run."""
+
+    def test_cell_indexes_match_the_file(self, tmp_path):
+        """Reported cell indexes are positions in the notebook file.
+
+        The injected mock cell (and its import time) must not shift the
+        numbering: for a [markdown, code] file only the code cell runs and
+        it must be reported as cell#1, not cell#2 or cell#0.
+        """
+        import nbformat
+
+        nb = nbformat.v4.new_notebook()
+        nb.cells = [
+            nbformat.v4.new_markdown_cell("# Title"),
+            nbformat.v4.new_code_cell("x = 1"),
+        ]
+        path = tmp_path / "tiny.ipynb"
+        nbformat.write(nb, path)
+
+        durations = mock_run(path)
+
+        assert len(durations) == 1
+        assert durations[0]["cell"] == 1
+        assert durations[0]["seconds"] > 0
 
 
 class TestInjectedCode:

@@ -163,38 +163,34 @@ def inject_pymc_sample_mock_code(cells: list) -> None:
 CELL_TIMEOUT_SECONDS: int = 900
 
 
-def cell_durations(nb) -> list[dict]:
+def cell_durations(cells) -> list[dict]:
     """Per-cell execution seconds from nbclient's recorded timing metadata.
 
     nbclient stamps each executed cell with iopub/shell timestamps in
     ``cell.metadata.execution``; busy -> idle spans execution plus output
     flush. Cells without both timestamps (e.g. never executed) are skipped.
+    The reported index is the position in ``cells``, which callers make
+    match the notebook file by excluding injected cells from the list.
     """
-
-    def parse(ts: str):
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-
     durations = []
-    for index, cell in enumerate(nb.cells):
+    for index, cell in enumerate(cells):
         execution = cell.metadata.get("execution", {})
         busy = execution.get("iopub.status.busy")
         idle = execution.get("iopub.status.idle")
         if busy is None or idle is None:
             continue
-        try:
-            seconds = (parse(idle) - parse(busy)).total_seconds()
-        except (TypeError, ValueError):
-            continue
+        seconds = (
+            datetime.fromisoformat(idle) - datetime.fromisoformat(busy)
+        ).total_seconds()
         durations.append({"cell": index, "seconds": round(seconds, 3)})
     return durations
 
 
-def execute_notebook(
-    nb, notebook_path: Path, kernel_name: str = KERNEL_NAME
-) -> list[dict]:
+def execute_notebook(nb, notebook_path: Path, kernel_name: str = KERNEL_NAME) -> None:
     """Execute an in-memory notebook with nbclient, in the notebook's directory.
 
-    Returns per-cell durations (see :func:`cell_durations`).
+    nbclient mutates the notebook node in place, so callers harvest per-cell
+    durations from it afterwards (see :func:`cell_durations`).
     """
     # store_widget_state stays at its default (True): setting it to False
     # crashes nbclient 0.11 on widget updates (KeyError in the widget
@@ -215,18 +211,20 @@ def execute_notebook(
         nbformat.write(nb, failed_path)
         logging.error(f"Partially executed notebook written to {failed_path}")
         raise
-    return cell_durations(nb)
 
 
 def mock_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> list[dict]:
     nb = nbformat.read(notebook_path, as_version=4)
     inject_pymc_sample_mock_code(nb.cells)
-    return execute_notebook(nb, notebook_path, kernel_name=kernel_name)
+    execute_notebook(nb, notebook_path, kernel_name=kernel_name)
+    # Drop the injected mock cell so the reported index matches the file
+    return cell_durations(nb.cells[1:])
 
 
 def actual_run(notebook_path: Path, kernel_name: str = KERNEL_NAME) -> list[dict]:
     nb = nbformat.read(notebook_path, as_version=4)
-    return execute_notebook(nb, notebook_path, kernel_name=kernel_name)
+    execute_notebook(nb, notebook_path, kernel_name=kernel_name)
+    return cell_durations(nb.cells)
 
 
 def run_notebook(
@@ -309,20 +307,13 @@ def parse_args(argv: list[str] | None = None):
         help="Print the resolved notebooks, one per line, and exit.",
     )
     parser.add_argument(
-        "--parallel/no-parallel",
-        dest="parallel",
-        action="store_true",
-        default=False,
-        help="Run notebooks in parallel using all cores (overridden by --jobs).",
-    )
-    parser.add_argument(
         "--jobs",
         type=int,
-        default=None,
+        default=1,
         help=(
             "Number of notebooks to run concurrently (1 = sequential, "
-            "-1 = all cores). Preferred over --parallel: bounds kernel "
-            "count/memory on fixed-size CI runners."
+            "-1 = all cores). Bounds kernel count/memory on fixed-size "
+            "CI runners."
         ),
     )
     parser.add_argument(
@@ -335,13 +326,6 @@ def parse_args(argv: list[str] | None = None):
     if args.jobs is not None and args.jobs != -1 and args.jobs < 1:
         parser.error("--jobs must be >= 1, or -1 for all cores")
     return args
-
-
-def effective_n_jobs(parallel: bool, jobs: int | None) -> int:
-    """Resolve --parallel/--jobs to a joblib n_jobs value (1 = sequential)."""
-    if jobs is not None:
-        return jobs
-    return -1 if parallel else 1
 
 
 def expand_directories(notebooks):
@@ -391,19 +375,6 @@ if __name__ == "__main__":
             print(notebook)
         raise SystemExit(0)
 
-    def collect_results(n_jobs: int, results: list[dict]) -> None:
-        """Append each completed notebook's result to ``results`` as it finishes."""
-        params = run_parameters(notebooks_to_run, kernel_name=args.kernel)
-        if n_jobs == 1:
-            for run_params in params:
-                results.append(run_notebook(**run_params))
-        else:
-            completed = Parallel(n_jobs=n_jobs, return_as="generator_unordered")(
-                delayed(run_notebook)(**run_params) for run_params in params
-            )
-            for result in completed:
-                results.append(result)
-
     def write_durations(results: list[dict]) -> None:
         if args.durations_file is None:
             return
@@ -441,21 +412,17 @@ if __name__ == "__main__":
     setup_logging()
     logging.info("Starting notebook runner")
     logging.info(f"Notebooks to run: {notebooks_to_run}")
-    n_jobs = effective_n_jobs(args.parallel, args.jobs)
     results: list[dict] = []
     start = time.perf_counter()
     try:
-        collect_results(n_jobs, results)
-    except Exception:
+        completed = Parallel(n_jobs=args.jobs, return_as="generator_unordered")(
+            delayed(run_notebook)(**run_params)
+            for run_params in run_parameters(notebooks_to_run, kernel_name=args.kernel)
+        )
+        for result in completed:
+            results.append(result)
+    finally:
         # Partial durations matter most on failure: record what finished.
-        log_summary(results, time.perf_counter() - start, n_jobs)
+        log_summary(results, time.perf_counter() - start, args.jobs)
         write_durations(results)
-        raise
-    wall = time.perf_counter() - start
-    import gc
-
-    gc.collect()
-
-    log_summary(results, wall, n_jobs)
-    write_durations(results)
     logging.info("Notebooks run successfully!")
