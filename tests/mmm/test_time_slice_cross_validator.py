@@ -1068,6 +1068,47 @@ def test_run_rejects_log_link_lift_before_first_fold():
         cv.run(X, y, mmm=template, df_lift_test=pd.DataFrame({"date": dates}))
 
 
+def test_run_keeps_window_lift_tests_without_a_measurement_end():
+    """A test without a ``measurement_end`` is measured to its ``end_date``."""
+    dates = pd.date_range("2025-01-01", periods=4, freq="D")
+    X = pd.DataFrame({"date": dates, "geo": ["g1"] * len(dates)})
+    y = pd.Series(np.arange(len(dates)))
+    cv = TimeSliceCrossValidator(
+        n_init=1, forecast_horizon=1, date_column="date", step_size=1
+    )
+
+    df_lift_test = pd.DataFrame(
+        {
+            "channel": ["x1", "x1", "x1"],
+            "start_date": [dates[0], dates[0], dates[0]],
+            "end_date": [dates[0], dates[1], dates[1]],
+            "measurement_end": [dates[0], pd.NaT, dates[2]],
+            "counterfactual_spend_factor": [0.0, 0.0, 0.0],
+            "delta_y": [1.0, 2.0, 3.0],
+            "sigma": [3.0, 3.0, 3.0],
+        }
+    )
+
+    _ = cv.run(
+        X,
+        y,
+        mmm=_RecordingFoldModel(),
+        df_lift_test=df_lift_test,
+        lift_test_date_column="measurement_end",
+    )
+    rows_used = [
+        int(
+            result.idata.posterior_predictive["lift_rows_used"]
+            .isel(date=0)
+            .mean()
+            .item()
+        )
+        for result in cv._cv_results
+    ]
+    # The second test enters with the fold that holds its end_date.
+    assert rows_used == [1, 2, 3]
+
+
 def test_run_lift_tests_empty_after_filter_raises():
     dates = pd.date_range("2025-01-01", periods=4, freq="D")
     X = pd.DataFrame({"date": dates, "geo": ["g1"] * len(dates)})

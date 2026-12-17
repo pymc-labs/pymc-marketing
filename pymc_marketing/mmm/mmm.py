@@ -5893,6 +5893,10 @@ class MMM(RegressionModelBuilder):
           6 times as long with every channel calibrated as under
           ``paths="direct"``, and about 9 times as long with 20 lift tests as
           with none.
+        * A row of a table of test windows changes one channel in one cell,
+          and each row is its own counterfactual.  A test that changed several
+          channels or cells at once is not the sum of such rows where an
+          effect pools their spend.
         * The total increment is not registered as a node.  The direct one
           is, as under ``paths="direct"``, so the posterior carries
           ``channel_contribution_original_scale`` (identity link) or
@@ -6629,6 +6633,13 @@ class MMM(RegressionModelBuilder):
         # model-implied-lift diagnostic are present again.
         if Attr.LIFT_TEST_CALIBRATIONS in idata.attrs:
             for calibration in json.loads(idata.attrs[Attr.LIFT_TEST_CALIBRATIONS]):
+                # 1 is the x/delta_x table, 2 a table of test windows.
+                if calibration.get("format_version") not in (1, 2):
+                    raise ValueError(
+                        "Unsupported lift-test calibration format version: "
+                        f"{calibration.get('format_version')!r}. "
+                        f"{_LIFT_METADATA_RECOVERY_HINT}"
+                    )
                 df_lift_test = _calibration_frame_from_record(calibration)
                 likelihood = serialization.deserialize_model_config(
                     {"likelihood": calibration["likelihood"]}

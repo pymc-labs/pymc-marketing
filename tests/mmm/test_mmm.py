@@ -11078,6 +11078,24 @@ def test_lift_test_persistence_names_a_refused_saved_likelihood(
         MMM.load_from_idata(idata)
 
 
+def test_lift_test_persistence_refuses_an_unknown_record_version(mock_pymc_sample):
+    """A record written by a later release is named, not replayed as this one's."""
+    mmm, X, y, _, _ = _cpt_persistence_inputs()
+    mmm.add_lift_test_measurements(_LIFT_ROW, name="lift_external")
+    mmm.fit(X, y)
+    idata = copy.deepcopy(mmm.idata)
+    records = json.loads(idata.attrs["lift_test_calibrations"])
+    assert records[0]["format_version"] == 1
+    records[0]["format_version"] = 3
+    idata.attrs["lift_test_calibrations"] = json.dumps(records)
+    with pytest.raises(
+        ValueError,
+        match=r"Unsupported lift-test calibration format version: 3.*"
+        r"lift_test_calibrations",
+    ):
+        MMM.load_from_idata(idata)
+
+
 def test_lift_test_persistence_restores_a_transformed_likelihood(
     mock_pymc_sample, tmp_path
 ):
