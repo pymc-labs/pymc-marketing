@@ -319,9 +319,11 @@ class ChoiceDataMixin:
         """Whether ``choice_df`` holds the same values as the stored data.
 
         Values are compared exactly (no tolerance) while ignoring dtype, index
-        type, column type and names. A frame restored from NetCDF can change
-        dtype (datetime resolution, object to string) and the index name, so
-        those are ignored, but any change to the values is caught.
+        type, column type, column order and names. A frame restored from NetCDF
+        can change dtype (datetime resolution, object to string) and the index
+        name, and one restored from an older ``.zarr`` store can change the
+        column order, so those are ignored, but any change to the values or the
+        row order is caught.
 
         Returns
         -------
@@ -330,6 +332,10 @@ class ChoiceDataMixin:
         """
         if self.choice_df is None:
             return False
+        columns = self.choice_df.columns
+        same_names = set(choice_df.columns) == set(columns)
+        if same_names and not choice_df.columns.equals(columns):
+            choice_df = choice_df[columns]
         try:
             pd.testing.assert_frame_equal(
                 self.choice_df,

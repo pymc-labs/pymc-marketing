@@ -271,11 +271,10 @@ def test_refit_with_different_utility_equations_raises(
 
 def test_refit_with_fresh_copy_of_same_data(fit_case, sample_df, mock_pymc_sample):
     model = fit_case.build()
-    fresh_df = sample_df.copy()
     model.fit(sample_df)
 
-    assert list(sample_df.columns) == list(fresh_df.columns)
-    model.fit(fresh_df)
+    # Column order is not data: an older .zarr file loads with its columns reordered.
+    model.fit(sample_df[sample_df.columns[::-1]].copy())
 
 
 def test_in_place_edit_then_refit_raises(fit_case, sample_df, mock_pymc_sample):
