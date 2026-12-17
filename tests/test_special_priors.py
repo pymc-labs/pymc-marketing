@@ -721,6 +721,79 @@ def test_masked_prior_create_likelihood_xtensor_xdist():
         assert tuple(result.dims) == ("date", "country")
 
 
+def test_masked_prior_layout_xtensor_over_a_dim_subset_is_broadcast_by_name():
+    """An xtensor mu over a subset of the mask dims is broadcast into the layout.
+
+    A per-country ``mu`` carries no date dim; broadcasting into the mask's
+    ``("date", "country")`` layout must match by name (and transpose the
+    result), because the ravel-based subsetting in
+    ``create_likelihood_variable`` is positional.
+    """
+    coords = {
+        "date": pd.date_range("2024-01-01", periods=3, freq="D"),
+        "country": ["CO", "VE"],
+    }
+    mask = xr.DataArray(
+        np.array(
+            [
+                [True, False],
+                [True, True],
+                [False, True],
+            ]
+        ),
+        dims=["date", "country"],
+        coords=coords,
+    )
+    like = Prior("Normal", sigma=1, dims=("date", "country"))
+    mu = as_xtensor(pt.as_tensor_variable(np.array([1.0, 2.0])), dims=("country",))
+
+    laid_out = MaskedPrior(like, mask)._as_mask_layout_tensor(mu)
+    np.testing.assert_array_equal(
+        laid_out.eval(), np.array([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]])
+    )
+
+
+def test_masked_prior_layout_xtensor_outside_mask_dims_raises():
+    """An xtensor with a dim the mask does not have cannot be aligned."""
+    mask = xr.DataArray(
+        np.array([[True, False], [True, True]]),
+        dims=["date", "country"],
+        coords={"date": pd.date_range("2024-01-01", periods=2, freq="D")},
+    )
+    like = Prior("Normal", sigma=1, dims=("date", "country"))
+    mu = as_xtensor(pt.as_tensor_variable(np.zeros(2)), dims=("channel",))
+
+    with pytest.raises(ValueError, match="must be a subset of the mask dims"):
+        MaskedPrior(like, mask)._as_mask_layout_tensor(mu)
+
+
+def test_masked_prior_create_likelihood_xdist_all_masked_returns_xtensor_zeros():
+    """With every cell masked out, the ``xdist`` path still returns an xtensor.
+
+    The same all-inactive grid is reachable under ``xdist=True`` (the way
+    ``MMM.build_model`` calls it), and must yield a deterministic xtensor of
+    zeros over the full dims rather than falling back to the plain path.
+    """
+    coords = {
+        "date": pd.date_range("2024-01-01", periods=3, freq="D"),
+        "country": ["CO", "VE"],
+    }
+    mask = xr.DataArray(
+        np.zeros((3, 2), dtype=bool), dims=["date", "country"], coords=coords
+    )
+    like = Prior("Normal", sigma=1, dims=("date", "country"))
+
+    with pm.Model(coords=coords) as model:
+        result = MaskedPrior(like, mask).create_likelihood_variable(
+            "y", mu=0.0, observed=np.zeros((3, 2), dtype=float), xdist=True
+        )
+
+        assert "y_active" not in model.named_vars
+        assert isinstance(result, XTensorVariable)
+        assert tuple(result.dims) == ("date", "country")
+        np.testing.assert_array_equal(result.eval(), np.zeros((3, 2)))
+
+
 def test_special_prior_serialization_round_trip():
     """Test that SpecialPrior subclasses can be serialized and deserialized."""
     from pymc_extras.deserialize import deserialize
