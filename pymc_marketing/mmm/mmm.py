@@ -5492,7 +5492,7 @@ class MMM(RegressionModelBuilder):
         target_per_cost: bool = False,
         central_tendency: Literal["median", "mean"] = "mean",
         likelihood: Prior | None = None,
-        paths: CalibrationPaths = "total",
+        paths: CalibrationPaths | None = None,
     ) -> Self:
         r"""Calibrate cost-per-target (or ROAS) with an observed likelihood on the ratio.
 
@@ -5704,14 +5704,16 @@ class MMM(RegressionModelBuilder):
             Prior-valued ``nu`` (without dims) adds a free variable named
             ``{name_prefix}_nu`` to the posterior. The family is saved with
             the calibration record and restored by :meth:`load`.
-        paths : {"total", "direct"}, default ``"total"``
-            Which response the calibration values measure. ``"total"`` is
-            what an experiment on the channel measures: the direct path plus
-            every ``mu_effect`` that reads the channel's spend (see **Total
-            effect** above). ``"direct"`` constrains ``channel_contribution``
-            alone. The two differ only in a model where a ``mu_effect`` reads
-            spend. The name follows the ``paths`` argument of
-            :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
+        paths : {"total", "direct"}, optional
+            Which response the calibration values measure. ``"total"``, the
+            default, is what an experiment on the channel measures: the direct
+            path plus every ``mu_effect`` that reads the channel's spend (see
+            **Total effect** above). ``"direct"`` constrains
+            ``channel_contribution`` alone. The two differ only in a model
+            where a ``mu_effect`` reads spend. Earlier releases calibrated the
+            direct path there, so leaving ``paths`` unset on such a model
+            emits a ``FutureWarning``. The name follows the ``paths`` argument
+            of :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
 
         Raises
         ------
@@ -5893,6 +5895,19 @@ class MMM(RegressionModelBuilder):
             raise ValueError(
                 f"central_tendency must be 'median' or 'mean', got {central_tendency!r}"
             )
+        if paths is None:
+            paths = "total"
+            if self._spend_reaches_mu_off_direct_path():
+                warnings.warn(
+                    "add_cost_per_target_calibration calibrates the total effect "
+                    "by default. A mu_effect of this model reads channel spend, so "
+                    "this is not the direct-path likelihood that earlier releases "
+                    "fitted. Pass paths='total' to keep the total effect or "
+                    "paths='direct' for the earlier behaviour; either one silences "
+                    "this warning, which a future release will remove.",
+                    FutureWarning,
+                    stacklevel=2,
+                )
         _validate_calibration_paths(paths)
         # Where spend reaches mu only through channel_contribution, the total
         # and direct increments are equal, so the direct graph is kept.

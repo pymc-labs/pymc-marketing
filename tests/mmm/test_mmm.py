@@ -11687,6 +11687,7 @@ def test_cost_per_target_total_matches_counterfactual_oracle(
         data=funnel_mmm_data["X_df"],
         calibration_data=table,
         central_tendency=central_tendency,
+        paths="total",
     )
     assert mmm._cost_per_target_calibrations[0]["format_version"] == 3
     # A total-effect calibration registers no increment node.
@@ -11742,6 +11743,29 @@ def test_cost_per_target_total_keeps_direct_graph_when_no_effect_reads_spend(
     assert "channel_contribution_original_scale" in mmm.model.named_vars
 
 
+def test_cost_per_target_default_paths_warns_when_an_effect_reads_spend(
+    funnel_calibration_mmm, funnel_mmm_data
+):
+    """Earlier releases calibrated the direct path on such a model."""
+    spend, table = funnel_mmm_data["X_df"], _funnel_cpt_table()
+    with pytest.warns(FutureWarning, match="total effect by default"):
+        funnel_calibration_mmm.add_cost_per_target_calibration(
+            data=spend, calibration_data=table
+        )
+    assert funnel_calibration_mmm._cost_per_target_calibrations[0]["paths"] == "total"
+
+    # A stated choice does not warn, and neither does a model in which the two
+    # paths are the same.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*total effect by default.*")
+        funnel_calibration_mmm.add_cost_per_target_calibration(
+            data=spend, calibration_data=table, name_prefix="stated", paths="total"
+        )
+        _funnel_calibration_mmm(funnel_mmm_data, []).add_cost_per_target_calibration(
+            data=spend, calibration_data=table
+        )
+
+
 def test_cost_per_target_calibration_rejects_unknown_paths(
     funnel_calibration_mmm, funnel_mmm_data
 ):
@@ -11779,12 +11803,17 @@ def test_total_effect_refuses_random_spend_path(funnel_mmm_data, method):
 def test_total_effect_calibrations_round_trip(mock_pymc_sample, tmp_path):
     mmm, X, y = _mediated_mmm()
     mmm.add_lift_test_measurements(_window_lift_table(mmm, spend_factor=[0.0, 0.0]))
-    mmm.add_cost_per_target_calibration(data=X, calibration_data=_funnel_cpt_table())
+    mmm.add_cost_per_target_calibration(
+        data=X, calibration_data=_funnel_cpt_table(), paths="total"
+    )
     mmm.fit(X, y)
 
     path = str(tmp_path / "total.nc")
     mmm.save(path)
-    loaded = MMM.load(path)
+    with warnings.catch_warnings():
+        # The replay states the saved `paths`, so it does not warn about the default.
+        warnings.filterwarnings("error", message=".*total effect by default.*")
+        loaded = MMM.load(path)
 
     assert [c["paths"] for c in loaded._lift_test_calibrations] == ["total"]
     assert loaded._cost_per_target_calibrations == mmm._cost_per_target_calibrations
