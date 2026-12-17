@@ -21,11 +21,11 @@ posterior under a changed model has importance weights
 
     \log w_s = \sum_i \left[\log p_{new,i}(\theta_s) - \log p_{ref,i}(\theta_s)\right]
 
-over the terms that changed. Terms that did not change cancel and must be left
-out. :func:`psis_reweight` smooths these weights with Pareto-smoothed importance
-sampling (PSIS, [1]_) and reports the Pareto :math:`\hat{k}` and
-the effective sample size (ESS), which say when the reweighted posterior can be
-trusted and when to refit.
+over the terms that changed. Terms that did not change cancel, so they can be
+left out. :func:`psis_reweight` smooths these weights with Pareto-smoothed
+importance sampling (PSIS, [1]_) and reports the Pareto :math:`\hat{k}` and the
+effective sample size (ESS) of the weights, which say when the reweighted
+posterior can be trusted and when to refit.
 
 References
 ----------
@@ -57,8 +57,8 @@ K_USE_MAX = 0.5
 #: lower below about 2,150 draws.
 K_CHECK_MAX = 0.7
 
-#: Default ESS below which the verdict is "refit": about 10 effective draws in
-#: each tail of a 94% interval.
+#: Default ESS of the weights alone below which the verdict is "refit": about
+#: 10 effective draws in each tail of a 94% interval.
 MIN_ESS = 400.0
 
 #: Default ESS fraction below which "use it" becomes "check": the weights rest
@@ -91,19 +91,25 @@ class PSISReweighting:
         :math:`\min(1 - 1/\log_{10} S, 0.7)` for :math:`S` finite draws (Vehtari et al., 2024).
         ``nan`` below ``MIN_PSIS_DRAWS`` finite draws.
     ess : float
-        Effective sample size of the weights, ``r_eff / sum(weights**2)``. The
-        factor ``r_eff`` accounts for the autocorrelation of the MCMC draws, as
-        in the ``loo`` R package and ArviZ's moment matching.
+        Effective sample size of the reweighted draws,
+        ``r_eff / sum(weights**2)``. The factor ``r_eff`` accounts for the
+        autocorrelation of the MCMC draws, as in the ``loo`` R package and
+        ArviZ's moment matching.
     ess_fraction : float
-        ``ess`` as a fraction of the number of draws.
+        ``ess / (r_eff * n_draws)``, that is ``1 / (n_draws * sum(weights**2))``:
+        the share of the reference draws that the weights still use.
     verdict : {"use it", "check", "refit"}
         ``"use it"`` below :math:`\hat{k}` 0.5, ``"check"`` from 0.5 to
         ``pareto_k_threshold`` and ``"refit"`` from there on. The ESS can only
-        make it stricter: ``"refit"`` below ``min_ess``, and ``"check"``
-        instead of ``"use it"`` below ``min_ess_fraction`` (see
+        make it stricter: ``"refit"`` when the weights leave fewer than
+        ``min_ess`` effective draws (``ess_fraction * n_draws``), and
+        ``"check"`` instead of ``"use it"`` below ``min_ess_fraction`` (see
         :func:`psis_reweight`). Also ``"refit"`` when too few draws are finite
         to fit a tail. Without a fitted tail (``pareto_k`` is ``nan``), the ESS
-        alone decides.
+        alone decides. The verdict compares the reweighted draws with the
+        reference draws, which a refit with the same sampler settings would
+        match; it does not judge how well the reference chains mix. Check
+        ``ess`` and the r-hat of the reference fit for that.
     """
 
     weights: npt.NDArray[np.float64]
@@ -143,9 +149,10 @@ def psis_reweight(
     r_eff : float, default 1.0
         Relative efficiency of the reference draws, in ``(0, 1]``, see
         :func:`relative_efficiency`. It sets the length of the Pareto tail and
-        scales the reported ESS.
+        scales the reported ESS, but not the verdict.
     min_ess : float, default 400.0
-        ESS below which the verdict is ``"refit"`` whatever :math:`\hat{k}` says.
+        Effective draws of the weights alone (``ess_fraction * n_draws``) below
+        which the verdict is ``"refit"`` whatever :math:`\hat{k}` says.
     min_ess_fraction : float, default 0.05
         ESS fraction below which ``"use it"`` becomes ``"check"``.
 
@@ -241,9 +248,12 @@ def psis_reweight(
     log_w = np.full(n_draws, -np.inf)
     log_w[finite] = log_w_finite
     weights = np.exp(log_w - logsumexp(log_w))
-    ess = float(r_eff / np.sum(weights**2))
-    ess_fraction = ess / n_draws
-    if ess < min_ess:
+    # The rules use the weights alone: slow reference chains lower `ess`, but a
+    # refit with the same sampler settings would not do better.
+    n_eff = float(1 / np.sum(weights**2))
+    ess = r_eff * n_eff
+    ess_fraction = n_eff / n_draws
+    if n_eff < min_ess:
         verdict = "refit"
     elif verdict == "use it" and ess_fraction < min_ess_fraction:
         verdict = "check"

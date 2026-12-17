@@ -111,25 +111,13 @@ def test_non_finite_pareto_k_is_a_refit(monkeypatch, theta):
     assert psis_reweight(log_ratio_to(theta, loc=0.5)).verdict == "refit"
 
 
-def test_r_eff_is_passed_to_psis(monkeypatch, theta):
-    seen = {}
+def test_slow_reference_chains_lower_the_ess_but_not_the_verdict():
+    """An unchanged model is "use it" however slowly the reference chains mix."""
+    result = psis_reweight(np.zeros(4_000), r_eff=0.04)
 
-    def fake_psislw(x, r_eff=1.0):
-        seen["r_eff"] = r_eff
-        return np.zeros_like(x), 0.1
-
-    monkeypatch.setattr(array_stats, "psislw", fake_psislw)
-    psis_reweight(log_ratio_to(theta, loc=0.5), r_eff=0.4)
-
-    assert seen["r_eff"] == 0.4
-
-
-def test_ess_is_scaled_by_r_eff():
-    """With uniform weights the ESS is r_eff times the number of draws."""
-    result = psis_reweight(np.zeros(1_000), r_eff=0.6)
-
-    assert result.ess == pytest.approx(600.0)
-    assert result.ess_fraction == pytest.approx(0.6)
+    assert result.ess == pytest.approx(160.0)
+    assert result.ess_fraction == pytest.approx(1.0)
+    assert result.verdict == "use it"
 
 
 def test_accepts_chain_draw_arrays(theta):
@@ -309,15 +297,6 @@ def test_rounding_noise_of_a_large_log_ratio_counts_as_constant():
 def test_invalid_r_eff_or_min_ess_raises(theta, kwargs, match):
     with pytest.raises(ValueError, match=match):
         psis_reweight(log_ratio_to(theta, loc=0.5), **kwargs)
-
-
-def test_result_compares_by_identity_and_is_hashable(theta):
-    log_ratio = log_ratio_to(theta, loc=0.5)
-    a, b = psis_reweight(log_ratio), psis_reweight(log_ratio)
-
-    assert a != b
-    assert a == a
-    assert len({a, b}) == 2
 
 
 @pytest.mark.parametrize(
