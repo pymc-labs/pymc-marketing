@@ -4885,8 +4885,7 @@ class MMM(RegressionModelBuilder):
             The optional ``date`` column is used for time-varying media.
             Other columns are ignored when saving calibration metadata.
 
-            A table of tests over windows, for ``paths="total"``, replaces
-            ``x`` and ``delta_x`` with:
+            A table of tests over windows replaces ``x`` and ``delta_x`` with:
                 * `start_date`, `end_date`: first and last date of the test,
                   both dates of the model.
                 * `measurement_end`: optional, last date the lift is summed
