@@ -5771,10 +5771,11 @@ class MMM(RegressionModelBuilder):
           6 times as long with every channel calibrated as under
           ``paths="direct"``, and about 9 times as long with 20 lift tests as
           with none.
-        * The total increment is not registered as a node, and a total-effect
-          calibration does not register the direct one either.  Call
-          :meth:`add_original_scale_contribution_variable` when a plot or a
-          summary needs ``channel_contribution_original_scale``.
+        * The total increment is not registered as a node.  The direct one
+          is, as under ``paths="direct"``, so the posterior carries
+          ``channel_contribution_original_scale`` (identity link) or
+          ``channel_incremental_contribution`` (log link) whichever path is
+          calibrated.
 
         Calibration rows and options are saved in ``idata.attrs`` and the spend
         in the ``cost_per_target_spend`` group when fitting, and restored by
@@ -6071,7 +6072,11 @@ class MMM(RegressionModelBuilder):
                     dim=f"_{name_prefix}",
                 ),
             )
-        if not total:
+        if total:
+            # Nothing here reads the direct increment, but the posterior
+            # carries its node whichever path is calibrated.
+            self._register_channel_increment(self._channel_increment())
+        else:
             increment = self._register_channel_increment(increment)
         _add_cost_per_target_likelihood(
             self.model,

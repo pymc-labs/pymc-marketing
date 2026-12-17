@@ -11714,11 +11714,13 @@ def test_cost_per_target_total_matches_counterfactual_oracle(
         paths="total",
     )
     assert mmm._cost_per_target_calibrations[0]["format_version"] == 3
-    # A total-effect calibration registers no increment node.
-    assert not {
-        "channel_contribution_original_scale",
-        "channel_incremental_contribution",
-    } & set(mmm.model.named_vars)
+    # The direct increment node is registered, as under paths="direct".
+    direct_node = (
+        "channel_incremental_contribution"
+        if mmm.link == "log"
+        else "channel_contribution_original_scale"
+    )
+    assert direct_node in mmm.model.named_vars
 
     point = _shifted_point(mmm)
     spend = _channel_spend(mmm)
