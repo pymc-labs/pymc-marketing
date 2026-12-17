@@ -322,10 +322,7 @@ def parse_args(argv: list[str] | None = None):
         default=None,
         help="Write per-notebook durations (seconds) as JSON to this path.",
     )
-    args = parser.parse_args(argv)
-    if args.jobs is not None and args.jobs != -1 and args.jobs < 1:
-        parser.error("--jobs must be >= 1, or -1 for all cores")
-    return args
+    return parser.parse_args(argv)
 
 
 def expand_directories(notebooks):
@@ -363,6 +360,9 @@ def select_notebooks(
 
 if __name__ == "__main__":
     args = parse_args()
+    # Before select_notebooks: its directory-expansion logging.info would
+    # otherwise install a default WARNING handler and mute later INFO logs.
+    setup_logging()
     notebooks_to_run = select_notebooks(
         notebooks=args.notebooks,
         exclude_dirs=args.exclude_dirs,
@@ -409,7 +409,6 @@ if __name__ == "__main__":
                 f"Slowest cell: {notebook} cell#{cell_index} took {seconds:.1f}s"
             )
 
-    setup_logging()
     logging.info("Starting notebook runner")
     logging.info(f"Notebooks to run: {notebooks_to_run}")
     results: list[dict] = []

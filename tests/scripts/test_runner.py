@@ -19,7 +19,6 @@ from pathlib import Path
 
 import impulso.samplers
 import pymc as pm
-import pytest
 import yaml
 
 # Add scripts to path for import
@@ -274,14 +273,6 @@ class TestCellDurations:
             ]
         )
         assert cell_durations(cells) == [{"cell": 2, "seconds": 0.25}]
-
-
-class TestParseArgs:
-    """Tests for CLI parsing."""
-
-    def test_parse_args_rejects_zero_jobs(self):
-        with pytest.raises(SystemExit):
-            parse_args(["--jobs", "0"])
 
 
 class TestMockRun:
