@@ -877,22 +877,25 @@ class TimeSliceCrossValidator:
             ``df_lift_test`` is provided.
         lift_test_likelihood : Prior, optional
             Serializable lift-test sampling model used for every fold. Defaults
-            to the template MMM's likelihood when all its lift tests use the
-            same one, otherwise to ``Prior("Normal")``. The template's lift
-            rows are replaced by date-filtered ``df_lift_test`` rows in each fold.
+            to the template MMM's likelihood when its lift tests agree on one,
+            and to ``Prior("Normal")`` when it has none; lift tests with
+            different likelihoods raise. The template's lift rows are replaced
+            by date-filtered ``df_lift_test`` rows in each fold.
         lift_test_paths : {"total", "direct"}, optional
             ``paths`` passed to ``MMM.add_lift_test_measurements`` for every
-            fold. Defaults to the template MMM's ``paths`` when all its lift
-            tests use the same one, otherwise to the method's default,
-            ``"total"``. A table of test windows (``start_date``, ...) is
-            filtered by ``lift_test_date_column`` like any other; pass its
+            fold. Defaults to the template MMM's ``paths`` when its lift tests
+            agree on one, and to the method's default, ``"total"``, when it
+            has none; lift tests with different ``paths`` raise. A table of
+            test windows (``start_date``, ...) is filtered by
+            ``lift_test_date_column`` like any other; pass its
             ``measurement_end`` (or ``end_date``) so a test enters a fold only
             when its window lies in the fold's training dates.
         lift_test_central_tendency : {"median", "mean"}, optional
             ``central_tendency`` passed to ``MMM.add_lift_test_measurements``
             for every fold; it only matters for a table of test windows.
-            Defaults to the template MMM's when all its window tests use the
-            same one, otherwise to the method's default, ``"mean"``.
+            Defaults to the template MMM's when its window tests agree on one,
+            and to the method's default, ``"mean"``, when it has none; window
+            tests with different values raise.
         return_models : bool, optional
             If ``True``, return the fitted MMM instances for each fold
             alongside the combined DataTree. Default is ``False``.

@@ -975,8 +975,8 @@ class MMM(RegressionModelBuilder):
             )
 
         self.mu_effects: list[MuEffect] = []
-        # The terms the mu_effects added to mu, set by build_model.
-        self._mu_effect_terms: list[XTensorVariable] = []
+        # Whether a mu_effect's term depends on channel spend, set by build_model.
+        self._effects_read_spend = False
         self._lift_test_calibrations: list[dict[str, Any]] = []
         self._cost_per_target_calibrations: list[dict[str, Any]] = []
         self._cost_per_target_spend: dict[str, xr.DataArray] = {}
@@ -3216,14 +3216,20 @@ class MMM(RegressionModelBuilder):
 
                 mu_var += yearly_seasonality_contribution
 
-            # Kept so a total-effect calibration can tell whether spend reaches
-            # mu through an effect, whether it reads channel_data or a node
-            # computed from it such as channel_contribution.
-            self._mu_effect_terms = []
+            terms = []
             for mu_effect in self.mu_effects:
                 term = mu_effect.create_effect(self)
-                self._mu_effect_terms.append(term)
+                terms.append(term)
                 mu_var += term
+            # A total-effect calibration needs to know whether spend reaches mu
+            # through an effect, whether it reads channel_data or a node
+            # computed from it such as channel_contribution. The answer is
+            # kept as a flag, because a copy of the MMM has other variables
+            # than these terms. A term that is a plain number has no graph to
+            # search.
+            self._effects_read_spend = _channel_data in set(
+                ancestors([term for term in terms if isinstance(term, Variable)])
+            )
 
             if self.link == LinkFunction.LOG:
                 mu_var = pmd.Deterministic(Var.MU, mu_var.transpose(Dim.DATE, ...))
@@ -4884,7 +4890,8 @@ class MMM(RegressionModelBuilder):
                 * `start_date`, `end_date`: first and last date of the test,
                   both dates of the model.
                 * `measurement_end`: optional, last date the lift is summed
-                  over, for a cooldown; defaults to `end_date`.
+                  over, for a cooldown; defaults to `end_date`, also in a row
+                  that leaves it empty.
                 * exactly one of `delta_x`, the change in spend in each period
                   of the window in original spend units, and `spend_factor`,
                   the factor the window's spend is multiplied by (0 for a
@@ -5076,11 +5083,7 @@ class MMM(RegressionModelBuilder):
                 "total-effect tests. paths='direct' takes the steady-state "
                 "table with 'x' and 'delta_x'."
             )
-        if (
-            not windowed
-            and paths == "total"
-            and self._spend_reaches_mu_off_direct_path()
-        ):
+        if not windowed and paths == "total" and self._effects_read_spend:
             raise ValueError(
                 "A mu_effect of this model reads channel spend, so a lift test "
                 "measures more than the saturation curve that the 'x'/'delta_x' "
@@ -5112,11 +5115,7 @@ class MMM(RegressionModelBuilder):
             measurement_columns = [
                 Calibration.START_DATE,
                 Calibration.END_DATE,
-                *(
-                    [Calibration.MEASUREMENT_END]
-                    if Calibration.MEASUREMENT_END in df_lift_test
-                    else []
-                ),
+                Calibration.MEASUREMENT_END,
                 spend_change,
                 "delta_y",
                 "sigma",
@@ -5213,8 +5212,9 @@ class MMM(RegressionModelBuilder):
     ) -> tuple[pd.DataFrame, str]:
         """Check a table of total-effect lift tests and normalize its dates.
 
-        Returns the table with ``start_date``, ``end_date`` and, when given,
-        ``measurement_end`` as dates, and the name of its spend-change column.
+        Returns the table with ``start_date``, ``end_date`` and
+        ``measurement_end`` as dates, the last one filled with ``end_date``
+        where the table gives none, and the name of its spend-change column.
         Every check runs before the graph changes.
         """
         if df_lift_test.empty:
@@ -5248,16 +5248,16 @@ class MMM(RegressionModelBuilder):
             raise ValueError(
                 "Lift tests over windows need the model's dates in increasing order."
             )
-        date_columns = [
+        # Without a cooldown the lift is summed to end_date.
+        end_date = pd.to_datetime(df_lift_test[Calibration.END_DATE])
+        df_lift_test[Calibration.MEASUREMENT_END] = pd.to_datetime(
+            df_lift_test.get(Calibration.MEASUREMENT_END, end_date)
+        ).fillna(end_date)
+        for column in (
             Calibration.START_DATE,
             Calibration.END_DATE,
-            *(
-                [Calibration.MEASUREMENT_END]
-                if Calibration.MEASUREMENT_END in df_lift_test
-                else []
-            ),
-        ]
-        for column in date_columns:
+            Calibration.MEASUREMENT_END,
+        ):
             dates = pd.to_datetime(df_lift_test[column])
             if not dates.isin(model_dates).all():
                 raise ValueError(
@@ -5265,12 +5265,12 @@ class MMM(RegressionModelBuilder):
                     f"{sorted(set(dates[~dates.isin(model_dates)].astype(str)))}."
                 )
             df_lift_test[column] = dates
-        end = df_lift_test.get(
-            Calibration.MEASUREMENT_END, df_lift_test[Calibration.END_DATE]
-        )
         if (
             (df_lift_test[Calibration.START_DATE] > df_lift_test[Calibration.END_DATE])
-            | (df_lift_test[Calibration.END_DATE] > end)
+            | (
+                df_lift_test[Calibration.END_DATE]
+                > df_lift_test[Calibration.MEASUREMENT_END]
+            )
         ).any():
             raise ValueError(
                 "Each lift test needs start_date <= end_date <= measurement_end."
@@ -5307,9 +5307,7 @@ class MMM(RegressionModelBuilder):
             for column in (
                 Calibration.START_DATE,
                 Calibration.END_DATE,
-                Calibration.MEASUREMENT_END
-                if Calibration.MEASUREMENT_END in df_lift_test
-                else Calibration.END_DATE,
+                Calibration.MEASUREMENT_END,
             )
         )
         indexers = []
@@ -5403,20 +5401,6 @@ class MMM(RegressionModelBuilder):
             return self.model[name]
         with self.model:
             return pmd.Deterministic(name, increment)
-
-    def _spend_reaches_mu_off_direct_path(self) -> bool:
-        """Whether spend reaches ``mu`` other than through its direct term.
-
-        True when the term a ``mu_effect`` adds to ``mu`` depends on the
-        channel data, whether it reads ``channel_data`` itself (a funnel
-        mediator) or a node computed from it (a halo effect reading
-        ``channel_contribution``). Total-effect and direct-path calibration
-        then constrain different quantities; otherwise they are the same, draw
-        for draw.
-        """
-        # An effect may return a plain number, which has no graph to search.
-        terms = [term for term in self._mu_effect_terms if isinstance(term, Variable)]
-        return self.model[Var.CHANNEL_DATA] in set(ancestors(terms))
 
     def _refuse_random_spend_paths(self, calibration: str) -> None:
         """Refuse a total-effect calibration that a random variable would cut.
@@ -5897,7 +5881,7 @@ class MMM(RegressionModelBuilder):
             )
         if paths is None:
             paths = "total"
-            if self._spend_reaches_mu_off_direct_path():
+            if self._effects_read_spend:
                 warnings.warn(
                     "add_cost_per_target_calibration calibrates the total effect "
                     "by default. A mu_effect of this model reads channel spend, so "
@@ -5910,8 +5894,9 @@ class MMM(RegressionModelBuilder):
                 )
         _validate_calibration_paths(paths)
         # Where spend reaches mu only through channel_contribution, the total
-        # and direct increments are equal, so the direct graph is kept.
-        total = paths == "total" and self._spend_reaches_mu_off_direct_path()
+        # and direct increments are equal, draw for draw, so the direct graph
+        # is kept.
+        total = paths == "total" and self._effects_read_spend
         if total:
             self._refuse_random_spend_paths("cost-per-target calibration")
         if target_column in {"channel", "sigma", *self.dims}:

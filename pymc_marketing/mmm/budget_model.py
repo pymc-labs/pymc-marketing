@@ -1159,8 +1159,8 @@ class BudgetModelEffect(MuEffect):
         if overlap := sorted(tested & designed):
             warnings.warn(
                 f"Lift tests on {overlap} may duplicate the design of "
-                f"BudgetModelEffect {self.prefix!r}. The lift table has no dates, "
-                "so this matches on channel and dims only. If these are the same "
+                f"BudgetModelEffect {self.prefix!r}. This matches on channel and "
+                "dims only. If these are the same "
                 "experiments, their periods already enter the sales likelihood as "
                 "data and the lift likelihood counts them twice. Use "
                 "add_lift_test_measurements only for experiments whose periods or "

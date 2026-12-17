@@ -11500,7 +11500,7 @@ def _window_lift_table(mmm, **change) -> pd.DataFrame:
             **{dim: list(mmm.model.coords[dim])[:2] for dim in mmm.dims},
             "start_date": [dates[2], dates[-3]],
             "end_date": [dates[4], dates[-1]],
-            "measurement_end": [dates[7], dates[-1]],
+            "measurement_end": [dates[7], pd.NaT],
             **change,
             "delta_y": [-1.0, -0.5],
             "sigma": [0.3, 0.3],
@@ -11528,7 +11528,12 @@ def _window_lift_oracle(mmm, table, point, central_tendency) -> np.ndarray:
         else:
             test_spend.loc[window] = test_spend.loc[window] + row["delta_x"]
         change = (response(test_spend) - observed) * ratio
-        measured = slice(row["start_date"], row["measurement_end"])
+        measured_end = (
+            row["end_date"]
+            if pd.isna(row["measurement_end"])
+            else row["measurement_end"]
+        )
+        measured = slice(row["start_date"], measured_end)
         lifts.append(float(change.sel(date=measured, **cell).sum()))
     return np.array(lifts)
 
@@ -11563,6 +11568,15 @@ def test_window_lift_matches_counterfactual_oracle(
     np.testing.assert_allclose(lift, expected, rtol=1e-10)
     target_scale = float(mmm.model["target_scale"].get_value())
     np.testing.assert_allclose(lift_original, expected * target_scale)
+    # delta_y and sigma enter the likelihood in the model's scaled target units.
+    term = mmm.model.compile_logp(vars=[mmm.model["lift_measurements"]])
+    np.testing.assert_allclose(
+        term(point),
+        stats.norm.logpdf(
+            table["delta_y"] / target_scale, expected, table["sigma"] / target_scale
+        ).sum(),
+        rtol=1e-10,
+    )
     assert mmm._lift_test_calibrations[0]["central_tendency"] == central_tendency
     # The cooldown of the first test carries part of its lift, so the oracle
     # tells a lift summed to end_date from one summed to measurement_end.
@@ -11570,6 +11584,16 @@ def test_window_lift_matches_counterfactual_oracle(
         mmm, table.assign(measurement_end=table["end_date"]), point, central_tendency
     )
     assert not np.isclose(expected[0], no_cooldown[0])
+
+
+def test_window_lift_tests_refuse_a_model_with_unordered_dates(funnel_mmm_data):
+    """A window is a slice of positions, which is empty on such a model."""
+    data = {
+        key: funnel_mmm_data[key].isel(date=slice(None, None, -1)) for key in ("X", "y")
+    }
+    mmm = _funnel_calibration_mmm(data, [])
+    with pytest.raises(ValueError, match="increasing order"):
+        mmm.add_lift_test_measurements(_window_lift_table(mmm, spend_factor=[0.0, 0.0]))
 
 
 def test_steady_state_table_refused_on_mediated_model(funnel_calibration_mmm):
@@ -11766,6 +11790,19 @@ def test_cost_per_target_default_paths_warns_when_an_effect_reads_spend(
         )
 
 
+def test_copied_model_still_calibrates_the_total_effect(
+    funnel_calibration_mmm, funnel_mmm_data
+):
+    """A copy has other variables, and still knows that an effect reads spend."""
+    copied = copy.deepcopy(funnel_calibration_mmm)
+    copied.add_cost_per_target_calibration(
+        data=funnel_mmm_data["X_df"],
+        calibration_data=_funnel_cpt_table(),
+        paths="total",
+    )
+    assert copied._cost_per_target_calibrations[0]["format_version"] == 3
+
+
 def test_cost_per_target_calibration_rejects_unknown_paths(
     funnel_calibration_mmm, funnel_mmm_data
 ):
@@ -11802,7 +11839,9 @@ def test_total_effect_refuses_random_spend_path(funnel_mmm_data, method):
 
 def test_total_effect_calibrations_round_trip(mock_pymc_sample, tmp_path):
     mmm, X, y = _mediated_mmm()
-    mmm.add_lift_test_measurements(_window_lift_table(mmm, spend_factor=[0.0, 0.0]))
+    mmm.add_lift_test_measurements(
+        _window_lift_table(mmm, spend_factor=[0.0, 0.0]), central_tendency="median"
+    )
     mmm.add_cost_per_target_calibration(
         data=X, calibration_data=_funnel_cpt_table(), paths="total"
     )
@@ -11815,7 +11854,8 @@ def test_total_effect_calibrations_round_trip(mock_pymc_sample, tmp_path):
         warnings.filterwarnings("error", message=".*total effect by default.*")
         loaded = MMM.load(path)
 
-    assert [c["paths"] for c in loaded._lift_test_calibrations] == ["total"]
+    assert loaded._lift_test_calibrations == mmm._lift_test_calibrations
+    assert loaded._lift_test_calibrations[0]["paths"] == "total"
     assert loaded._cost_per_target_calibrations == mmm._cost_per_target_calibrations
     point = mmm.model.initial_point()
     np.testing.assert_allclose(
