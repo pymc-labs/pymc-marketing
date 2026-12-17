@@ -23,6 +23,7 @@ from inspect import signature
 from typing import Any, Literal, cast
 
 import arviz as az
+import narwhals.stable.v2 as nw
 import numpy as np
 import pandas as pd
 import pymc as pm
@@ -37,6 +38,7 @@ from pymc_extras.printing import model_table
 from rich.table import Table
 
 from pymc_marketing.data.idata.io import load_idata, save_idata
+from pymc_marketing.names import Attr, Group, Key
 from pymc_marketing.version import __version__
 
 # If scikit-learn is available, use its data validator
@@ -52,6 +54,38 @@ except ImportError:
     def check_array(X, **kwargs):
         """Check if the input data is valid for the model."""
         return X
+
+
+def _from_native_eager(data: Any, **kwargs: Any) -> Any:
+    """Wrap ``data`` with Narwhals, rejecting lazy frames.
+
+    A model reads its data more than once, so a lazy query would be run again
+    each time, with no guarantee of the same row order.
+    """
+    frame = nw.from_native(data, **kwargs)
+    if isinstance(frame, nw.LazyFrame):
+        raise TypeError(
+            f"Lazy frames ({type(data).__name__}) are not supported. Collect the "
+            "data first, e.g. `.collect()` for Polars or `.df()` for DuckDB."
+        )
+    return frame
+
+
+def _to_pandas(data: Any) -> Any:
+    """Return an eager dataframe or series of any Narwhals-supported library as pandas.
+
+    Lazy frames raise ``TypeError``. Anything Narwhals does not know (arrays,
+    xarray objects, ``None``) is returned unchanged.
+    """
+    if isinstance(data, (pd.DataFrame, pd.Series)):
+        return data
+    frame = _from_native_eager(data, pass_through=True, allow_series=True)
+    # Built from NumPy arrays: ``to_pandas`` needs pyarrow for some libraries.
+    if isinstance(frame, nw.DataFrame):
+        return pd.DataFrame({name: frame[name].to_numpy() for name in frame.columns})
+    if isinstance(frame, nw.Series):
+        return pd.Series(frame.to_numpy(), name=frame.name)
+    return data
 
 
 def create_idata_accessor(value: str, message: str):
@@ -250,11 +284,13 @@ class ModelIO:
 
         attrs: dict[str, str] = {}
 
-        attrs["id"] = self.id
-        attrs["model_type"] = self._model_type
-        attrs["version"] = self.version
-        attrs["sampler_config"] = json.dumps(self.sampler_config, default=_json_default)
-        attrs["model_config"] = json.dumps(
+        attrs[Attr.ID] = self.id
+        attrs[Attr.MODEL_TYPE] = self._model_type
+        attrs[Attr.VERSION] = self.version
+        attrs[Attr.SAMPLER_CONFIG] = json.dumps(
+            self.sampler_config, default=_json_default
+        )
+        attrs[Attr.MODEL_CONFIG] = json.dumps(
             self._serializable_model_config, default=_json_default
         )
 
@@ -298,11 +334,11 @@ class ModelIO:
         attrs = self.create_idata_attrs()
         attrs_keys = set(attrs.keys())
         required_keys = {
-            "id",
-            "model_type",
-            "version",
-            "sampler_config",
-            "model_config",
+            Attr.ID,
+            Attr.MODEL_TYPE,
+            Attr.VERSION,
+            Attr.SAMPLER_CONFIG,
+            Attr.MODEL_CONFIG,
         }
         if missing_keys := required_keys - attrs_keys:
             msg = (
@@ -341,6 +377,9 @@ class ModelIO:
               Library to use for writing netCDF files.
             - ``groups`` : list of str, optional
               Groups to save. If None, all groups are saved.
+            - ``mode`` : str, optional
+              For a Zarr store, ``"w"`` replaces an existing store; without it, saving to an existing store
+              raises. A netCDF file is always replaced.
 
         Returns
         -------
@@ -393,8 +432,15 @@ class ModelIO:
         rebuilt via the pymc-extras deserializer.  Plain lists are converted
         back to tuples (for ``dims``) or numpy arrays (everything else) to undo
         the JSON round-trip.
+
+        The deserialized result is merged so thin refs of one coupled parent
+        share a single parent object (issue #3057), matching
+        ``deserialize_model_config``.
         """
-        from pymc_marketing.serialization import serialization
+        from pymc_marketing.serialization import (
+            _merge_shared_decompositions,
+            serialization,
+        )
 
         def _looks_like_prior_spec(value: Any) -> bool:
             return isinstance(value, dict) and (
@@ -404,7 +450,7 @@ class ModelIO:
 
         def _format(d: dict) -> dict:
             for key, value in d.items():
-                if isinstance(value, dict) and "__type__" in value:
+                if isinstance(value, dict) and Key.TYPE in value:
                     d[key] = serialization.deserialize(value)
                 # Must precede the generic dict branch: recursing first would
                 # rebuild the nested ``dist`` and leave the wrapper unreadable.
@@ -432,7 +478,7 @@ class ModelIO:
                         d[key] = np.array(value)
             return d
 
-        return _format(model_config.copy())
+        return _merge_shared_decompositions(_format(model_config.copy()))
 
     @classmethod
     def attrs_to_init_kwargs(cls, attrs) -> dict[str, Any]:
@@ -442,9 +488,9 @@ class ModelIO:
         """
         return {
             "model_config": cls._model_config_formatting(
-                json.loads(attrs["model_config"])
+                json.loads(attrs[Attr.MODEL_CONFIG])
             ),
-            "sampler_config": json.loads(attrs["sampler_config"]),
+            "sampler_config": json.loads(attrs[Attr.SAMPLER_CONFIG]),
         }
 
     @classmethod
@@ -499,7 +545,9 @@ class ModelIO:
             model = MyModel.load(file_name)
 
         """
-        idata = load_idata(str(fname))
+        # read into memory and close the file, so the model doesn't hold it open and saving over it works
+        with load_idata(str(fname)) as tree:
+            idata = tree.load()
 
         try:
             return cls.load_from_idata(idata, check=check)
@@ -545,7 +593,7 @@ class ModelIO:
         model = cls(**init_kwargs)
 
         model.idata = idata
-        if "fit_data" in idata:
+        if Group.FIT_DATA in idata:
             # TODO: Overriding method in CLVModel requires this; revise/remove for v1.0
             built = model.build_from_idata(idata)
             if built is not None:
@@ -563,7 +611,7 @@ class ModelIO:
             return model
 
         if (model_version := model.version) != (
-            loaded_version := idata.attrs["version"]
+            loaded_version := idata.attrs[Attr.VERSION]
         ):
             msg = (
                 f"The model version ({loaded_version}) in the DataTree does not "
@@ -573,7 +621,7 @@ class ModelIO:
             )
             raise DifferentModelError(msg)
 
-        if model.id != idata.attrs["id"]:
+        if model.id != idata.attrs[Attr.ID]:
             msg = (
                 "The model id in the DataTree does not match the model id. "
                 "There was no error loading the inference data, but the model may "
@@ -771,12 +819,8 @@ class ModelFitter:
             The training data as a Dataset, or ``None`` to omit the group entirely.
 
         """
-        data = getattr(self, "data", None)
-        if data is None:
-            return None
-        if isinstance(data, pd.DataFrame):
-            return data.to_xarray()
-        return data
+        data = _to_pandas(getattr(self, "data", None))
+        return data.to_xarray() if isinstance(data, pd.DataFrame) else data
 
     def _get_sampling_model(self) -> pm.Model:
         """Return the model handed to the sampler."""
@@ -1091,8 +1135,8 @@ class ModelFitter:
 
         self.idata["/posterior"].attrs["pymc_marketing_version"] = __version__
 
-        if "fit_data" in self.idata.children:
-            self.idata = self.idata.drop_nodes("fit_data")
+        if Group.FIT_DATA in self.idata.children:
+            self.idata = self.idata.drop_nodes(Group.FIT_DATA)
 
         fit_data = self.create_fit_data_group()
         if fit_data is not None:
@@ -1102,7 +1146,7 @@ class ModelFitter:
                     category=UserWarning,
                     message="The group fit_data is not defined in the DataTree scheme",
                 )
-                self.idata["/fit_data"] = fit_data
+                self.idata[f"/{Group.FIT_DATA}"] = fit_data
 
         self.set_idata_attrs(self.idata)  # type: ignore[attr-defined]
         self.is_fitted_ = True
@@ -1593,10 +1637,17 @@ class RegressionModelBuilder(ModelBuilder):
         """
         X, y = self._validate_fit_inputs(X, y)
 
-        if not hasattr(self, "model"):
-            self.build_model(X, y)
-
-        self._fit_data_group = self.create_fit_data(X, y)
+        built_here = not hasattr(self, "model")
+        try:
+            if built_here:
+                self.build_model(X, y)
+            self._fit_data_group = self.create_fit_data(X, y)
+        except Exception:
+            # build_model assigns self.model before it adds the likelihood, so a
+            # failed call can leave a partial model; the next fit must build its own.
+            if built_here and hasattr(self, "model"):
+                del self.model
+            raise
 
         return super().fit(
             method=method,

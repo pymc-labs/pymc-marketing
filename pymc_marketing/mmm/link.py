@@ -36,6 +36,8 @@ from pytensor.xtensor.type import XTensorVariable
 from scipy.special import erfcx
 from scipy.stats import truncnorm
 
+from pymc_marketing.names.mmm import Dim, Var
+
 if TYPE_CHECKING:
     import pymc as pm
 
@@ -88,6 +90,21 @@ RESPONSE_SCALE_LIKELIHOODS = (
 #: of that scale.  Rejected under the identity link.
 NON_RESPONSE_SCALE_LIKELIHOODS = {"LogNormal": "log"}
 
+# TODO(pymc-devs/pymc#8676): drop a row once the pinned pymc refuses it;
+# test_mu_overriding_parameters_match_pymc fails when that happens.
+#: Parameters that, when all given, make pymc ignore the ``mu`` the model
+#: passes in, by distribution name.  pymc reads them before ``mu``, so the
+#: linear predictor would have no path to the observed variable.
+#: ``InverseGamma`` defaults ``beta`` to 1 when only ``alpha`` is given.
+#: The second item is the parameter that keeps ``mu`` in use.  ``Beta`` takes
+#: ``nu`` rather than ``sigma``, since its ``sigma`` must stay below
+#: ``sqrt(mu * (1 - mu))``.
+MU_OVERRIDING_PARAMETERS = {
+    "Gamma": (frozenset({"alpha", "beta"}), "sigma"),
+    "InverseGamma": (frozenset({"alpha"}), "sigma"),
+    "Beta": (frozenset({"alpha", "beta"}), "nu"),
+}
+
 #: Likelihoods allowed for the non-identity links, which each need one specific
 #: distributional form for their counterfactual decomposition to be correct.
 LINK_LIKELIHOODS = {LinkFunction.LOG: frozenset({"LogNormal"})}
@@ -108,7 +125,7 @@ BASELINE_PART = "intercept"
 #: ``MMM.build_model`` registers it.  It is a prediction without observation
 #: noise; the predictive draws of the target on the original scale are
 #: ``y_original_scale = y * target_scale`` under every link (issue #3132).
-MU_ORIGINAL_SCALE = "mu_original_scale"
+MU_ORIGINAL_SCALE = Var.MU_ORIGINAL_SCALE
 
 #: Prior wrappers that hold another distribution and move its mean off ``mu``,
 #: so no identity-link mean correction is defined for them.  Matched by type
@@ -198,6 +215,32 @@ def _distribution_name(likelihood: Prior) -> str:
     while dist is not None and not isinstance(dist, str):
         dist = getattr(dist, "distribution", None)
     return dist if dist is not None else type(likelihood).__name__
+
+
+def _reject_mu_overriding_parameters(likelihood: Prior) -> None:
+    """Raise if *likelihood* has parameters that make pymc ignore ``mu``.
+
+    ``Censored`` holds the parameters on the prior it wraps, which is always
+    a plain ``Prior``, so one level of unwrapping is enough.
+    """
+    inner = likelihood.distribution if isinstance(likelihood, Censored) else likelihood
+    entry = MU_OVERRIDING_PARAMETERS.get(getattr(inner, "distribution", ""))
+    if entry is None:
+        return
+    overriding, keeps_mu = entry
+    given = set(inner.parameters)
+    if overriding <= given:
+        dist_name = inner.distribution
+        # Everything but keeps_mu goes: Beta ignores nu when sigma is given.
+        drop = ", ".join(sorted(given - {keeps_mu}))
+        raise ValueError(
+            f"Likelihood '{dist_name}' given {drop} ignores 'mu': pymc builds "
+            "it without the linear predictor, so no channel, control or "
+            f"intercept term would reach the target. Drop {drop}; with 'mu' "
+            f"from the model, '{dist_name}' needs only a '{keeps_mu}'. "
+            "A model already fitted with this likelihood must be refit: its "
+            "posterior never saw the target through 'mu'."
+        )
 
 
 def _reject_wrapped_likelihood(likelihood: Prior, *, calibration: bool = False) -> None:
@@ -545,7 +588,7 @@ class LinkSpec(ABC):
         self,
         model: pm.Model,
         likelihood: Prior,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> XTensorVariable | None:
         """Graph counterpart of :meth:`_mean_ratio` for a channel increment.
 
@@ -642,7 +685,7 @@ class LinkSpec(ABC):
         expected response is off by it.
         """
         pmd.Deterministic(
-            "total_response_original_scale",
+            Var.TOTAL_RESPONSE_ORIGINAL_SCALE,
             self.original_scale_transform(mu_var, target_scale).sum(),
         )
 
@@ -653,7 +696,7 @@ class LinkSpec(ABC):
         posterior: xr.Dataset,
         likelihood: Prior,
         target_scale: xr.DataArray,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> xr.Dataset:
         """Rescale a median-scale contribution dataset to the response mean.
 
@@ -695,7 +738,7 @@ class LinkSpec(ABC):
     def mean_correction(
         self,
         posterior: xr.Dataset,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> xr.DataArray:
         """Per-draw factor converting median-scale outputs to the response mean.
 
@@ -740,7 +783,7 @@ class LinkSpec(ABC):
         self,
         posterior: xr.Dataset,
         likelihood: Prior,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> xr.DataArray:
         """Return the mean correction as a multiplicative factor.
 
@@ -816,7 +859,7 @@ class LinkSpec(ABC):
     def _mean_ratio(
         self,
         posterior: xr.Dataset,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> xr.DataArray:
         """Return the mean/median ratio, ``1`` unless a link overrides it."""
         return xr.DataArray(1.0)
@@ -857,7 +900,10 @@ class LinkSpec(ABC):
         ------
         ValueError
             If the combination is known to produce incorrect downstream
-            decomposition or optimisation results.
+            decomposition or optimisation results, or if the likelihood is
+            given parameters that make pymc ignore ``mu`` (see
+            :data:`MU_OVERRIDING_PARAMETERS`), which would leave the linear
+            predictor with no path to the target.
 
         Warns
         -----
@@ -884,6 +930,7 @@ class LinkSpec(ABC):
                     "kwargs['model_config']['likelihood']\n"
                     "    mmm = MMM(**kwargs)"
                 )
+            _reject_mu_overriding_parameters(likelihood)
             if dist_name not in RESPONSE_SCALE_LIKELIHOODS:
                 warnings.warn(
                     f"Likelihood '{dist_name}' is "
@@ -906,6 +953,7 @@ class LinkSpec(ABC):
                 f"Using an incompatible likelihood will produce incorrect "
                 f"decomposition and optimisation results."
             )
+        _reject_mu_overriding_parameters(likelihood)
 
     @staticmethod
     def validate_likelihood_support(
@@ -1001,7 +1049,7 @@ class IdentityLinkSpec(LinkSpec):
     # The increment is channel_contribution * target_scale, exactly what
     # add_original_scale_contribution_variable registers under this name, so
     # the two share one node and the name is rebuilt on load.
-    channel_increment_var = "channel_contribution_original_scale"
+    channel_increment_var = Var.CHANNEL_CONTRIBUTION_ORIGINAL_SCALE
 
     def inverse_link(self, mu: XTensorVariable) -> XTensorVariable:
         """Return *mu* unchanged (identity transform)."""
@@ -1012,7 +1060,7 @@ class IdentityLinkSpec(LinkSpec):
         return Prior(
             "Normal",
             sigma=Prior("HalfNormal", sigma=2, dims=dims),
-            dims=("date", *dims),
+            dims=(Dim.DATE, *dims),
         )
 
     def default_intercept(self, dims: tuple[str, ...]) -> Prior:
@@ -1038,8 +1086,8 @@ class IdentityLinkSpec(LinkSpec):
     ) -> None:
         """Register additive ``total_media_contribution_original_scale``."""
         pmd.Deterministic(
-            "total_media_contribution_original_scale",
-            (channel_contribution.sum(dim="date") * target_scale).sum(),
+            Var.TOTAL_MEDIA_CONTRIBUTION_ORIGINAL_SCALE,
+            (channel_contribution.sum(dim=Dim.DATE) * target_scale).sum(),
         )
 
     def channel_incremental_contribution(
@@ -1063,7 +1111,7 @@ class IdentityLinkSpec(LinkSpec):
         posterior: xr.Dataset,
         likelihood: Prior,
         target_scale: xr.DataArray,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> xr.Dataset:
         """Apply the identity-link mean correction, which depends on *likelihood*.
 
@@ -1182,7 +1230,7 @@ class IdentityLinkSpec(LinkSpec):
     def mean_correction(
         self,
         posterior: xr.Dataset,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> xr.DataArray:
         """Refuse: the identity-link correction needs the likelihood.
 
@@ -1240,7 +1288,7 @@ class IdentityLinkSpec(LinkSpec):
         expression directly, since the ratio loses all precision far from the
         bound.  The value is the same.
         """
-        if "mu" not in posterior:
+        if Var.MU not in posterior:
             raise ValueError(
                 "Mean-scale contributions under link='identity' with a "
                 "TruncatedNormal likelihood need 'mu' in the posterior, which "
@@ -1277,7 +1325,7 @@ class IdentityLinkSpec(LinkSpec):
                 )
             bounds[bound] = _label_parameter(value, likelihood, bound)
 
-        mu = posterior["mu"]
+        mu = posterior[Var.MU]
         alpha = (bounds["lower"] - mu) / sigma
         beta = (bounds["upper"] - mu) / sigma
 
@@ -1333,7 +1381,7 @@ class LogLinkSpec(LinkSpec):
     # No _original_scale suffix: under this link that suffix means
     # exp(variable) * target_scale, and there is no variable whose transform
     # the increment is, so build_from_idata could not rebuild it.
-    channel_increment_var = "channel_incremental_contribution"
+    channel_increment_var = Var.CHANNEL_INCREMENTAL_CONTRIBUTION
 
     def inverse_link(self, mu: XTensorVariable) -> XTensorVariable:
         """Return ``exp(mu)`` (the conditional median of the LogNormal response)."""
@@ -1344,7 +1392,7 @@ class LogLinkSpec(LinkSpec):
         return Prior(
             "LogNormal",
             sigma=Prior("HalfNormal", sigma=0.5, dims=dims),
-            dims=("date", *dims),
+            dims=(Dim.DATE, *dims),
         )
 
     def default_intercept(self, dims: tuple[str, ...]) -> Prior:
@@ -1401,16 +1449,16 @@ class LogLinkSpec(LinkSpec):
         It is not the output variable: ``y_original_scale`` stays
         ``y * target_scale``, the predictive draws with observation noise.
         """
-        mu_media = channel_contribution.sum(dim="channel")
+        mu_media = channel_contribution.sum(dim=Dim.CHANNEL)
         y_hat = ptxm.exp(mu_var) * target_scale
         y_hat_no_media = ptxm.exp(mu_var - mu_media) * target_scale
 
         pmd.Deterministic(
-            "total_media_contribution_original_scale",
-            (y_hat - y_hat_no_media).sum(dim="date").sum(),
+            Var.TOTAL_MEDIA_CONTRIBUTION_ORIGINAL_SCALE,
+            (y_hat - y_hat_no_media).sum(dim=Dim.DATE).sum(),
         )
 
-        pmd.Deterministic(MU_ORIGINAL_SCALE, y_hat.transpose("date", ...))
+        pmd.Deterministic(Var.MU_ORIGINAL_SCALE, y_hat.transpose(Dim.DATE, ...))
 
     def channel_incremental_contribution(
         self,
@@ -1441,7 +1489,7 @@ class LogLinkSpec(LinkSpec):
         posterior: xr.Dataset,
         likelihood: Prior,
         target_scale: xr.DataArray,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> xr.Dataset:
         """Multiply by the LogNormal mean/median ratio.
 
@@ -1489,7 +1537,7 @@ class LogLinkSpec(LinkSpec):
     def _mean_ratio(
         self,
         posterior: xr.Dataset,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> xr.DataArray:
         r"""Return ``exp(sigma**2 / 2)``, the LogNormal mean/median ratio.
 
@@ -1519,7 +1567,7 @@ class LogLinkSpec(LinkSpec):
         self,
         model: pm.Model,
         likelihood: Prior,
-        output_var: str = "y",
+        output_var: str = Var.Y,
     ) -> XTensorVariable | None:
         r"""Return ``exp(sigma**2 / 2)`` built from *model*'s likelihood scale.
 

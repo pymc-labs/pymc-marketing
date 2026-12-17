@@ -28,8 +28,12 @@ import pytensor
 import xarray as xr
 import zarr
 
-from pymc_marketing.experimental.terms._data import validate_dataset
-from pymc_marketing.experimental.terms._graph import (
+from pymc_marketing.experimental.terms._latent import Marginalization
+from pymc_marketing.experimental.terms._serialize import spec_from_dict, spec_to_dict
+from pymc_marketing.names import Group
+from pymc_marketing.names.mmm import Dim
+from pymc_marketing.terms._data import validate_dataset
+from pymc_marketing.terms._graph import (
     Binding,
     BuildContext,
     Equation,
@@ -37,7 +41,6 @@ from pymc_marketing.experimental.terms._graph import (
     total_lookback,
     walk,
 )
-from pymc_marketing.experimental.terms._serialize import spec_from_dict, spec_to_dict
 from pymc_marketing.version import __version__
 
 _LOGP_DRAWS = 3
@@ -60,6 +63,10 @@ class SCM:
 
     Notes
     -----
+    Equations can use the observed states of a :class:`LatentStateSpace`. Fitting
+    integrates its states out with a Kalman filter, and ``sample_prior_predictive``
+    draws them forward from the prior.
+
     Data enter only through ``fit``, ``sample_prior_predictive``, and
     ``sample_posterior_predictive`` as an ``xarray.Dataset`` whose every dimension
     carries unique labels. ``Data(name)`` terms reference dataset variables; nothing
@@ -136,8 +143,9 @@ class SCM:
             raise ValueError("Equation names must be distinct.")
 
     def _key(self) -> Any:
-        return specification_key(self._roots), tuple(
-            id(node) for node in walk(self._roots)
+        return (
+            specification_key(self._roots),
+            tuple(id(node) for node in walk(self._roots)),
         )
 
     def _new_model(
@@ -147,6 +155,7 @@ class SCM:
         prediction: bool = False,
         condition_on: Sequence[str] = (),
         history_length: int = 0,
+        simulate_latents: bool = False,
     ) -> tuple[pm.Model, BuildContext]:
         model = pm.Model(coords={dim: data.coords[dim].values for dim in data.dims})
         with model:
@@ -157,12 +166,19 @@ class SCM:
                 condition_on=condition_on,
                 history_length=history_length,
             )
+            latents = Marginalization(self._roots)
+            # Only fitting integrates the latents out; other builds are generative
+            fitting = not (simulate_latents or prediction)
+            if fitting:
+                latents.attach(context)
             for root in self._roots:
                 context.build(root)
+            if fitting:
+                latents.build(context)
         return model, context
 
     def _training_model(
-        self, data: xr.Dataset
+        self, data: xr.Dataset, *, simulate_latents: bool = False
     ) -> tuple[xr.Dataset, pm.Model, BuildContext]:
         self._validate_roots()
         data = validate_dataset(data).copy(deep=True)
@@ -175,7 +191,7 @@ class SCM:
                 raise ValueError(
                     f"Training data are missing observations {node.observed!r}."
                 )
-        model, context = self._new_model(data)
+        model, context = self._new_model(data, simulate_latents=simulate_latents)
         return data, model, context
 
     def build_model(self, data: xr.Dataset) -> pm.Model:
@@ -230,12 +246,18 @@ class SCM:
         xarray.DataTree
             ``prior``, ``prior_predictive``, and ``observed_data`` groups. Nothing is
             stored on this object, and an existing fit is left untouched.
+
+        Notes
+        -----
+        Latent state-space terms are drawn forward from the prior here rather than
+        filtered, so the draws never depend on the observations. Their state paths
+        are in the ``prior`` group as ``{latent}_latent``.
         """
         if conflicts := {"model", "return_inferencedata"} & kwargs.keys():
             raise ValueError(
                 f"Prior predictive sampling manages these arguments: {sorted(conflicts)}."
             )
-        _, model, _ = self._training_model(data)
+        _, model, _ = self._training_model(data, simulate_latents=True)
         result = pm.sample_prior_predictive(
             draws=draws, model=model, var_names=var_names, **kwargs
         )
@@ -302,7 +324,9 @@ class SCM:
         idata = cast(xr.DataTree, self.idata)
         tree = xr.DataTree.from_dict(
             {
-                "/fit_data": _portable_strings(cast(xr.Dataset, self._training_data)),
+                f"/{Group.FIT_DATA}": _portable_strings(
+                    cast(xr.Dataset, self._training_data)
+                ),
                 **{
                     f"/{name}": _portable_strings(node.to_dataset())
                     for name, node in idata.children.items()
@@ -359,15 +383,15 @@ class SCM:
             engine="zarr",
             consolidated=False,
         )
-        if "spec" not in tree.attrs or "fit_data" not in tree.children:
+        if "spec" not in tree.attrs or Group.FIT_DATA not in tree.children:
             raise ValueError(f"{str(path)!r} is not a model saved by SCM.save.")
         scm = cls(*spec_from_dict(tree.attrs["spec"]))
-        model = scm.build_model(_native_strings(tree["fit_data"].to_dataset()))
+        model = scm.build_model(_native_strings(tree[Group.FIT_DATA].to_dataset()))
         scm.idata = xr.DataTree.from_dict(
             {
                 f"/{name}": _native_strings(node.to_dataset())
                 for name, node in tree.children.items()
-                if name != "fit_data"
+                if name != Group.FIT_DATA
             }
         )
         scm._fitted_key = scm._key()
@@ -430,7 +454,7 @@ class SCM:
         fitted = {
             dim: pd.Index(labels, name=dim, tupleize_cols=False)
             for dim, labels in self._context.model.coords.items()
-            if dim != "date" and labels is not None
+            if dim != Dim.DATE and labels is not None
         }
         for dim, labels in fitted.items():
             if dim in data.coords and data.coords[dim].dims != (dim,):
@@ -469,12 +493,12 @@ class SCM:
         training = self._training_data
         if training is None:
             raise RuntimeError("Call fit before posterior prediction.")
-        if "date" not in training.dims or "date" not in data.dims:
+        if Dim.DATE not in training.dims or Dim.DATE not in data.dims:
             raise ValueError(
                 "Temporal history requires a date dimension in training and prediction data."
             )
-        old_dates = pd.DatetimeIndex(training["date"].values)
-        new_dates = pd.DatetimeIndex(data["date"].values)
+        old_dates = pd.DatetimeIndex(training[Dim.DATE].values)
+        new_dates = pd.DatetimeIndex(data[Dim.DATE].values)
         if len(old_dates) < 2:
             raise ValueError(
                 "At least two training dates are needed to infer a prediction cadence."
@@ -502,12 +526,12 @@ class SCM:
             [
                 name
                 for name, value in history.data_vars.items()
-                if "date" not in value.dims
+                if Dim.DATE not in value.dims
             ]
         )
         combined = xr.concat(
             [history, data],
-            dim="date",
+            dim=Dim.DATE,
             data_vars="minimal",
             coords="minimal",
             compat="override",
@@ -585,7 +609,7 @@ class SCM:
             if context.binding(equation).name not in condition
             and (
                 context.binding(equation).observed is not None
-                or "date" in context.binding(equation).dims
+                or Dim.DATE in context.binding(equation).dims
             )
         ]
         keep = [str(rv.name) for rv in model.free_RVs if rv.name not in resample]
@@ -597,9 +621,9 @@ class SCM:
                 f"Fitted parameters are absent from the posterior: {sorted(missing)}. Refit including them."
             )
         for name in keep:
-            if "date" in posterior[name].dims:
-                dates = data.get_index("date")
-                fitted_dates = posterior.get_index("date")
+            if Dim.DATE in posterior[name].dims:
+                dates = data.get_index(Dim.DATE)
+                fitted_dates = posterior.get_index(Dim.DATE)
                 if not dates.isin(fitted_dates).all():
                     raise ValueError(
                         f"Parameter {name!r} needs an Equation to predict new dates."
@@ -616,7 +640,7 @@ class SCM:
             predictions=True,
             **kwargs,
         )["predictions"].to_dataset()
-        if history_length and "date" in result.dims:
+        if history_length and Dim.DATE in result.dims:
             result = result.isel(date=slice(history_length, None))
         return result
 

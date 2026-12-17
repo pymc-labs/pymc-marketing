@@ -9,7 +9,7 @@ There are 4 main ways of contributing to the PyMC-Marketing project (in ascendin
 3. Fixing outstanding issues (bugs) with the existing codebase. They range from low-level software bugs to higher-level design problems.
 4. Adding new or improved functionality to the existing codebase.
 
-Items 2-4 require setting up a local development environment, see [Local development steps](#Contributing-code-via-pull-requests) for more information.
+Items 2-4 require setting up a local development environment, see [Local development steps](#Contributing-code-via-pull-requests) for more information. A first pull request also needs a maintainer assignment. See [First pull requests](#first-pull-requests).
 
 ## Opening issues
 We appreciate being notified of problems with the existing PyMC-Marketing code. We prefer that issues be filed the on [Github Issue Tracker](https://github.com/pymc-labs/pymc-marketing/issues), rather than on social media or by direct email to the developers.
@@ -18,13 +18,24 @@ Please verify that your issue is not being currently addressed by other issues o
 
 ## Contributing code via pull requests
 
-While issue reporting is valuable, we strongly encourage users who are inclined to do so to submit patches for new or existing issues via pull requests. This is particularly the case for simple fixes, such as typos or tweaks to documentation, which do not require a heavy investment of time and attention.
+Anyone may open an issue. A pull request is a review obligation, so we accept a first pull request for review when a maintainer has assigned that author to an issue in this repository that the pull request fixes. The automatic check labels other first pull requests; it does not close them. See [First pull requests](#first-pull-requests).
 
-Contributors are also encouraged to contribute new code to enhance PyMC-Marketing's functionality, via pull requests.
+Commenting "I will take this" is not an assignment. Opening an issue and a pull request together is not an assignment. Organization members, collaborators, owners, and authors who already have a merged pull request here are not gated by that automatic check. The preferred workflow is still to fork the repository, clone it, and develop on a feature branch.
 
-The preferred workflow for contributing to PyMC-Marketing is to fork the GitHub repository, clone it to your local machine, and develop on a feature branch.
+For more instructions see the [Pull request checklist](#pull-request-checklist).
 
-For more instructions see the [Pull request checklist](#pull-request-checklist)
+### First pull requests
+
+This is the policy enforced by [`.github/workflows/first-pr-assignment.yml`](./.github/workflows/first-pr-assignment.yml). It applies when the pull request API reports `author_association` as `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`, or `NONE`: no commit of theirs has been merged to this repository yet. A member token sees the first two values for a new author. The workflow token sees `NONE` for those authors, and it still sees `MEMBER`, `OWNER`, `COLLABORATOR`, or `CONTRIBUTOR` for everyone else. The check uses the value that token gets. It is an automation hook, not a judgment of the person or the change.
+
+- Anyone may open an issue.
+- A first pull request is in good standing only when its author is an assignee of an issue in this repository that the pull request fixes. Being the issue author, or having commented, is not an assignment. Comment on the issue you want to work on, and wait for a maintainer to assign you. GitHub allows assigning anyone who has commented on the issue.
+- "Fixes" means a GitHub closing reference, not a bare `#123`. Use a closing keyword in the pull request description or in a commit message: `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves`, or `resolved`, followed by an issue reference such as `Fixes #123`. A keyword in the title alone does not count. A bare `#123` does not count. An issue in another repository does not count.
+- The check passes if any closing issue in this repository lists the pull request author as an assignee. The login comparison is case-insensitive.
+- The check does not apply to organization members, collaborators, owners, existing contributors, or bots. After one merged pull request, GitHub records the author as `CONTRIBUTOR` and this automatic check stops. That is a known limit. Later unsolicited pull requests are still not the desired path: comment on the issue and wait for an assignment.
+- The check does not close the pull request. A real fix can arrive without the assignment. The pull request is labeled `spam?`. That label is a triage flag, not a rejection and not a claim that the author or the change is spam. A maintainer may still review it, and removes the label by hand. The workflow does not remove the label when an assignment is added later.
+
+The rule exists to keep maintainer time for work that was asked for, rather than a flood of unsolicited pull requests. An issue comment of "do not start" is cheap. A pull request runs CI, and closing it has a social cost. We want that decision recorded before the pull request exists.
 
 ## Local development steps
 
@@ -37,6 +48,8 @@ For more instructions see the [Pull request checklist](#pull-request-checklist)
     cd pymc-marketing
     git remote add upstream git@github.com:pymc-labs/pymc-marketing.git
     ```
+
+    Some example notebooks load a fitted model stored with [Git LFS](https://git-lfs.com). Install Git LFS and run `git lfs install` once; clones made after that download the file automatically. In a clone made before that, also run `git lfs pull`. Without Git LFS you get a small pointer file in place of `docs/source/notebooks/mmm/multidimensional_model.nc`, and the notebooks that load it fail.
 
 1. Create a feature branch (e.g. `my-feature`) to hold your development changes:
 
@@ -111,6 +124,8 @@ We recommend that your contribution complies with the following guidelines befor
 
 - Documentation follows [NumPy style guide](https://numpydoc.readthedocs.io/en/latest/format.html)
 
+- Names that more than one place in the library has to agree on are `Final` constants in the `pymc_marketing/names/` package: `__init__.py` for the names all models share, and `mmm.py`, `clv.py`, `customer_choice.py` and `bass.py` for each model package. This covers model variables, dimensions, fixed DataFrame columns, InferenceData groups, `idata.attrs` keys and serialization keys such as `__type__`, when one place creates the name and another reads it back, or when several modules create it. Add such a name to the names module and use the constant instead of the string literal, so that `mypy` catches a typo. A name stays a literal when a single place uses it, when the user chooses it (including the default of such a parameter), when it is a `model_config` key or a math-symbol parameter, or when it is an `idata.attrs` copy of an `__init__` parameter that only the model's own `create_idata_attrs` and `attrs_to_init_kwargs` use. The `validate-names` pre-commit hook checks these rules: a value from a names module that is typed by hand fails unless `scripts/validate_names.py` lists it for that file in `ALLOWED` with a reason and the number of such literals in the file, and so does a names constant in a function without type annotations. The shared names (`id`, `version`, `model_type`, `model_config`, `sampler_config`, `fit_data`, `__type__` and the other values in `names/__init__.py`) are checked in every file of the package, so a literal with one of these strings needs an `ALLOWED` entry even when it means something else there. Tests keep the literal strings, and `tests/test_names.py` pins every value: a changed value fails there and shows the breaking change.
+
 - Run any of the pre-existing examples in `pymc-marketing/docs/source/*` that contain analyses that would be affected by your changes to ensure that nothing breaks. This is a useful opportunity to not only check your work for bugs that might not be revealed by unit test, but also to show how your contribution improves PyMC-Marketing for end users.
 
 - Your code passes linting tests. Run the line below to check linting errors:
@@ -148,6 +163,56 @@ When creating or editing documentation, use the [docs skill](.agents/skills/docs
 The skill is stored once in `.agents/skills/`, which Codex and Cursor discover directly; `.claude/skills/docs` is a relative symlink to the same directory for Claude Code.
 Update the canonical skill when changing this policy so all three agents use the same instructions.
 Existing unrelated skills keep their current locations.
+
+## Releasing
+
+Release cuts are maintainer work. The PyPI publish is fully automated from the GitHub release; the manual parts are the version bump and making sure the generated release notes classify each merged pull request correctly.
+
+### 1. Audit pull request labels for the notes
+
+Release notes are generated from pull request labels, using the categories configured in [`.github/release.yml`](.github/release.yml) (`major`, `deprecation`, `enhancement`, `bug`, `docs`, everything else under Maintenance; `no releasenotes` is excluded). Labels are read at generation time, so merged pull requests can still be relabeled before a release is cut.
+
+Before cutting:
+
+1. List the pull requests merged since the previous tag, for example from `git log --oneline <previous-tag>..origin/main`.
+2. Fix clear misclassifications: `feat` titles without `enhancement`, `fix` titles without `bug`, `docs` titles without `docs`. A pull request with labels from several categories appears under the first matching category in `.github/release.yml`, so check that landing spot is the intended one.
+3. Keep `no releasenotes` for dependency bumps, CI and other maintenance pull requests that should not appear in the notes. User-facing features and documentation should not carry it.
+
+### 2. Open the version bump pull request
+
+Branch from `main` as `bump-version-X.Y.Z`, for example `bump-version-1.6.0`. It changes exactly two files:
+
+- `pymc_marketing/version.py`: set `__version__` to the new version. This is the only place the version is defined; the build reads it dynamically, so the bump alone does not change `uv.lock`.
+- `uv.lock`: relock with `uv lock --upgrade` so the lockfile pins the latest versions compatible with `pyproject.toml`, then confirm `uv lock --check` passes. Use a current `uv` (for example `uvx uv@latest lock --upgrade`): an older `uv` can generate different resolution markers in the lockfile than CI resolves with.
+
+The pull request is titled `Bump version to X.Y.Z` and its body lists the dependency changes from the relock (package, previous version, new version), collapsed in a `<details>` block when the list is long. Label it `no releasenotes` plus `bump-minor` or `bump-patch`, matching the bump. Because the relock moves dependencies, let the full CI run, notebooks included, before merging.
+
+### 3. Dry run the release notes
+
+Preview the generated notes without creating anything, pointing `tag_name` at the next version and `target_commitish` at the current `main`:
+
+```bash
+gh api repos/pymc-labs/pymc-marketing/releases/generate-notes \
+  -f tag_name=1.6.0 \
+  -f previous_tag_name=1.5.0 \
+  -f target_commitish="$(git rev-parse origin/main)"
+```
+
+Check the category counts and that the pull requests you relabeled land where intended. Fix labels and repeat if needed. The `target_commitish` can be the bump commit: the bump pull request itself is excluded by its `no releasenotes` label, so the preview matches what the real release will contain.
+
+### 4. Create the release
+
+Verify `origin/main` is at the bump commit and the new tag does not exist yet, then create the release, tagged at that commit:
+
+```bash
+gh release create 1.6.0 \
+  --target "$(git rev-parse origin/main)" \
+  --title "1.6.0" \
+  --generate-notes \
+  --notes-start-tag 1.5.0
+```
+
+Diff the created release body against the dry run (`gh release view 1.6.0 --json body`) to confirm they match. Publishing the release triggers [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml): it builds the source distribution and wheel, checks that both install and import with the tag's version number, uploads to test PyPI, verifies the install from there, and then publishes to PyPI from the `release` environment. Watch that workflow run to completion and confirm the new version on [PyPI](https://pypi.org/project/pymc-marketing/).
 
 ## Translations
 

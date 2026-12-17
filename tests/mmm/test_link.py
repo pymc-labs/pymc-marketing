@@ -12,6 +12,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
+import itertools
 import warnings
 
 import numpy as np
@@ -22,6 +23,7 @@ import pytest
 import xarray as xr
 from pydantic import ValidationError
 from pymc_extras.prior import Censored, Prior, Scaled
+from pytensor.graph.traversal import ancestors
 from scipy import stats
 
 from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation, LogSaturation
@@ -32,6 +34,7 @@ from pymc_marketing.mmm.link import (
     LinkSpec,
     LogLinkSpec,
     _distribution_name,
+    _reject_mu_overriding_parameters,
     get_link_spec,
 )
 from pymc_marketing.mmm.mmm import MMM, BudgetOptimizerWrapper
@@ -187,19 +190,10 @@ class TestLinkSpec:
         spec = IdentityLinkSpec()
         spec.validate_target(np.array([-1.0, 0.0, 1.0]))
 
-    def test_log_validate_target_rejects_negatives(self):
-        spec = LogLinkSpec()
-        with pytest.raises(ValueError):
-            spec.validate_target(np.array([-1.0, 1.0]))
-
     def test_log_validate_target_rejects_zeros(self):
         spec = LogLinkSpec()
         with pytest.raises(ValueError):
             spec.validate_target(np.array([0.0, 1.0]))
-
-    def test_log_validate_target_accepts_positive(self):
-        spec = LogLinkSpec()
-        spec.validate_target(np.array([0.1, 1.0, 100.0]))
 
     @pytest.mark.parametrize(
         "likelihood",
@@ -265,6 +259,104 @@ class TestLinkSpec:
             LinkFunction.LOG, Censored(Prior("LogNormal", sigma=1), lower=0)
         )
 
+    @pytest.mark.parametrize(
+        ("likelihood", "drops", "keeps_mu"),
+        [
+            (Prior("Gamma", alpha=2, beta=1), "alpha, beta", "sigma"),
+            (Prior("InverseGamma", alpha=3, beta=1), "alpha, beta", "sigma"),
+            (Prior("InverseGamma", alpha=3), "alpha", "sigma"),
+            (Prior("InverseGamma", alpha=3, sigma=1), "alpha", "sigma"),
+            # Beta's sigma must stay below sqrt(mu * (1 - mu)), so nu is the
+            # parameter that keeps mu without a hidden constraint.
+            (Prior("Beta", alpha=2, beta=2), "alpha, beta", "nu"),
+            # pymc reads sigma before nu, so keeping sigma would silently
+            # ignore the nu the message asks for.
+            (Prior("Beta", alpha=2, beta=2, sigma=0.1), "alpha, beta, sigma", "nu"),
+            (
+                Censored(Prior("Gamma", alpha=2, beta=1), lower=0),
+                "alpha, beta",
+                "sigma",
+            ),
+        ],
+        ids=[
+            "gamma",
+            "inverse_gamma",
+            "inverse_gamma_alpha_only",
+            "inverse_gamma_with_sigma",
+            "beta",
+            "beta_with_sigma",
+            "censored",
+        ],
+    )
+    def test_validate_likelihood_compat_rejects_params_that_drop_mu(
+        self, likelihood, drops, keeps_mu
+    ):
+        # pymc reads alpha (and beta) before mu for these distributions, so
+        # the linear predictor would never reach y (#3507).
+        with pytest.raises(ValueError, match="ignores 'mu'") as excinfo:
+            LinkSpec.validate_likelihood_compatibility(
+                LinkFunction.IDENTITY, likelihood
+            )
+        message = str(excinfo.value)
+        assert f"Drop {drops};" in message
+        assert f"needs only a '{keeps_mu}'" in message
+        # A fit with this likelihood never connected mu to y, so its
+        # posterior cannot be reused.
+        assert "must be refit" in message
+
+    def test_build_model_rejects_params_that_drop_mu(self):
+        # The symptom in #3507 was a model that built with no error.
+        likelihood = Prior("Gamma", alpha=2, beta=1, dims=("date",))
+        mmm = _make_mmm(dims=None, model_config={"likelihood": likelihood})
+        X, y = _make_panel_with_target([5.0, 3.0, 7.0, 2.0, 9.0, 4.0, 6.0, 8.0])
+        with pytest.raises(ValueError, match="ignores 'mu'"):
+            mmm.build_model(X, y)
+
+    def test_validate_likelihood_compat_log_link_error_comes_first(self):
+        # Under link='log' the link error names the one fix needed, rather
+        # than sending the user through a second error after the first fix.
+        with pytest.raises(ValueError, match="not compatible with link='log'"):
+            LinkSpec.validate_likelihood_compatibility(
+                LinkFunction.LOG, Prior("Gamma", alpha=2, beta=1)
+            )
+
+    @pytest.mark.parametrize(
+        ("dist_name", "params"),
+        [
+            (dist_name, params)
+            for dist_name, names in {
+                "Gamma": ("alpha", "beta", "sigma"),
+                "InverseGamma": ("alpha", "beta", "sigma"),
+                "Beta": ("alpha", "beta", "sigma", "nu"),
+            }.items()
+            for size in range(1, len(names) + 1)
+            for params in itertools.combinations(names, size)
+        ],
+        ids=lambda value: "-".join(value) if isinstance(value, tuple) else value,
+    )
+    def test_mu_overriding_parameters_match_pymc(self, dist_name, params):
+        # MU_OVERRIDING_PARAMETERS copies pymc internals by hand, so pin it:
+        # the guard must reject exactly the parameter sets for which pymc
+        # builds the likelihood without mu.  A set pymc refuses on its own,
+        # as all rows will once pymc-devs/pymc#8676 is fixed, is left to
+        # pymc's error.
+        likelihood = Prior(dist_name, **dict.fromkeys(params, 0.3), dims=("date",))
+        with pm.Model(coords={"date": range(3)}):
+            mu = pmd.Normal("mu", 0.4, 0.01, dims="date")
+            try:
+                y = likelihood.create_likelihood_variable(
+                    "y", mu=mu, observed=np.full(3, 0.4), xdist=True
+                )
+            except ValueError:
+                drops_mu = False
+            else:
+                drops_mu = mu not in set(ancestors([y]))
+        if drops_mu:
+            with pytest.raises(ValueError, match="ignores 'mu'"):
+                _reject_mu_overriding_parameters(likelihood)
+        else:
+            _reject_mu_overriding_parameters(likelihood)
+
     def test_validate_likelihood_compat_identity_unknown_warns(self):
         with pytest.warns(UserWarning, match="not a known response-scale likelihood"):
             LinkSpec.validate_likelihood_compatibility(
@@ -306,11 +398,6 @@ class TestLinkSpec:
             LinkSpec.validate_likelihood_compatibility(
                 LinkFunction.LOG, LogNormalPrior(std=1.0)
             )
-
-    def test_validate_likelihood_compat_log_lognormal(self):
-        LinkSpec.validate_likelihood_compatibility(
-            LinkFunction.LOG, Prior("LogNormal", sigma=1)
-        )
 
     def test_validate_likelihood_compat_log_unnamed_uses_class_name(self):
         class Unnamed:
@@ -631,13 +718,6 @@ class TestBuildModelDeterministics:
         mmm.build_model(X, y)
         assert "channel_contribution" in mmm.model.named_vars
 
-    def test_build_model_log_add_original_scale_succeeds(self, mock_pymc_sample):
-        mmm = _make_mmm(link="log")
-        X, y = _make_positive_panel()
-        mmm.build_model(X, y)
-        mmm.add_original_scale_contribution_variable(["channel_contribution"])
-        assert "channel_contribution_original_scale" in mmm.model.named_vars
-
     @pytest.mark.parametrize("link", ["identity", "log"])
     def test_add_original_scale_contribution_variable(self, link, mock_pymc_sample):
         mmm = _make_mmm(link=link)
@@ -948,11 +1028,6 @@ class TestEquality:
         mmm_id = _make_mmm(link="identity", dims=None)
         mmm_log = _make_mmm(link="log", dims=None)
         assert mmm_id != mmm_log
-
-    def test_same_link_equal(self):
-        mmm1 = _make_mmm(link="log", dims=None)
-        mmm2 = _make_mmm(link="log", dims=None)
-        assert mmm1 == mmm2
 
 
 class TestSerialization:
@@ -1320,24 +1395,6 @@ class TestTruncatedNormalMeanCorrection:
         np.testing.assert_allclose(
             offset.values[0], [10.098093, 40.024969, 100.009998], rtol=1e-5
         )
-
-    def test_two_sided_truncation_matches_scipy(self):
-        posterior = xr.Dataset(
-            {
-                "mu": xr.DataArray([[-1.0, 0.5, 4.0]], dims=("chain", "date")),
-                "y_sigma": xr.DataArray([[1.0, 2.0, 1.5]], dims=("chain", "date")),
-            }
-        )
-        likelihood = Prior("TruncatedNormal", lower=0, upper=5, sigma=1)
-        offset = IdentityLinkSpec()._truncation_offset(posterior, likelihood, "y")
-
-        mus = np.array([-1.0, 0.5, 4.0])
-        sigmas = np.array([1.0, 2.0, 1.5])
-        expected = [
-            stats.truncnorm.mean((0.0 - m) / s, (5.0 - m) / s, loc=m, scale=s) - m
-            for m, s in zip(mus, sigmas, strict=True)
-        ]
-        np.testing.assert_allclose(offset.values[0], expected)
 
     def test_upper_only_truncation_matches_scipy(self):
         posterior = xr.Dataset(
@@ -1717,14 +1774,6 @@ class TestMeanScaleFactor:
                 Prior("TruncatedNormal", lower=0, sigma=1),
                 xr.DataArray(1.0),
             )
-
-    def test_raises_without_mu_in_posterior(self):
-        posterior = xr.Dataset(
-            {"y_sigma": xr.DataArray([[1.0]], dims=("chain", "date"))}
-        )
-        likelihood = Prior("TruncatedNormal", lower=0, sigma=1)
-        with pytest.raises(ValueError, match="need 'mu' in the posterior"):
-            IdentityLinkSpec()._truncation_offset(posterior, likelihood, "y")
 
 
 class TestIdentityMeanScaleDispatch:

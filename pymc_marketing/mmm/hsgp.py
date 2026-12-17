@@ -37,6 +37,7 @@ from xarray import DataArray
 
 from pymc_marketing.hsgp_kwargs import CovFunc
 from pymc_marketing.mmm.dims import XTensorLike
+from pymc_marketing.names import Key
 from pymc_marketing.plot import SelToString, plot_curve
 from pymc_marketing.serialization import DeferredFactory, serialization
 
@@ -112,6 +113,15 @@ def create_constrained_inverse_gamma_prior(
     ).constrain(lower=lower, upper=upper, mass=mass)
 
 
+def _half_range(x: npt.ArrayLike, x_center: float | npt.ArrayLike) -> np.ndarray:
+    """Largest distance of the data from its center, ``S`` in Riutort-Mayol et al.
+
+    The HSGP approximation lives on ``[-L, L]`` around ``x_center``, with
+    ``L = c * S``.
+    """
+    return np.max(np.abs(np.asarray(x) - x_center), axis=0)
+
+
 def approx_hsgp_hyperparams(
     x,
     x_center,
@@ -159,11 +169,10 @@ def approx_hsgp_hyperparams(
     lengthscale_min, lengthscale_max = lengthscale_range
     if lengthscale_min >= lengthscale_max:
         raise ValueError(
-            "The boundaries are out of order. {lengthscale_min} should be less than {lengthscale_max}"
+            f"The boundaries are out of order. {lengthscale_min} should be less than {lengthscale_max}"
         )
 
-    Xs = x - x_center
-    S = np.max(np.abs(Xs), axis=0)
+    S = _half_range(x, x_center)
 
     if cov_func.lower() == "expquad":
         a1, a2 = 3.2, 1.75
@@ -186,14 +195,15 @@ def approx_hsgp_hyperparams(
 
 
 def create_eta_prior(mass: float = 0.05, upper: float = 1.0) -> Prior:
-    """Create prior for the variance.
+    """Create prior for the amplitude (standard deviation).
 
     Parameters
     ----------
     mass : float
-        Mass of the variance. Default is 0.05 or 5%.
+        Prior probability that the amplitude is above ``upper``. Default is
+        0.05 or 5%.
     upper : float
-        Upper bound for the variance. Default is 1.0.
+        Upper bound for the amplitude. Default is 1.0.
 
     """
     return Prior(
@@ -216,24 +226,39 @@ def create_m_and_L_recommendations(
     X : np.ndarray
         The data.
     X_mid : float
-        The mean of the data.
+        The center of the data, usually its mean.
     ls_lower : float
         Lower bound for the lengthscale. Default is 1.0.
     ls_upper : float, optional
-        Upper bound for the lengthscale. Default is None.
+        Upper bound for the lengthscale. Default is None, which uses the range
+        of the data, ``np.ptp(X)``.
     cov_func : CovFunc
         The covariance function. Default is CovFunc.ExpQuad.
 
     Returns
     -------
     tuple[int, float]
-        The number of basis functions and the boundary of the approximation.
+        The number of basis functions and the boundary of the approximation,
+        ``L = c * S`` around ``X_mid``, where ``S = max(abs(X - X_mid))``.
+        ``L`` is at least ``1.2 * S``, so the domain ``[-L, L]`` covers the
+        data. Both depend only on the data relative to ``X_mid``, so shifting
+        ``X`` and ``X_mid`` together leaves them unchanged.
+
+    Raises
+    ------
+    ValueError
+        If ``X`` has fewer than two distinct values.
 
     """
+    X = np.asarray(X, dtype=float)
+    if np.ptp(X) == 0:
+        raise ValueError(
+            "X needs at least two distinct values to recommend m and L; "
+            "set them explicitly for constant inputs."
+        )
+    S = float(_half_range(X, X_mid))
     if ls_upper is None:
-        ls_upper = 2 * X_mid
-    else:
-        ls_upper = ls_upper
+        ls_upper = float(np.ptp(X))
 
     m, c = approx_hsgp_hyperparams(
         X,
@@ -241,7 +266,7 @@ def create_m_and_L_recommendations(
         lengthscale_range=(ls_lower, ls_upper),
         cov_func=cast(Literal["expquad", "matern32", "matern52"], cov_func),
     )
-    L = c * X_mid
+    L = c * S
 
     return m, L
 
@@ -341,6 +366,51 @@ class HSGPBase(BaseModel):
             raise ValueError("All dimensions must be strings")
 
         return self
+
+    def _check_prior_dims(self, prior: object, label: str) -> None:
+        """Check that a prior only uses dims the HSGP can broadcast it over.
+
+        The HSGP varies along its first dim (the input data, e.g. time), so a
+        hyperparameter can only vary over the remaining dims of the HSGP.
+
+        Parameters
+        ----------
+        prior : object
+            The prior to check. Anything other than a VariableFactory is ignored.
+        label : str
+            The name of the prior to use in the error message.
+
+        Raises
+        ------
+        ValueError
+            If the prior has a dim that is not one of the HSGP dims, or if it
+            varies over the first dim of the HSGP.
+
+        """
+        if not isinstance(prior, VariableFactory):
+            return
+
+        prior_dims = prior.dims or ()
+        if isinstance(prior_dims, str):
+            prior_dims = (prior_dims,)
+
+        hsgp_dims = cast(tuple[str, ...], self.dims)
+        input_dim, *other_dims = hsgp_dims
+        allowed_dims = tuple(other_dims)
+
+        unknown_dims = tuple(dim for dim in prior_dims if dim not in hsgp_dims)
+        if unknown_dims:
+            raise ValueError(
+                f"The {label} prior has dims {unknown_dims} which are not part of "
+                f"the HSGP dims {hsgp_dims}. "
+                f"Allowed dims for the {label} prior: {allowed_dims}."
+            )
+
+        if input_dim in prior_dims:
+            raise ValueError(
+                f"The {label} prior cannot vary over {input_dim!r}, the dim of the "
+                f"input data. Allowed dims for the {label} prior: {allowed_dims}."
+            )
 
     def create_variable(self, name: str, xdist: bool = False) -> XTensorVariable:
         """Create a variable from configuration."""
@@ -731,13 +801,39 @@ class HSGP(HSGPBase):
         fig.suptitle("Higher dimensional HSGP prior")
         plt.show()
 
+    Amplitude that varies by channel. The ``eta`` prior can use any of the
+    dims after the first one, while the lengthscale stays shared.
+
+    .. code-block:: python
+
+        import numpy as np
+
+        from pymc_extras.prior import Prior
+
+        from pymc_marketing.mmm import HSGP
+
+        hsgp = HSGP(
+            X=np.arange(52),
+            eta=Prior("HalfNormal", sigma=Prior("HalfNormal"), dims="channel"),
+            ls=Prior("InverseGamma", alpha=2, beta=10),
+            m=20,
+            L=75,
+            dims=("time", "channel"),
+        )
+        coords = {"time": range(52), "channel": ["A", "B", "C"]}
+        prior = hsgp.sample_prior(coords=coords)
+
     """
 
     ls: InstanceOf[VariableFactory] | DeferredFactory | float = Field(
         ..., description="Prior for the lengthscales"
     )
     eta: InstanceOf[VariableFactory] | DeferredFactory | float = Field(
-        ..., description="Prior for the variance"
+        ...,
+        description=(
+            "Prior for the amplitude (standard deviation). It can vary over any of "
+            "the dims after the first one, e.g. one amplitude per channel."
+        ),
     )
     L: float = Field(..., gt=0, description="Extent of basis functions")
     centered: bool = Field(False, description="Whether the model is centered or not")
@@ -757,12 +853,8 @@ class HSGP(HSGPBase):
         return self
 
     @model_validator(mode="after")
-    def _eta_is_scalar_prior(self) -> Self:
-        if not isinstance(self.eta, VariableFactory):
-            return self
-
-        if self.eta.dims:
-            raise ValueError("The eta prior must be scalar random variable.")
+    def _eta_dims_are_compatible(self) -> Self:
+        self._check_prior_dims(self.eta, "eta")
 
         return self
 
@@ -888,10 +980,13 @@ class HSGP(HSGPBase):
         )
 
         # GP functionality is implemented exclusively in tensor
-        eta = as_tensor(eta, allow_xtensor_conversion=True)
         ls = as_tensor(ls, allow_xtensor_conversion=True)
 
-        cov_func = eta**2 * cov_funcs[self.cov_func.lower()](input_dim=1, ls=ls)
+        # eta is left out of the covariance function. It scales the standard
+        # deviation of every basis coefficient instead, which lets it broadcast
+        # over any of the non-input dims of the HSGP. abs(eta) keeps the old
+        # sqrt(eta**2 * psd) for any sign of eta.
+        cov_func = cov_funcs[self.cov_func.lower()](input_dim=1, ls=ls)
         gp = pm.gp.HSGP(
             m=[self.m],
             L=[self.L],
@@ -916,7 +1011,7 @@ class HSGP(HSGPBase):
         hsgp_coefs = Prior(
             "Normal",
             mu=0,
-            sigma=sqrt_psd,
+            sigma=sqrt_psd * abs(eta),
             dims=hsgp_dims,
             centered=self.centered,
         ).create_variable(add_suffix("hsgp_coefs"), xdist=True)
@@ -951,13 +1046,13 @@ class HSGP(HSGPBase):
 
         """
         data = data.copy()
-        data.pop("__type__", None)
+        data.pop(Key.TYPE, None)
         data.pop("hsgp_class", None)
 
         for key in ["eta", "ls"]:
             value = data.get(key)
             if isinstance(value, dict):
-                if value.get("__deferred__"):
+                if value.get(Key.DEFERRED):
                     data[key] = DeferredFactory.from_dict(value)
                 else:
                     data[key] = Prior.from_dict(value)
@@ -1177,7 +1272,11 @@ class HSGPPeriodic(HSGPBase):
         ..., description="Prior for the lengthscale"
     )
     scale: InstanceOf[VariableFactory] | DeferredFactory | float = Field(
-        ..., description="Prior for the scale"
+        ...,
+        description=(
+            "Prior for the scale. It can vary over any of the dims after the "
+            "first one, e.g. one scale per channel."
+        ),
     )
     cov_func: PeriodicCovFunc = Field(
         PeriodicCovFunc.Periodic,
@@ -1196,12 +1295,8 @@ class HSGPPeriodic(HSGPBase):
         return self
 
     @model_validator(mode="after")
-    def _scale_is_scalar_prior(self) -> Self:
-        if not isinstance(self.scale, VariableFactory):
-            return self
-
-        if self.scale.dims:
-            raise ValueError("The scale prior must be scalar random variable.")
+    def _scale_dims_are_compatible(self) -> Self:
+        self._check_prior_dims(self.scale, "scale")
 
         return self
 
@@ -1250,9 +1345,12 @@ class HSGPPeriodic(HSGPBase):
             1, period=self.period, ls=as_tensor(ls, allow_xtensor_conversion=True)
         )
 
+        # scale is applied to the coefficients below rather than passed to
+        # pm.gp.HSGPPeriodic, which lets it broadcast over any of the non-input
+        # dims of the HSGP.
         gp = pm.gp.HSGPPeriodic(
             m=self.m,
-            scale=as_tensor(scale, allow_xtensor_conversion=True),
+            scale=1.0,
             cov_func=cov_func,
         )
 
@@ -1275,6 +1373,7 @@ class HSGPPeriodic(HSGPBase):
         slice_idx = {coord_name: slice(1, None)}
 
         sigma = ptx.concat([psd, psd.isel(slice_idx)], dim=coord_name)
+        sigma = sigma * scale
         hsgp_coefs = Prior(
             "Normal",
             mu=0,
@@ -1313,13 +1412,13 @@ class HSGPPeriodic(HSGPBase):
 
         """
         data = data.copy()
-        data.pop("__type__", None)
+        data.pop(Key.TYPE, None)
         data.pop("hsgp_class", None)
 
         for key in ["scale", "ls"]:
             value = data.get(key)
             if isinstance(value, dict):
-                if value.get("__deferred__"):
+                if value.get(Key.DEFERRED):
                     data[key] = DeferredFactory.from_dict(value)
                 else:
                     data[key] = Prior.from_dict(value)

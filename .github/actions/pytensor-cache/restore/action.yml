@@ -1,0 +1,59 @@
+name: Restore PyTensor compile cache
+description:
+  Compute the toolchain hash and restore the matching PyTensor/numba
+  compile cache. Shared by the test, test_slow and durations jobs so the
+  key recipe exists in exactly one place.
+
+inputs:
+  python-version:
+    description: Python version the cache is keyed on
+    required: true
+
+outputs:
+  hash:
+    description: Toolchain hash the cache was keyed on
+    value: ${{ steps.toolchain.outputs.hash }}
+  restored:
+    description: Number of numba objects in the restored cache
+    value: ${{ steps.cache-state.outputs.restored }}
+
+runs:
+  using: composite
+  steps:
+    - name: Compute toolchain hash
+      id: toolchain
+      shell: bash
+      run: |
+        H=$(uv pip freeze \
+          | grep -iE '^(pytensor|numba|llvmlite|numpy)==' \
+          | sort | sha256sum | cut -c1-16)
+        echo "hash=$H" >> "$GITHUB_OUTPUT"
+
+    # Split-invariant cache: compiled modules are content-addressed
+    # and the union over all groups covers the whole suite, so the
+    # key carries only the toolchain, never the group. pytest-split
+    # reshuffles the group-to-test mapping whenever the weekly
+    # durations PR lands, so per-group lineages go stale.
+    # The run-id exact key misses on a fresh push (the write happens
+    # at run end) and hits on re-runs; restore-keys pulls the newest
+    # published union, and only main ever writes.
+    # No fallback below the version hash: after a toolchain bump a
+    # cold run is correct, because objects built by the old toolchain
+    # are not what a fresh install runs (pytensor stamps its numba
+    # objects with a hand-bumped version, not the release version).
+    - name: Restore PyTensor compile cache
+      # Pin to the same commit the lockfile records for actions/cache@v6.1.0;
+      # zizmor does not extend the workflow lockfile's coverage into local actions
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .pytensor
+        key: pytensor-compiled-${{ runner.os }}-py${{ inputs.python-version }}-${{ steps.toolchain.outputs.hash }}-${{ github.run_id }}
+        restore-keys: |
+          pytensor-compiled-${{ runner.os }}-py${{ inputs.python-version }}-${{ steps.toolchain.outputs.hash }}-
+
+    - name: Record restored cache state
+      id: cache-state
+      shell: bash
+      run: |
+        touch compile-marker
+        echo "restored=$(ls .pytensor/numba/*.nbc 2>/dev/null | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
