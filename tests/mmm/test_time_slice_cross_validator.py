@@ -20,11 +20,13 @@ from unittest.mock import MagicMock
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import pymc.dims as pmd
 import pytest
 import xarray as xr
 from pymc.testing import mock_sample_setup_and_teardown
 from pymc_extras.prior import Prior
 
+from pymc_marketing.mmm.additive_effect import MuEffect
 from pymc_marketing.mmm.components.adstock import GeometricAdstock
 from pymc_marketing.mmm.components.saturation import LogisticSaturation
 from pymc_marketing.mmm.mmm import MMM
@@ -1588,6 +1590,69 @@ def test_run_with_window_lift_tests_keeps_the_templates_options(mock_pymc_sample
     for model in models:
         (record,) = model._lift_test_calibrations
         assert (record["paths"], record["central_tendency"]) == ("total", "median")
+
+
+class _FirstChannelEffect(MuEffect):
+    """``gamma`` times the scaled spend of the first channel."""
+
+    def create_data(self, mmm) -> None:
+        """No data of its own to register."""
+
+    def set_data(self, mmm, model, X) -> None:
+        """No data of its own to update."""
+
+    def create_effect(self, mmm):
+        """Add ``gamma`` times the scaled spend of ``C1`` to the linear predictor."""
+        gamma = pmd.HalfNormal("first_channel_gamma", sigma=1.0)
+        return gamma * mmm.channel_data_scaled.isel(channel=0)
+
+
+def test_run_warns_once_when_folds_fall_back_to_the_direct_path(mock_pymc_sample):
+    """Every fold resolves the same unset ``paths``, and one warning says so."""
+    X, y = _positive_panel()
+    dates = pd.DatetimeIndex(sorted(X["date"].unique()))
+    table = pd.DataFrame(
+        {
+            "channel": ["C1"],
+            "country": ["A"],
+            "x": [50.0],
+            "delta_x": [10.0],
+            "delta_y": [5.0],
+            "sigma": [2.0],
+            "test_end": [dates[0]],
+        }
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        dims=("country",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    mmm.add_mu_effect(_FirstChannelEffect())
+
+    cv = TimeSliceCrossValidator(n_init=4, forecast_horizon=1, date_column="date")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _, models = cv.run(
+            X,
+            y,
+            mmm=mmm,
+            df_lift_test=table,
+            lift_test_date_column="test_end",
+            return_models=True,
+        )
+
+    fallbacks = [
+        warning
+        for warning in caught
+        if "a future release will refuse it" in str(warning.message)
+    ]
+    assert len(fallbacks) == 1
+    assert [model._lift_test_calibrations[0]["paths"] for model in models] == [
+        "direct",
+        "direct",
+    ]
 
 
 @pytest.mark.parametrize("link", ["identity", "log"])

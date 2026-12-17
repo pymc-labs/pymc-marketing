@@ -895,9 +895,10 @@ class TimeSliceCrossValidator:
             agree on one, and to the method's default when it has none:
             ``"total"``, or ``"direct"`` with a ``FutureWarning`` for an
             ``x``/``delta_x`` table with a test on a channel whose spend a
-            ``mu_effect`` reads. Lift tests with different ``paths`` raise. A
-            table of test windows (``start_date``, ...) is filtered by
-            ``lift_test_date_column`` like any other; pass its
+            ``mu_effect`` reads; the first fold that falls back warns, and the
+            later folds take the same path. Lift tests with different
+            ``paths`` raise. A table of test windows (``start_date``, ...) is
+            filtered by ``lift_test_date_column`` like any other; pass its
             ``measurement_end`` (or ``end_date``) so a test enters a fold only
             when its window lies in the fold's training dates. A row with an
             empty ``measurement_end`` is filtered by its ``end_date``.
@@ -1095,6 +1096,17 @@ class TimeSliceCrossValidator:
                 lift_test_paths=lift_test_paths,
                 lift_test_central_tendency=lift_test_central_tendency,
             )
+            # An unset `paths` becomes "direct" only through the fallback that
+            # warns. The later folds hold this fold's rows, so they take the
+            # same path without repeating the warning.
+            fold_records = getattr(fold_mmm, "_lift_test_calibrations", None)
+            if (
+                df_lift_test is not None
+                and lift_test_paths is None
+                and fold_records
+                and fold_records[-1].get(Calibration.PATHS) == "direct"
+            ):
+                lift_test_paths = "direct"
 
             # determine name for this fold
             if user_model_names is not None:
