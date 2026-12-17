@@ -3227,11 +3227,13 @@ class MMM(RegressionModelBuilder):
             # node computed from it such as channel_contribution. The answer
             # is kept as positions, because a copy of the MMM has other
             # variables than these terms. A term that is a plain number has no
-            # graph to search.
+            # graph to search. The scaled spend and channel_contribution keep
+            # each channel in its own column: adstock and saturation act on a
+            # channel alone.
             self._spend_read_channels = _positions_read(
                 [term for term in terms if isinstance(term, Variable)],
                 _channel_data,
-                [self.channel_data_scaled],
+                [self.channel_data_scaled, self.model[Var.CHANNEL_CONTRIBUTION]],
                 Dim.CHANNEL,
                 len(self.model.coords[Dim.CHANNEL]),
             )
@@ -5867,9 +5869,12 @@ class MMM(RegressionModelBuilder):
         * Which channels an effect reads is taken from the graph.  An effect
           that selects channels by position from the model's spend, with
           ``mmm.scaled_channel("x")`` or
-          ``mmm.channel_data_scaled.isel(channel=[0, 2])``, reads those
-          channels.  Any other read, of the whole spend or of
-          ``channel_contribution`` for example, counts as every channel.
+          ``mmm.channel_data_scaled.isel(channel=[0, 2])``, or from
+          ``channel_contribution`` in the same way, reads those channels.
+          Any other read, of the whole spend or of the summed contribution
+          for example, counts as every channel.  Each channel's contribution
+          is taken to depend on its own spend alone, as it does with the
+          library's adstock and saturation.
           When one calibrated channel is read, every channel of the call is
           calibrated on the counterfactual; calibrate the others in a call of
           their own to keep their cheaper direct graph.

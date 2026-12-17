@@ -11398,6 +11398,20 @@ class _FirstChannelEffect(_HaloEffect):
         )
 
 
+class _FirstContributionEffect(_HaloEffect):
+    """``gamma`` times the contribution of the first channel, selected by position."""
+
+    prefix: str = "first_halo"
+
+    def create_effect(self, mmm):
+        """Add ``gamma`` times the contribution of ``channel_1``."""
+        gamma = pmd.HalfNormal(f"{self.prefix}_gamma", sigma=1.0)
+        return pmd.Deterministic(
+            f"{self.prefix}_effect_contribution",
+            gamma * mmm.model["channel_contribution"].isel(channel=[0]).sum("channel"),
+        )
+
+
 class _ConstantEffect(_ZeroEffect):
     """A term that is a plain number, with no graph."""
 
@@ -11994,10 +12008,17 @@ def test_cost_per_target_default_paths_warns_when_an_effect_reads_spend(
     [
         ([], set()),
         ([_FirstChannelEffect()], {0}),
+        ([_FirstContributionEffect()], {0}),
         ([_HaloEffect()], {0, 1}),
         ([_FirstChannelEffect(), _HaloEffect()], {0, 1}),
     ],
-    ids=["no-effect", "selected-channel", "channel-contribution", "both"],
+    ids=[
+        "no-effect",
+        "selected-channel",
+        "selected-contribution",
+        "summed-contribution",
+        "both",
+    ],
 )
 def test_channels_whose_spend_an_effect_reads(funnel_mmm_data, effects, expected):
     mmm = _funnel_calibration_mmm(funnel_mmm_data, effects)
