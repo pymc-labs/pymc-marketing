@@ -69,11 +69,12 @@ def _installed_version(name: str) -> tuple[int, ...] | None:
     The version is parsed like PyMC parses nutpie's: the leading digits of the
     first three parts, so "0.17.0rc1" becomes (0, 17, 0). A version that can't
     be read that way, such as the ``None`` returned for a damaged install with
-    empty metadata, counts as missing instead of raising.
+    empty metadata (a ``KeyError`` in later Python versions), counts as missing
+    instead of raising.
     """
     try:
         version = importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
+    except (importlib.metadata.PackageNotFoundError, KeyError):
         return None
     if not isinstance(version, str):
         return None

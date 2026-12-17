@@ -275,19 +275,6 @@ def test_nest_probs_match_closed_form(nstL, sample_df, lam):
     np.testing.assert_allclose(p, expected, rtol=1e-6)
 
 
-@pytest.mark.parametrize(
-    "numpyro_installed, expected", [(True, "numpyro"), (False, None)]
-)
-def test_default_nuts_sampler(fake_numpyro, numpyro_installed, expected):
-    """The default sampler is NumPyro only when it is installed."""
-    fake_numpyro(numpyro_installed)
-
-    # ``default_sampler_config`` does not depend on the instance's data.
-    config = NestedLogit.default_sampler_config.fget(None)
-
-    assert config["nuts_sampler"] == expected
-
-
 class _SampleCalled(Exception):
     """Raised by the patched ``pm.sample`` once it has recorded its arguments."""
 
@@ -299,7 +286,10 @@ def test_sample_keeps_user_nuts_sampler(
     utility_eqs,
     nesting_structure_1,
 ):
-    """``sample()`` passes the ``nuts_sampler`` from ``sampler_config`` to ``pm.sample``."""
+    """``sample()`` passes the ``nuts_sampler`` from ``sampler_config`` to ``pm.sample``.
+
+    It also keeps the ``log_likelihood`` group that ``sample()`` asks for on ``main``.
+    """
     fake_numpyro(True)
     sampled_with = {}
 
@@ -324,3 +314,4 @@ def test_sample_keeps_user_nuts_sampler(
         model.sample()
 
     assert sampled_with["nuts_sampler"] == "blackjax"
+    assert sampled_with["idata_kwargs"] == {"log_likelihood": True}

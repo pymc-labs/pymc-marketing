@@ -135,6 +135,24 @@ class TestInstalledSamplers:
             s: s not in missing for s in ("nutpie", "numpyro", "blackjax")
         }
 
+    def test_check_treats_metadata_key_error_as_missing(self, monkeypatch):
+        # Python 3.12-3.14 warn that empty METADATA will raise KeyError later.
+        _fake_versions(monkeypatch, INSTALLED)
+        fake = importlib.metadata.version
+
+        def version(dist):
+            if dist == "numpyro":
+                raise KeyError("Version")
+            return fake(dist)
+
+        monkeypatch.setattr(importlib.metadata, "version", version)
+
+        assert InstalledSamplers.check().model_dump() == {
+            "nutpie": True,
+            "numpyro": False,
+            "blackjax": True,
+        }
+
     def test_check_reports_installed_samplers(self):
         # The test extra installs all three optional samplers.
         assert InstalledSamplers.check() == InstalledSamplers(
