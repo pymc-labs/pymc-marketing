@@ -31,6 +31,13 @@ import pytest
 from filelock import FileLock
 from pymc.testing import mock_sample, mock_sample_setup_and_teardown
 
+# PyMC's blackjax sampler maps chains over CPU devices with `jax.pmap`, and
+# `pymc.sampling.jax` asks for those devices through XLA_FLAGS when it is first
+# imported. JAX reads the flag once, when its backend starts, so a test that
+# runs JAX earlier in the same worker leaves a single device and sampling two
+# chains fails. Ask for the devices before any test runs.
+os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=4")
+
 # Workaround for pymc-devs/pytensor#2742: XReduce lacks __props__, so two
 # identical xtensor reductions compare unequal in
 # pymc.testing.assert_equivalent_model (any model whose config builds a
