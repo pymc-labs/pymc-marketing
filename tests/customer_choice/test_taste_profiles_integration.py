@@ -11,7 +11,7 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Integration test for ``taste_profiles`` running through papermill.
+"""Integration test for ``taste_profiles`` running through nbclient.
 
 The unit tests in ``test_taste_profiles.py`` exercise the public functions
 against an Agg matplotlib backend, but they do not go through the actual
@@ -20,7 +20,7 @@ error propagation). This integration test fills that gap.
 
 Follows the project's house style for notebook execution:
 
-* `papermill.execute_notebook` as the entry point (matches
+* `nbclient.NotebookClient` as the entry point (matches
   ``scripts/run_notebooks/runner.py``).
 * `pm.sample` is replaced by ``pymc.testing.mock_sample`` so the notebook
   completes in ~1s instead of the ~15s a real fit would take. The same
@@ -38,16 +38,17 @@ import os
 from contextlib import contextmanager
 
 import nbformat
-import papermill
 import pytest
-from papermill.iorw import write_ipynb
+from nbclient import NotebookClient
+from nbclient.exceptions import CellExecutionError
 
 
 @contextmanager
 def _without_pytest_cov_subprocess_instrumentation():
     """Clear the env vars pytest-cov uses to instrument subprocesses.
 
-    Without this, the ipykernel subprocess papermill spawns picks up the
+    Without this, the ipykernel subprocess the kernel manager spawns picks
+    up the
     parent ``COV_CORE_*`` / ``COVERAGE_*`` variables and tries to start
     coverage tracking inside the kernel, which collides with pytensor's
     compilation flags and raises a confusing ``_CopyMode.IF_NEEDED is
@@ -154,7 +155,7 @@ for fig in [
     assert isinstance(fig, Figure)
     plt.close(fig)
 
-print("OK: all taste_profiles functions executed through papermill")
+print("OK: all taste_profiles functions executed through nbclient")
 """
 
 
@@ -165,33 +166,35 @@ def _build_notebook(*sources: str) -> nbformat.NotebookNode:
     return nb
 
 
-def test_taste_profiles_round_trip_through_papermill(tmp_path):
-    """Build → write → execute via papermill → assert success sentinel.
+def _execute_in_directory(nb: nbformat.NotebookNode, tmp_path) -> None:
+    """Execute an in-memory notebook with the kernel cwd set to ``tmp_path``."""
+    client = NotebookClient(
+        nb,
+        kernel_name="python3",
+        timeout=300,
+        resources={"metadata": {"path": str(tmp_path)}},
+    )
+    with _without_pytest_cov_subprocess_instrumentation():
+        client.execute()
+
+
+def test_taste_profiles_round_trip_through_nbclient(tmp_path):
+    """Build → execute via nbclient → assert success sentinel.
 
     Runs in ~1s because ``pm.sample`` is mocked. The test is not marked
     slow; it is intended to run on the default ``pytest`` invocation.
     """
     nb = _build_notebook(MOCK_INJECTION, NOTEBOOK_BODY)
-    in_path = tmp_path / "taste_profiles_smoke.ipynb"
-    write_ipynb(nb, str(in_path))
-
-    with _without_pytest_cov_subprocess_instrumentation():
-        out_nb = papermill.execute_notebook(
-            input_path=str(in_path),
-            output_path=None,
-            kernel_name="python3",
-            progress_bar=False,
-            cwd=str(tmp_path),
-        )
+    _execute_in_directory(nb, tmp_path)
 
     streams = [
         "".join(out.get("text", ""))
-        for cell in out_nb.cells
+        for cell in nb.cells
         for out in cell.get("outputs", [])
         if out.get("output_type") == "stream"
     ]
     combined = "".join(streams)
-    assert "OK: all taste_profiles functions executed through papermill" in combined, (
+    assert "OK: all taste_profiles functions executed through nbclient" in combined, (
         f"success marker missing from notebook stdout; got:\n{combined[-500:]}"
     )
 
@@ -203,23 +206,12 @@ def test_taste_profiles_round_trip_propagates_cell_errors(tmp_path):
     could appear as 'no exception, no success marker' which the success
     assertion above would catch as a missing-marker error. This test pins
     the failure path explicitly: errors raised inside cells become
-    ``papermill.PapermillExecutionError`` at the test boundary.
+    ``nbclient.CellExecutionError`` at the test boundary.
     """
     nb = _build_notebook(
         MOCK_INJECTION,
         "raise RuntimeError('intentional failure for the integration test')\n",
     )
-    in_path = tmp_path / "intentional_fail.ipynb"
-    write_ipynb(nb, str(in_path))
 
-    with (
-        _without_pytest_cov_subprocess_instrumentation(),
-        pytest.raises(papermill.PapermillExecutionError, match="intentional failure"),
-    ):
-        papermill.execute_notebook(
-            input_path=str(in_path),
-            output_path=None,
-            kernel_name="python3",
-            progress_bar=False,
-            cwd=str(tmp_path),
-        )
+    with pytest.raises(CellExecutionError, match="intentional failure"):
+        _execute_in_directory(nb, tmp_path)

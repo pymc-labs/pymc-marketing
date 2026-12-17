@@ -95,7 +95,7 @@ Gotchas
 """
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pymc as pm
@@ -105,13 +105,14 @@ import pytensor.xtensor.math as ptx
 from pymc_extras.deserialize import deserialize, register_deserialization
 from pymc_extras.prior import Prior
 
+from pymc_marketing.coupled import CoupledRef
 from pymc_marketing.names import Key
 from pymc_marketing.serialization import serialization
 
 
-@serialization.register
+@serialization.register(parent_attr="decomposition")
 @dataclass
-class R2D2Split:
+class R2D2Split(CoupledRef):
     """Lazy reference to a component's split variable.
 
     Implements VariableFactory protocol so it can be used
@@ -129,17 +130,11 @@ class R2D2Split:
         Name of the component.
     """
 
+    _parent_attr: ClassVar[str] = "decomposition"
+
     decomposition: "R2D2"
     component_name: str
     _dims: tuple[str, ...] | None = field(default=None, repr=False)
-
-    def __deepcopy__(self, memo):
-        """Preserve decomposition reference across copies.
-
-        This ensures that when the MMM deepcopies priors,
-        all R2D2Split copies share the SAME decomposition.
-        """
-        return R2D2Split(self.decomposition, self.component_name, self._dims)
 
     @property
     def dims(self) -> tuple[str, ...] | None:
@@ -156,28 +151,15 @@ class R2D2Split:
     def dims(self, value: tuple[str, ...] | None) -> None:
         self._dims = value
 
-    def create_variable(self, name: str, xdist: bool = False) -> pt.TensorVariable:
-        """Create coefficient variable. Auto-builds decomposition if needed.
+    @property
+    def _output_key(self) -> str:
+        """The component's variance split in the decomposition."""
+        return self.component_name
 
-        Parameters
-        ----------
-        name : str
-            Name for the PyMC variable.
-        xdist : bool
-            Whether to use xdist mode (ignored, kept for protocol compatibility).
-
-        Returns
-        -------
-        pt.TensorVariable
-            The created coefficient variable.
-        """
-        model = pm.modelcontext(None)
-        # Lazy auto-build: create decomposition if not yet built for THIS model
-        if self.decomposition._built_model_id != id(model):
-            self.decomposition.create_variable("r2d2")
-
-        # Get the variance split for this component
-        split = self.decomposition._splits[self.component_name]
+    def _build(
+        self, split: pt.TensorVariable, name: str, xdist: bool
+    ) -> pt.TensorVariable:
+        """Create the coefficient variable from the component's split."""
         dims = self.decomposition.dims[self.component_name]
 
         if self.decomposition.centered:
@@ -191,28 +173,10 @@ class R2D2Split:
         offset = pmd.Normal(name + "_offset", mu=0, sigma=1, dims=dims)
         return pmd.Deterministic(name, split * offset, dims=dims)
 
-    def to_dict(self) -> dict:
-        """Serialize to dictionary."""
-        return {
-            "decomposition": serialization.serialize(self.decomposition),
-            "component_name": self.component_name,
-        }
 
-    @classmethod
-    def from_dict(cls, data: dict) -> "R2D2Split":
-        """Deserialize from dictionary."""
-        decomposition = data["decomposition"]
-        if isinstance(decomposition, dict):
-            decomposition = serialization.deserialize(decomposition)
-        return cls(
-            decomposition=decomposition,
-            component_name=data["component_name"],
-        )
-
-
-@serialization.register
+@serialization.register(parent_attr="decomposition")
 @dataclass
-class R2D2Sigma:
+class R2D2Sigma(CoupledRef):
     """Lazy reference to the residual standard deviation variable.
 
     Implements VariableFactory protocol so it can be used
@@ -222,54 +186,19 @@ class R2D2Sigma:
     creation). This is σ in the R2D2 decomposition: R² = var(μ) / (var(μ) + σ²).
     """
 
-    decomposition: "R2D2"
+    _parent_attr: ClassVar[str] = "decomposition"
 
-    def __deepcopy__(self, memo):
-        """Preserve decomposition reference across copies."""
-        return R2D2Sigma(self.decomposition)
+    decomposition: "R2D2"
 
     @property
     def dims(self) -> tuple[str, ...]:
         """Error sigma is scalar - no dimensions."""
         return ()
 
-    def create_variable(self, name: str, xdist: bool = False) -> pt.TensorVariable:
-        """Return the error sigma variable. Auto-builds decomposition if needed.
-
-        Parameters
-        ----------
-        name : str
-            Name for the PyMC variable (ignored for error_sigma).
-        xdist : bool
-            Whether to use xdist mode (ignored, kept for protocol compatibility).
-
-        Returns
-        -------
-        pt.TensorVariable
-            The error sigma variable.
-        """
-        model = pm.modelcontext(None)
-        # Lazy auto-build: create decomposition if not yet built for THIS model
-        if self.decomposition._built_model_id != id(model):
-            self.decomposition.create_variable("r2d2")
-
-        return self.decomposition._error_sigma
-
-    def to_dict(self) -> dict:
-        """Serialize to dictionary."""
-        return {
-            "decomposition": serialization.serialize(self.decomposition),
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "R2D2Sigma":
-        """Deserialize from dictionary."""
-        decomposition = data["decomposition"]
-        if isinstance(decomposition, dict):
-            decomposition = serialization.deserialize(decomposition)
-        return cls(
-            decomposition=decomposition,
-        )
+    @property
+    def _output_key(self) -> str:
+        """The residual standard deviation output of the decomposition."""
+        return "error_sigma"
 
 
 @serialization.register
@@ -461,6 +390,17 @@ class R2D2:
 
         self._built_model_id = id(model)
         return self._error_sigma
+
+    def _ensure_built(self, model: pm.Model) -> None:
+        """Build the decomposition's variables once for ``model``."""
+        if self._built_model_id != id(model):
+            self.create_variable("r2d2")
+
+    def _output(self, model: pm.Model, key: str) -> pt.TensorVariable:
+        """Serve one of the decomposition's built variables by key."""
+        if key == "error_sigma":
+            return self._error_sigma
+        return self._splits[key]
 
     def split(self, component_name: str) -> R2D2Split:
         """Get lazy reference to a component's split variable.
