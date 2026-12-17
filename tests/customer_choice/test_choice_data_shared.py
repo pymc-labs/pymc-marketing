@@ -513,7 +513,7 @@ def _assert_model_data(model, X, F, y):
 
 def _instance_snapshot(model):
     """Copy the instance state a restore must put back."""
-    X, F, y = model._training_arrays()
+    X, F, y = getattr(model, model._X_data_name), model.F, model.y
     snapshot = {
         "X": X.copy(),
         "F": None if F is None else F.copy(),
@@ -532,7 +532,8 @@ def _instance_snapshot(model):
 
 def _assert_instance_state(model, snapshot):
     """Assert the instance state still matches a snapshot taken earlier."""
-    X, F, y = model._training_arrays()
+    # Not `_training_arrays()`: on MixedLogit it re-preprocesses and resets these attributes.
+    X, F, y = getattr(model, model._X_data_name), model.F, model.y
     np.testing.assert_array_equal(X, snapshot["X"])
     if snapshot["F"] is None:
         assert F is None
