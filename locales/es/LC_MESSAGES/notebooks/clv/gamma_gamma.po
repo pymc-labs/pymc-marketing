@@ -22,7 +22,7 @@ msgstr ""
 
 #: ../source/notebooks/clv/gamma_gamma.ipynb:10004
 #: 1edc97b5e5f14dca9e95227137c70bd7
-msgid "Gamma-gamma Model"
+msgid "Gamma-Gamma Model"
 msgstr "Modelo gamma-gamma"
 
 #: ../source/notebooks/clv/gamma_gamma.ipynb:10006

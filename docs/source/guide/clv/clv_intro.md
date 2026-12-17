@@ -30,6 +30,16 @@ Unfortunately, not all customer relationships last forever.  The second componen
 
 By combining the purchasing behavior of each customer with the expected period over which such purchases will be made, we arrive at an estimate of the total revenue expected from each customer.
 
+### Likelihood convention for continuous BTYD models
+
+For the continuous-time Buy-Till-You-Die (BTYD) distributions (`BetaGeoNBD`, `ModifiedBetaGeoNBD`, and `ParetoNBD`), `logp` follows the Fader, Hardie, and Lee (2005) convention used by `lifetimes` and the Bruce Hardie reference spreadsheets. It relates to the joint density of recency and frequency by
+
+$$
+P(X = x) = \int_0^T \exp(\log p(t_x, x)) \, \frac{t_x^{x-1}}{\Gamma(x)} \, dt_x.
+$$
+
+In particular, `exp(logp)` is not itself a density over recency: it is the joint density divided by the data-dependent factor $t_x^{x-1} / \Gamma(x)$. Because this factor depends only on the observed data and not on the model parameters, inference, predictions, and model comparisons within the BTYD family are unaffected. However, `exp(logp)` should not be integrated over recency directly (for example, in density-level posterior predictive checks) without multiplying by that factor.
+
 ## Putting it all together
 
 To see how all these different components come together, you can review the {ref}`CLV Quickstart <clv_quickstart>` or one of {ref}`specific CLV models <howto>` available within PyMC-Marketing.
