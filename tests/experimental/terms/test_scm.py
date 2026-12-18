@@ -576,10 +576,10 @@ def test_prediction_requires_requested_variables_to_exist(
     conditioning: tuple[SCM, xr.Dataset],
 ) -> None:
     scm, future = conditioning
-    with pytest.raises(ValueError, match="prediction variable"):
-        scm.sample_posterior_predictive(
-            future, var_names="misspelled_output", **PREDICT_KWARGS
-        )
+    with pytest.raises(
+        ValueError, match=r"prediction variable 'saless'.*Did you mean 'sales'"
+    ):
+        scm.sample_posterior_predictive(future, var_names="saless", **PREDICT_KWARGS)
 
 
 def test_prediction_cannot_resample_a_missing_fitted_parameter(
@@ -596,6 +596,54 @@ def test_prediction_cannot_resample_a_missing_fitted_parameter(
     xr.testing.assert_identical(
         shared_slope.idata["posterior"].to_dataset(), posterior_before
     )
+
+
+def test_validation_and_invalid_sampling_arguments_preserve_existing_fit(multi_target):
+    scm, train, future = multi_target
+    model, idata = scm.model, scm.idata
+    expected = _forecast_mean(scm, future)
+    with model:
+        scm.validate(train)
+        scm.validate_prediction(future, var_names="sales_mean")
+    with pytest.raises(ValueError, match="missing observations 'sales'"):
+        scm.validate(train.drop_vars("sales"))
+    with pytest.raises(ValueError, match=r"labels for 'channel'.*radio.*other"):
+        scm.validate_prediction(future.assign_coords(channel=["tv", "other"]))
+    for kwargs in ({"model": None}, {"return_inferencedata": False}):
+        with pytest.raises(ValueError, match="fit manages"):
+            scm.fit(train, **kwargs)
+    assert scm.model is model
+    assert scm.idata is idata
+    xr.testing.assert_equal(_forecast_mean(scm, future), expected)
+
+
+def test_validation_distinguishes_held_observations_from_inputs(conditioning):
+    scm, future = conditioning
+    held = future.drop_vars("tv")
+    scm.validate_prediction(held, condition_on=["search"])
+    with pytest.raises(ValueError, match="Required data variable 'tv'"):
+        scm.validate_prediction(held)
+    with pytest.raises(ValueError, match=r"observed equation 'searc'.*'search'"):
+        scm.validate_prediction(held, condition_on=["searc"])
+
+
+def test_duplicate_observation_warning_distinguishes_sharing_from_reuse():
+    first = Equation(name="first", observed="y", mu=0.0)
+    second = Equation(name="second", observed="y", mu=first)
+    with pytest.warns(
+        UserWarning, match=r"first.*second.*share observations 'y'"
+    ) as caught:
+        scm = SCM(first, first, second)
+    assert len(caught) == 1
+    assert scm.outputs == ("first", "second")
+    scm.build_model(xr.Dataset({"y": 2.0}))
+    with pytest.raises(ValueError, match=r"Ambiguous observation 'y'.*first.*second"):
+        scm.graph(condition_on=["y"])
+
+
+def test_saving_without_a_fit_reports_the_operation(tmp_path):
+    with pytest.raises(RuntimeError, match="fit before saving"):
+        SCM(Equation(observed="y", mu=1.0)).save(tmp_path / "model.zarr")
 
 
 def test_scm_rejects_invalid_equation_sets():

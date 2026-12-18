@@ -130,7 +130,7 @@ def _data_dependencies(terms: Mapping[str, Any], scm: SCM | None = None) -> set[
     """Find every declared input and, when fitted, inputs hidden behind named references."""
     context = None
     if scm is not None:
-        scm._check_fitted()
+        scm._check_fitted("binding deterministic terms")
         context = cast(BuildContext, scm._context)
     required: set[str] = set()
     for node in walk(
@@ -1231,7 +1231,7 @@ def _bind_terms(
     carryover: int | xr.Dataset = 0,
 ) -> _Evaluator:
     """Reuse fitted term provenance, freeze the joint posterior, and bind only selected inputs."""
-    scm._check_fitted()
+    scm._check_fitted("binding deterministic terms")
     fitted = cast(BuildContext, scm._context)
     admitted = tuple(walk(terms, stop=lambda node: id(node) in fitted.variables))
     if any(isinstance(node, Equation) for node in admitted):
