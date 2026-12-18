@@ -63,7 +63,13 @@ jobs:
       - name: Set up Python
         run: uv python install ${{ matrix.config.python-version }}
       - name: Set up environment
-        run: uv venv --python ${{ matrix.config.python-version }}
+        run: |
+          uv venv --python ${{ matrix.config.python-version }}
+          # The venv must be the python on PATH: the restore action
+          # hashes the versions the live interpreter imports, and an
+          # unactivated uv venv is invisible to plain `python`
+          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       # Install resolves fresh from PyPI so CI keeps testing latest
       # releases; the cache key below hashes the versions actually
       # installed, so the key follows the code that compiles
@@ -150,7 +156,13 @@ jobs:
       - name: Set up Python
         run: uv python install 3.14
       - name: Set up environment
-        run: uv venv --python 3.14
+        run: |
+          uv venv --python 3.14
+          # The venv must be the python on PATH: the restore action
+          # hashes the versions the live interpreter imports, and an
+          # unactivated uv venv is invisible to plain `python`
+          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Install package and dependencies
         run: |
           sudo apt-get install graphviz graphviz-dev
