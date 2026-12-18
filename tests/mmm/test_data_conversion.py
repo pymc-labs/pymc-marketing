@@ -836,11 +836,12 @@ class TestTzAwareDateColumn:
         with pytest.raises(ValueError, match="entirely NaN"):
             to_mmm_dataset(X, y=None, date_column="date", channel_columns=["channel_1"])
 
-    def test_all_nan_target_from_a_misaligned_series_raises(self):
-        # gh-3292: y indexed by dates X does not carry must not fit as zeros.
-        # The mismatch used to surface only downstream as a clamped all-zero
-        # target; now the conversion raises at the point the target lands in
-        # the dataset.
+    def test_all_nan_target_from_a_misaligned_series_keeps_values(self):
+        # gh-3292, positional case: a plain Series y keeps its values even
+        # when its index disagrees with the date column of X, because
+        # _to_mmm_target drops a non-MultiIndex Series index. The guard
+        # fires for the label-aligned input forms instead (the Dataset
+        # path above and the panel path below).
         X = pd.DataFrame(
             {
                 "date": pd.date_range("2025-01-01", periods=5, freq="W"),
@@ -853,7 +854,35 @@ class TestTzAwareDateColumn:
             name="target",
         )
         ds = to_mmm_dataset(X, y, date_column="date", channel_columns=["channel_1"])
-        # The conversion keeps the values and the caller-visible dates; the
-        # guard fires where the target is actually NaN (below, via the Dataset
-        # path). Sanity-check that this input still carries its values here.
+        # The conversion keeps the values and the caller-visible dates.
+        # Sanity-check that this input still carries its values here.
         assert np.allclose(ds["_target"].values, [10.0, 20.0, 30.0, 40.0, 50.0])
+
+    def test_all_nan_target_from_a_misaligned_panel_series_raises(self):
+        # gh-3292, panel case: y is a MultiIndex Series whose dates do not
+        # match the date column of X. The merge aligns by label and fills
+        # the target with NaN, which used to fit an all-zero grid silently;
+        # the conversion raises at the point the target lands in the
+        # dataset.
+        dates = pd.date_range("2025-01-01", periods=2, freq="W")
+        X = pd.DataFrame(
+            {
+                "date": list(dates) * 2,
+                "country": ["US", "US", "UK", "UK"],
+                "channel_1": [1.0, 2.0, 3.0, 4.0],
+            }
+        )
+        wrong_dates = pd.date_range("2030-01-01", periods=2, freq="W")
+        idx = pd.MultiIndex.from_tuples(
+            [(d, c) for d in wrong_dates for c in ["US", "UK"]],
+            names=["date", "country"],
+        )
+        y = pd.Series([10.0, 20.0, 30.0, 40.0], index=idx, name="sales")
+        with pytest.raises(ValueError, match="entirely NaN"):
+            to_mmm_dataset(
+                X,
+                y,
+                date_column="date",
+                dims=("country",),
+                channel_columns=["channel_1"],
+            )
