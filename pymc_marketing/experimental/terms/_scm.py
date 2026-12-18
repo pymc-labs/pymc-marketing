@@ -18,7 +18,7 @@ from __future__ import annotations
 import tempfile
 import warnings
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import get_close_matches
 from pathlib import Path
@@ -46,6 +46,7 @@ from pymc_marketing.terms._graph import (
     total_lookback,
     walk,
 )
+from pymc_marketing.terms.gp import GPDataTerm
 from pymc_marketing.version import __version__
 
 if TYPE_CHECKING:
@@ -100,6 +101,7 @@ class SCM:
     is scaled, centered, or expanded. Each parameter and input keeps its own
     dimensions, and equation outputs take the dimensions of their observations.
 
+    Predictors must have their fitted dimensions, in any order. A scalar cannot silently replace an array.
     Prediction may change the ``date`` axis. Every other fitted coordinate must keep
     exactly the same labels, in any order; coordinates used only by omitted outputs
     are restored from fitting. Temporal terms declare ``required_history`` as a
@@ -584,11 +586,20 @@ class SCM:
             resolved.append(matches[0])
         return tuple(dict.fromkeys(resolved))
 
-    def _prediction_data(self, data: xr.Dataset) -> xr.Dataset:
+    def _prediction_data(
+        self,
+        data: xr.Dataset,
+        required: Iterable[str],
+        *,
+        time_references: Iterable[str] = (),
+        observations: Sequence[str] = (),
+    ) -> xr.Dataset:
+        """Align labels and validate only the inputs read by this scenario, before concatenation."""
         if not isinstance(data, xr.Dataset):
             raise TypeError("Data must be an xarray.Dataset with labeled variables.")
-        if self._context is None:
+        if self._context is None or self._training_data is None:
             raise RuntimeError("Call fit before posterior prediction.")
+        training = self._training_data
         fitted = {
             dim: pd.Index(labels, name=dim, tupleize_cols=False)
             for dim, labels in self._context.model.coords.items()
@@ -617,6 +628,77 @@ class SCM:
                 )
             if not old.equals(new):
                 data = data.reindex({dim: old})
+
+        # A registered container can have a different name from the raw column.
+        # Always align on the declaration, never on a PyMC variable of the same name.
+        numeric = set(required)
+        updates: dict[str, xr.DataArray] = {}
+        for name in sorted(numeric.union(time_references)):
+            if name not in data:
+                raise ValueError(f"Required data variable {name!r} is missing.")
+            value = data[name]
+            # A new deterministic wrapper may introduce inputs not present at fit.
+            dims = (
+                training[name].dims if name in training else tuple(sorted(value.dims))
+            )
+            if set(value.dims) != set(dims):
+                raise ValueError(
+                    f"Input {name!r} must have fitted dimensions {dims}, got {value.dims}. "
+                    "Supply all fitted dimensions explicitly; inputs are not broadcast."
+                )
+            if value.dims != dims:
+                value = value.transpose(*dims)
+            if (
+                name not in numeric
+                and name in training
+                and training[name].dtype.kind == "M"
+            ):
+                if value.dtype.kind != "M" or np.isnat(value.values).any():
+                    raise ValueError(
+                        f"Time reference {name!r} needs finite datetime values."
+                    )
+            else:
+                validated = BuildContext._canonical_input(value, name)
+                # A discrete measurement can also be requested explicitly as a predictor.
+                # BuildContext floats its input view separately from the held observation.
+                if name not in observations:
+                    value = validated
+            if name in data.data_vars and (
+                value.dims != data[name].dims or value.dtype != data[name].dtype
+            ):
+                updates[name] = value
+        return data.assign(updates) if updates else data
+
+    def _prediction_inputs(
+        self, data: xr.Dataset, condition: Sequence[str]
+    ) -> xr.Dataset:
+        """Distinguish predictors, clock references and observations at held boundaries."""
+        held = {
+            key for key, binding in self._bindings.items() if binding.name in condition
+        }
+        nodes = tuple(walk(self._roots, stop=lambda node: id(node) in held))
+        data = self._prediction_data(
+            data,
+            _inspection._input_names(nodes),
+            time_references=(
+                node.var_name for node in nodes if isinstance(node, GPDataTerm)
+            ),
+            observations=tuple(cast(str, self._bindings[key].observed) for key in held),
+        )
+        for node in nodes:
+            if id(node) not in held:
+                continue
+            binding = self._bindings[id(node)]
+            name = cast(str, binding.observed)
+            if name not in data:
+                raise ValueError(
+                    f"Required observations {name!r} for equation {binding.name!r} are missing."
+                )
+            if set(data[name].dims) != set(binding.dims):
+                raise ValueError(
+                    f"Observation dimensions for {binding.name!r} must be {binding.dims}."
+                )
+            BuildContext._finite(data[name], name)
         return data
 
     def _required_history(self, condition_on: Sequence[str]) -> int:
@@ -776,7 +858,7 @@ class SCM:
     ) -> _Prediction:
         self._check_fitted("posterior prediction")
         condition = self._condition_names(condition_on)
-        data = self._prediction_data(data)
+        data = self._prediction_inputs(data, condition)
         history_length = 0
         if include_last_observations:
             data, history_length = self._with_history(data, condition)

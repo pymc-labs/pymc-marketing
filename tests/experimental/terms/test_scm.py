@@ -29,6 +29,7 @@ from scipy.stats import norm
 from pymc_marketing.experimental.terms import SCM
 from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
 from pymc_marketing.terms import Data, Dot, Equation, Intercept, Parameter, Transform
+from pymc_marketing.terms.gp import HSGPTerm
 
 SAMPLE_KWARGS = {
     "draws": 30,
@@ -282,7 +283,7 @@ def test_forecast_without_history_pads_with_zeros(multi_target):
         pytest.param(
             lambda future: future.rename(date="period"),
             ValueError,
-            "requires a date dimension",
+            "must have fitted dimensions",
             id="missing-date-dimension",
         ),
     ],
@@ -303,6 +304,80 @@ def test_forecast_rejects_inconsistent_future_data(
     assert scm.idata is fitted_idata
     xr.testing.assert_identical(future, future_before)
     xr.testing.assert_identical(scm.idata["posterior"].to_dataset(), posterior_before)
+
+
+@pytest.mark.parametrize("history", [False, True])
+@pytest.mark.parametrize(
+    ("replacement", "message"),
+    [
+        (2.0, "fitted dimensions"),
+        (("date", [1.0, 2.0, 3.0]), "fitted dimensions"),
+        (("product", [2.0, 3.0]), "fitted dimensions"),
+        (
+            (
+                ("date", "product"),
+                np.full((len(FUTURE_DATES), len(PRODUCTS)), 2**53 + 1, dtype="int64"),
+            ),
+            "exact float64 conversion",
+        ),
+    ],
+)
+def test_forecast_does_not_broadcast_or_round_inputs(
+    multi_target, history, replacement, message
+):
+    scm, _, future = multi_target
+    invalid = future.assign(price=replacement)
+    before = invalid.copy(deep=True)
+    for operation in (scm.validate_prediction, scm.sample_posterior_predictive):
+        with pytest.raises(ValueError, match=rf"'price'.*{message}"):
+            operation(invalid, include_last_observations=history)
+    xr.testing.assert_identical(invalid, before)
+
+
+def test_undated_predictors_keep_fitted_axes_and_do_not_mutate_the_caller():
+    train = xr.Dataset(
+        {
+            "dose": (("unit", "factor"), [[1, 2], [3, 4], [5, 6]]),
+            "reading": ("unit", [3.0, 7.0, 11.0]),
+        },
+        coords={"unit": ["one", "two", "three"], "factor": ["a", "b"]},
+    )
+    mean = (Data("dose").sum("factor") * Parameter("slope")).named("mean_response")
+    scm = SCM(Equation(observed="reading", mu=mean))
+    scm.fit(train, **SAMPLE_KWARGS)
+    future = (
+        train[["dose"]].transpose("factor", "unit").isel(unit=slice(None, None, -1))
+    )
+    before = future.copy(deep=True)
+    forecast = scm.sample_posterior_predictive(
+        future, var_names="mean_response", **PREDICT_KWARGS
+    )
+    expected = scm.idata.posterior.slope * train.dose.sum("factor")
+    xr.testing.assert_allclose(forecast.mean_response, expected)
+    xr.testing.assert_identical(future, before)
+    with pytest.raises(ValueError, match=r"'dose'.*fitted dimensions"):
+        scm.validate_prediction(future.isel(unit=0, drop=True))
+
+
+@pytest.mark.parametrize(
+    "clock", [np.arange(12), pd.date_range("2026-01-01", periods=12)]
+)
+def test_gp_reference_keeps_its_kind_on_an_arbitrary_axis(clock):
+    train = xr.Dataset(
+        {
+            "clock": ("session", clock),
+            "reading": ("session", np.sin(np.arange(12) / 3)),
+        },
+        coords={"session": list("ABCDEFGHIJKL")},
+    )
+    mean = HSGPTerm(var_name="clock", name="trend", m=5, L=20.0)
+    scm = SCM(Equation(observed="reading", mu=mean))
+    scm.fit(train, **SAMPLE_KWARGS)
+    scm.validate_prediction(train[["clock"]])
+    with pytest.raises(ValueError, match=r"'clock'.*fitted dimensions"):
+        scm.validate_prediction(train.assign(clock=0))
+    with pytest.raises(ValueError, match=r"'clock'.*finite"):
+        scm.validate_prediction(train.assign(clock=("session", np.full(12, np.nan))))
 
 
 def test_build_model_requires_every_observation_variable():
@@ -625,6 +700,40 @@ def test_validation_distinguishes_held_observations_from_inputs(conditioning):
         scm.validate_prediction(held)
     with pytest.raises(ValueError, match=r"observed equation 'searc'.*'search'"):
         scm.validate_prediction(held, condition_on=["searc"])
+
+
+def test_held_values_keep_their_own_schema_not_the_inactive_predictor_schema(
+    conditioning,
+):
+    scm, future = conditioning
+    held = future.assign(tv=np.nan, search=future.search.astype("int64"))
+    prediction = scm.sample_posterior_predictive(
+        held, condition_on=["search"], **PREDICT_KWARGS
+    )
+    assert prediction.search.dtype.kind in "iu"
+    np.testing.assert_array_equal(prediction.search.isel(chain=0, draw=0), held.search)
+    with pytest.raises(ValueError, match=r"Observation dimensions for 'search'"):
+        scm.validate_prediction(held.assign(search=2), condition_on=["search"])
+
+
+def test_explicit_predictor_does_not_convert_a_held_discrete_observation():
+    data = xr.Dataset(
+        {"n": ("unit", [1, 3]), "reading": ("unit", [2.0, 6.0])},
+        coords={"unit": ["left", "right"]},
+    )
+    count = Equation(name="count", observed="n", likelihood=Prior("Poisson", mu=2))
+    mean = (Parameter("slope") * Data("n")).named("expected")
+    scm = SCM(count, Equation(observed="reading", mu=mean))
+    scm.fit(data, **SAMPLE_KWARGS)
+    result = scm.sample_posterior_predictive(
+        data[["n"]],
+        var_names=["count", "expected"],
+        condition_on=["count"],
+        **PREDICT_KWARGS,
+    )
+    assert result["count"].dtype.kind in "iu"
+    np.testing.assert_array_equal(result["count"].isel(chain=0, draw=0), data.n)
+    xr.testing.assert_allclose(result.expected, scm.idata.posterior.slope * data.n)
 
 
 def test_duplicate_observation_warning_distinguishes_sharing_from_reuse():
