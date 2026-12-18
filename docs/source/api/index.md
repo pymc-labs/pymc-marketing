@@ -93,6 +93,7 @@ future = train[["dose"]] * 1.1
 mean = (Parameter("slope") * Data("dose")).named("mean_response")
 scm = SCM(Equation(observed="response", mu=mean))
 print(scm.describe())
+scm.check_serializable()  # check the equation recipe before spending time sampling
 scm.validate(train)  # dose and response indexed by subject
 scm.fit(train)
 scm.validate_prediction(future, var_names="mean_response")
