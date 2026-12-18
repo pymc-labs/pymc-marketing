@@ -22,7 +22,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from pymc_marketing.terms import Data, Dot, Equation, ModelTerm, Named, Parameter
-from pymc_marketing.terms._graph import Binding, _symbolic_children, walk
+from pymc_marketing.terms._graph import Binding, walk
 
 if TYPE_CHECKING:
     import pymc as pm
@@ -145,20 +145,19 @@ def _names_summary(names: Iterable[str]) -> str:
     return ", ".join(names) or "(none)"
 
 
-def _shared_names(
-    roots: tuple[Equation, ...],
-    nodes: tuple[object, ...],
-    bindings: Mapping[int, Binding],
-) -> Iterable[str]:
-    # Count references rather than equal values: one object can serve multiple parents.
-    uses = Counter(map(id, roots))
-    uses.update(id(child) for node in nodes for child in _symbolic_children(node))
+def _shared_names(scm: SCM, nodes: tuple[object, ...]) -> Iterable[str]:
+    # Count effective uses by identity, including those reached through Ref.
+    dependencies = scm._dependencies()
+    uses = Counter(map(id, scm.equations))
+    uses.update(id(child) for node in nodes for child in dependencies.children(node))
     for node in nodes:
         if isinstance(node, ModelTerm) and uses[id(node)] > 1:
             if isinstance(node, Data):
                 yield f"Data({node.var_name!r})"
             else:
-                yield _term_name(node, bindings.get(id(node))) or type(node).__name__
+                yield (
+                    _term_name(node, scm._bindings.get(id(node))) or type(node).__name__
+                )
 
 
 def describe(scm: SCM) -> str:
@@ -178,7 +177,7 @@ def describe(scm: SCM) -> str:
         f"Outputs: {_names_summary(scm.outputs)}",
         f"Parameters: {_names_summary(_parameter_names(nodes, model))}",
         f"Deterministics: {_names_summary(_deterministic_names(nodes, model))}",
-        f"Shared terms: {_names_summary(_shared_names(roots, nodes, bindings))}",
+        f"Shared terms: {_names_summary(_shared_names(scm, nodes))}",
         f"Required history: {history}",
         "Equations:",
     ]
