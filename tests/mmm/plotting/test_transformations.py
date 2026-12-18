@@ -504,6 +504,29 @@ class TestSaturationCurvesDims:
         )
         assert axes.size == 4  # 2 channels x 2 countries
 
+    def test_plotted_x_max_matches_channel_scale(
+        self, panel_plots, panel_data, panel_curve
+    ):
+        """The rendered x axis is spend: its max is channel_scale per (country, channel).
+
+        The curves carry scaled x (0 to 1); the visuals multiply by
+        channel_scale, so a regression to x scaled twice (or not at all)
+        shows up here.
+        """
+        channel_scale = panel_data.get_channel_scale()
+        _, axes = panel_plots.saturation_curves(
+            curves=panel_curve,
+            dims={"country": "US"},
+            n_samples=0,
+            apply_cost_per_unit=False,
+        )
+        expected = sorted(float(v) for v in channel_scale.sel(country="US").values)
+        x_maxes = [
+            max(np.nanmax(line.get_xdata()) for line in ax.get_lines())
+            for ax in axes.flat
+        ]
+        np.testing.assert_allclose(sorted(x_maxes), expected)
+
 
 class TestSaturationCurvesDimsInvalid:
     def test_invalid_dim_key_raises(self, panel_plots, panel_curve):

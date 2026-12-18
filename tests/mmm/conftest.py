@@ -39,6 +39,7 @@ from pymc_marketing.mmm.components.saturation import SaturationTransformation
 from pymc_marketing.mmm.linear_trend import LinearTrend
 from pymc_marketing.mmm.media_transformation import MediaTransformation
 from pymc_marketing.mmm.mmm import MMM
+from pymc_marketing.mmm.scaling import DataDerivedScaling, Scaling
 from pymc_marketing.mmm.transformers import (
     ConvMode,
     geometric_adstock,
@@ -630,6 +631,42 @@ def panel_fitted_mmm(panel_mmm_data):
         adstock=adstock,
         saturation=saturation,
         yearly_seasonality=2,
+    )
+
+    mock_fit(mmm, X, y)
+
+    return mmm
+
+
+@pytest.fixture
+def geo_channel_scale_fitted_mmm(panel_mmm_data):
+    """Panel MMM whose ``channel_scale`` keeps the panel dimension.
+
+    ``Scaling(channel=DataDerivedScaling(method="max", dims=()))`` reduces
+    channel data over ``date`` only, so ``channel_scale`` is
+    ``(country, channel)`` — the multi-dim scale path. The saturation priors
+    below carry ``channel`` only, so the sampled curve has no ``country``
+    dimension and ``sample_saturation_curve`` has to broadcast it in.
+    """
+    X = panel_mmm_data["X"].copy()
+    y = panel_mmm_data["y"]
+
+    channel_columns = X.columns[X.columns.str.startswith("channel_")]
+    for col in channel_columns:
+        X[col] = X[col].astype(np.float64)
+
+    mmm = MMM(
+        channel_columns=["channel_1", "channel_2"],
+        date_column="date",
+        target_column="target",
+        dims=("country",),
+        control_columns=None,
+        adstock=GeometricAdstock(l_max=10),
+        saturation=LogisticSaturation(),
+        scaling=Scaling(
+            target=DataDerivedScaling(method="max", dims=("country",)),
+            channel=DataDerivedScaling(method="max", dims=()),
+        ),
     )
 
     mock_fit(mmm, X, y)
