@@ -38,7 +38,7 @@ jobs:
           filters: |
             code:
               - ".github/workflows/test.yml"
-              - ".github/actions/**"
+              - ".github/workflows/actions.lock"
               - "pyproject.toml"
               - "tests/**"
               - "data/**"
