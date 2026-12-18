@@ -4383,6 +4383,12 @@ class MMM(RegressionModelBuilder):
             channel's original domain. Y-values are in original scale when
             ``original_scale=True``, otherwise in scaled space.
 
+            With a scalar channel scale (channels scaled away entirely), the
+            index is not attached and ``x`` stays in scaled space. The index
+            cannot be cast to a pandas index: call
+            :func:`~pymc_marketing.mmm.original_scale_index.restore_pandas_indexes`
+            before ``to_dataframe``, ``to_series`` or other pandas exports.
+
         Raises
         ------
         ValueError
@@ -4489,20 +4495,43 @@ class MMM(RegressionModelBuilder):
 
         # Convert to original scale if requested
         if original_scale:
-            target_scale = MMMIDataWrapper(idata).get_target_scale()
+            # Build the wrapper once for both scale lookups.
+            data = MMMIDataWrapper(idata)
+            target_scale = data.get_target_scale()
             curve = curve * target_scale
 
             # Attach OriginalScaleIndex so that .sel(dim=...) automatically
             # replaces "x" with original-domain values once all scale dims are
             # resolved. channel_scale may be 1-D ("channel",) for simple models
             # or multi-D ("country", "channel") for panel models — the index
-            # handles both via xarray broadcasting.
-            channel_scale = MMMIDataWrapper(idata).get_channel_scale()
+            # handles both via xarray broadcasting. With a scalar
+            # channel_scale (channels scaled away entirely, e.g.
+            # dims=("country", "channel")), x stays in scaled space and no
+            # index is attached.
+            channel_scale = data.get_channel_scale()
             if channel_scale.ndim > 0:
                 scale_dims = list(channel_scale.dims)
                 managed = ["x", *scale_dims]
-                drop_dims = [d for d in managed if d in curve.coords]
-                curve = curve.drop_indexes(drop_dims).set_xindex(
+                curve_dims = list(curve.dims)
+                # Broadcast so every scale dimension of channel_scale exists
+                # on the curve: a panel model with pooled target scaling and
+                # per-country channel scaling has a curve without the panel
+                # dim, and set_xindex needs a coordinate for each managed name.
+                curve = curve.broadcast_like(channel_scale)
+                # broadcast_like reorders dims to the broadcast shape; restore
+                # the documented order, placing any newly broadcast scale dims
+                # ahead of "channel".
+                target_dims = list(curve_dims)
+                insert_at = (
+                    target_dims.index(Dim.CHANNEL)
+                    if Dim.CHANNEL in target_dims
+                    else len(target_dims)
+                )
+                target_dims[insert_at:insert_at] = [
+                    d for d in scale_dims if d not in target_dims
+                ]
+                curve = curve.transpose(*target_dims)
+                curve = curve.drop_indexes(managed).set_xindex(
                     managed, OriginalScaleIndex, channel_scale=channel_scale
                 )
 

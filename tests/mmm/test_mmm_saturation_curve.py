@@ -255,7 +255,10 @@ def test_sample_saturation_curve_x_coords_scaled_when_original_scale_false(
     assert not isinstance(curves.xindexes.get("channel"), OriginalScaleIndex)
 
 
-@pytest.mark.parametrize("fitted_mmm", ["simple_fitted_mmm", "panel_fitted_mmm"])
+@pytest.mark.parametrize(
+    "fitted_mmm",
+    ["simple_fitted_mmm", "panel_fitted_mmm", "geo_channel_scale_fitted_mmm"],
+)
 def test_sample_saturation_curve_original_scale_attaches_original_scale_index(
     fitted_mmm, request
 ):
@@ -280,6 +283,30 @@ def test_sample_saturation_curve_sel_channel_gives_original_domain_x(
         assert float(ch_curve.coords["x"].values[-1]) == pytest.approx(scale * 1.0)
         # x[0] should be 0.0
         assert float(ch_curve.coords["x"].values[0]) == pytest.approx(0.0)
+
+
+def test_sample_saturation_curve_geo_channel_scale_multi_dim(
+    geo_channel_scale_fitted_mmm,
+):
+    """Test the multi-dim channel_scale path end to end.
+
+    The fixture keeps ``country`` on ``channel_scale`` while its saturation
+    priors are channel-only, so the curve starts without the ``country``
+    dimension. The default call must broadcast it in instead of raising, and
+    ``x[-1]`` must equal the per-(country, channel) scale for every pair.
+    """
+    mmm = geo_channel_scale_fitted_mmm
+    curve = mmm.sample_saturation_curve(original_scale=True)
+    channel_scale = mmm.data.get_channel_scale()
+
+    assert channel_scale.dims == ("country", "channel")
+    assert isinstance(curve.xindexes["channel"], OriginalScaleIndex)
+    for country in channel_scale.coords["country"].values:
+        for ch in channel_scale.coords["channel"].values:
+            ch_curve = curve.sel(country=country, channel=ch)
+            scale = float(channel_scale.sel(country=country, channel=ch))
+            assert float(ch_curve.coords["x"].values[-1]) == pytest.approx(scale)
+            assert float(ch_curve.coords["x"].values[0]) == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize("fitted_mmm", ["simple_fitted_mmm", "panel_fitted_mmm"])
