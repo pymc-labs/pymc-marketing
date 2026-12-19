@@ -14,7 +14,7 @@
 """Media transformation functions for Marketing Mix Models."""
 
 from enum import StrEnum
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import numpy as np
 import pytensor.tensor as pt
@@ -24,6 +24,7 @@ from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.mmm.dims import XTensorLike
+from pymc_marketing.mmm.fused_ops import fused_geometric_adstock
 
 
 class ConvMode(StrEnum):
@@ -238,6 +239,7 @@ def geometric_adstock(
     dim: str,
     normalize: bool = False,
     mode: ConvMode = ConvMode.After,
+    fused: bool = False,
 ) -> XTensorVariable:
     R"""Geometric adstock transformation.
 
@@ -298,6 +300,10 @@ def geometric_adstock(
             similar to the wow factor.
         - ConvMode.Overlap: Applies the convolution with both "Pull-Forward" and "Pull-Backward" effects,
             where the effect overlaps with both preceding and succeeding elements.
+    fused : bool, by default False
+        If ``True``, evaluate via :class:`~pymc_marketing.mmm.fused_ops.FusedGeometricAdstockOp`
+        (single-pass Numba-lowered kernel with analytic reverse-mode VJP) instead
+        of materializing lag powers, padding, and ``convolve1d``.
 
     Returns
     -------
@@ -310,6 +316,19 @@ def geometric_adstock(
        with carryover and shape effects." (2017).
 
     """
+    if fused:
+        return cast(
+            XTensorVariable,
+            fused_geometric_adstock(
+                x,
+                alpha=alpha,
+                l_max=l_max,
+                dim=dim,
+                normalize=normalize,
+                mode=mode,
+            ),
+        )
+
     kernel_dim = f"{dim}_kernel"
     x = as_xtensor(x)
     alpha = _check_alpha(as_xtensor(alpha))

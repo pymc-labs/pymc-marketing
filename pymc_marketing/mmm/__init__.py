@@ -58,6 +58,10 @@ from pymc_marketing.mmm.fourier import (
     WindowedYearlyFourier,
     YearlyFourier,
 )
+from pymc_marketing.mmm.fused_ops import (
+    FusedGeometricAdstockOp,
+    fused_geometric_adstock,
+)
 from pymc_marketing.mmm.hsgp import (
     HSGP,
     CovFunc,
@@ -132,6 +136,7 @@ __all__ = [
     "EstimandLabel",
     "FancyLinearRegression",
     "FixedScaling",
+    "FusedGeometricAdstockOp",
     "GeometricAdstock",
     "HSGPPeriodic",
     "HillSaturation",
@@ -183,6 +188,7 @@ __all__ = [
     "create_constrained_inverse_gamma_prior",
     "create_eta_prior",
     "create_m_and_L_recommendations",
+    "fused_geometric_adstock",
     "lift_test_design",
     "merge_inference_data",
     "merge_models_and_idata",

@@ -539,6 +539,47 @@ class GeometricAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
 
     """
 
+    @validate_call
+    def __init__(
+        self,
+        l_max: int = Field(
+            ..., gt=0, description="Maximum lag for the adstock transformation."
+        ),
+        normalize: bool = Field(
+            True, description="Whether to normalize the adstock values."
+        ),
+        mode: ConvMode = Field(ConvMode.After, description="Convolution mode."),
+        priors: dict[str, SupportedPrior] | None = Field(
+            default=None, description="Priors for the parameters."
+        ),
+        prefix: str | None = Field(None, description="Prefix for the parameters."),
+        parametrization: Literal["alpha", "halflife"] | None = Field(
+            None, description="Whether to parametrize the decay by alpha or half-life."
+        ),
+        fused: bool = Field(
+            False,
+            description=(
+                "Whether to evaluate using the Numba-lowered FusedGeometricAdstockOp."
+            ),
+        ),
+    ) -> None:
+        self.fused = fused
+        super().__init__(
+            l_max=l_max,
+            normalize=normalize,
+            mode=mode,
+            priors=priors,
+            prefix=prefix,
+            parametrization=parametrization,
+        )
+
+    def to_dict(self) -> dict:
+        """Convert the geometric adstock transformation to a dictionary."""
+        data = super().to_dict()
+        if self.fused:
+            data["fused"] = True
+        return data
+
     @staticmethod
     def _alpha_from_halflife(halflife):
         """Map a half-life onto the retention rate of the decay."""
@@ -553,6 +594,7 @@ class GeometricAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
             normalize=self.normalize,
             mode=self.mode,
             dim=dim,
+            fused=self.fused,
         )
 
     default_priors = {"alpha": Prior("Beta", alpha=1, beta=3)}
