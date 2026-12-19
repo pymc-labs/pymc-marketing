@@ -13,10 +13,11 @@
 #   limitations under the License.
 """Snapshotted inputs for forward prediction, evaluation and optimization."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import xarray as xr
 
+from pymc_marketing.experimental.terms._interventions import Assignment, snapshot
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms._data import validate_dataset
 
@@ -75,8 +76,15 @@ class Scenario:
     continuation : xarray.Dataset, optional
         Subsequent dated inputs. These rows are fixed and included in the result, but never allocated.
     condition_on : sequence of str, default ()
-        Observed equation or observation names. Their supplied measurements replace generation
-        in this window only; this does not update posterior draws.
+        Observed equation or observation names.
+        Use supplied measurements instead of generating them, without updating posterior draws.
+    interventions : mapping of str to scalar or xarray.DataArray, optional
+        Replace each named equation's mechanism with an explicit value or a policy evaluated by the caller.
+        Scalars require scalar equations.
+        Arrays must label all target dimensions, including any continuation dates but not history.
+        A dated replacement with history requires the measured prefix in ``history``.
+        Use the equation or ``Ref`` to read a replacement, not a raw observation column.
+        This does not identify a causal effect or infer and reuse factual noise.
 
     Notes
     -----
@@ -92,8 +100,10 @@ class Scenario:
         history: xr.Dataset | None = None,
         continuation: xr.Dataset | None = None,
         condition_on: Sequence[str] = (),
+        interventions: Mapping[str, Assignment] | None = None,
     ) -> None:
         data = validate_dataset(data)
+        self._interventions = snapshot(interventions)
         self._vary = None if vary is None else _names(vary, "vary")
         self._condition_on = _names(condition_on, "condition_on")
         if self._vary is not None and (
@@ -147,3 +157,10 @@ class Scenario:
     def condition_on(self) -> tuple[str, ...]:
         """Return the selectors of observations held at supplied values."""
         return self._condition_on
+
+    @property
+    def interventions(self) -> dict[str, xr.DataArray]:
+        """Return independent copies of the structural assignments."""
+        return {
+            key: value.copy(deep=True) for key, value in self._interventions.items()
+        }

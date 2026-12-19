@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
 import numpy as np
@@ -27,6 +27,7 @@ from pytensor.graph.traversal import ancestors
 from pymc_marketing.experimental.terms import _inspection
 from pymc_marketing.experimental.terms._context import SCMContext
 from pymc_marketing.experimental.terms._dependencies import Dependencies
+from pymc_marketing.experimental.terms._interventions import Intervention
 from pymc_marketing.experimental.terms._latent import LatentStateSpace
 from pymc_marketing.experimental.terms._replay import frozen_names
 from pymc_marketing.names.mmm import Dim
@@ -61,6 +62,7 @@ class Selection:
         dependencies: Dependencies,
         outputs: list[str],
         condition: Sequence[str],
+        interventions: Mapping[str, Intervention] | None = None,
     ) -> None:
         self.dependencies = dependencies
         self.outputs = outputs
@@ -70,6 +72,11 @@ class Selection:
         }
         self.held = {
             key for key, binding in self.bindings.items() if binding.name in condition
+        }
+        self.assigned = {
+            key: interventions[binding.name]
+            for key, binding in self.bindings.items()
+            if interventions and binding.name in interventions
         }
         # An RV is not its producer (e.g. Dot's coefficient is not its linear predictor).
         # Trace leaves stop traversal before any data used only to set a prior.
@@ -93,6 +100,9 @@ class Selection:
         self.nodes = self._reachable()
         keys = {id(node) for node in self.nodes}
         self.held.intersection_update(keys)
+        self.assigned = {
+            key: value for key, value in self.assigned.items() if key in keys
+        }
         self.frozen = {key: name for key, name in self.frozen.items() if key in keys}
         self.owners = {
             name: owner
@@ -113,10 +123,16 @@ class Selection:
                             f"{node.name!r} is a fit-only artifact with no active prediction mechanism."
                         )
                     self.frozen[id(node)] = node.name
-        check_replayable(node for node in self.nodes if id(node) not in self.held)
+        check_replayable(
+            node
+            for node in self.nodes
+            if id(node) not in self.held and id(node) not in self.assigned
+        )
         active = tuple(node for node in self.nodes if not self.stopped(node))
         self.inputs = _inspection._input_names(active)
         self.time_references = _clocks(active)
+        for assignment in (interventions or {}).values():
+            assignment.check_inputs((*self.inputs, *self.time_references))
         self.observations = tuple(
             self.bindings[id(node)] for node in self.nodes if id(node) in self.held
         )
@@ -150,8 +166,12 @@ class Selection:
                 del self.frozen[key]
 
     def stopped(self, node: Any) -> bool:
-        """Held equations and frozen parameters do not execute their mechanisms."""
-        return id(node) in self.held or id(node) in self.frozen
+        """Do not execute a held, replaced or posterior-only mechanism."""
+        return (
+            id(node) in self.held
+            or id(node) in self.assigned
+            or id(node) in self.frozen
+        )
 
     @property
     def required_history(self) -> int:
@@ -224,7 +244,7 @@ class Selection:
     def validate_latents(self, data: xr.Dataset, training: xr.Dataset) -> None:
         """Reuse fixed latent draws only for the same upstream observations and inputs."""
         for node in self.nodes:
-            if not isinstance(node, Equation):
+            if not isinstance(node, Equation) or self.stopped(node):
                 continue
             binding = self.bindings[id(node)]
             if binding.observed is not None or Dim.DATE in binding.dims:
@@ -236,6 +256,10 @@ class Selection:
                 if parent is node or not isinstance(parent, Equation):
                     continue
                 source: Binding = self.bindings[id(parent)]
+                if id(parent) in self.assigned:
+                    raise ValueError(
+                        f"Cannot reuse latent {binding.name!r} after an intervention on parent {source.name!r}."
+                    )
                 if id(parent) in self.held:
                     inputs.add(cast(str, source.observed))
                 elif source.observed is not None or Dim.DATE in source.dims:
