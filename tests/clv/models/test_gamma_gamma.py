@@ -346,6 +346,11 @@ class TestGammaGammaModelIndividual(BaseTestGammaGammaModel):
             model = GammaGammaModelIndividual()
             model.build_model(data=data_invalid)
 
+    def test_empty_data_raises(self):
+        """No column needs unique values here, so the row count must not depend on it."""
+        with pytest.raises(ValueError, match="The input data has no rows"):
+            GammaGammaModelIndividual().build_model(data=self.individual_data.iloc[:0])
+
     @pytest.mark.parametrize("individual_transaction_value", [0.0, -10.0])
     def test_invalid_values(self, individual_transaction_value):
         data_invalid = pd.DataFrame(

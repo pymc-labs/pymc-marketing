@@ -19,6 +19,7 @@ that every supported backend gives the expected results, and the ``granularity``
 """
 
 import sys
+import warnings
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -1511,6 +1512,35 @@ class TestTimeUnit:
 
 
 class TestRegressions:
+    @pytest.mark.parametrize(
+        "last_purchase, time_unit, warns",
+        [
+            ("2015-09-01", "day", True),
+            ("2015-09-01", "week", False),
+            # Over 200 weeks: only daily units are checked.
+            ("2020-01-01", "week", False),
+        ],
+    )
+    def test_large_T_warns(self, to_backend, last_purchase, time_unit, warns):
+        """Over 200 days, fits diverge; a lazy result is not checked."""
+        df = pd.DataFrame(
+            {
+                "id": [1, 1, 2],
+                "date": pd.to_datetime(["2015-01-01", "2015-03-01", last_purchase]),
+            }
+        )
+        lazy = to_backend.backend_name in ("polars_lazy", "duckdb")
+        native = to_backend(df)
+        for function, args in [
+            (rfm_summary, ()),
+            (rfm_train_test_split, ("2015-08-15",)),
+        ]:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                function(native, "id", "date", *args, time_unit=time_unit)
+            large_T = [w for w in caught if "T reaches" in str(w.message)]
+            assert len(large_T) == (1 if warns and not lazy else 0), function.__name__
+
     def test_lazy_sql_input_does_not_need_pyarrow(self, monkeypatch, transaction_data):
         """PyArrow is no runtime dependency, but Narwhals collects SQL frames into it.
 
