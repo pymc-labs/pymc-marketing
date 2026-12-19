@@ -34,9 +34,14 @@ from pymc_marketing.data.idata.io import require_zarr
 from pymc_marketing.experimental.terms import _inspection, _visualize
 from pymc_marketing.experimental.terms._context import SCMContext
 from pymc_marketing.experimental.terms._dependencies import Dependencies
+from pymc_marketing.experimental.terms._history import (
+    check_report_window,
+    prediction_window,
+)
 from pymc_marketing.experimental.terms._latent import Marginalization
 from pymc_marketing.experimental.terms._selection import Selection
 from pymc_marketing.experimental.terms._serialize import checked_spec, spec_from_dict
+from pymc_marketing.experimental.terms._temporal import fitted_cadence, requires_cadence
 from pymc_marketing.names import Group
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms import ModelTerm
@@ -318,6 +323,11 @@ class SCM:
         model, context = self._new_model(
             data, dependencies, simulate_latents=simulate_latents
         )
+        if data.sizes.get(Dim.DATE, 0) >= 3 and any(
+            requires_cadence(node, context.variables.get(id(node)))
+            for node in dependencies.walk(self._roots)
+        ):
+            fitted_cadence(data)
         return data, model, context
 
     def validate(self, data: xr.Dataset) -> None:
@@ -740,58 +750,6 @@ class SCM:
         selection.validate_latents(data, cast(xr.Dataset, self._training_data))
         return data
 
-    def _with_history(self, data: xr.Dataset, required: int) -> tuple[xr.Dataset, int]:
-        if not required:
-            return data, 0
-        training = self._training_data
-        if training is None:
-            raise RuntimeError("Call fit before posterior prediction.")
-        if Dim.DATE not in training.dims or Dim.DATE not in data.dims:
-            raise ValueError(
-                "Temporal history requires a date dimension in training and prediction data."
-            )
-        old_dates = pd.DatetimeIndex(training[Dim.DATE].values)
-        new_dates = pd.DatetimeIndex(data[Dim.DATE].values)
-        if len(old_dates) < 2:
-            raise ValueError(
-                "At least two training dates are needed to infer a prediction cadence."
-            )
-        frequency = (
-            pd.infer_freq(old_dates)
-            if len(old_dates) >= 3
-            else old_dates[1] - old_dates[0]
-        )
-        if frequency is None:
-            raise ValueError(
-                "Temporal history requires regularly spaced training dates."
-            )
-        expected = pd.date_range(
-            old_dates[-1], periods=len(new_dates) + 1, freq=frequency
-        )[1:]
-        if not new_dates.equals(expected):
-            raise ValueError(
-                "With temporal history, prediction dates must immediately follow training at the fitted cadence. "
-                "Use include_last_observations=False for independent or in-sample scenarios."
-            )
-        count = min(required, len(old_dates))
-        history = training.isel(date=slice(-count, None))
-        history = history.drop_vars(
-            [
-                name
-                for name, value in history.data_vars.items()
-                if Dim.DATE not in value.dims
-            ]
-        )
-        combined = xr.concat(
-            [history, data],
-            dim=Dim.DATE,
-            data_vars="minimal",
-            coords="minimal",
-            compat="override",
-            join="exact",
-        )
-        return combined, count
-
     def prediction_template(
         self,
         *,
@@ -871,8 +829,10 @@ class SCM:
             Equation or observation names whose supplied observations are held fixed;
             every other observed equation is generated.
         include_last_observations : bool, default True
-            Prepend the training history required by reachable temporal terms and
-            drop those rows from the returned draws.
+            Prepend only the training history required by reachable temporal terms and drop it from returned draws.
+            Keep static inputs upstream of such terms at their fitted values.
+            Setting this to False drops the prefix but not the cadence requirement of temporal operations.
+            Other dated variables may use irregular dates.
         **kwargs : Any
             Arguments for ``pymc.sample_posterior_predictive`` such as ``random_seed``.
 
@@ -919,15 +879,17 @@ class SCM:
     ) -> _Prediction:
         selection = self._selection(var_names, condition_on)
         data = self._prediction_inputs(data, selection)
-        history_length = 0
-        if include_last_observations:
-            data, history_length = self._with_history(data, selection.required_history)
-        model, _ = self._new_model(
+        data, history_length = prediction_window(
+            cast(SCMContext, self._context), selection, data, include_last_observations
+        )
+        model, context = self._new_model(
             data,
             selection.dependencies,
             selection=selection,
             history_length=history_length,
         )
+        if history_length:
+            check_report_window(context, selection)
         resample = [
             binding.name
             for binding in selection.generated
