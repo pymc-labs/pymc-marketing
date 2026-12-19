@@ -88,6 +88,22 @@ Only outputs that use posterior draws acquire a `sample` dimension.
 Pass `history=` for measured preceding rows and `continuation=` for fixed subsequent rows; neither is added automatically.
 Historical rows are excluded from the result, and continuation rows are included.
 
+Use `Scenario` to share an explicit window across prediction, scoring and solving.
+The following example holds any other inputs fixed and does not infer a warm-up period from training:
+
+```python
+from pymc_marketing.experimental.terms import Scenario
+
+case = Scenario(initial, vary=["spend"])
+prediction = scm.sample_posterior_predictive(case, var_names="sales_media")
+scores = scm.compile(sales_media, case).evaluate(initial[["spend"]])
+```
+
+Pass `data=case` to `Problem` instead of `dates=`, `history=` and `carryover=`.
+For a lagged expression, supply `history=` and `continuation=` to `Scenario` if those rows belong in the analysis.
+When a selected expression depends on a stochastic equation, use `Scenario(..., condition_on=["name"])` to supply that equation's measurements instead of generating them.
+This removes its upstream input requirements without changing the posterior.
+
 ## Build once, evaluate, then solve
 
 `initial` is a labeled Dataset containing an initial spend array; `channel_caps` is a labeled channel DataArray, and `budget` and `weekly_cap` are in the same monetary units as spend.

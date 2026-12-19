@@ -1,0 +1,149 @@
+#   Copyright 2022 - 2026 The PyMC Labs Developers
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+"""Snapshotted inputs for forward prediction, evaluation and optimization."""
+
+from collections.abc import Sequence
+
+import xarray as xr
+
+from pymc_marketing.names.mmm import Dim
+from pymc_marketing.terms._data import validate_dataset
+
+
+def _names(names: Sequence[str], label: str) -> tuple[str, ...]:
+    if (
+        isinstance(names, str)
+        or not isinstance(names, Sequence)
+        or any(not isinstance(name, str) or not name for name in names)
+    ):
+        raise TypeError(f"{label} must be a sequence of input names.")
+    if len(set(names)) != len(names):
+        raise ValueError(f"{label} must name each input at most once.")
+    return tuple(names)
+
+
+def varying_inputs(required: set[str], vary: Sequence[str] | None) -> set[str]:
+    """Resolve roles before looking up fixed scenario values."""
+    if vary is None:
+        return required
+    varying = set(_names(vary, "vary"))
+    if unknown := varying - required:
+        raise ValueError(
+            f"Unknown varying inputs: {sorted(unknown)}. Available inputs: {sorted(required)}. "
+            "Held observations cannot vary."
+        )
+    return varying
+
+
+def active_data(data: xr.Dataset, names: set[str], clocks: set[str]) -> xr.Dataset:
+    """Keep active values and dimension labels, promoting any auxiliary GP clock."""
+    return xr.Dataset(
+        {
+            name: data[name].variable
+            for name in sorted((names | clocks).difference(data.dims))
+        },
+        coords={dim: data.coords[dim] for dim in data.dims if dim in data.coords},
+    )
+
+
+class Scenario:
+    """Share one labeled input window across prediction, scoring and optimization.
+
+    Parameters
+    ----------
+    data : xarray.Dataset
+        Values to predict or score, including fixed controls and observations to hold.
+        Every dimension has explicit labels. No particular dimension is required.
+    vary : sequence of str, optional
+        Selected raw inputs that each plan supplies or that an optimizer may change.
+        By default all active predictors vary, except held observations. Use ``()`` to fix all.
+        Prediction uses the actual values in ``data`` regardless of this choice.
+    history : xarray.Dataset, optional
+        Preceding dated inputs and any measured upstream equations needed for history.
+        These rows are fixed and excluded from the result. No training rows are added automatically.
+    continuation : xarray.Dataset, optional
+        Subsequent dated inputs. These rows are fixed and included in the result, but never allocated.
+    condition_on : sequence of str, default ()
+        Observed equation or observation names. Their supplied measurements replace generation
+        in this window only; this does not update posterior draws.
+
+    Notes
+    -----
+    The scenario owns its inputs. To change the window, construct another scenario.
+    Each consumer validates only the mechanisms it selects, including any cadence requirements.
+    """
+
+    def __init__(
+        self,
+        data: xr.Dataset,
+        *,
+        vary: Sequence[str] | None = None,
+        history: xr.Dataset | None = None,
+        continuation: xr.Dataset | None = None,
+        condition_on: Sequence[str] = (),
+    ) -> None:
+        data = validate_dataset(data)
+        self._vary = None if vary is None else _names(vary, "vary")
+        self._condition_on = _names(condition_on, "condition_on")
+        if self._vary is not None and (
+            missing := set(self._vary) - set(data.data_vars)
+        ):
+            raise ValueError(
+                f"Scenario data are missing varying inputs: {sorted(missing)}."
+            )
+        self._data = data.copy(deep=True).load()
+        self._history = self._window(history, before=True)
+        self._continuation = self._window(continuation, before=False)
+
+    def _window(self, window: xr.Dataset | None, *, before: bool) -> xr.Dataset | None:
+        if window is None:
+            return None
+        window = validate_dataset(window)
+        if Dim.DATE not in window.dims or Dim.DATE not in self._data.dims:
+            raise ValueError(
+                "History and continuation require a labeled date axis in both windows."
+            )
+        first, second = (window, self._data) if before else (self._data, window)
+        if first.get_index(Dim.DATE)[-1] >= second.get_index(Dim.DATE)[0]:
+            raise ValueError(
+                "History, scenario and continuation dates must be ordered and disjoint."
+            )
+        return window.copy(deep=True).load()
+
+    @property
+    def data(self) -> xr.Dataset:
+        """Return a detached copy of the base inputs."""
+        return self._data.copy(deep=True)
+
+    @property
+    def vary(self) -> tuple[str, ...] | None:
+        """Return explicit plan-input names, or None to infer them from the selection."""
+        return self._vary
+
+    @property
+    def history(self) -> xr.Dataset | None:
+        """Return a detached copy of the fixed, unscored prefix if supplied."""
+        return None if self._history is None else self._history.copy(deep=True)
+
+    @property
+    def continuation(self) -> xr.Dataset | None:
+        """Return a detached copy of the fixed, scored suffix if supplied."""
+        return (
+            None if self._continuation is None else self._continuation.copy(deep=True)
+        )
+
+    @property
+    def condition_on(self) -> tuple[str, ...]:
+        """Return the selectors of observations held at supplied values."""
+        return self._condition_on

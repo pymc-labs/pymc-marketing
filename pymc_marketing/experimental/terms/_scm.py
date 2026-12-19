@@ -40,15 +40,17 @@ from pymc_marketing.experimental.terms._dependencies import Dependencies
 from pymc_marketing.experimental.terms._evaluation import (
     Evaluator,
     _Term,
-    compile_terms,
+    bind_evaluation,
 )
 from pymc_marketing.experimental.terms._history import (
     check_report_window,
+    explicit_window,
     prediction_window,
 )
 from pymc_marketing.experimental.terms._integrity import logp_check, verify_artifact
 from pymc_marketing.experimental.terms._latent import Marginalization
 from pymc_marketing.experimental.terms._replay import frozen_names, replay_gp
+from pymc_marketing.experimental.terms._scenario import Scenario
 from pymc_marketing.experimental.terms._selection import Selection, check_replayable
 from pymc_marketing.experimental.terms._serialize import checked_spec, spec_from_dict
 from pymc_marketing.experimental.terms._storage import (
@@ -119,9 +121,9 @@ class SCM:
     integrates its states out with a Kalman filter, and ``sample_prior_predictive``
     draws them forward from the prior.
 
-    Data enter only through ``fit``, ``sample_prior_predictive``, and
-    ``sample_posterior_predictive`` as an ``xarray.Dataset`` whose every dimension
-    carries unique labels. ``Data(name)`` terms reference dataset variables; nothing
+    Each input is an ``xarray.Dataset`` whose dimensions carry unique labels.
+    Use a ``Scenario`` to share fixed inputs, held observations and optional windows.
+    ``Data(name)`` terms reference dataset variables; nothing
     is scaled, centered, or expanded. Each parameter and input keeps its own
     dimensions, and equation outputs take the dimensions of their observations.
 
@@ -317,6 +319,7 @@ class SCM:
         *,
         selection: Selection | None = None,
         history_length: int = 0,
+        history_equations: set[str] | None = None,
         simulate_latents: bool = False,
     ) -> tuple[pm.Model, SCMContext]:
         # A caller may already be inside a PyMC model, including this SCM's fitted one.
@@ -335,6 +338,7 @@ class SCM:
                 history_length=history_length,
             )
             if selection is not None:
+                context.history_equations = history_equations
                 fitted = cast(SCMContext, self._context)
                 context.bind_posterior(fitted, selection.frozen, selection.owners)
                 for node in selection.nodes:
@@ -491,7 +495,7 @@ class SCM:
     def compile(
         self,
         terms: _Term | Mapping[str, _Term],
-        data: xr.Dataset | None = None,
+        data: xr.Dataset | Scenario | None = None,
         *,
         dates: pd.DatetimeIndex | None = None,
         history: xr.Dataset | None = None,
@@ -505,8 +509,9 @@ class SCM:
         terms : term or mapping of str to term
             One deterministic expression (returned as ``term``), or a mapping of output names to expressions.
             Reuse fitted parameter objects or references to their registered names.
-        data : xarray.Dataset, optional
+        data : xarray.Dataset or Scenario, optional
             Labeled input values and dimensions, defaulting to training data.
+            A scenario supplies all roles and windows, including any observations to hold.
         dates : pandas.DatetimeIndex, optional
             Supply instead of ``data`` for another calendar using fitted input shapes.
             No calendar is needed for undated expressions.
@@ -523,14 +528,16 @@ class SCM:
         Evaluator
             A reusable evaluator. Neither history nor subsequent rows are added automatically.
         """
-        return compile_terms(
-            self,
-            terms,
-            data,
-            dates=dates,
-            history=history,
-            continuation=continuation,
-            vary=vary,
+        return Evaluator(
+            bind_evaluation(
+                self,
+                terms,
+                data,
+                dates=dates,
+                history=history,
+                continuation=continuation,
+                vary=vary,
+            )
         )
 
     def check_serializable(self) -> None:
@@ -709,7 +716,9 @@ class SCM:
                 f"The fitted model specification changed; call fit again before {operation}."
             )
 
-    def _condition_names(self, condition_on: Sequence[str]) -> tuple[str, ...]:
+    def _condition_names(
+        self, condition_on: Sequence[str], *, vary: Sequence[str] | None = None
+    ) -> tuple[str, ...]:
         if isinstance(condition_on, str) or not isinstance(condition_on, Sequence):
             raise TypeError(
                 "condition_on must be a sequence of equation or observation names."
@@ -740,6 +749,14 @@ class SCM:
                     "Use a unique equation name."
                 )
             resolved.append(matches[0])
+        if vary:
+            held = {
+                cast(str, binding.observed)
+                for binding in observed
+                if binding.name in resolved
+            }
+            if varying := held.intersection(vary):
+                raise ValueError(f"Held observations cannot vary: {sorted(varying)}.")
         return tuple(dict.fromkeys(resolved))
 
     def _prediction_data(
@@ -826,7 +843,11 @@ class SCM:
         return data.assign(updates) if updates else data
 
     def _selection(
-        self, var_names: str | Sequence[str] | None, condition_on: Sequence[str]
+        self,
+        var_names: str | Sequence[str] | None,
+        condition_on: Sequence[str],
+        *,
+        vary: Sequence[str] | None = None,
     ) -> Selection:
         """Resolve outputs and conditions before preparing any data or posterior arrays."""
         self._check_fitted("posterior prediction")
@@ -850,7 +871,7 @@ class SCM:
             fitted,
             self._dependencies(),
             list(dict.fromkeys(outputs)),
-            self._condition_names(condition_on),
+            self._condition_names(condition_on, vary=vary),
         )
 
     def _prediction_inputs(self, data: xr.Dataset, selection: Selection) -> xr.Dataset:
@@ -861,7 +882,13 @@ class SCM:
             time_references=selection.time_references,
             observations=tuple(cast(str, b.observed) for b in selection.observations),
         )
-        for binding in selection.observations:
+        self._validate_observations(data, selection.observations)
+        selection.validate_latents(data, cast(xr.Dataset, self._training_data))
+        return data
+
+    @staticmethod
+    def _validate_observations(data: xr.Dataset, bindings: Iterable[Binding]) -> None:
+        for binding in bindings:
             name = cast(str, binding.observed)
             if name not in data:
                 raise ValueError(
@@ -872,8 +899,6 @@ class SCM:
                     f"Observation dimensions for {binding.name!r} must be {binding.dims}."
                 )
             BuildContext._finite(data[name], name)
-        selection.validate_latents(data, cast(xr.Dataset, self._training_data))
-        return data
 
     def prediction_template(
         self,
@@ -908,24 +933,25 @@ class SCM:
 
     def validate_prediction(
         self,
-        data: xr.Dataset,
+        data: xr.Dataset | Scenario,
         *,
         var_names: str | Sequence[str] | None = None,
         condition_on: Sequence[str] = (),
-        include_last_observations: bool = True,
+        include_last_observations: bool | None = None,
     ) -> None:
         """Check forecast inputs and posterior availability without sampling or replacing the fit.
 
         Parameters
         ----------
-        data : xarray.Dataset
+        data : xarray.Dataset or Scenario
             Labeled prediction inputs as for ``sample_posterior_predictive``.
         var_names : str or sequence of str, optional
             Requested variables. Defaults to the root equations.
         condition_on : sequence of str, default ()
             Observed equations to hold at supplied values.
-        include_last_observations : bool, default True
-            Use measured history where required by a temporal dependency.
+        include_last_observations : bool, optional
+            Use measured history where required by a temporal dependency (default for datasets).
+            Omit for a scenario, which supplies its own windows.
         """
         self._prepare_prediction(
             data, var_names, condition_on, include_last_observations
@@ -933,19 +959,20 @@ class SCM:
 
     def sample_posterior_predictive(
         self,
-        data: xr.Dataset,
+        data: xr.Dataset | Scenario,
         *,
         var_names: str | Sequence[str] | None = None,
         condition_on: Sequence[str] = (),
-        include_last_observations: bool = True,
+        include_last_observations: bool | None = None,
         **kwargs: Any,
     ) -> xr.Dataset:
         """Forward-simulate the fitted equations on explicit inputs.
 
         Parameters
         ----------
-        data : xarray.Dataset
+        data : xarray.Dataset or Scenario
             Prediction inputs. Observation variables of generated equations may be omitted.
+            A scenario supplies the conditions and any fixed windows; only the base and continuation are reported.
         var_names : str or sequence of str, optional
             Model variables to return, including deterministics. Defaults to the root equations.
             Only the inputs and upstream mechanisms required by these variables are evaluated.
@@ -953,8 +980,9 @@ class SCM:
         condition_on : sequence of str, default ()
             Equation or observation names whose supplied observations are held fixed;
             every other observed equation is generated.
-        include_last_observations : bool, default True
-            Prepend only the training history required by reachable temporal terms and drop it from returned draws.
+        include_last_observations : bool, optional
+            For datasets, prepend only the training history required by reachable temporal terms by default.
+            Omit for a scenario. Historical rows are excluded from returned draws.
             Keep static inputs upstream of such terms at their fitted values.
             Setting this to False drops the prefix but not the cadence requirement of temporal operations.
             Other dated variables may use irregular dates.
@@ -997,21 +1025,41 @@ class SCM:
 
     def _prepare_prediction(
         self,
-        data: xr.Dataset,
+        data: xr.Dataset | Scenario,
         var_names: str | Sequence[str] | None,
         condition_on: Sequence[str],
-        include_last_observations: bool,
+        include_last_observations: bool | None,
     ) -> _Prediction:
-        selection = self._selection(var_names, condition_on)
-        data = self._prediction_inputs(data, selection)
-        data, history_length = prediction_window(
-            cast(SCMContext, self._context), selection, data, include_last_observations
-        )
+        history_equations = None
+        fitted = cast(SCMContext, self._context)
+        if isinstance(data, Scenario):
+            if condition_on or include_last_observations is not None:
+                raise ValueError(
+                    "A Scenario already defines condition_on and history. "
+                    "Omit condition_on and include_last_observations."
+                )
+            selection = self._selection(var_names, data.condition_on, vary=data.vary)
+            base = self._prediction_inputs(data._data, selection)
+            data, history_length, history_equations = explicit_window(
+                fitted, selection, data, base
+            )
+        else:
+            selection = self._selection(var_names, condition_on)
+            data = self._prediction_inputs(data, selection)
+            data, history_length = prediction_window(
+                fitted,
+                selection,
+                data,
+                True
+                if include_last_observations is None
+                else include_last_observations,
+            )
         model, context = self._new_model(
             data,
             selection.dependencies,
             selection=selection,
             history_length=history_length,
+            history_equations=history_equations,
         )
         if history_length:
             check_report_window(context, selection)
