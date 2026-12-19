@@ -89,6 +89,119 @@ def fitted_selection() -> tuple[SCM, xr.Dataset]:
     return scm, posterior
 
 
+def test_template_follows_the_selected_inputs_not_the_joint_models_clock(
+    fitted_selection,
+):
+    scm, posterior = fitted_selection
+    template = scm.prediction_template(var_names="spread")
+    assert set(template.data_vars) == {"load"}
+    assert tuple(template.dims) == ("station",)
+    assert template.station.values.tolist() == STATIONS
+    assert template["load"].isnull().all()
+    with pytest.raises(ValueError, match="nonfinite"):
+        scm.validate_prediction(template, var_names="spread")
+    template["load"].values[:] = [1.0, 0.5, 3.0]
+    prediction = scm.sample_posterior_predictive(
+        template, var_names="spread", **PREDICT_KWARGS
+    )
+    xr.testing.assert_allclose(prediction.spread, 2 * posterior.gain * template["load"])
+    assert scm.prediction_template(var_names="spread")["load"].isnull().all()
+    assert not scm.prediction_template(var_names="weights").variables
+    with pytest.raises(ValueError, match="do not use dates"):
+        scm.prediction_template(dates=["2026-01-03"], var_names="spread")
+
+
+def test_template_swaps_an_active_mechanism_for_its_held_observation(fitted_selection):
+    scm, _ = fitted_selection
+    dates = pd.date_range("2025-01-05", periods=2)
+    with pytest.raises(ValueError, match="Provide dates"):
+        scm.prediction_template(var_names="calibration")
+    template = scm.prediction_template(dates=dates, var_names="calibration")
+    assert set(template.data_vars) == {"driver", "features"}
+    assert template.features.dims == ("date", "feature")
+    assert template.feature.values.tolist() == ["width", "height"]
+    assert template.get_index("date").equals(dates)
+    assert template.features.isnull().all() and template.driver.isnull().all()
+    held = scm.prediction_template(
+        dates=dates, var_names="calibration", condition_on=["calibration"]
+    )
+    assert set(held.data_vars) == {"calibration"}
+    assert held.calibration.dims == ("date",)
+    held.calibration.values[:] = [17.0, 19.0]
+    result = scm.sample_posterior_predictive(
+        held, var_names="calibration", condition_on=["calibration"], **PREDICT_KWARGS
+    )
+    xr.testing.assert_equal(
+        result.calibration.isel(chain=0, draw=0, drop=True), held.calibration
+    )
+
+
+def test_undated_hold_cuts_a_date_reduction_out_of_the_template():
+    total = Equation(
+        observed="total", mu=(Parameter("gain") * Data("signal")).sum("date")
+    )
+    downstream = Equation(observed="reading", mu=(2 * Ref("total")).named("expected"))
+    model = SCM(total, downstream)
+    train = xr.Dataset(
+        {
+            "signal": (("date", "station"), [[1.0, 2.0], [3.0, 4.0]]),
+            "total": ("station", [4.0, 6.0]),
+            "reading": ("station", [8.0, 12.0]),
+        },
+        coords={"date": pd.date_range("2026-01-01", periods=2), "station": ["a", "b"]},
+    )
+    model.fit(
+        train,
+        draws=6,
+        tune=8,
+        chains=1,
+        cores=1,
+        random_seed=42,
+        progressbar=False,
+        compute_convergence_checks=False,
+    )
+    selection = {"var_names": "expected", "condition_on": ["total"]}
+    held = model.prediction_template(**selection)
+    assert set(held.data_vars) == {"total"} and set(held.dims) == {"station"}
+    with pytest.raises(ValueError, match="do not use dates"):
+        model.prediction_template(**selection, dates=["2026-01-03"])
+    held["total"].values[:] = [4.0, 9.0]
+    result = model.sample_posterior_predictive(held, **selection, **PREDICT_KWARGS)
+    xr.testing.assert_equal(
+        result.expected.isel(chain=0, draw=0, drop=True), 2 * held["total"]
+    )
+
+
+def test_coordinate_only_template_and_scalar_predictor_do_not_invent_axes():
+    train = xr.Dataset(
+        {"level": 1.0, "sensor": ("date", [1.0, 2.0, 3.0])},
+        coords={"date": pd.date_range("2026-01-01", periods=3)},
+    )
+    mean = (Data("level") + Parameter("intercept")).named("mean")
+    scm = SCM(Equation(observed="sensor", mu=mean))
+    scm.fit(
+        train,
+        draws=6,
+        tune=8,
+        chains=1,
+        cores=1,
+        random_seed=42,
+        progressbar=False,
+        compute_convergence_checks=False,
+    )
+    scalar = scm.prediction_template(var_names="mean")
+    assert not scalar.dims and scalar.level.isnull()
+    with pytest.raises(ValueError, match="Provide dates"):
+        scm.prediction_template()
+    template = scm.prediction_template(dates=["2027-01-01", "2027-02-13"])
+    assert template.level.dims == ()
+    assert template.sizes == {"date": 2}
+    result = scm.sample_posterior_predictive(template.fillna(2), **PREDICT_KWARGS)
+    xr.testing.assert_equal(result.date, template.date)
+    with pytest.raises(ValueError, match="unique"):
+        scm.prediction_template(dates=["2027-01-01", "2027-01-01"])
+
+
 def test_selects_undated_likelihood_scale_without_calibration_inputs(
     fitted_selection: tuple[SCM, xr.Dataset],
 ) -> None:

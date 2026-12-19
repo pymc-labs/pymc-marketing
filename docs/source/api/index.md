@@ -115,6 +115,10 @@ An unrelated time series, calibration equation or marginalized state does not im
 An observed equation listed in `condition_on` uses the supplied observations instead of generating them. This does not update the posterior.
 If a forecast would both generate an observation and read it through `Data`, hold that equation with `condition_on` or use the equation itself (or `Ref`) to propagate the generated values.
 
+`scm.prediction_template(var_names="mean_response")` returns an unfilled `dose(subject)` array with the fitted subject labels.
+Fill its missing values before predicting. Pass `dates=` only for selections that use `date`.
+Using the same `var_names` and `condition_on` for both calls keeps the required inputs consistent.
+
 ```{eval-rst}
 .. currentmodule:: pymc_marketing.experimental.terms
 .. autosummary::

@@ -18,7 +18,11 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from typing import Any, cast
 
+import numpy as np
+import pandas as pd
 import xarray as xr
+from pytensor.graph.basic import Variable
+from pytensor.graph.traversal import ancestors
 
 from pymc_marketing.experimental.terms import _inspection
 from pymc_marketing.experimental.terms._context import SCMContext
@@ -26,6 +30,7 @@ from pymc_marketing.experimental.terms._dependencies import Dependencies
 from pymc_marketing.experimental.terms._latent import LatentStateSpace
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms import Equation, ModelTerm, Ref
+from pymc_marketing.terms._data import validate_dataset
 from pymc_marketing.terms._graph import Binding
 from pymc_marketing.terms.gp import GPDataTerm
 
@@ -145,6 +150,66 @@ class Selection:
     def required_history(self) -> int:
         """History for selected mechanisms only."""
         return self.dependencies.lookback(self.roots, stop=self.stopped)
+
+    def _uses_dates(self, fitted: SCMContext) -> bool:
+        """Detect a clock on the selected graph, even if an expression reduces it away."""
+        if any(
+            Dim.DATE in binding.dims
+            for binding in (*self.generated, *self.observations)
+        ):
+            return True
+        model = fitted.model
+        if Dim.DATE not in model.coords:
+            return False
+        values = [
+            value
+            for node in self.nodes
+            if isinstance((value := fitted.variables.get(id(node))), Variable)
+        ]
+        values.extend(model[name] for name in self.outputs if name in model.named_vars)
+        # A Fourier term, for instance, can consume only a coordinate.
+        leaves = set(model.free_RVs) | set(model.observed_RVs)
+        return any(
+            Dim.DATE in getattr(value, "dims", ())
+            for value in ancestors(values, blockers=leaves)
+        )
+
+    def template(
+        self,
+        fitted: SCMContext,
+        training: xr.Dataset,
+        dates: pd.DatetimeIndex | Sequence[str] | None,
+    ) -> xr.Dataset:
+        """Return independent, unfilled arrays in fitted dimension and label order."""
+        names = dict.fromkeys(
+            (
+                *self.inputs,
+                *self.time_references,
+                *(cast(str, binding.observed) for binding in self.observations),
+            )
+        )
+        dims = dict.fromkeys(dim for name in names for dim in training[name].dims)
+        dated = Dim.DATE in dims or self._uses_dates(fitted)
+        if dated and dates is None:
+            raise ValueError("Provide dates for the selected prediction variables.")
+        if not dated and dates is not None:
+            raise ValueError("The selected prediction variables do not use dates.")
+        coords = {
+            dim: training.get_index(dim).copy(deep=True)
+            for dim in dims
+            if dim != Dim.DATE
+        }
+        if dates is not None:
+            coords[Dim.DATE] = pd.Index(dates, name=Dim.DATE)
+        result = validate_dataset(xr.Dataset(coords=coords))
+        for name in names:
+            if name in result.dims:
+                continue
+            reference = training[name]
+            shape = tuple(result.sizes[dim] for dim in reference.dims)
+            fill = np.datetime64("NaT", "us") if reference.dtype.kind == "M" else np.nan
+            result[name] = (reference.dims, np.full(shape, fill))
+        return result
 
     def validate_latents(self, data: xr.Dataset, training: xr.Dataset) -> None:
         """Reuse fixed latent draws only for the same upstream observations and inputs."""
