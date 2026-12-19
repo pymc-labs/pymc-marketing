@@ -987,7 +987,9 @@ class BuildContext:
             )
         if isinstance(expression, Variable):
             return expression
-        if isinstance(expression, np.generic):
+        if isinstance(expression, np.generic) or (
+            isinstance(expression, np.ndarray) and expression.ndim == 0
+        ):
             expression = expression.item()
         if isinstance(expression, FourierBase):
             expression = self._fourier_term(expression)
