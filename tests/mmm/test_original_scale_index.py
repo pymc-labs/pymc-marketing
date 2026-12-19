@@ -18,7 +18,10 @@ import pytest
 import xarray as xr
 from xarray.indexes import PandasIndex
 
-from pymc_marketing.mmm.original_scale_index import OriginalScaleIndex
+from pymc_marketing.mmm.original_scale_index import (
+    OriginalScaleIndex,
+    restore_pandas_indexes,
+)
 
 
 @pytest.fixture()
@@ -142,6 +145,31 @@ def test_az_hdi_sel_channel_gives_original_domain_x(curve, x) -> None:
     for ch, scale in scales.items():
         hdi_ch = hdi.sel(channel=ch)
         np.testing.assert_allclose(hdi_ch.coords["x"].values, x * scale)
+
+
+def test_restore_pandas_indexes_allows_pandas_export(curve, x) -> None:
+    """The helper restores default indexes so pandas exports work again."""
+    restored = restore_pandas_indexes(curve)
+    frame = restored.to_dataframe(name="curve")
+    assert "x" in frame.index.names
+    assert "channel" in frame.index.names
+    # Coordinate labels survive: the full curve's x stays the scaled axis
+    # (original-domain x appears after selecting a channel).
+    np.testing.assert_allclose(
+        np.sort(np.unique(frame.index.get_level_values("x"))), np.sort(x)
+    )
+    assert isinstance(restored.xindexes["x"], PandasIndex)
+    assert isinstance(restored.xindexes["channel"], PandasIndex)
+
+
+def test_restore_pandas_indexes_passes_plain_data_through() -> None:
+    plain = xr.DataArray(
+        np.arange(6.0), dims="x", coords={"x": np.linspace(0.0, 1.0, 6)}
+    )
+    result = restore_pandas_indexes(plain)
+    assert result.identical(plain)
+    # Already-restored data stays untouched
+    assert restore_pandas_indexes(result).identical(plain)
 
 
 def test_to_series_uses_original_domain_x(curve, x) -> None:
