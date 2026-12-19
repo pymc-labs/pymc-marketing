@@ -1135,10 +1135,7 @@ class NestedLogit(ChoiceDataMixin, ModelBuilder):
 
         """
         sample_prior_predictive_kwargs = sample_prior_predictive_kwargs or {}
-        fit_kwargs = fit_kwargs or {
-            "nuts_sampler": "numpyro",
-            "idata_kwargs": {"log_likelihood": True},
-        }
+        fit_kwargs = fit_kwargs or {"idata_kwargs": {"log_likelihood": True}}
         sample_posterior_predictive_kwargs = sample_posterior_predictive_kwargs or {}
 
         if (
