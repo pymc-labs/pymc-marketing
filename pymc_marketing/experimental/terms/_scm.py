@@ -35,6 +35,11 @@ from pymc_marketing.data.idata.io import require_zarr
 from pymc_marketing.experimental.terms import _inspection, _visualize
 from pymc_marketing.experimental.terms._context import SCMContext
 from pymc_marketing.experimental.terms._dependencies import Dependencies
+from pymc_marketing.experimental.terms._evaluation import (
+    Evaluator,
+    _Term,
+    compile_terms,
+)
 from pymc_marketing.experimental.terms._history import (
     check_report_window,
     prediction_window,
@@ -441,6 +446,51 @@ class SCM:
         idata = pm.sample(model=model, **kwargs)
         self.idata, self._fitted_key = idata, key
         return idata
+
+    def compile(
+        self,
+        terms: _Term | Mapping[str, _Term],
+        data: xr.Dataset | None = None,
+        *,
+        dates: pd.DatetimeIndex | None = None,
+        history: xr.Dataset | None = None,
+        continuation: xr.Dataset | None = None,
+        vary: Sequence[str] | None = None,
+    ) -> Evaluator:
+        """Compile deterministic expressions on paired posterior draws, without a solver.
+
+        Parameters
+        ----------
+        terms : term or mapping of str to term
+            One deterministic expression (returned as ``term``), or a mapping of output names to expressions.
+            Reuse fitted parameter objects or references to their registered names.
+        data : xarray.Dataset, optional
+            Labeled input values and dimensions, defaulting to training data.
+        dates : pandas.DatetimeIndex, optional
+            Supply instead of ``data`` for another calendar using fitted input shapes.
+            No calendar is needed for undated expressions.
+        history : xarray.Dataset, optional
+            Explicit preceding rows, fixed and excluded from returned scores.
+        continuation : xarray.Dataset, optional
+            Explicit following rows, fixed and included in returned scores.
+        vary : sequence of str, optional
+            Raw inputs supplied to each evaluation. The default varies all selected raw inputs.
+            Other inputs stay fixed at their supplied values. Pass ``()`` for a fixed scenario.
+
+        Returns
+        -------
+        Evaluator
+            A reusable evaluator. Neither history nor subsequent rows are added automatically.
+        """
+        return compile_terms(
+            self,
+            terms,
+            data,
+            dates=dates,
+            history=history,
+            continuation=continuation,
+            vary=vary,
+        )
 
     def check_serializable(self) -> None:
         """Check that the equation recipe survives a JSON round trip before fitting.
