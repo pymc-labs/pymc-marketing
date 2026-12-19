@@ -17,7 +17,10 @@ from collections.abc import Mapping, Sequence
 
 import xarray as xr
 
-from pymc_marketing.experimental.terms._interventions import Assignment, snapshot
+from pymc_marketing.experimental.terms._interventions import (
+    Assignment,
+    normalize_assignments,
+)
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms._data import validate_dataset
 
@@ -84,7 +87,8 @@ class Scenario:
         Arrays must label all target dimensions, including any continuation dates but not history.
         A dated replacement with history requires the measured prefix in ``history``.
         Use the equation or ``Ref`` to read a replacement, not a raw observation column.
-        This does not identify a causal effect or infer and reuse factual noise.
+        Neither replacements nor holds update the posterior or identify a causal effect.
+        Explicitly modeled undated latents can retain fitted information about measured outcomes.
 
     Notes
     -----
@@ -103,7 +107,7 @@ class Scenario:
         interventions: Mapping[str, Assignment] | None = None,
     ) -> None:
         data = validate_dataset(data)
-        self._interventions = snapshot(interventions)
+        self._interventions = normalize_assignments(interventions, copy=True)
         self._vary = None if vary is None else _names(vary, "vary")
         self._condition_on = _names(condition_on, "condition_on")
         if self._vary is not None and (

@@ -105,6 +105,48 @@ def fitted_window() -> _FittedWindow:
     return _FittedWindow(scm, base, history, continuation, assignment)
 
 
+def test_template_needs_only_reached_dates_and_inputs(fitted_window: _FittedWindow):
+    fit = fitted_window
+    assignments = {"meter": fit.assignment}
+    standalone = fit.scm.prediction_template(
+        var_names="standalone", interventions=assignments
+    )
+    assert set(standalone.variables) == {"setting"}
+    with pytest.raises(ValueError, match="Provide dates"):
+        fit.scm.prediction_template(var_names="X", interventions=assignments)
+
+    dates = fit.base.get_index("date")
+    assigned = fit.scm.prediction_template(
+        var_names="X", dates=dates, interventions=assignments
+    )
+    assert set(assigned.variables) == {"date"}
+    case = Scenario(assigned, interventions=assignments, continuation=fit.continuation)
+    result = fit.scm.sample_posterior_predictive(case, var_names="X", progressbar=False)
+    xr.testing.assert_allclose(
+        result.X.isel(chain=0, draw=0, drop=True), fit.assignment
+    )
+
+    template = fit.scm.prediction_template(
+        var_names="response", dates=dates, interventions=assignments
+    )
+    assert set(template.data_vars) == {"control"}
+    template["control"] = fit.base.control
+    forecast = fit.scm.sample_posterior_predictive(
+        Scenario(
+            template,
+            history=fit.history,
+            continuation=fit.continuation,
+            interventions=assignments,
+        ),
+        var_names="response",
+        progressbar=False,
+    )
+    xr.testing.assert_allclose(
+        forecast.response.isel(chain=0, draw=0, drop=True),
+        fit.assignment.copy(data=[[24.0, 52.0], [8.5, 20.5], [13.5, 27.5]]),
+    )
+
+
 def test_replacement_splices_measured_history_and_scores_fixed_tail(
     fitted_window: _FittedWindow,
 ) -> None:

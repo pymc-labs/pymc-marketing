@@ -16,13 +16,14 @@
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pymc.dims as pmd
 import pytest
 import xarray as xr
 from pymc_extras.prior import Prior
 from pytensor.xtensor.type import XTensorVariable
 
-from pymc_marketing.experimental.terms import SCM
+from pymc_marketing.experimental.terms import SCM, Scenario
 from pymc_marketing.serialization import SerializationError
 from pymc_marketing.terms import Data, Equation, ModelTerm, Parameter, Ref
 
@@ -73,6 +74,127 @@ def test_undated_latent_reuses_fitted_draws_only_with_unchanged_inputs() -> None
     # Selecting only the outcome reaches Z through Ref, not via a second root.
     with pytest.raises(ValueError, match=r"(?is)(?=.*latent)(?=.*\bZ\b)(?=.*\bx\b)"):
         scm.sample_posterior_predictive(changed, var_names="outcome", **PREDICT_KWARGS)
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["input", "held-parent"])
+def test_fixed_latent_checks_the_combined_window(held: bool) -> None:
+    dates = pd.date_range("2026-01-01", periods=3)
+    train = xr.Dataset(
+        {
+            "x": ("date", [1.0, 2.0, 3.0]),
+            "w": ("date", [1.0, 1.0, 1.0]),
+            "y": ("date", [6.0, 6.5, 5.5]),
+        },
+        coords={"date": dates},
+    )
+    source = Equation(observed="x", mu=2) if held else Data("x")
+    level = Equation(
+        name="level", mu=(1.0 * source).sum("date"), likelihood=Prior("Normal", sigma=1)
+    )
+    model = SCM(Equation(observed="y", mu=(level * Data("w")).named("mean")))
+    posterior = model.fit(train, **SAMPLE_KWARGS).posterior
+    condition = ["x"] if held else []
+    base = train[["x", "w"]]
+    # The same training inputs can be supplied as a base and a continuation.
+    split = Scenario(
+        base.isel(date=slice(None, 2)),
+        continuation=base.isel(date=slice(2, None)),
+        condition_on=condition,
+    )
+    draws = model.sample_posterior_predictive(split, var_names="mean", **PREDICT_KWARGS)
+    xr.testing.assert_allclose(draws["mean"], posterior["level"] * base.w)
+    tail = base.isel(date=slice(0, 1)).assign_coords(
+        date=[dates[-1] + pd.Timedelta(days=1)]
+    )
+    for plan in (
+        Scenario(xr.concat([base, tail], dim="date"), condition_on=condition),
+        Scenario(base, continuation=tail, condition_on=condition),
+    ):
+        with pytest.raises(ValueError, match=r"latent equation 'level'.*input 'x'"):
+            model.validate_prediction(plan, var_names="mean")
+
+
+@pytest.mark.parametrize(
+    "noncentered", [False, True], ids=["transformed", "noncentered"]
+)
+def test_dated_latent_redraws_its_innovations_but_not_its_scale(noncentered: bool):
+    dates = pd.to_datetime(["2026-03-01", "2026-03-04", "2026-03-19"])
+    training = xr.Dataset(
+        {"reading": ("date", [0.5, 1.0, 0.25])}, coords={"date": dates}
+    )
+    if noncentered:
+        prior = Prior(
+            "Normal", mu=0, sigma=Prior("HalfNormal", sigma=1), centered=False
+        )
+        outputs = ["level", "level_offset", "level_sigma"]
+    else:
+        prior = Prior("Normal", mu=0, sigma=1, transform="exp")
+        outputs = ["level", "level_raw"]
+    level = Equation(name="level", dims="date", likelihood=prior)
+    model = SCM(
+        Equation(observed="reading", mu=level, likelihood=Prior("Normal", sigma=0.1))
+    )
+    posterior = model.fit(training, **SAMPLE_KWARGS).posterior
+    innovation = outputs[1]
+    with pytest.raises(ValueError, match="stochastic innovation"):
+        model.compile(Ref(innovation))
+    for grid in (dates, pd.to_datetime(["2026-04-02"])):
+        future = xr.Dataset(coords={"date": grid})
+        draws = model.sample_posterior_predictive(
+            future, var_names=outputs, **PREDICT_KWARGS
+        )
+        assert draws.get_index("date").equals(grid)
+        alone = model.sample_posterior_predictive(
+            future, var_names=innovation, **PREDICT_KWARGS
+        )
+        xr.testing.assert_identical(alone[innovation], draws[innovation])
+        if grid.equals(dates):
+            assert not np.array_equal(draws.level.values, posterior["level"].values)
+        if noncentered:
+            xr.testing.assert_equal(draws.level_sigma, posterior.level_sigma)
+            expected = draws.level_sigma * draws.level_offset
+        else:
+            expected = np.exp(draws.level_raw)
+        xr.testing.assert_allclose(draws.level, expected.transpose(*draws.level.dims))
+
+
+@pytest.mark.parametrize(
+    ("centered", "transform"),
+    [(True, None), (True, "exp"), (False, None), (False, "exp")],
+)
+def test_latent_scale_matching_the_output_grid_stays_fitted(
+    centered: bool, transform: str | None
+):
+    dates = pd.date_range("2026-03-01", periods=4)
+    training = xr.Dataset(
+        {"reading": ("date", [0.5, 1.0, 0.25, 0.8])}, coords={"date": dates}
+    )
+    prior = Prior(
+        "Normal",
+        mu=0,
+        sigma=Prior("HalfNormal", sigma=1, dims="date"),
+        centered=centered,
+        transform=transform,
+    )
+    level = Equation(name="level", dims="date", likelihood=prior)
+    model = SCM(
+        Equation(observed="reading", mu=level, likelihood=Prior("Normal", sigma=0.1))
+    )
+    posterior = model.fit(training, **SAMPLE_KWARGS).posterior
+    scale = "level_raw_sigma" if transform else "level_sigma"
+    grid = dates[[0, 2]]
+    draws = model.sample_posterior_predictive(
+        xr.Dataset(coords={"date": grid}), var_names=["level", scale], **PREDICT_KWARGS
+    )
+    xr.testing.assert_equal(draws[scale], posterior[scale].sel(date=grid))
+    assert not np.array_equal(
+        draws.level.values, posterior["level"].sel(date=grid).values
+    )
+    with pytest.raises(ValueError, match=scale):
+        model.validate_prediction(
+            xr.Dataset(coords={"date": dates + pd.Timedelta(weeks=1)}),
+            var_names="level",
+        )
 
 
 def test_parameter_and_sibling_deterministic_have_distinct_replay_boundaries():
