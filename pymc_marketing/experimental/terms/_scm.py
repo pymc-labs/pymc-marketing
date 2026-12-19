@@ -15,13 +15,15 @@
 
 from __future__ import annotations
 
-import tempfile
+import json
 import warnings
-import zipfile
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import dataclass
 from difflib import get_close_matches
 from pathlib import Path
+from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -44,13 +46,20 @@ from pymc_marketing.experimental.terms._history import (
     check_report_window,
     prediction_window,
 )
+from pymc_marketing.experimental.terms._integrity import logp_check, verify_artifact
 from pymc_marketing.experimental.terms._latent import Marginalization
-from pymc_marketing.experimental.terms._replay import replay_gp
-from pymc_marketing.experimental.terms._selection import Selection
+from pymc_marketing.experimental.terms._replay import frozen_names, replay_gp
+from pymc_marketing.experimental.terms._selection import Selection, check_replayable
 from pymc_marketing.experimental.terms._serialize import checked_spec, spec_from_dict
+from pymc_marketing.experimental.terms._storage import (
+    open_store,
+    store_path,
+    write_store,
+)
 from pymc_marketing.experimental.terms._temporal import fitted_cadence, requires_cadence
 from pymc_marketing.names import Group
-from pymc_marketing.names.mmm import Dim
+from pymc_marketing.names.mmm import Dim, SCMKey
+from pymc_marketing.serialization import SerializationError
 from pymc_marketing.terms import ModelTerm
 from pymc_marketing.terms._data import validate_dataset
 from pymc_marketing.terms._graph import (
@@ -65,9 +74,7 @@ from pymc_marketing.version import __version__
 
 if TYPE_CHECKING:
     from graphviz import Digraph
-
-_LOGP_DRAWS = 3
-_LOGP_RTOL = 1e-6
+    from zarr.storage import ZipStore
 
 
 @dataclass(frozen=True)
@@ -185,6 +192,38 @@ class SCM:
         self._training_data: xr.Dataset | None = None
         self._bindings: dict[int, Binding] = {}
         self._fitted_key: Any = None
+        self._metadata: dict[str, Any] = {}
+        self._source: ExitStack | None = None
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Return a detached copy of the analysis metadata loaded with this fit."""
+        return deepcopy(self._metadata)
+
+    def close(self) -> None:
+        """Release the source of a loaded fit and invalidate its posterior.
+
+        This is idempotent and has no effect on a fit sampled in memory.
+        Use ``with SCM.load(path) as scm:`` to close automatically.
+        """
+        if self._source is not None:
+            source, self._source = self._source, None
+            self.idata = None
+            self._fitted_key = None
+            source.close()
+
+    def __enter__(self) -> SCM:
+        """Use a loaded fit within a managed lifetime."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Release a loaded fit, including when analysis fails."""
+        self.close()
 
     @property
     def equations(self) -> tuple[Equation, ...]:
@@ -310,7 +349,7 @@ class SCM:
                 for root in self._roots:
                     context.build(root)
                 if not simulate_latents:
-                    latents.build(context)
+                    context.joint_factors = latents.build(context)
         return model, context
 
     def _training_model(
@@ -363,6 +402,8 @@ class SCM:
         pymc.Model
             The joint model, also stored as ``model``.
         """
+        self.close()
+        self._metadata = {}
         self.model = self.idata = self._context = self._training_data = None
         self._bindings = {}
         self._fitted_key = None
@@ -503,9 +544,25 @@ class SCM:
         SerializationError
             If the equation graph cannot be encoded or reconstructed without losing configuration.
         """
-        checked_spec(self._roots)
+        self._checked_spec()
 
-    def save(self, path: str | Path) -> None:
+    def _checked_spec(self) -> dict[str, Any]:
+        _check_storable(self._roots)
+        return checked_spec(self._roots)
+
+    def _stored_posterior(self) -> xr.Dataset:
+        idata = cast(xr.DataTree, self.idata)
+        if "posterior" not in idata.children:
+            raise ValueError("An SCM artifact requires a posterior group.")
+        posterior = idata["posterior"].to_dataset()
+        required = frozen_names(cast(SCMContext, self._context))
+        if missing := set(required).difference(posterior.data_vars):
+            raise ValueError(f"Missing frozen posterior variables: {sorted(missing)}.")
+        return posterior
+
+    def save(
+        self, path: str | Path, *, metadata: Mapping[str, Any] | None = None
+    ) -> None:
         """Save the fitted model as a Zarr store.
 
         Parameters
@@ -513,6 +570,9 @@ class SCM:
         path : str or Path
             ``*.zarr`` for a directory store or ``*.zarr.zip`` for a single file.
             An existing store at ``path`` is replaced.
+        metadata : mapping, optional
+            Analysis notes with string keys and finite JSON values, separate from the model recipe.
+            By default retain any metadata from ``load``. Pass ``{}`` to omit it.
 
         Raises
         ------
@@ -526,18 +586,24 @@ class SCM:
 
         Notes
         -----
-        The root ``zarr.json`` stores the equations under ``spec`` as a JSON node
-        table in which shared terms appear once, the library ``versions``, and a
-        ``logp_check`` of the joint log-density at a few posterior draws. The
-        ``fit_data`` group holds the training dataset, followed by ``posterior``,
-        ``sample_stats``, and ``observed_data``. The PyMC model itself is not
-        stored: ``load`` rebuilds it from the equations and training data.
+        The root ``zarr.json`` records the shared equation graph, library versions and
+        log densities at a few posterior draws, including each observed factor.
+        A marginalized state-space likelihood is checked jointly, not once per equation.
+        The model is rebuilt from the recipe and training data; it is never pickled.
+
+        Writes finish in a sibling location before publication. ZIP replacement is atomic.
+        Replacing a directory uses a backup and rollback, not an atomic exchange;
+        synchronize writers and new readers if they can overlap.
         """
         self._check_fitted("saving")
-        path, zipped = _store_path(path)
+        path, zipped = store_path(path)
         require_zarr(writing=True)
-        spec = checked_spec(self._roots)
+        spec = self._checked_spec()
+        notes = self._metadata if metadata is None else _analysis_metadata(metadata)
+        posterior = self._stored_posterior()
         idata = cast(xr.DataTree, self.idata)
+        if Group.FIT_DATA in idata.children:
+            raise ValueError(f"{Group.FIT_DATA!r} is reserved for SCM training data.")
         tree = xr.DataTree.from_dict(
             {
                 f"/{Group.FIT_DATA}": _portable_strings(
@@ -550,86 +616,90 @@ class SCM:
                 },
             }
         )
+        context = cast(SCMContext, self._context)
         tree.attrs = {
-            "spec": spec,
-            "versions": _versions(),
-            "logp_check": _logp_check(
-                cast(pm.Model, self.model), idata["posterior"].to_dataset()
+            SCMKey.SPEC: spec,
+            SCMKey.VERSIONS: _versions(),
+            SCMKey.LOGP_CHECK: logp_check(
+                context.model, posterior, context.factor_members()
             ),
+            SCMKey.METADATA: notes,
         }
-        if not zipped:
-            tree.to_zarr(path, mode="w", consolidated=False)
-            return
-        with tempfile.TemporaryDirectory() as directory:
-            store = Path(directory) / "model.zarr"
-            tree.to_zarr(store, consolidated=False)
-            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
-                for file in sorted(store.rglob("*")):
-                    if file.is_file():
-                        archive.write(file, file.relative_to(store).as_posix())
+        write_store(tree, path, zipped)
 
     @classmethod
-    def load(cls, path: str | Path, *, check: bool = True) -> SCM:
-        """Load a model written by ``save``, ready for prediction.
+    def load(cls, path: str | Path | ZipStore, *, check: bool = True) -> SCM:
+        """Rebuild a fitted model from a store written by ``save``.
 
         Parameters
         ----------
-        path : str or Path
-            A ``*.zarr`` directory or ``*.zarr.zip`` file.
+        path : str, Path or zarr.storage.ZipStore
+            A ``*.zarr`` directory, ``*.zarr.zip`` file, or borrowed read-only ZIP store.
+            Keep a borrowed store open while using the result; SCM never closes it.
         check : bool, default True
-            Recompute the joint log-density at the stored posterior draws and raise
-            if the rebuilt model differs from the saved one, for example after a
-            library upgrade changed a component.
+            Compare the rebuilt joint and available factor log densities to the saved draws.
+            Disabling this numerical comparison does not disable structural validation.
 
         Returns
         -------
         SCM
-            A fitted model. Posterior arrays load lazily when first used.
+            A fitted model. Directory reads are detached from future replacements.
+            ZIP posterior arrays are lazy: use ``with SCM.load(path) as scm:`` or
+            call ``close()`` to release the source when finished.
 
         Raises
         ------
         SerializationError
-            If the file format is unknown or a saved term cannot be rebuilt.
+            If the equation recipe is unsupported or invalid.
         ValueError
-            If ``check`` is true and the rebuilt model's log-density differs.
+            If the artifact is incomplete, inconsistent or fails a numerical check.
         """
-        path, zipped = _store_path(path)
-        require_zarr()
-        import zarr
-
-        tree = xr.open_datatree(
-            zarr.storage.ZipStore(path, mode="r") if zipped else path,
-            engine="zarr",
-            consolidated=False,
-        )
-        if "spec" not in tree.attrs or Group.FIT_DATA not in tree.children:
-            raise ValueError(f"{str(path)!r} is not a model saved by SCM.save.")
-        scm = cls(*spec_from_dict(tree.attrs["spec"]))
-        model = scm.build_model(_native_strings(tree[Group.FIT_DATA].to_dataset()))
-        scm.idata = xr.DataTree.from_dict(
-            {
-                f"/{name}": _native_strings(node.to_dataset())
-                for name, node in tree.children.items()
-                if name != Group.FIT_DATA
-            }
-        )
-        scm._fitted_key = scm._key()
-        if check:
-            saved = tree.attrs["logp_check"]
-            rebuilt = _joint_logp(
-                model,
-                scm.idata["posterior"].to_dataset(),
-                saved["chain"],
-                saved["draw"],
+        with ExitStack() as stack:
+            tree = open_store(path, stack)
+            attrs = tree.attrs
+            spec = attrs.get(SCMKey.SPEC)
+            if not isinstance(spec, dict) or Group.FIT_DATA not in tree.children:
+                raise ValueError(f"{path!r} is not a model saved by SCM.save.")
+            versions = attrs.get(SCMKey.VERSIONS)
+            if not isinstance(versions, dict) or not all(
+                isinstance(versions.get(name), str) for name in _versions()
+            ):
+                raise ValueError("Missing or invalid library versions in SCM artifact.")
+            try:
+                roots = spec_from_dict(spec)
+            except (KeyError, TypeError, ValueError) as error:
+                raise SerializationError(
+                    f"Invalid SCM equation recipe: {error}"
+                ) from error
+            _check_storable(roots)
+            scm = cls(*roots)
+            training = _native_strings(tree[Group.FIT_DATA].to_dataset().load())
+            model = scm.build_model(training)
+            scm._metadata = _analysis_metadata(attrs.get(SCMKey.METADATA, {}))
+            scm.idata = xr.DataTree.from_dict(
+                {
+                    f"/{name}": _native_strings(node.to_dataset())
+                    for name, node in tree.children.items()
+                    if name != Group.FIT_DATA
+                }
             )
-            if not np.allclose(rebuilt, saved["logp"], rtol=_LOGP_RTOL, atol=0):
-                raise ValueError(
-                    "The rebuilt model does not reproduce the saved log-density "
-                    f"(saved {saved['logp']}, rebuilt {rebuilt.tolist()}). Saved with "
-                    f"{tree.attrs['versions']}, loading with {_versions()}. "
-                    "Pass check=False to load anyway."
+            posterior = scm._stored_posterior()
+            try:
+                verify_artifact(
+                    model,
+                    posterior,
+                    cast(SCMContext, scm._context).factor_members(),
+                    attrs.get(SCMKey.LOGP_CHECK),
+                    check=check,
                 )
-        return scm
+            except ValueError as error:
+                raise ValueError(
+                    f"{error} Saved with {versions}, loading with {_versions()}."
+                ) from error
+            scm._fitted_key = scm._key()
+            scm.idata.set_close(scm.close)
+            scm._source = stack.pop_all()
+            return scm
 
     def _check_fitted(self, operation: str) -> None:
         if self.idata is None or self._context is None or self._training_data is None:
@@ -993,13 +1063,25 @@ class SCM:
         )
 
 
-def _store_path(path: str | Path) -> tuple[Path, bool]:
-    path = Path(path)
-    if path.name.endswith(".zarr.zip"):
-        return path, True
-    if path.suffix == ".zarr":
-        return path, False
-    raise ValueError("Use a '.zarr' directory or a '.zarr.zip' file.")
+def _check_storable(roots: Sequence[Equation]) -> None:
+    try:
+        check_replayable(walk(roots))
+    except NotImplementedError as error:
+        raise SerializationError(str(error)) from error
+
+
+def _analysis_metadata(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Accept only mappings whose meaning survives a strict JSON round trip."""
+    if not isinstance(value, Mapping):
+        raise TypeError("SCM metadata must be a mapping with string keys.")
+    data = dict(value)
+    try:
+        decoded = json.loads(json.dumps(data, allow_nan=False))
+    except (ValueError, TypeError) as error:
+        raise ValueError("SCM metadata must contain finite JSON values.") from error
+    if decoded != data:
+        raise ValueError("SCM metadata must contain string keys and JSON values.")
+    return decoded
 
 
 def _convert_strings(dataset: xr.Dataset, kind: str, dtype: Any) -> xr.Dataset:
@@ -1030,51 +1112,4 @@ def _versions() -> dict[str, str]:
         "pymc_marketing": __version__,
         "pymc": pm.__version__,
         "pytensor": pytensor.__version__,
-    }
-
-
-def _joint_logp(
-    model: pm.Model,
-    posterior: xr.Dataset,
-    chain: Sequence[int],
-    draw: Sequence[int],
-) -> np.ndarray:
-    """Joint log-density, prior plus likelihood without Jacobians, at selected draws."""
-    subset = (
-        posterior.isel(
-            chain=xr.DataArray(list(chain), dims="sample"),
-            draw=xr.DataArray(list(draw), dims="sample"),
-        )
-        .drop_vars(["chain", "draw"], errors="ignore")
-        .rename(sample="draw")
-        .expand_dims(chain=[0])
-        .assign_coords(draw=np.arange(len(draw)))
-    )
-    tree = xr.DataTree.from_dict({"posterior": subset})
-    options: dict[str, Any] = {
-        "model": model,
-        "extend_inferencedata": False,
-        "progressbar": False,
-    }
-    total: Any = 0
-    for result in (
-        pm.stats.compute_log_prior(tree, **options),
-        pm.stats.compute_log_likelihood(tree, **options),
-    ):
-        for value in result.data_vars.values():
-            total = total + value.sum(
-                [dim for dim in value.dims if dim not in ("chain", "draw")]
-            )
-    return np.asarray(total.transpose("chain", "draw")).ravel()
-
-
-def _logp_check(model: pm.Model, posterior: xr.Dataset) -> dict[str, list[Any]]:
-    draws = posterior.sizes["draw"]
-    total = posterior.sizes["chain"] * draws
-    flat = np.unique(np.linspace(0, total - 1, num=_LOGP_DRAWS).round().astype(int))
-    chain, draw = np.divmod(flat, draws)
-    return {
-        "chain": chain.tolist(),
-        "draw": draw.tolist(),
-        "logp": _joint_logp(model, posterior, chain.tolist(), draw.tolist()).tolist(),
     }

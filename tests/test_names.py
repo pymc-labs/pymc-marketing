@@ -64,6 +64,15 @@ EXPECTED = {
         "DEFERRED": "__deferred__",
         "LITERAL": "__literal__",
     },
+    (mmm, "SCMKey"): {
+        "SPEC": "spec",
+        "VERSIONS": "versions",
+        "LOGP_CHECK": "logp_check",
+        "FACTORS": "factors",
+        "MEMBERS": "members",
+        "LOGP": "logp",
+        "METADATA": "analysis_metadata",
+    },
     (mmm, "Dim"): {
         "DATE": "date",
         "CHANNEL": "channel",
