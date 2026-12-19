@@ -57,6 +57,7 @@ from pymc_marketing.experimental.terms._scenario import Scenario
 from pymc_marketing.experimental.terms._selection import Selection, check_replayable
 from pymc_marketing.experimental.terms._serialize import checked_spec, spec_from_dict
 from pymc_marketing.experimental.terms._storage import (
+    check_destination,
     open_store,
     store_path,
     write_store,
@@ -650,7 +651,7 @@ class SCM:
         ----------
         path : str or Path
             ``*.zarr`` for a directory store or ``*.zarr.zip`` for a single file.
-            An existing store at ``path`` is replaced.
+            Use a new or empty destination, or replace a supported SCM artifact in its entirety.
         metadata : mapping, optional
             Analysis notes with string keys and finite JSON values, separate from the model recipe.
             By default retain any metadata from ``load``. Pass ``{}`` to omit it.
@@ -660,7 +661,9 @@ class SCM:
         RuntimeError
             If the model is not fitted or its specification changed since fitting.
         ValueError
-            If ``path`` does not end in ``.zarr`` or ``.zarr.zip``.
+            If the suffix is invalid or a nonempty destination is not a supported SCM artifact.
+        PermissionError
+            If an existing destination is read-only.
         SerializationError
             If a term cannot be saved, such as a ``Transform`` of a lambda. Register
             the function with ``pymc_extras.prior.register_tensor_transform`` instead.
@@ -673,12 +676,14 @@ class SCM:
         The model is rebuilt from the recipe and training data; it is never pickled.
 
         Writes finish in a sibling location before publication. ZIP replacement is atomic.
+        If the filesystem prevents replacing an open ZIP, save to a new path or close its readers first.
         Replacing a directory uses a backup and rollback, not an atomic exchange;
         synchronize writers and new readers if they can overlap.
         """
         self._check_fitted("saving")
         path, zipped = store_path(path)
         require_zarr(writing=True)
+        check_destination(path, zipped)
         spec = self._checked_spec()
         notes = self._metadata if metadata is None else _analysis_metadata(metadata)
         posterior = self._stored_posterior()

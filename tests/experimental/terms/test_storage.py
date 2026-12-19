@@ -13,7 +13,9 @@
 #   limitations under the License.
 """Storage lifetime and replacement contracts for fitted SCMs."""
 
+import os
 import shutil
+import stat
 from pathlib import Path
 from types import MappingProxyType
 
@@ -97,6 +99,116 @@ def test_undated_store_roundtrip_and_metadata_copies(
         assert loaded.metadata == expected
 
     assert loaded.idata is None
+
+
+@pytest.mark.parametrize("suffix", SUFFIXES)
+@pytest.mark.parametrize("spec", [None, "foreign", {"format": "future/2"}])
+def test_save_preserves_unrelated_zarr_data(
+    fitted: SCM, tmp_path: Path, suffix: str, spec: object
+) -> None:
+    directory = tmp_path / "measurements.zarr"
+    data = xr.Dataset({"readings": ("sample", [4, 8, 15, 16])})
+    if spec is not None:
+        data.attrs["spec"] = spec
+    data.to_zarr(directory, consolidated=False)
+    path = directory
+    if suffix == ".zarr.zip":
+        path = Path(shutil.make_archive(str(directory), "zip", directory))
+
+    def contents() -> dict[Path, bytes]:
+        if path.is_file():
+            return {path: path.read_bytes()}
+        return {file: file.read_bytes() for file in path.rglob("*") if file.is_file()}
+
+    original = contents()
+    with pytest.raises(ValueError, match="not a supported SCM artifact"):
+        fitted.save(path)
+    assert contents() == original
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX access bits")
+@pytest.mark.parametrize("suffix", SUFFIXES)
+def test_private_reservation_and_read_only_store(
+    fitted: SCM, tmp_path: Path, suffix: str
+) -> None:
+    path = tmp_path / f"private{suffix}"
+    if suffix == ".zarr":
+        path.mkdir()
+        mode = 0o700
+    else:
+        path.touch()
+        mode = 0o600
+    path.chmod(mode)
+    for revision in (1, 2):
+        fitted.save(path, metadata={"revision": revision})
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+    path.chmod(mode & ~0o200)
+    try:
+        with pytest.raises(PermissionError, match="read-only"):
+            fitted.save(path)
+        with SCM.load(path) as restored:
+            assert restored.metadata == {"revision": 2}
+    finally:
+        path.chmod(mode)
+
+
+@pytest.mark.parametrize("suffix", SUFFIXES)
+def test_save_preserves_non_zarr_files(
+    fitted: SCM, tmp_path: Path, suffix: str
+) -> None:
+    path = tmp_path / f"other{suffix}"
+    if suffix == ".zarr":
+        path.mkdir()
+        content = path / "zarr.json"
+    else:
+        content = path
+    content.write_bytes(b"[]")
+    with pytest.raises(ValueError, match="Refusing to replace"):
+        fitted.save(path)
+    assert content.read_bytes() == b"[]"
+
+
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_interrupt_during_replacement_restores_original(
+    fitted: SCM, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_publish: bool
+) -> None:
+    path = tmp_path / "model.zarr"
+    fitted.save(path, metadata={"revision": 1})
+    rename = Path.rename
+
+    def interrupt(source: Path, destination: Path) -> Path:
+        result = rename(source, destination)
+        if (destination if after_publish else source) == path:
+            patch.undo()
+            raise KeyboardInterrupt
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            fitted.save(path, metadata={"revision": 2})
+    with SCM.load(path) as restored:
+        assert restored.metadata == {"revision": 1}
+        xr.testing.assert_equal(_slope(restored), _slope(fitted))
+    assert set(tmp_path.iterdir()) == {path}
+
+
+def test_linked_manifest_cannot_authorize_directory_replacement(
+    fitted: SCM, tmp_path: Path
+) -> None:
+    model = tmp_path / "model.zarr"
+    fitted.save(model)
+    directory = tmp_path / "measurements.zarr"
+    directory.mkdir()
+    raw = directory / "observations"
+    raw.write_bytes(b"untouched")
+    manifest = directory / "zarr.json"
+    manifest.symlink_to(model / "zarr.json")
+
+    with pytest.raises(ValueError, match="linked Zarr metadata"):
+        fitted.save(directory)
+    assert raw.read_bytes() == b"untouched"
+    assert manifest.is_symlink()
 
 
 def test_load_rejects_relabelled_slope_even_without_numerical_check(

@@ -344,6 +344,11 @@ def spec_to_dict(roots: Sequence[Equation]) -> dict[str, Any]:
     }
 
 
+def is_scm_spec(value: object) -> bool:
+    """Recognize the supported recipe marker without constructing any model objects."""
+    return isinstance(value, Mapping) and value.get("format") == FORMAT
+
+
 def spec_from_dict(data: Mapping[str, Any]) -> tuple[Equation, ...]:
     """Rebuild equations from a node table written by ``spec_to_dict``.
 
@@ -362,7 +367,7 @@ def spec_from_dict(data: Mapping[str, Any]) -> tuple[Equation, ...]:
     SerializationError
         If the format is unknown or a node is invalid.
     """
-    if data.get("format") != FORMAT:
+    if not is_scm_spec(data):
         raise SerializationError(
             f"Unsupported saved model format {data.get('format')!r}; expected {FORMAT!r}."
         )
