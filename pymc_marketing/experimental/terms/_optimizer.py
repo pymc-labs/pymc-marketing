@@ -52,6 +52,7 @@ from pymc_marketing.experimental.terms._binding import (
 )
 from pymc_marketing.experimental.terms._date_axis import _tensor_date_axis
 from pymc_marketing.experimental.terms._evaluation import _Term, bind_evaluation
+from pymc_marketing.experimental.terms._fitted import FittedSCM
 from pymc_marketing.experimental.terms._scenario import Scenario
 from pymc_marketing.experimental.terms._scm import SCM
 from pymc_marketing.names.mmm import Dim
@@ -618,12 +619,13 @@ class Problem:
 
     Parameters
     ----------
-    model : SCM
+    model : SCM or FittedSCM
         Fitted source of parameter bindings and joint posterior draws, never mutated.
     terms : term or mapping of str to term
         One deterministic expression, available as ``evaluate(u)["term"]``, or
         separately named expressions retaining their fitted parameter identities.
-        New deterministic wrappers and reductions are allowed; stochastic equations must be held at supplied values.
+        New deterministic wrappers and reductions are allowed.
+        Hold or replace stochastic equations explicitly in a scenario.
     data : xarray.Dataset or Scenario, optional
         Labeled input values and dimensions instead of ``dates``.
         A scenario binds any fixed inputs, held observations and explicit windows;
@@ -692,7 +694,7 @@ class Problem:
     def __init__(
         self,
         *,
-        model: SCM,
+        model: SCM | FittedSCM,
         terms: _Term | Mapping[str, _Term],
         data: xr.Dataset | Scenario | None = None,
         dates: pd.DatetimeIndex | None = None,
@@ -710,6 +712,8 @@ class Problem:
             raise ValueError(
                 "Carryover must be a nonnegative integer or an xarray.Dataset."
             )
+        if isinstance(model, FittedSCM):
+            model, terms = model._evaluation_source(terms)
         self._evaluator = bind_evaluation(
             model,
             terms,

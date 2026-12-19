@@ -90,6 +90,7 @@ from pymc_marketing.experimental.terms._attribution import Attribution
 from pymc_marketing.experimental.terms._diagnostic_stats import DiagnosticReport
 from pymc_marketing.experimental.terms._diagnostics import Diagnostics
 from pymc_marketing.experimental.terms._evaluation import Evaluator
+from pymc_marketing.experimental.terms._fitted import FittedSCM
 from pymc_marketing.experimental.terms._latent import (
     LatentState,
     LatentStateSpace,
@@ -125,6 +126,7 @@ __all__ = [
     "Diagnostics",
     "Equation",
     "Evaluator",
+    "FittedSCM",
     "LatentState",
     "LatentStateSpace",
     "MediaTransform",

@@ -101,6 +101,26 @@ scorer = scm.compile({"expected": mean})
 scores = scorer.evaluate(future)  # paired posterior draws, indexed by sample and subject
 ```
 
+`scm.fit(train)` updates `scm` and returns an `xarray.DataTree`.
+For independent experiments, `fit = scm.fit_result(train)` instead returns a read-only `FittedSCM` and leaves `scm` unchanged.
+You can fit a second dataset or edit the original specification without replacing the first result.
+The result owns its inputs and draws. Accessing `fit.training_data` or `fit.idata` returns a copy.
+
+```python
+first = scm.fit_result(train)
+second = scm.fit_result(train.assign(response=train.response + 1))
+first_scores = first.compile(mean).evaluate(future)
+second_scores = second.compile(second.terms["mean_response"]).evaluate(future)
+```
+
+Use `first` in place of `scm` for prediction, diagnostics, `Problem(model=first, ...)` and saving.
+The original expression objects still select their fitted counterparts. `first.terms` gives fresh named references, not mutable model objects.
+Custom `Transform` functions must build pure symbolic expressions of their inputs and constants.
+The fit captures those expressions once. Do not rely on external shared tensors, mutable callbacks or changes to Python globals to update them.
+The snapshot rejects opaque operations and custom derivative callbacks it cannot isolate.
+Custom term builders run again on new inputs, so store their configuration on the instance, not in globals, closures, mutable class attributes or method defaults.
+For persistence, use registered functions that still produce the same graph.
+
 Use `scm.diagnostics.summary()` for an ArviZ posterior summary and `scm.diagnostics.check()` for sampler statistics.
 An unavailable diagnostic such as R-hat for a single chain is not evidence that sampling succeeded.
 To examine one equation on its training labels:
@@ -129,13 +149,16 @@ For example, split the dose change by subject, without splitting the fitted mode
 from pymc_marketing.experimental.terms import Attribution
 
 reference = train[["dose"]]
-first = reference.subject == "a"
+first_subject = reference.subject == "a"
 analysis = Attribution(
     scorer,
     response="expected",
     reference=reference,
     alternative=future,
-    players={"first": xr.Dataset({"dose": first}), "others": xr.Dataset({"dose": ~first})},
+    players={
+        "first": xr.Dataset({"dose": first_subject}),
+        "others": xr.Dataset({"dose": ~first_subject}),
+    },
 )
 joint = analysis.joint()
 removed = analysis.removal()
@@ -204,6 +227,7 @@ Both formats check the posterior against the fitted variables and coordinates, t
   :toctree: generated/
 
   SCM
+  FittedSCM
   Scenario
   Evaluator
   Attribution

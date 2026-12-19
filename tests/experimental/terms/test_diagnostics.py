@@ -152,7 +152,10 @@ def test_held_model_names_are_not_reinterpreted_as_observation_aliases() -> None
         scm.diagnostics.residuals("signal")
 
 
-def test_multivariate_event_is_not_mislabeled_as_a_batch_axis() -> None:
+@pytest.mark.parametrize("independent", [False, True], ids=["mutable", "snapshot"])
+def test_multivariate_event_is_not_mislabeled_as_a_batch_axis(
+    independent: bool,
+) -> None:
     data = xr.Dataset(
         {
             "mix": (("component", "site"), [[0.3, 0.6], [0.7, 0.4]]),
@@ -168,18 +171,22 @@ def test_multivariate_event_is_not_mislabeled_as_a_batch_axis() -> None:
             parameters={"a": Data("weight") * concentration},
         )
     )
-    posterior = scm.fit(
-        data,
-        draws=6,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=42,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )["posterior"].to_dataset()
-
-    density = scm.diagnostics.log_likelihood().mix
+    kwargs = {
+        "draws": 6,
+        "tune": 10,
+        "chains": 1,
+        "cores": 1,
+        "random_seed": 42,
+        "progressbar": False,
+        "compute_convergence_checks": False,
+    }
+    if independent:
+        result = scm.fit_result(data, **kwargs)
+        posterior = result.idata["posterior"].to_dataset()
+        density = result.diagnostics.log_likelihood().mix
+    else:
+        posterior = scm.fit(data, **kwargs)["posterior"].to_dataset()
+        density = scm.diagnostics.log_likelihood().mix
     assert density.dims == ("chain", "draw", "site")
     xr.testing.assert_identical(density.site, data.site)
     expected = [

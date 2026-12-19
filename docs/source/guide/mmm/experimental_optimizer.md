@@ -113,6 +113,9 @@ prediction = scm.sample_posterior_predictive(case, var_names="sales_media")
 scores = scm.compile(sales_media, case).evaluate(initial[["spend"]])
 ```
 
+For independent fits, use `fitted = scm.fit_result(train)` and pass `model=fitted` to `Problem`.
+The same term expressions select that fit’s parameter draws even after another fit of `scm`.
+
 Pass `data=case` to `Problem` instead of `dates=`, `history=` and `carryover=`.
 For a lagged expression, supply `history=` and `continuation=` to `Scenario` if those rows belong in the analysis.
 When a selected expression depends on a stochastic equation, use `Scenario(..., condition_on=["name"])` to supply that equation's measurements instead of generating them.
