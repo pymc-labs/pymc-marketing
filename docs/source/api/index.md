@@ -122,6 +122,33 @@ Use `scm.compile(terms, data=..., vary=...)` to compare deterministic expression
 `scorer.inputs` gives a labeled template for the varying predictors; all other selected inputs stay fixed.
 `vary=()` binds the entire scenario, so `scorer.evaluate()` needs no plan.
 
+`Attribution` compares an explicit reference and alternative on the same posterior draws.
+For example, split the dose change by subject, without splitting the fitted model:
+
+```python
+from pymc_marketing.experimental.terms import Attribution
+
+reference = train[["dose"]]
+first = reference.subject == "a"
+analysis = Attribution(
+    scorer,
+    response="expected",
+    reference=reference,
+    alternative=future,
+    players={"first": xr.Dataset({"dose": first}), "others": xr.Dataset({"dose": ~first})},
+)
+joint = analysis.joint()
+removed = analysis.removal()
+allocated = analysis.shapley()
+xr.testing.assert_allclose(allocated.sum("player"), joint)
+```
+
+For whole inputs, pass their names instead of masks, for example `players=["dose"]`.
+`analysis.contrast(["first"])` changes only that player from the reference.
+Removal starts at the alternative and switches each player back separately, so interactions can count more than once.
+Exact Shapley values average marginal changes over all orderings and require scoring every coalition.
+The default limit is 4,096 coalitions. These comparisons do not establish causal identification.
+
 To reuse the same inputs across workflows, create `case = Scenario(future, vary=["dose"])` from `pymc_marketing.experimental.terms`.
 Pass `case` to `scm.sample_posterior_predictive(case)`, `scm.compile(mean, case)` or `Problem(..., data=case)`.
 Only varying inputs are decisions. Held observations in `condition_on` supply fixed values, not new evidence.
@@ -172,6 +199,7 @@ Both formats check the posterior against the fitted variables and coordinates, t
   SCM
   Scenario
   Evaluator
+  Attribution
   Diagnostics
   DiagnosticReport
   LatentStateSpace
