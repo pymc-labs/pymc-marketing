@@ -182,7 +182,7 @@ from __future__ import annotations
 import io
 import json
 import warnings
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple, Self, cast
 
@@ -192,12 +192,15 @@ import numpy.typing as npt
 import pandas as pd
 import pymc as pm
 import pymc.dims as pmd
+import pytensor.xtensor as ptx
 import xarray as xr
 from pydantic import ConfigDict, Field, InstanceOf, StrictBool, validate_call
 from pymc.model.transform.optimization import freeze_dims_and_data
 from pymc.util import RandomState
 from pymc_extras.deserialize import DeserializableError
 from pymc_extras.prior import Prior
+from pytensor.graph.basic import Variable
+from pytensor.graph.replace import graph_replace
 from pytensor.graph.traversal import ancestors
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorVariable
@@ -238,16 +241,22 @@ from pymc_marketing.mmm.evaluator_cache import EvaluatorCache
 from pymc_marketing.mmm.events import EventEffect
 from pymc_marketing.mmm.fourier import YearlyFourier
 from pymc_marketing.mmm.hsgp import HSGPBase
-from pymc_marketing.mmm.incrementality import Incrementality
+from pymc_marketing.mmm.incrementality import CentralTendency, Incrementality
 from pymc_marketing.mmm.lift_test import (
     _LIFT_LIKELIHOODS,
+    CalibrationPaths,
     _add_cost_per_target_likelihood,
+    _add_lift_likelihood,
     _gather_cost_per_target_means,
     _resolve_likelihood,
+    _validate_calibration_paths,
     _validate_cost_per_target_likelihood,
     _validate_likelihood_prior,
     _validate_positive_cost_per_target_means,
+    _validate_window_lift_data,
     add_lift_measurements_to_likelihood_from_saturation,
+    assert_is_subset,
+    exact_row_indices,
     scale_lift_measurements,
     validate_cost_per_target_rows,
 )
@@ -290,11 +299,14 @@ from pymc_marketing.names.mmm import (
     ORIGINAL_SCALE_SUFFIX,
     RESERVED_DIMS,
     Attr,
+    Calibration,
     DatasetVar,
     Dim,
     Var,
+    lift_test_dim_name,
     original_scale_name,
 )
+from pymc_marketing.pytensor_utils import _positions_read, blocked_between
 from pymc_marketing.serialization import (
     DeserializationContext,
     SerializationError,
@@ -370,10 +382,12 @@ def _canonical_calibration_records(
 
     JSON turns tuples into lists, and earlier releases wrote lift-test dates
     in milliseconds rather than nanoseconds, so the rows are re-encoded: two
-    records holding the same calibration compare equal.
+    records holding the same calibration compare equal. A record saved before
+    ``paths`` existed calibrated the direct path.
     """
     return [
         {
+            Calibration.PATHS: "direct",
             **record,
             **_calibration_frame_to_record(_calibration_frame_from_record(record)),
         }
@@ -477,11 +491,14 @@ def _parse_cost_per_target_record(
     record: dict[str, Any], dims: tuple[str, ...]
 ) -> dict[str, Any]:
     """Validate one saved calibration record; see :func:`_parse_cost_per_target_records`."""
-    if record.get("format_version") != 2:
+    if record.get("format_version") not in (2, 3):
         raise ValueError(
             "Unsupported cost-per-target calibration format version: "
             f"{record.get('format_version')!r}"
         )
+    # Records saved before `paths` existed calibrated the direct path.
+    paths = record.get(Calibration.PATHS, "direct")
+    _validate_calibration_paths(paths)
     name_prefix, target_column, spend_var = (
         record["name_prefix"],
         record["target_column"],
@@ -491,10 +508,10 @@ def _parse_cost_per_target_record(
         raise ValueError("name_prefix, target_column and spend_var must be strings")
     if not isinstance(record["target_per_cost"], bool):
         raise ValueError("target_per_cost must be a boolean")
-    if record["central_tendency"] not in ("mean", "median"):
+    central_tendency = record[Calibration.CENTRAL_TENDENCY]
+    if central_tendency not in ("mean", "median"):
         raise ValueError(
-            "central_tendency must be 'mean' or 'median', got "
-            f"{record['central_tendency']!r}"
+            f"central_tendency must be 'mean' or 'median', got {central_tendency!r}"
         )
     try:
         likelihood = serialization.deserialize_model_config(
@@ -512,8 +529,9 @@ def _parse_cost_per_target_record(
         "name_prefix": name_prefix,
         "target_column": target_column,
         "target_per_cost": record["target_per_cost"],
-        "central_tendency": record["central_tendency"],
+        Calibration.CENTRAL_TENDENCY: central_tendency,
         "likelihood": likelihood,
+        Calibration.PATHS: paths,
         "spend_var": spend_var,
         "rows": rows,
     }
@@ -957,6 +975,9 @@ class MMM(RegressionModelBuilder):
             )
 
         self.mu_effects: list[MuEffect] = []
+        # Positions of the channels whose spend a mu_effect's term depends on,
+        # set by build_model.
+        self._spend_read_channels: frozenset[int] = frozenset()
         self._lift_test_calibrations: list[dict[str, Any]] = []
         self._cost_per_target_calibrations: list[dict[str, Any]] = []
         self._cost_per_target_spend: dict[str, xr.DataArray] = {}
@@ -2813,9 +2834,10 @@ class MMM(RegressionModelBuilder):
         Raises
         ------
         ValueError
-            If the model carries cost-per-target calibration and ``X`` has dates
-            or dimension labels other than those the model was built with; the
-            built model is reused, and its calibration spend covers only those.
+            If the model carries cost-per-target calibration or lift tests
+            over windows and ``X`` has dates or dimension labels other than
+            those the model was built with; the built model is reused, and its
+            calibration covers only those.
 
         Notes
         -----
@@ -3195,8 +3217,26 @@ class MMM(RegressionModelBuilder):
 
                 mu_var += yearly_seasonality_contribution
 
+            terms = []
             for mu_effect in self.mu_effects:
-                mu_var += mu_effect.create_effect(self)
+                term = mu_effect.create_effect(self)
+                terms.append(term)
+                mu_var += term
+            # A total-effect calibration needs to know which channels' spend
+            # reaches mu through an effect, whether it reads channel_data or a
+            # node computed from it such as channel_contribution. The answer
+            # is kept as positions, because a copy of the MMM has other
+            # variables than these terms. A term that is a plain number has no
+            # graph to search. The scaled spend and channel_contribution keep
+            # each channel in its own column: adstock and saturation act on a
+            # channel alone.
+            self._spend_read_channels = _positions_read(
+                [term for term in terms if isinstance(term, Variable)],
+                _channel_data,
+                [self.channel_data_scaled, self.model[Var.CHANNEL_CONTRIBUTION]],
+                Dim.CHANNEL,
+                len(self.model.coords[Dim.CHANNEL]),
+            )
 
             if self.link == LinkFunction.LOG:
                 mu_var = pmd.Deterministic(Var.MU, mu_var.transpose(Dim.DATE, ...))
@@ -4771,6 +4811,8 @@ class MMM(RegressionModelBuilder):
         name: str = "lift_measurements",
         *,
         dist: type[pmd.DimDistribution] | None = None,
+        paths: CalibrationPaths | None = None,
+        central_tendency: CentralTendency = "mean",
     ) -> Self:
         """Add lift tests to the model.
 
@@ -4787,14 +4829,58 @@ class MMM(RegressionModelBuilder):
             empirical_lift = delta_y
             likelihood(model_estimated_lift, sigma=sigma, observed=empirical_lift)
 
+        A lift test on a channel whose spend also feeds a ``mu_effect`` (a
+        funnel mediator, for example) measures the direct and the mediated
+        path together, while the saturation curve is the direct path alone.
+        Calibrating the curve to such a test double counts the mediated part.
+        With the default ``paths="total"``, describe each test by its window
+        and by the spend it is compared with instead; the model then computes
+        what the test measured:
+
+        .. code-block:: python
+
+            mu_counterfactual = mu(counterfactual spend in the test's window and cell)
+            response_change = inverse_link(mu) - inverse_link(mu_counterfactual)
+            model_estimated_lift = sum(response_change, over the measurement window)
+            likelihood(model_estimated_lift, sigma=sigma, observed=delta_y)
+
+        The model's spend is the spend that ran. A test that ran in a cell and
+        on dates of the model is already in that spend, so its counterfactual
+        is what would have been spent without the test. A holdout study leaves
+        the spend as it was and measures what it earned, so its counterfactual
+        is no spend.
+
+        Both sides are compared in the model's scaled target units: ``delta_y``
+        and ``sigma`` are divided by the target scale of the test's cell, and
+        ``<name>_model_estimated_lift_original_scale`` holds the lift in the
+        units of ``delta_y``. The Notes of
+        :meth:`add_cost_per_target_calibration` say what the total effect
+        covers, what it leaves out and what it costs at every gradient step,
+        which here is one more evaluation of the model per test.
+
+        The ``x``/``delta_x`` table is a steady-state point on the saturation
+        curve, with no window and no carryover. It is accepted under
+        ``paths="total"`` only for a channel whose spend no ``mu_effect``
+        reads, where the curve is the whole response to the channel, and it is
+        what ``paths="direct"`` calibrates.
+
         The model has to be built before adding the lift tests.
-        Lift tests require the identity link: with ``link='log'``, the
-        saturation difference is on the log-median scale and cannot be
-        compared directly with an observed level change.
+        The ``x``/``delta_x`` table requires the identity link: with
+        ``link='log'``, the saturation difference is on the log-median scale
+        and cannot be compared directly with an observed level change. A
+        window table works under both links, because its lift is a change in
+        the response.
         Lift tests can be added after a fit, but they only affect posterior
         inference after the model is fit again. Posterior metadata is refreshed
         by fitting, so adding measurements without refitting leaves the existing
         posterior unchanged.
+
+        A window table refers to the model's dates by position. :meth:`fit`
+        reuses a built model, so it refuses ``X`` with other dates while such
+        a table is present; to fit new data, call :meth:`build_model` with it
+        and add the tests again. For the same reason the model-implied lift
+        describes the tests only on the fitted dates, not in a
+        :meth:`sample_posterior_predictive` call on new ones.
 
         Parameters
         ----------
@@ -4807,8 +4893,48 @@ class MMM(RegressionModelBuilder):
                 * `delta_y`: change in y axis value of the lift test.
                 * `sigma`: standard deviation of the lift test.
 
+            ``x`` and ``delta_x`` are in original spend units, ``delta_y`` and
+            ``sigma`` in original target units.
+
             The optional ``date`` column is used for time-varying media.
             Other columns are ignored when saving calibration metadata.
+
+            A table of tests over windows replaces ``x`` and ``delta_x`` with:
+                * `start_date`, `end_date`: first and last date of the test,
+                  both dates of the model.
+                * `measurement_end`: optional, last date the lift is summed
+                  over, for a cooldown; defaults to `end_date`, also in a row
+                  that leaves it empty.
+                * exactly one of `delta_x` and `counterfactual_spend_factor`,
+                  which give the counterfactual spend, the spend the test is
+                  compared with. `delta_x` is the model's spend minus the
+                  counterfactual spend in each period of the window, in
+                  original spend units: what a scale-up test added per
+                  period, or minus the planned spend per period for a go-dark
+                  test, whose window has no spend in the model's data.
+                  `counterfactual_spend_factor` multiplies the model's spend
+                  in the window to give the counterfactual spend: 0 for a
+                  holdout study, which measures what the spend that ran
+                  earned, or 0.5 for a test that doubled the spend. The
+                  counterfactual spend may not be negative and has to differ
+                  from the model's spend in the window.
+                * `delta_y`: the target under the model's spend minus the
+                  target under the counterfactual spend, summed over
+                  `start_date` to `measurement_end`. For a factor at or below
+                  one this is the sign of ``compute_incremental_contribution``
+                  in :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
+                  The method warns when the sign of `delta_y` is opposite to
+                  the difference in spend.
+                * `sigma`: standard error of `delta_y`.
+
+            ``delta_x`` is one number per test. A counterfactual plan that
+            varied over the window is described by its mean per period, which
+            is a poor description of a flighted plan.
+
+            The window must lie inside the model's dates; a date outside them
+            is refused. A ``start_date`` column marks the table as one of test
+            windows, so a table that has both ``x`` and ``start_date`` is
+            refused: drop or rename the columns of the format you do not mean.
         likelihood : Prior, optional
             Serializable likelihood prior, by default ``Prior("Normal")``.
             The lift-test standard errors are used as its ``sigma`` parameter.
@@ -4829,6 +4955,26 @@ class MMM(RegressionModelBuilder):
             The name of the likelihood of the lift test contribution(s),
             by default "lift_measurements". Name change required if calling
             this method multiple times.
+        paths : {"total", "direct"}, optional
+            Which response the tests measured. ``"total"``, the default, is
+            what an experiment measures, the direct path plus every
+            ``mu_effect`` that reads the channel's spend; ``"direct"``
+            calibrates the saturation curve alone and takes only the
+            ``x``/``delta_x`` table. Earlier releases calibrated the
+            saturation curve whatever the model. With ``paths`` unset, an
+            ``x``/``delta_x`` table with a test on a channel whose spend a
+            ``mu_effect`` reads still does, and emits a ``FutureWarning``; a
+            future release will refuse it, as ``paths="total"`` does now. The
+            name follows the ``paths`` argument of
+            :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
+        central_tendency : {"median", "mean"}, default ``"mean"``
+            Scale of a window table's ``delta_y``. ``"mean"`` is the scale of
+            an experiment, the change in the expected response; under the log
+            link it multiplies the median-scale change by ``exp(sigma**2 /
+            2)``, as :meth:`add_cost_per_target_calibration` does, and it
+            needs the likelihood ``sigma`` to be a model variable. A wrapped
+            likelihood (``Censored``) is refused under ``"mean"``. Ignored for
+            the ``x``/``delta_x`` table.
 
         Raises
         ------
@@ -4836,7 +4982,22 @@ class MMM(RegressionModelBuilder):
             If the model has not been built yet.
         KeyError
             If the 'channel' column or any of the model dimensions is not present
-            in df_lift_test.
+            in df_lift_test, or a window table lacks a required column.
+        ValueError
+            If ``paths`` is neither ``"total"`` nor ``"direct"``; if the table
+            has both ``x`` and ``start_date``; if a window table is given with
+            ``paths="direct"``; if the ``x``/``delta_x`` table is given with
+            ``paths="total"`` and has a test on a channel whose spend a
+            ``mu_effect`` reads;
+            or if a window table has no rows, its dates are not model dates in
+            order, a counterfactual spend is negative or equal to the model's
+            spend in the window, or the likelihood is ``Gamma``; or if
+            ``central_tendency="mean"`` cannot be built for the model's
+            likelihood.
+        NotImplementedError
+            If ``link='log'`` with the ``x``/``delta_x`` table, or if a window
+            table is given and a random variable lies on a path from spend to
+            ``mu``.
 
         Examples
         --------
@@ -4889,17 +5050,54 @@ class MMM(RegressionModelBuilder):
 
             model.add_lift_test_measurements(df_lift_test)
 
+        In a funnel model, where a ``mu_effect`` reads ``x1``'s spend, give
+        each test its window and the spend it is compared with. Here a holdout
+        study measured what four weeks of ``x1``'s spend in FIN earned,
+        counted over four more weeks of carryover:
+
+        .. code-block:: python
+
+            df_holdout = pd.DataFrame(
+                {
+                    "channel": ["x1"],
+                    "geo": ["FIN"],
+                    "start_date": [pd.Timestamp("2025-02-02")],
+                    "end_date": [pd.Timestamp("2025-02-23")],
+                    "measurement_end": [pd.Timestamp("2025-03-23")],
+                    "counterfactual_spend_factor": [0.0],
+                    "delta_y": [0.4],
+                    "sigma": [0.1],
+                }
+            )
+
+            funnel_model.add_lift_test_measurements(df_holdout, name="holdout")
+
+        Had ``x1`` gone dark in FIN in those weeks, the data would have no
+        spend in the window. Such a test is described by the spend it
+        replaced, ``"delta_x": [-0.5]`` for a plan of 0.5 per week, and its
+        ``delta_y`` is negative.
+
         """
         if not hasattr(self, "model"):
             raise RuntimeError(
                 "The model has not been built yet. Please, build the model first."
             )
 
-        if self.link == LinkFunction.LOG:
+        windowed = Calibration.START_DATE in df_lift_test.columns
+        if windowed and "x" in df_lift_test.columns:
+            raise ValueError(
+                "df_lift_test has both 'x' and 'start_date', so it reads as a "
+                "steady-state table and as a table of test windows. Drop or "
+                "rename the columns of the format you do not mean: 'x' for a "
+                "table of test windows, 'start_date' for a steady-state table."
+            )
+        if self.link == LinkFunction.LOG and not windowed:
             raise NotImplementedError(
-                "Lift-test calibration is not supported with link='log': the "
-                "saturation difference is on the log-median scale, while "
-                "delta_y is a level change."
+                "Lift-test calibration with the 'x'/'delta_x' table is not "
+                "supported with link='log': the saturation difference is on the "
+                "log-median scale, while delta_y is a level change. Describe the "
+                "tests by their windows ('start_date', 'end_date'), whose lift "
+                "the model computes as a level change."
             )
 
         if "channel" not in df_lift_test.columns:
@@ -4913,18 +5111,94 @@ class MMM(RegressionModelBuilder):
                     f"The {dim} column is required to map the lift measurements to the model."
                 )
 
+        default_paths = paths is None
+        if paths is None:
+            paths = "total"
+        _validate_calibration_paths(paths)
+        if central_tendency not in ("mean", "median"):
+            raise ValueError(
+                f"central_tendency must be 'median' or 'mean', got {central_tendency!r}"
+            )
+        if windowed and paths == "direct":
+            raise ValueError(
+                "A lift table with test windows ('start_date') describes "
+                "total-effect tests. paths='direct' takes the steady-state "
+                "table with 'x' and 'delta_x'."
+            )
+        channels = self.model.coords[Dim.CHANNEL]
+        mediated = sorted(
+            {str(channels[position]) for position in self._spend_read_channels}
+            & set(df_lift_test["channel"].astype(str))
+        )
+        if not windowed and paths == "total" and mediated:
+            reason = (
+                f"A mu_effect of this model reads the spend of {mediated}, so a "
+                "lift test on these channels measures more than the saturation "
+                "curve that the 'x'/'delta_x' table calibrates."
+            )
+            advice = (
+                "Describe each test by its window ('start_date', 'end_date', "
+                "optional 'measurement_end') and the spend it is compared with "
+                "('delta_x' per period or 'counterfactual_spend_factor'), so the "
+                "model computes the total effect"
+            )
+            if not default_paths:
+                raise ValueError(
+                    f"{reason} {advice}, or pass paths='direct' to calibrate "
+                    "the direct path only."
+                )
+            # Earlier releases fitted this likelihood, so it stays for a release.
+            warnings.warn(
+                f"{reason} This call calibrates the direct path, as earlier "
+                f"releases did, and a future release will refuse it. {advice}, "
+                "or pass paths='direct' to keep this likelihood.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            paths = "direct"
+
         likelihood = _resolve_likelihood(likelihood, dist)
+
+        mean_ratio = None
+        if windowed:
+            df_lift_test, spend_change = self._validate_window_lift_tests(
+                df_lift_test, likelihood
+            )
+            self._refuse_random_spend_paths("lift-test calibration")
+            # Built before the graph changes, so a model that cannot give the
+            # mean scale (a wrapped likelihood, a fixed LogNormal sigma) is
+            # refused without leaving a node behind.
+            mean_ratio = (
+                self._link_spec.mean_ratio_tensor(
+                    self.model, self.model_config["likelihood"], self.output_var
+                )
+                if central_tendency == "mean"
+                else None
+            )
+            measurement_columns = [
+                Calibration.START_DATE,
+                Calibration.END_DATE,
+                Calibration.MEASUREMENT_END,
+                spend_change,
+                "delta_y",
+                "sigma",
+            ]
+        else:
+            measurement_columns = [
+                "x",
+                "delta_x",
+                "delta_y",
+                "sigma",
+                *(["date"] if "date" in df_lift_test.columns else []),
+            ]
 
         # Validate persistence before changing the PyMC graph. Only columns
         # consumed by lift calibration belong in the saved model.
-        columns = list(
-            dict.fromkeys(
-                ["channel", *self.dims, "x", "delta_x", "delta_y", "sigma"]
-                + (["date"] if "date" in df_lift_test.columns else [])
-            )
-        )
+        columns = list(dict.fromkeys(["channel", *self.dims, *measurement_columns]))
         calibration = {
-            "format_version": 1,
+            "format_version": 2 if windowed else 1,
+            Calibration.PATHS: paths,
+            **({Calibration.CENTRAL_TENDENCY: central_tendency} if windowed else {}),
             **_calibration_frame_to_record(df_lift_test.loc[:, columns]),
             "likelihood": serialization.serialize_model_config(
                 {"likelihood": likelihood}
@@ -4939,46 +5213,266 @@ class MMM(RegressionModelBuilder):
         # Function to scale "delta_y", and "sigma" to same scale as target in model.
         target_transform = self._make_target_transform(df_lift_test)
 
-        # Function to scale "x" and "delta_x" to the same scale as their respective channels.
-        channel_transform = self._make_channel_transform(df_lift_test)
-
-        df_lift_test_scaled = scale_lift_measurements(
-            df_lift_test=df_lift_test,
-            channel_col="channel",
-            channel_columns=self.channel_columns,  # type: ignore
-            channel_transform=channel_transform,
-            target_transform=target_transform,
-            dim_cols=list(self.dims),
-        )
         # The likelihood and its primary diagnostic use model-scaled target
         # units. Also retain a companion in the units supplied by the user.
         target_scale_factor = 1 / target_transform(np.ones(len(df_lift_test))).reshape(
             -1
         )
-        # This is coupled with the name of the
-        # latent process Deterministic
-        time_varying_var_name = (
-            "media_temporal_latent_multiplier" if self.time_varying_media else None
-        )
-        add_lift_measurements_to_likelihood_from_saturation(
-            df_lift_test=df_lift_test_scaled,
-            saturation=self.saturation,
-            time_varying_var_name=time_varying_var_name,
-            model=self.model,
-            likelihood=likelihood,
-            name=name,
-        )
+
+        if windowed:
+            _add_lift_likelihood(
+                self.model,
+                self._window_lift(
+                    df_lift_test, spend_change, name=name, mean_ratio=mean_ratio
+                ),
+                delta_y=target_transform(df_lift_test["delta_y"].to_numpy()).reshape(
+                    -1
+                ),
+                sigma=target_transform(df_lift_test["sigma"].to_numpy()).reshape(-1),
+                likelihood=likelihood,
+                name=name,
+            )
+        else:
+            # Function to scale "x" and "delta_x" to the same scale as their
+            # respective channels.
+            channel_transform = self._make_channel_transform(df_lift_test)
+
+            df_lift_test_scaled = scale_lift_measurements(
+                df_lift_test=df_lift_test,
+                channel_col="channel",
+                channel_columns=self.channel_columns,  # type: ignore
+                channel_transform=channel_transform,
+                target_transform=target_transform,
+                dim_cols=list(self.dims),
+            )
+            # This is coupled with the name of the
+            # latent process Deterministic
+            time_varying_var_name = (
+                "media_temporal_latent_multiplier" if self.time_varying_media else None
+            )
+            add_lift_measurements_to_likelihood_from_saturation(
+                df_lift_test=df_lift_test_scaled,
+                saturation=self.saturation,
+                time_varying_var_name=time_varying_var_name,
+                model=self.model,
+                likelihood=likelihood,
+                name=name,
+            )
 
         with self.model:
             pmd.Deterministic(
                 original_scale_name(f"{name}_model_estimated_lift"),
                 self.model[f"{name}_model_estimated_lift"]
-                * as_xtensor(target_scale_factor, dims=(f"_{name}_dim",)),
+                * as_xtensor(target_scale_factor, dims=(lift_test_dim_name(name),)),
             )
 
         self._lift_test_calibrations.append(calibration)
 
         return self
+
+    def _validate_window_lift_tests(
+        self, df_lift_test: pd.DataFrame, likelihood: Prior
+    ) -> tuple[pd.DataFrame, str]:
+        """Check a table of total-effect lift tests and normalize its dates.
+
+        Returns the table with ``start_date``, ``end_date`` and
+        ``measurement_end`` as dates, the last one filled with ``end_date``
+        where the table gives none, and the name of the column that gives its
+        counterfactual spend. Every check runs before the graph changes.
+        """
+        if df_lift_test.empty:
+            raise ValueError("df_lift_test has no rows.")
+        changes = [
+            column
+            for column in ("delta_x", Calibration.COUNTERFACTUAL_SPEND_FACTOR)
+            if column in df_lift_test
+        ]
+        if len(changes) != 1:
+            raise KeyError(
+                "A lift table with test windows needs exactly one of 'delta_x' "
+                "(the model's spend minus the counterfactual spend, per period "
+                "of the window) and 'counterfactual_spend_factor' (the model's "
+                "spend in the window times it is the counterfactual spend; 0 "
+                "for a holdout study)."
+            )
+        spend_change = changes[0]
+        assert_is_subset(
+            {Calibration.END_DATE, "delta_y", "sigma"}, set(df_lift_test.columns)
+        )
+        _validate_window_lift_data(df_lift_test, likelihood, spend_change)
+        if (
+            spend_change == Calibration.COUNTERFACTUAL_SPEND_FACTOR
+            and (df_lift_test[spend_change] < 0).any()
+        ):
+            raise ValueError("'counterfactual_spend_factor' must be non-negative.")
+
+        df_lift_test = df_lift_test.copy()
+        model_dates = pd.DatetimeIndex(self.model.coords[Dim.DATE])
+        # A window is a slice of positions, which is empty on unordered dates.
+        if not model_dates.is_monotonic_increasing:
+            raise ValueError(
+                "Lift tests over windows need the model's dates in increasing order."
+            )
+        # Without a cooldown the lift is summed to end_date.
+        end_date = pd.to_datetime(df_lift_test[Calibration.END_DATE])
+        df_lift_test[Calibration.MEASUREMENT_END] = pd.to_datetime(
+            df_lift_test.get(Calibration.MEASUREMENT_END, end_date)
+        ).fillna(end_date)
+        for column in (
+            Calibration.START_DATE,
+            Calibration.END_DATE,
+            Calibration.MEASUREMENT_END,
+        ):
+            dates = pd.to_datetime(df_lift_test[column])
+            if not dates.isin(model_dates).all():
+                raise ValueError(
+                    f"Every '{column}' must be a date of the model; got "
+                    f"{sorted(set(dates[~dates.isin(model_dates)].astype(str)))}."
+                )
+            df_lift_test[column] = dates
+        if (
+            (df_lift_test[Calibration.START_DATE] > df_lift_test[Calibration.END_DATE])
+            | (
+                df_lift_test[Calibration.END_DATE]
+                > df_lift_test[Calibration.MEASUREMENT_END]
+            )
+        ).any():
+            raise ValueError(
+                "Each lift test needs start_date <= end_date <= measurement_end."
+            )
+
+        # Raises UnalignedValuesError for a channel or dim label the model lacks.
+        indexers = self._window_lift_indexers(df_lift_test)
+        media = self.model[Var.CHANNEL_DATA]
+        spend = xr.DataArray(media.get_value(), dims=media.type.dims)
+        opposite_sign = []
+        for row, (window, _), change, delta_y in zip(
+            df_lift_test.index,
+            indexers,
+            df_lift_test[spend_change],
+            df_lift_test["delta_y"],
+            strict=True,
+        ):
+            observed = spend.isel(window)
+            counterfactual = (
+                observed * change
+                if spend_change == Calibration.COUNTERFACTUAL_SPEND_FACTOR
+                else observed - change
+            )
+            if (counterfactual < 0).any():
+                raise ValueError(
+                    f"Lift test {row!r}: 'delta_x' is larger than the spend in "
+                    "the window, so the counterfactual spend would be negative. "
+                    "'delta_x' is the model's spend minus the counterfactual "
+                    "spend, per period."
+                )
+            difference = observed - counterfactual
+            if not (difference != 0).any():
+                # A window without spend is what a go-dark test leaves in the data.
+                hint = (
+                    ""
+                    if (observed != 0).any()
+                    else " The channel has no spend in the window. For a go-dark "
+                    "test that ran on these dates, give the spend it replaced as "
+                    "a negative 'delta_x'."
+                )
+                raise ValueError(
+                    f"Lift test {row!r}: the counterfactual spend equals the "
+                    "model's spend in the window, so the model-implied lift is "
+                    f"zero whatever the parameters.{hint}"
+                )
+            if float(difference.sum()) * delta_y < 0:
+                opposite_sign.append(row)
+        if opposite_sign:
+            warnings.warn(
+                f"Lift tests {opposite_sign} have a 'delta_y' whose sign is "
+                "opposite to their difference in spend: the model's data has "
+                "more spend than the counterfactual and 'delta_y' is negative, "
+                "or the reverse. 'delta_y' is the target under the model's spend "
+                "minus the target under the counterfactual spend. Check the "
+                "direction of these rows unless the channel is expected to "
+                "lower the target.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return df_lift_test, spend_change
+
+    def _window_lift_indexers(
+        self, df_lift_test: pd.DataFrame
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """Return, per lift test, where its spend changes and where its lift is summed.
+
+        Both are positions on the model's coordinates, for ``isel``: the
+        test's channel and cell on ``[start_date, end_date]``, and its cell
+        on ``[start_date, measurement_end]``.
+        """
+        dates = pd.DatetimeIndex(self.model.coords[Dim.DATE])
+        cells = exact_row_indices(df_lift_test[["channel", *self.dims]], self.model)
+        start, end, measured_end = (
+            dates.get_indexer(pd.DatetimeIndex(df_lift_test[column]))
+            for column in (
+                Calibration.START_DATE,
+                Calibration.END_DATE,
+                Calibration.MEASUREMENT_END,
+            )
+        )
+        indexers = []
+        for i in range(len(df_lift_test)):
+            cell = {dim: int(cells[dim][i]) for dim in self.dims}
+            indexers.append(
+                (
+                    {
+                        Dim.DATE: slice(int(start[i]), int(end[i]) + 1),
+                        Dim.CHANNEL: int(cells["channel"][i]),
+                        **cell,
+                    },
+                    {Dim.DATE: slice(int(start[i]), int(measured_end[i]) + 1), **cell},
+                )
+            )
+        return indexers
+
+    def _window_lift(
+        self,
+        df_lift_test: pd.DataFrame,
+        spend_change: str,
+        *,
+        name: str,
+        mean_ratio: XTensorVariable | None,
+    ) -> XTensorVariable:
+        """Model-implied total lift of each test, in model-scaled target units.
+
+        For each test, the response under the model's spend minus the response
+        under the test's counterfactual spend, ``inv(mu) - inv(mu_counterfactual)``,
+        summed over the test's cell and measurement window. ``mu_counterfactual``
+        is ``mu`` recomputed from the channel data with the counterfactual
+        spend set in the test's window; see
+        :meth:`_mu_under_spend`. *mean_ratio* takes the lift from the median
+        to the mean scale where the link needs it (``exp(sigma**2 / 2)`` under
+        the log link). The caller divides ``delta_y`` and ``sigma`` by the
+        target scale of each test's cell, so both sides are in the same units.
+        """
+        media = self.model[Var.CHANNEL_DATA]
+        inverse = self._link_spec.inverse_link
+        response = inverse(self.model[Var.MU])
+        lift_dim = lift_test_dim_name(name)
+        lifts = []
+        for (window, measured), change in zip(
+            self._window_lift_indexers(df_lift_test),
+            df_lift_test[spend_change],
+            strict=True,
+        ):
+            spend = media.isel(window)
+            counterfactual = (
+                spend * change
+                if spend_change == Calibration.COUNTERFACTUAL_SPEND_FACTOR
+                else spend - change
+            )
+            lift = response - inverse(self._mu_under_spend(spend.set(counterfactual)))
+            if mean_ratio is not None:
+                # Before the cell is picked, because the ratio can carry model dims.
+                lift = lift * mean_ratio
+            lifts.append(lift.isel(measured).sum().expand_dims(lift_dim))
+        return ptx.concat(lifts, dim=lift_dim)
 
     def _channel_increment(self) -> XTensorVariable:
         """Return the per-channel increment, registered or not.
@@ -5015,6 +5509,72 @@ class MMM(RegressionModelBuilder):
         with self.model:
             return pmd.Deterministic(name, increment)
 
+    def _refuse_random_spend_paths(self, calibration: str) -> None:
+        """Refuse a total-effect calibration that a random variable would cut.
+
+        The counterfactual response is a copy of the graph from ``channel_data``
+        to ``mu``. A random variable on that path, such as a mediator written
+        ``Normal(f(spend), sigma)``, has no value of its own in the copy, so
+        the calibration cannot be built.
+        """
+        blocked = blocked_between(
+            self.model, self.model[Var.CHANNEL_DATA], [self.model[Var.MU]]
+        )
+        if blocked:
+            names = sorted(str(var.name) for var in blocked)
+            raise NotImplementedError(
+                f"Total-effect {calibration} needs every path from channel spend "
+                f"to mu to be deterministic, but it passes through the random "
+                f"variable(s) {names}. The counterfactual recomputes mu from all "
+                "of the channel data, so this also applies to a channel the "
+                "variable does not depend on. Write a mediator as a deterministic "
+                "function of spend plus a noise term that does not depend on "
+                "spend, or calibrate with paths='direct'."
+            )
+
+    def _mu_under_spend(self, spend: XTensorVariable) -> XTensorVariable:
+        """Return ``mu`` recomputed with *spend* in place of the channel data.
+
+        Every node between the channel data and ``mu`` is recomputed, so a
+        change in spend moves the direct path and every ``mu_effect`` that
+        reads spend, with their carryover; nothing else is copied. *spend* is
+        in original spend units. Build it by indexing the channel data
+        (``channel_data.isel(...).set(...)``) and not from an array of its
+        shape, so that the graph still evaluates when the data is replaced by
+        other dates, as in a prediction.
+        """
+        return graph_replace(
+            self.model[Var.MU], {self.model[Var.CHANNEL_DATA]: spend}, strict=False
+        )
+
+    def _total_channel_increment(self, channels: Collection[int]) -> XTensorVariable:
+        r"""Per-channel increment of the whole response from zeroing that channel.
+
+        For each channel position in *channels*, the response with the
+        observed spend minus the response with that channel's spend set to
+        zero in every cell and on every date, on the original scale of the
+        target: :math:`s\,(\text{inv}(\mu_t) - \text{inv}(\mu^{(-c)}_t))`. It is
+        the counterfactual :class:`~pymc_marketing.mmm.incrementality.Incrementality`
+        evaluates over the whole window, built inside the model so that a
+        calibration can constrain it. The other channels are zero.
+        """
+        media = self.model[Var.CHANNEL_DATA]
+        inverse = self._link_spec.inverse_link
+        observed = inverse(self.model[Var.MU])
+        increments = [
+            (
+                observed
+                - inverse(
+                    self._mu_under_spend(media.isel({Dim.CHANNEL: index}).set(0.0))
+                )
+                if index in channels
+                else ptx.zeros_like(observed)
+            ).expand_dims(Dim.CHANNEL)
+            for index in range(len(self.model.coords[Dim.CHANNEL]))
+        ]
+        increment = ptx.concat(increments, dim=Dim.CHANNEL)
+        return (increment * self.model[Var.TARGET_SCALE]).transpose(Dim.DATE, ...)
+
     def add_cost_per_target_calibration(
         self: Self,
         data: pd.DataFrame | xr.Dataset | xr.DataArray,
@@ -5025,6 +5585,7 @@ class MMM(RegressionModelBuilder):
         target_per_cost: bool = False,
         central_tendency: Literal["median", "mean"] = "mean",
         likelihood: Prior | None = None,
+        paths: CalibrationPaths | None = None,
     ) -> Self:
         r"""Calibrate cost-per-target (or ROAS) with an observed likelihood on the ratio.
 
@@ -5104,12 +5665,20 @@ class MMM(RegressionModelBuilder):
         the period; averaging per-date ratios would estimate a different
         quantity.
 
+        The ratio :math:`r` is registered as
+        ``<name_prefix>_model_estimated_ratio``, one entry per row of
+        ``calibration_data`` in its order.  It is in the units of the table,
+        on the scale of ``central_tendency`` and for the path that ``paths``
+        calibrates, so its posterior is what to compare with the calibration
+        values to check a fit.
+
         The model side of the ratio is the per-channel level change on the
         original scale of the target: the response with the channel's term in
         the linear predictor minus the response without it,
         :math:`\Delta_{t,c} = s\,(\text{inv}(\mu_t) - \text{inv}(\mu_t - m_{t,c}))`
-        with target scale :math:`s`.  It is registered on first use and shared
-        by later calibrations:
+        where :math:`s` is the model's target scale (``target_scale``, a
+        constant per cell, not the spend).  It is registered on first use and
+        shared by later calibrations:
 
         * ``link="identity"``: :math:`\Delta_{t,c} = s\,m_{t,c}`, the tensor
           :meth:`add_original_scale_contribution_variable` registers as
@@ -5121,17 +5690,26 @@ class MMM(RegressionModelBuilder):
           the log link it is the factor :math:`s\,e^{m_{t,c}}`, not a level
           change.
 
-        For a channel that no ``mu_effect`` reads, the calibrated ratio equals
+        The calibrated ratio equals
         ``mmm.incrementality.contribution_over_spend(frequency="all_time",
-        central_tendency=central_tendency)`` draw for draw, wherever that method
-        accepts the scale (it refuses ``"mean"`` under the identity link with a
-        ``TruncatedNormal`` likelihood, where this calibration uses the
-        latent-mean change; see ``central_tendency``).  Three properties of that
-        ratio to match against the calibration values:
+        central_tendency=central_tendency, paths=paths)`` draw for draw
+        (for ``paths="direct"``, when every ``mu_effect`` that reads spend is
+        a mediator; see the Notes), wherever that method accepts the model and
+        the scale.  It asks every ``mu_effect`` that reads spend to opt in
+        with ``incrementality_spec``, which this calibration does not, and it
+        refuses ``"mean"`` under the identity link with a ``TruncatedNormal``
+        likelihood, where this calibration uses the latent-mean change; see
+        ``central_tendency``.  Three properties of that ratio to match against
+        the calibration values:
 
         * **Full window.** ``data`` covers the model's dates, so the ratio
           averages over the whole fitted window, while an experiment run over
-          part of it (a peak quarter, say) measures that part.  Under the log
+          part of it (a peak quarter, say) measures that part.  Both means run
+          over exactly the fitted dates: the carryover of spend near the last
+          date that would land after it is not counted, while that spend is,
+          so the model's cost per target is an upper bound on the lifetime
+          one (a ROAS a lower bound), as ``contribution_over_spend`` reports
+          it.  Under the log
           link :math:`\Delta_{t,c}` scales with the baseline :math:`e^{\mu_t}`,
           so seasonality moves a window's ratio away from the full-window one
           more than under the identity link.
@@ -5141,11 +5719,20 @@ class MMM(RegressionModelBuilder):
           :math:`\sum_c (1 - e^{-m_c}) \ge 1 - e^{-\sum_c m_c}`.  Do not
           calibrate per-channel values obtained by splitting a total-media
           figure.
-        * **Direct path.** Under both links the ratio is the channel's direct
-          path.  A channel whose spend also feeds a ``mu_effect`` (a funnel
-          mediator, for example) moves the response through that effect as
-          well, and an experiment on it measures both paths; calibrate
-          direct-only channels, or read the value as a direct-path ratio.
+        * **Total effect.** A channel whose spend also feeds a ``mu_effect``
+          (a funnel mediator, for example) moves the response through that
+          effect as well, and an experiment on it measures both paths.  With
+          the default ``paths="total"`` the increment of such a channel is the
+          response with the observed spend minus the response with the
+          channel's spend set to zero in every cell, both computed from the
+          whole linear predictor:
+          :math:`\Delta_{t,c} = s\,(\text{inv}(\mu_t) - \text{inv}(\mu^{(-c)}_t))`.
+          ``paths="direct"`` calibrates the ``channel_contribution`` term
+          alone, which double counts the mediated part of a total-effect
+          experiment.  Where no ``mu_effect`` reads the spend of a calibrated
+          channel the two paths are the same and the direct graph is used.
+          The Notes say what the total effect covers, what it leaves out and
+          what it costs.
 
         Parameters
         ----------
@@ -5218,6 +5805,20 @@ class MMM(RegressionModelBuilder):
             Prior-valued ``nu`` (without dims) adds a free variable named
             ``{name_prefix}_nu`` to the posterior. The family is saved with
             the calibration record and restored by :meth:`load`.
+        paths : {"total", "direct"}, optional
+            Which response the calibration values measure. ``"total"``, the
+            default, is what an experiment on the channel measures: the direct
+            path plus every ``mu_effect`` that reads the channel's spend (see
+            **Total effect** above). ``"direct"`` constrains
+            ``channel_contribution`` alone. The two differ only for a channel
+            whose spend a ``mu_effect`` reads. Earlier releases calibrated the
+            direct path there, so leaving ``paths`` unset when such a channel
+            is calibrated emits a ``FutureWarning``. ``LogNormal`` cannot
+            calibrate the total effect of such a channel: with ``paths`` unset
+            the call warns and calibrates the direct path, as earlier releases
+            did, and with ``paths="total"`` it raises. The name follows the
+            ``paths`` argument of
+            :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
 
         Raises
         ------
@@ -5231,7 +5832,8 @@ class MMM(RegressionModelBuilder):
             model coordinate
             (:class:`~pymc_marketing.mmm.lift_test.UnalignedValuesError`).
         ValueError
-            If ``central_tendency`` is not ``"mean"`` or ``"median"``; if
+            If ``central_tendency`` is not ``"mean"`` or ``"median"``, or
+            ``paths`` not ``"total"`` or ``"direct"``; if
             ``likelihood`` sets any parameter other than ``StudentT``'s
             ``nu``, ``dims``, a ``transform`` or ``centered=False``, is a
             ``StudentT`` without ``nu`` or with a ``nu`` that carries dims or
@@ -5241,7 +5843,9 @@ class MMM(RegressionModelBuilder):
             if ``name_prefix`` is the name of the increment node or of any
             model variable other than a prior calibration with that prefix;
             if a calibration value or ``sigma`` is not numeric, or a
-            calibration value is not positive under ``LogNormal``; if the
+            calibration value is not positive under ``LogNormal``; if
+            ``likelihood`` is ``LogNormal`` and ``paths="total"`` calibrates a
+            channel whose spend a ``mu_effect`` reads; if the
             spend labels differ from the model's or the spend is not finite;
             if ``central_tendency="mean"`` with a wrapped likelihood, or under
             the log link with a likelihood scale that is fixed rather than a
@@ -5251,11 +5855,76 @@ class MMM(RegressionModelBuilder):
             or whose contribution is zero there).
         TypeError
             If ``likelihood`` is not a :class:`~pymc_extras.prior.Prior`.
+        NotImplementedError
+            If ``paths="total"`` and a random variable lies on a path from
+            channel spend to ``mu``.
 
         Notes
         -----
         Every error is raised before the increment node is registered, so a
         refused call leaves the model unchanged.
+
+        The following holds for ``paths="total"`` when a ``mu_effect`` reads
+        the spend of a calibrated channel, and for a table of test windows in
+        :meth:`add_lift_test_measurements`:
+
+        * Which channels an effect reads is taken from the graph.  An effect
+          that selects channels by position from the model's spend, with
+          ``mmm.scaled_channel("x")`` or
+          ``mmm.channel_data_scaled.isel(channel=[0, 2])``, or from
+          ``channel_contribution`` in the same way, reads those channels.
+          Any other read, of the whole spend or of the summed contribution
+          for example, counts as every channel.  Each channel's contribution
+          is taken to depend on its own spend alone, as it does with the
+          library's adstock and saturation.
+          When one calibrated channel is read, every channel of the call is
+          calibrated on the counterfactual; calibrate the others in a call of
+          their own to keep their cheaper direct graph.
+        * The counterfactual response is ``mu`` recomputed from the channel
+          data, so the change runs through every effect that reads
+          ``channel_data`` or a node computed from it, such as
+          ``channel_contribution``, with the carryover of each path.  An effect
+          that keeps its own copy of the spend in a ``pm.Data`` is not moved
+          and its path is left out, as it is by ``Incrementality``; read spend
+          from the model (``mmm.channel_data_scaled`` or
+          ``mmm.scaled_channel``) in such an effect.
+        * Every path from spend to ``mu`` has to be deterministic.  A mediator
+          written ``Normal(f(spend), sigma)`` is refused, also for a channel
+          it does not read, because the counterfactual recomputes ``mu`` from
+          all of the channel data.
+        * The calibration constrains the sum of the paths.  How the sum splits
+          between the direct and the mediated path is set by the mediator's
+          own likelihood when the mediator is observed, and by the priors
+          otherwise.
+        * ``paths="direct"`` is the ``channel_contribution`` term alone.  It
+          equals ``Incrementality``'s ``paths="direct"``, which holds only the
+          mediators at their actual values, when every ``mu_effect`` that
+          reads spend is a mediator (``role="mediator"`` in its
+          ``incrementality_spec``).  A spend-reading effect with another role,
+          a channel synergy for example, moves under ``Incrementality``'s
+          direct path but not under this one.
+        * The model is evaluated once more per calibrated channel, or per lift
+          test, at every gradient step.  As a rough guide, on two years of
+          weekly data with 8 channels and one mediator, a gradient took about
+          6 times as long with every channel calibrated as under
+          ``paths="direct"``, and about 9 times as long with 20 lift tests as
+          with none.
+        * A row of a table of test windows changes one channel in one cell,
+          and each row is its own counterfactual.  A test that changed several
+          channels or cells at once is not the sum of such rows where an
+          effect pools their spend.
+        * The total increment is not registered as a node.  The node that is
+          registered, ``channel_contribution_original_scale`` (identity link)
+          or ``channel_incremental_contribution`` (log link), is the direct
+          path whatever ``paths`` is.  For a channel whose spend an effect
+          reads, a ratio computed from it is not the calibrated one; read
+          ``<name_prefix>_model_estimated_ratio``.
+        * ``<name_prefix>_model_estimated_ratio`` uses the spend passed as
+          ``data``, which covers the fitted dates.  In a
+          :meth:`sample_posterior_predictive` call on new dates it divides
+          that spend by the contribution on the new dates, as the observed
+          variable does, so it describes the calibration on the fitted dates
+          only.
 
         Calibration rows and options are saved in ``idata.attrs`` and the spend
         in the ``cost_per_target_spend`` group when fitting, and restored by
@@ -5359,6 +6028,10 @@ class MMM(RegressionModelBuilder):
             raise ValueError(
                 f"central_tendency must be 'median' or 'mean', got {central_tendency!r}"
             )
+        default_paths = paths is None
+        if paths is None:
+            paths = "total"
+        _validate_calibration_paths(paths)
         if target_column in {"channel", "sigma", *self.dims}:
             raise ValueError(
                 f"target_column {target_column!r} collides with a label or sigma "
@@ -5412,6 +6085,52 @@ class MMM(RegressionModelBuilder):
             target_column=target_column,
             likelihood=likelihood,
         )
+
+        # For a channel whose spend reaches mu only through channel_contribution
+        # the total and direct increments are equal, draw for draw, so the
+        # direct graph is kept unless an effect reads a calibrated channel.
+        mediated = [
+            str(self.model.coords[Dim.CHANNEL][position])
+            for position in sorted(
+                self._spend_read_channels & set(map(int, indices[Dim.CHANNEL]))
+            )
+        ]
+        total = paths == "total" and bool(mediated)
+        if total and likelihood.distribution == "LogNormal":
+            reason = (
+                "LogNormal needs a positive model ratio in every draw, and the "
+                f"total increment of {mediated}, whose spend a mu_effect reads, "
+                "is the difference of two runs of the model, whose sign no prior "
+                "fixes."
+            )
+            if not default_paths:
+                raise ValueError(
+                    f"{reason} Use Prior('Normal') or Prior('StudentT', nu=...), "
+                    "or pass paths='direct'."
+                )
+            # Earlier releases fitted this likelihood, so it stays for a release.
+            warnings.warn(
+                f"{reason} This call calibrates the direct path, as earlier "
+                "releases did, and a future release will refuse it. Pass "
+                "paths='direct' to keep this likelihood.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            paths, total = "direct", False
+        if total:
+            self._refuse_random_spend_paths("cost-per-target calibration")
+            if default_paths:
+                warnings.warn(
+                    "add_cost_per_target_calibration calibrates the total effect "
+                    "by default. A mu_effect of this model reads the spend of "
+                    f"{mediated}, so for these channels this is not the "
+                    "direct-path likelihood that earlier releases fitted. Pass "
+                    "paths='total' to keep the total effect or paths='direct' "
+                    "for the earlier behaviour; either one silences this "
+                    "warning, which a future release will remove.",
+                    FutureWarning,
+                    stacklevel=2,
+                )
 
         channel_data_dims = self.model.named_vars_to_dims[Var.CHANNEL_DATA]
 
@@ -5478,12 +6197,17 @@ class MMM(RegressionModelBuilder):
             ),
             name_prefix,
         )
+        # A total-effect record differs from a direct one only where spend
+        # reaches mu off the direct path. Such a record is version 3, so that a
+        # release that predates `paths` refuses it rather than replaying it as
+        # a direct-path calibration; otherwise the two are the same likelihood.
         calibration = {
-            "format_version": 2,
+            "format_version": 3 if total else 2,
+            Calibration.PATHS: paths,
             "name_prefix": name_prefix,
             "target_column": target_column,
             "target_per_cost": bool(target_per_cost),
-            "central_tendency": central_tendency,
+            Calibration.CENTRAL_TENDENCY: central_tendency,
             "likelihood": serialization.serialize_model_config(
                 {"likelihood": likelihood}
             )["likelihood"],
@@ -5509,7 +6233,14 @@ class MMM(RegressionModelBuilder):
         # the registration in between; a new family-specific check belongs in
         # both places.
         cost_value = as_xtensor(spend_xarray)
-        increment = self._channel_increment()
+        # The total increment is a counterfactual run of mu per calibrated
+        # channel, specific to these rows, so it is not registered or shared
+        # with other calibrations.
+        increment = (
+            self._total_channel_increment(set(indices[Dim.CHANNEL]))
+            if total
+            else self._channel_increment()
+        )
         if likelihood.distribution == "LogNormal":
             _validate_positive_cost_per_target_means(
                 self.model,
@@ -5520,7 +6251,12 @@ class MMM(RegressionModelBuilder):
                     dim=f"_{name_prefix}",
                 ),
             )
-        increment = self._register_channel_increment(increment)
+        if total:
+            # Nothing here reads the direct increment, but the posterior
+            # carries its node whichever path is calibrated.
+            self._register_channel_increment(self._channel_increment())
+        else:
+            increment = self._register_channel_increment(increment)
         _add_cost_per_target_likelihood(
             self.model,
             cost_value,
@@ -5539,23 +6275,29 @@ class MMM(RegressionModelBuilder):
         return self
 
     def _prepare_fit(self, data: Any = None) -> None:
-        """Refuse fit data whose labels the cost-per-target spend does not cover.
+        """Refuse fit data whose labels the model's calibration does not cover.
 
-        :meth:`fit` reuses a built model, and the cost-per-target spend of that
-        model covers the dates and dimension labels it was built with. The fit
-        data is what :meth:`build_from_idata` rebuilds the model from on load,
-        where spend for other labels could not be replayed, so such data is
-        refused before sampling.
+        :meth:`fit` reuses a built model. The cost-per-target spend of that
+        model covers the dates and dimension labels it was built with, and a
+        lift test over a window refers to its dates. The fit data is what
+        :meth:`build_from_idata` rebuilds the model from on load, where neither
+        could be replayed for other labels, so such data is refused before
+        sampling.
 
         Raises
         ------
         ValueError
-            If the model carries cost-per-target calibration and the fit data
-            has dates or dimension labels other than the model's.
+            If the model carries cost-per-target calibration or lift tests
+            over windows and the fit data has dates or dimension labels other
+            than the model's.
         """
         super()._prepare_fit(data)
         fit_data = self.create_fit_data_group()
-        if not self._cost_per_target_calibrations or fit_data is None:
+        tied_to_labels = self._cost_per_target_calibrations or any(
+            Calibration.START_DATE in record["dtypes"]
+            for record in self._lift_test_calibrations
+        )
+        if not tied_to_labels or fit_data is None:
             return
         for dim, coord in ((Dim.DATE, self.date_column), *((d, d) for d in self.dims)):
             fit_labels = pd.Index(fit_data[coord].values)
@@ -5563,9 +6305,9 @@ class MMM(RegressionModelBuilder):
                 raise ValueError(
                     f"X has {dim!r} labels other than those the model was built "
                     "with. fit reuses the built model, whose cost-per-target "
-                    "calibration spend covers its labels only, so a model saved "
-                    "from this fit could not be loaded. Call `build_model(X, y)`, "
-                    "re-add the calibration with spend for X, then fit."
+                    "spend and lift-test windows cover its labels only, so a "
+                    "model saved from this fit could not be loaded. Call "
+                    "`build_model(X, y)`, re-add the calibration for X, then fit."
                 )
 
     def _validate_fit_inputs(
@@ -5914,6 +6656,13 @@ class MMM(RegressionModelBuilder):
         # model-implied-lift diagnostic are present again.
         if Attr.LIFT_TEST_CALIBRATIONS in idata.attrs:
             for calibration in json.loads(idata.attrs[Attr.LIFT_TEST_CALIBRATIONS]):
+                # 1 is the x/delta_x table, 2 a table of test windows.
+                if calibration.get("format_version") not in (1, 2):
+                    raise ValueError(
+                        "Unsupported lift-test calibration format version: "
+                        f"{calibration.get('format_version')!r}. "
+                        f"{_LIFT_METADATA_RECOVERY_HINT}"
+                    )
                 df_lift_test = _calibration_frame_from_record(calibration)
                 likelihood = serialization.deserialize_model_config(
                     {"likelihood": calibration["likelihood"]}
@@ -5929,10 +6678,16 @@ class MMM(RegressionModelBuilder):
                             f"{calibration['name']!r}: {error} "
                             f"{_LIFT_METADATA_RECOVERY_HINT}"
                         ) from error
+                # Records saved before `paths` existed calibrated the
+                # direct path.
                 self.add_lift_test_measurements(
                     df_lift_test,
                     likelihood=likelihood,
                     name=calibration["name"],
+                    paths=calibration.get(Calibration.PATHS, "direct"),
+                    central_tendency=calibration.get(
+                        Calibration.CENTRAL_TENDENCY, "mean"
+                    ),
                 )
 
         # Cost-per-target rows and options live in attrs, the spend in its own
@@ -5977,8 +6732,9 @@ class MMM(RegressionModelBuilder):
                     name_prefix=record["name_prefix"],
                     target_column=record["target_column"],
                     target_per_cost=record["target_per_cost"],
-                    central_tendency=record["central_tendency"],
+                    central_tendency=record[Calibration.CENTRAL_TENDENCY],
                     likelihood=record["likelihood"],
+                    paths=record[Calibration.PATHS],
                 )
 
         # Re-add any *_original_scale Deterministics that were present when the

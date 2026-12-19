@@ -20,11 +20,13 @@ from unittest.mock import MagicMock
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import pymc.dims as pmd
 import pytest
 import xarray as xr
 from pymc.testing import mock_sample_setup_and_teardown
 from pymc_extras.prior import Prior
 
+from pymc_marketing.mmm.additive_effect import MuEffect
 from pymc_marketing.mmm.components.adstock import GeometricAdstock
 from pymc_marketing.mmm.components.saturation import LogisticSaturation
 from pymc_marketing.mmm.mmm import MMM
@@ -928,6 +930,73 @@ def test_prepare_fold_model_omits_default_likelihood_keyword():
     assert len(fold_model._last_lift_test_df) == len(df_lift_test)
 
 
+def _lift_frame(dates):
+    return pd.DataFrame(
+        {
+            "date": dates,
+            "channel": ["x1"] * len(dates),
+            "x": [0.1] * len(dates),
+            "delta_x": [0.1] * len(dates),
+            "delta_y": [1.0] * len(dates),
+            "sigma": [0.5] * len(dates),
+        }
+    )
+
+
+def test_run_rejects_lift_paths_without_lift_tests():
+    dates = pd.date_range("2025-01-01", periods=4, freq="D")
+    cv = TimeSliceCrossValidator(
+        n_init=1, forecast_horizon=1, date_column="date", step_size=1
+    )
+    with pytest.raises(ValueError, match="`lift_test_paths` requires `df_lift_test`"):
+        cv.run(
+            pd.DataFrame({"date": dates}),
+            pd.Series(np.arange(len(dates))),
+            mmm=_RecordingFoldModel(),
+            lift_test_paths="direct",
+        )
+
+
+def test_run_uses_the_templates_lift_paths():
+    dates = pd.date_range("2025-01-01", periods=6, freq="D")
+    X = pd.DataFrame({"date": dates})
+    y = pd.Series(np.arange(len(dates), dtype=float))
+
+    class Template(_RecordingFoldModel):
+        def __init__(self, paths):
+            super().__init__()
+            self._lift_test_calibrations = [
+                {"paths": p, "likelihood": {"dist": "Normal"}} for p in paths
+            ]
+
+        def add_lift_test_measurements(
+            self, df_lift_test, likelihood=None, paths="total"
+        ):
+            self._paths = paths
+
+    cv = TimeSliceCrossValidator(
+        n_init=3, forecast_horizon=1, date_column="date", step_size=1
+    )
+    with pytest.raises(ValueError, match="different `paths`"):
+        cv.run(
+            X,
+            y,
+            mmm=Template(["total", "direct"]),
+            df_lift_test=_lift_frame(dates),
+            lift_test_date_column="date",
+        )
+
+    _, models = cv.run(
+        X,
+        y,
+        mmm=Template(["direct"]),
+        df_lift_test=_lift_frame(dates),
+        lift_test_date_column="date",
+        return_models=True,
+    )
+    assert {model._paths for model in models} == {"direct"}
+
+
 def test_run_rejects_lift_likelihood_without_lift_tests():
     dates = pd.date_range("2025-01-01", periods=4, freq="D")
     X = pd.DataFrame({"date": dates})
@@ -999,6 +1068,47 @@ def test_run_rejects_log_link_lift_before_first_fold():
     cv = TimeSliceCrossValidator(n_init=1, forecast_horizon=1, date_column="date")
     with pytest.raises(NotImplementedError, match="link='log'"):
         cv.run(X, y, mmm=template, df_lift_test=pd.DataFrame({"date": dates}))
+
+
+def test_run_keeps_window_lift_tests_without_a_measurement_end():
+    """A test without a ``measurement_end`` is measured to its ``end_date``."""
+    dates = pd.date_range("2025-01-01", periods=4, freq="D")
+    X = pd.DataFrame({"date": dates, "geo": ["g1"] * len(dates)})
+    y = pd.Series(np.arange(len(dates)))
+    cv = TimeSliceCrossValidator(
+        n_init=1, forecast_horizon=1, date_column="date", step_size=1
+    )
+
+    df_lift_test = pd.DataFrame(
+        {
+            "channel": ["x1", "x1", "x1"],
+            "start_date": [dates[0], dates[0], dates[0]],
+            "end_date": [dates[0], dates[1], dates[1]],
+            "measurement_end": [dates[0], pd.NaT, dates[2]],
+            "counterfactual_spend_factor": [0.0, 0.0, 0.0],
+            "delta_y": [1.0, 2.0, 3.0],
+            "sigma": [3.0, 3.0, 3.0],
+        }
+    )
+
+    _ = cv.run(
+        X,
+        y,
+        mmm=_RecordingFoldModel(),
+        df_lift_test=df_lift_test,
+        lift_test_date_column="measurement_end",
+    )
+    rows_used = [
+        int(
+            result.idata.posterior_predictive["lift_rows_used"]
+            .isel(date=0)
+            .mean()
+            .item()
+        )
+        for result in cv._cv_results
+    ]
+    # The second test enters with the fold that holds its end_date.
+    assert rows_used == [1, 2, 3]
 
 
 def test_run_lift_tests_empty_after_filter_raises():
@@ -1434,6 +1544,115 @@ def test_run_provides_original_scale_predictive_draws(
                 got.sel(date=train_dates).transpose(*median.dims).values,
                 median.values,
             )
+
+
+def test_run_with_window_lift_tests_keeps_the_templates_options(mock_pymc_sample):
+    """Each fold predicts on more dates than it was built with.
+
+    The folds also take ``paths`` and ``central_tendency`` from the template,
+    which under the log link decides the scale of the model-implied lift.
+    """
+    X, y = _positive_panel()
+    dates = pd.DatetimeIndex(sorted(X["date"].unique()))
+    table = pd.DataFrame(
+        {
+            "channel": ["C1"],
+            "country": ["A"],
+            "start_date": [dates[1]],
+            "end_date": [dates[2]],
+            "counterfactual_spend_factor": [0.0],
+            "delta_y": [10.0],
+            "sigma": [5.0],
+        }
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        dims=("country",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        link="log",
+    )
+    mmm.build_model(X, y)
+    mmm.add_lift_test_measurements(table, central_tendency="median")
+
+    cv = TimeSliceCrossValidator(n_init=4, forecast_horizon=1, date_column="date")
+    _, models = cv.run(
+        X,
+        y,
+        mmm=mmm,
+        df_lift_test=table,
+        lift_test_date_column="end_date",
+        return_models=True,
+    )
+
+    assert len(models) == 2
+    for model in models:
+        (record,) = model._lift_test_calibrations
+        assert (record["paths"], record["central_tendency"]) == ("total", "median")
+
+
+class _FirstChannelEffect(MuEffect):
+    """``gamma`` times the scaled spend of the first channel."""
+
+    def create_data(self, mmm) -> None:
+        """No data of its own to register."""
+
+    def set_data(self, mmm, model, X) -> None:
+        """No data of its own to update."""
+
+    def create_effect(self, mmm):
+        """Add ``gamma`` times the scaled spend of ``C1`` to the linear predictor."""
+        gamma = pmd.HalfNormal("first_channel_gamma", sigma=1.0)
+        return gamma * mmm.channel_data_scaled.isel(channel=0)
+
+
+def test_run_warns_once_when_folds_fall_back_to_the_direct_path(mock_pymc_sample):
+    """Every fold resolves the same unset ``paths``, and one warning says so."""
+    X, y = _positive_panel()
+    dates = pd.DatetimeIndex(sorted(X["date"].unique()))
+    table = pd.DataFrame(
+        {
+            "channel": ["C1"],
+            "country": ["A"],
+            "x": [50.0],
+            "delta_x": [10.0],
+            "delta_y": [5.0],
+            "sigma": [2.0],
+            "test_end": [dates[0]],
+        }
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        dims=("country",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    mmm.add_mu_effect(_FirstChannelEffect())
+
+    cv = TimeSliceCrossValidator(n_init=4, forecast_horizon=1, date_column="date")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _, models = cv.run(
+            X,
+            y,
+            mmm=mmm,
+            df_lift_test=table,
+            lift_test_date_column="test_end",
+            return_models=True,
+        )
+
+    fallbacks = [
+        warning
+        for warning in caught
+        if "a future release will refuse it" in str(warning.message)
+    ]
+    assert len(fallbacks) == 1
+    assert [model._lift_test_calibrations[0]["paths"] for model in models] == [
+        "direct",
+        "direct",
+    ]
 
 
 @pytest.mark.parametrize("link", ["identity", "log"])

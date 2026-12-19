@@ -35,12 +35,20 @@ from tqdm.auto import tqdm
 
 from pymc_marketing.mmm.additive_effect import fitted_dates_only_effects
 from pymc_marketing.mmm.builders.yaml import build_mmm_from_yaml
+from pymc_marketing.mmm.incrementality import CentralTendency
+from pymc_marketing.mmm.lift_test import CalibrationPaths
 from pymc_marketing.mmm.link import LinkFunction
 from pymc_marketing.mmm.plot import MMMPlotSuite
 from pymc_marketing.mmm.plotting.cv import MMMCVPlotSuite
 from pymc_marketing.mmm.summary.cv import MMMCVSummaryFactory
 from pymc_marketing.mmm.types import MMMBuilder
-from pymc_marketing.names.mmm import Dim, Group, Var, original_scale_name
+from pymc_marketing.names.mmm import (
+    Calibration,
+    Dim,
+    Group,
+    Var,
+    original_scale_name,
+)
 from pymc_marketing.serialization import serialization
 
 
@@ -518,6 +526,8 @@ class TimeSliceCrossValidator:
         df_lift_test: pd.DataFrame | None = None,
         lift_test_date_column: str | None = None,
         lift_test_likelihood: Prior | type[pmd.DimDistribution] | None = None,
+        lift_test_paths: CalibrationPaths | None = None,
+        lift_test_central_tendency: CentralTendency | None = None,
     ) -> Any:
         """Prepare a fold-local MMM before fitting.
 
@@ -538,6 +548,12 @@ class TimeSliceCrossValidator:
         lift_test_likelihood : Prior, optional
             Likelihood passed to ``MMM.add_lift_test_measurements`` for each
             fold. Defaults to the lift-test method's signed Normal likelihood.
+        lift_test_paths : {"total", "direct"}, optional
+            ``paths`` passed to ``MMM.add_lift_test_measurements`` for each
+            fold. Defaults to the method's default.
+        lift_test_central_tendency : {"median", "mean"}, optional
+            ``central_tendency`` passed to ``MMM.add_lift_test_measurements``
+            for each fold. Defaults to the method's default.
 
         Returns
         -------
@@ -567,6 +583,14 @@ class TimeSliceCrossValidator:
 
             train_end = pd.to_datetime(X_train[self.date_column]).max()
             lift_dates = pd.to_datetime(df_lift_test[lift_test_date_column])
+            if (
+                lift_test_date_column == Calibration.MEASUREMENT_END
+                and Calibration.END_DATE in df_lift_test.columns
+            ):
+                # A test without a measurement_end is measured to its end_date.
+                lift_dates = lift_dates.fillna(
+                    pd.to_datetime(df_lift_test[Calibration.END_DATE])
+                )
             fold_lift_df = df_lift_test.loc[lift_dates <= train_end].copy()
 
             if fold_lift_df.empty:
@@ -575,14 +599,16 @@ class TimeSliceCrossValidator:
                     f"`{lift_test_date_column}` <= train end ({train_end})."
                 )
 
-            likelihood_kwargs = (
-                {"likelihood": lift_test_likelihood}
-                if lift_test_likelihood is not None
-                else {}
+            # Only the options that were set, so that a model whose method
+            # does not take one of them still works with its default.
+            options = dict(
+                likelihood=lift_test_likelihood,
+                paths=lift_test_paths,
+                central_tendency=lift_test_central_tendency,
             )
             mmm.add_lift_test_measurements(
                 df_lift_test=fold_lift_df,
-                **likelihood_kwargs,
+                **{key: value for key, value in options.items() if value is not None},
             )
 
         return mmm
@@ -772,6 +798,8 @@ class TimeSliceCrossValidator:
         df_lift_test: pd.DataFrame | None = ...,
         lift_test_date_column: str | None = ...,
         lift_test_likelihood: Prior | type[pmd.DimDistribution] | None = ...,
+        lift_test_paths: CalibrationPaths | None = ...,
+        lift_test_central_tendency: CentralTendency | None = ...,
         return_models: Literal[False] = ...,
     ) -> xr.DataTree: ...
 
@@ -788,6 +816,8 @@ class TimeSliceCrossValidator:
         df_lift_test: pd.DataFrame | None = ...,
         lift_test_date_column: str | None = ...,
         lift_test_likelihood: Prior | type[pmd.DimDistribution] | None = ...,
+        lift_test_paths: CalibrationPaths | None = ...,
+        lift_test_central_tendency: CentralTendency | None = ...,
         return_models: Literal[True] = ...,
     ) -> tuple[xr.DataTree, list[MMMBuilder]]: ...
 
@@ -803,6 +833,8 @@ class TimeSliceCrossValidator:
         df_lift_test: pd.DataFrame | None = None,
         lift_test_date_column: str | None = None,
         lift_test_likelihood: Prior | type[pmd.DimDistribution] | None = None,
+        lift_test_paths: CalibrationPaths | None = None,
+        lift_test_central_tendency: CentralTendency | None = None,
         return_models: bool = False,
     ) -> xr.DataTree | tuple[xr.DataTree, list[MMMBuilder]]:
         """Run the complete time-slice cross-validation loop.
@@ -853,9 +885,29 @@ class TimeSliceCrossValidator:
             ``df_lift_test`` is provided.
         lift_test_likelihood : Prior, optional
             Serializable lift-test sampling model used for every fold. Defaults
-            to the template MMM's likelihood when all its lift tests use the
-            same one, otherwise to ``Prior("Normal")``. The template's lift
-            rows are replaced by date-filtered ``df_lift_test`` rows in each fold.
+            to the template MMM's likelihood when its lift tests agree on one,
+            and to ``Prior("Normal")`` when it has none; lift tests with
+            different likelihoods raise. The template's lift rows are replaced
+            by date-filtered ``df_lift_test`` rows in each fold.
+        lift_test_paths : {"total", "direct"}, optional
+            ``paths`` passed to ``MMM.add_lift_test_measurements`` for every
+            fold. Defaults to the template MMM's ``paths`` when its lift tests
+            agree on one, and to the method's default when it has none:
+            ``"total"``, or ``"direct"`` with a ``FutureWarning`` for an
+            ``x``/``delta_x`` table with a test on a channel whose spend a
+            ``mu_effect`` reads; the first fold that falls back warns, and the
+            later folds take the same path. Lift tests with different
+            ``paths`` raise. A table of test windows (``start_date``, ...) is
+            filtered by ``lift_test_date_column`` like any other; pass its
+            ``measurement_end`` (or ``end_date``) so a test enters a fold only
+            when its window lies in the fold's training dates. A row with an
+            empty ``measurement_end`` is filtered by its ``end_date``.
+        lift_test_central_tendency : {"median", "mean"}, optional
+            ``central_tendency`` passed to ``MMM.add_lift_test_measurements``
+            for every fold; it only matters for a table of test windows.
+            Defaults to the template MMM's when its window tests agree on one,
+            and to the method's default, ``"mean"``, when it has none; window
+            tests with different values raise.
         return_models : bool, optional
             If ``True``, return the fitted MMM instances for each fold
             alongside the combined DataTree. Default is ``False``.
@@ -946,27 +998,57 @@ class TimeSliceCrossValidator:
         """
         if lift_test_likelihood is not None and df_lift_test is None:
             raise ValueError("`lift_test_likelihood` requires `df_lift_test`.")
+        if lift_test_paths is not None and df_lift_test is None:
+            raise ValueError("`lift_test_paths` requires `df_lift_test`.")
+        if lift_test_central_tendency is not None and df_lift_test is None:
+            raise ValueError("`lift_test_central_tendency` requires `df_lift_test`.")
 
-        if df_lift_test is not None and getattr(mmm, "link", None) == LinkFunction.LOG:
+        if (
+            df_lift_test is not None
+            and Calibration.START_DATE not in df_lift_test.columns
+            and getattr(mmm, "link", None) == LinkFunction.LOG
+        ):
             raise NotImplementedError(
-                "Lift-test calibration is not supported with link='log': the "
-                "saturation difference is on the log-median scale, while "
-                "delta_y is a level change."
+                "Lift-test calibration with the 'x'/'delta_x' table is not "
+                "supported with link='log': the saturation difference is on the "
+                "log-median scale, while delta_y is a level change. Describe the "
+                "tests by their windows ('start_date', 'end_date')."
             )
 
-        if df_lift_test is not None and lift_test_likelihood is None:
-            calibrations = getattr(mmm, "_lift_test_calibrations", [])
-            likelihoods = [calibration["likelihood"] for calibration in calibrations]
-            distinct = {json.dumps(value, sort_keys=True) for value in likelihoods}
-            if len(distinct) > 1:
-                raise ValueError(
-                    "The template has lift tests with different likelihoods; "
-                    "pass `lift_test_likelihood` explicitly."
+        if df_lift_test is not None:
+
+            def template_option(key: str, label: str, argument: str) -> Any:
+                """Return what the template's lift tests have under *key*, if they agree."""
+                values = [
+                    calibration[key]
+                    for calibration in getattr(mmm, "_lift_test_calibrations", [])
+                    if key in calibration
+                ]
+                if len({json.dumps(value, sort_keys=True) for value in values}) > 1:
+                    raise ValueError(
+                        f"The template has lift tests with different {label}; "
+                        f"pass `{argument}` explicitly."
+                    )
+                return values[0] if values else None
+
+            if lift_test_paths is None:
+                lift_test_paths = template_option(
+                    Calibration.PATHS, "`paths`", "lift_test_paths"
                 )
-            if likelihoods:
-                lift_test_likelihood = serialization.deserialize_model_config(
-                    {"likelihood": likelihoods[0]}
-                )["likelihood"]
+            if lift_test_central_tendency is None:
+                lift_test_central_tendency = template_option(
+                    Calibration.CENTRAL_TENDENCY,
+                    "`central_tendency`",
+                    "lift_test_central_tendency",
+                )
+            if lift_test_likelihood is None:
+                likelihood = template_option(
+                    "likelihood", "likelihoods", "lift_test_likelihood"
+                )
+                if likelihood is not None:
+                    lift_test_likelihood = serialization.deserialize_model_config(
+                        {"likelihood": likelihood}
+                    )["likelihood"]
 
         # Upfront validation of model_names length
         n_splits = self.get_n_splits(X, y)
@@ -1011,7 +1093,20 @@ class TimeSliceCrossValidator:
                 df_lift_test=df_lift_test,
                 lift_test_date_column=lift_test_date_column,
                 lift_test_likelihood=lift_test_likelihood,
+                lift_test_paths=lift_test_paths,
+                lift_test_central_tendency=lift_test_central_tendency,
             )
+            # An unset `paths` becomes "direct" only through the fallback that
+            # warns. The later folds hold this fold's rows, so they take the
+            # same path without repeating the warning.
+            fold_records = getattr(fold_mmm, "_lift_test_calibrations", None)
+            if (
+                df_lift_test is not None
+                and lift_test_paths is None
+                and fold_records
+                and fold_records[-1].get(Calibration.PATHS) == "direct"
+            ):
+                lift_test_paths = "direct"
 
             # determine name for this fold
             if user_model_names is not None:

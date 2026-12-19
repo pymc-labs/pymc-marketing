@@ -38,6 +38,7 @@ MODULE_LEVEL = {
         "LATENT_OBSERVATIONS_SUFFIX",
         "LATENT_EQUATION_SUFFIX",
         "original_scale_name",
+        "lift_test_dim_name",
         "effect_contribution_name",
     },
     clv: {"NewCustomerVar", "NEW_CUSTOMER_VARS"},
@@ -131,6 +132,14 @@ EXPECTED = {
         "SPEND_CHANGE": "spend_change",
         "INDUCED_SPEND": "induced_spend",
         "COMPLETE": "complete",
+    },
+    (mmm, "Calibration"): {
+        "START_DATE": "start_date",
+        "END_DATE": "end_date",
+        "MEASUREMENT_END": "measurement_end",
+        "COUNTERFACTUAL_SPEND_FACTOR": "counterfactual_spend_factor",
+        "PATHS": "paths",
+        "CENTRAL_TENDENCY": "central_tendency",
     },
     (clv, "Col"): {
         "CUSTOMER_ID": "customer_id",
@@ -293,6 +302,7 @@ def test_mmm_module_level_names() -> None:
     assert mmm.LATENT_OBSERVATIONS_SUFFIX == "_observations"
     assert mmm.LATENT_EQUATION_SUFFIX == "_equation"
     assert mmm.original_scale_name("mu") == "mu_original_scale"
+    assert mmm.lift_test_dim_name("lift") == "_lift_dim"
     assert mmm.effect_contribution_name("trend") == "trend_effect_contribution"
 
 
