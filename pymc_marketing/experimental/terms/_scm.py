@@ -37,6 +37,7 @@ from pymc_marketing.data.idata.io import require_zarr
 from pymc_marketing.experimental.terms import _inspection, _visualize
 from pymc_marketing.experimental.terms._context import SCMContext
 from pymc_marketing.experimental.terms._dependencies import Dependencies
+from pymc_marketing.experimental.terms._diagnostics import Diagnostics
 from pymc_marketing.experimental.terms._evaluation import (
     Evaluator,
     _Term,
@@ -89,6 +90,34 @@ class _Prediction:
     resample: list[str]
     frozen: list[str]
     history_length: int
+
+    def sample(self, **kwargs: Any) -> xr.Dataset:
+        """Simulate a resolved selection without extending the fitted posterior."""
+        managed = {
+            "model",
+            "var_names",
+            "sample_vars",
+            "freeze_vars",
+            "return_inferencedata",
+            "extend_inferencedata",
+            "predictions",
+        }
+        if conflicts := managed & kwargs.keys():
+            raise ValueError(
+                f"Prediction manages these arguments: {sorted(conflicts)}."
+            )
+        result = pm.sample_posterior_predictive(
+            self.posterior,
+            model=self.model,
+            var_names=self.outputs,
+            sample_vars=self.resample,
+            freeze_vars=self.frozen,
+            predictions=True,
+            **kwargs,
+        )["predictions"].to_dataset()
+        if self.history_length and Dim.DATE in result.dims:
+            result = result.isel(date=slice(self.history_length, None))
+        return result
 
 
 def _unknown_name(kind: str, name: str, choices: Sequence[str]) -> ValueError:
@@ -196,6 +225,11 @@ class SCM:
         self._fitted_key: Any = None
         self._metadata: dict[str, Any] = {}
         self._source: ExitStack | None = None
+
+    @property
+    def diagnostics(self) -> Diagnostics:
+        """Inspect the current fit, sampler health and predictive errors by equation."""
+        return Diagnostics(self)
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -995,33 +1029,10 @@ class SCM:
             Predictive draws in declared units for the supplied dates only.
             The fitted model, training data, and posterior are not mutated.
         """
-        managed = {
-            "model",
-            "sample_vars",
-            "freeze_vars",
-            "return_inferencedata",
-            "extend_inferencedata",
-            "predictions",
-        }
-        if conflicts := managed & kwargs.keys():
-            raise ValueError(
-                f"Prediction manages these arguments: {sorted(conflicts)}."
-            )
         plan = self._prepare_prediction(
             data, var_names, condition_on, include_last_observations
         )
-        result = pm.sample_posterior_predictive(
-            plan.posterior,
-            model=plan.model,
-            var_names=plan.outputs,
-            sample_vars=plan.resample,
-            freeze_vars=plan.frozen,
-            predictions=True,
-            **kwargs,
-        )["predictions"].to_dataset()
-        if plan.history_length and Dim.DATE in result.dims:
-            result = result.isel(date=slice(plan.history_length, None))
-        return result
+        return plan.sample(**kwargs)
 
     def _prepare_prediction(
         self,
@@ -1030,8 +1041,6 @@ class SCM:
         condition_on: Sequence[str],
         include_last_observations: bool | None,
     ) -> _Prediction:
-        history_equations = None
-        fitted = cast(SCMContext, self._context)
         if isinstance(data, Scenario):
             if condition_on or include_last_observations is not None:
                 raise ValueError(
@@ -1039,12 +1048,25 @@ class SCM:
                     "Omit condition_on and include_last_observations."
                 )
             selection = self._selection(var_names, data.condition_on, vary=data.vary)
+        else:
+            selection = self._selection(var_names, condition_on)
+        return self._prepare_selected(data, selection, include_last_observations)
+
+    def _prepare_selected(
+        self,
+        data: xr.Dataset | Scenario,
+        selection: Selection,
+        include_last_observations: bool | None,
+    ) -> _Prediction:
+        """Bind inputs after selectors have been resolved to model identities."""
+        history_equations = None
+        fitted = cast(SCMContext, self._context)
+        if isinstance(data, Scenario):
             base = self._prediction_inputs(data._data, selection)
             data, history_length, history_equations = explicit_window(
                 fitted, selection, data, base
             )
         else:
-            selection = self._selection(var_names, condition_on)
             data = self._prediction_inputs(data, selection)
             data, history_length = prediction_window(
                 fitted,

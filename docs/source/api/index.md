@@ -101,6 +101,23 @@ scorer = scm.compile({"expected": mean})
 scores = scorer.evaluate(future)  # paired posterior draws, indexed by sample and subject
 ```
 
+Use `scm.diagnostics.summary()` for an ArviZ posterior summary and `scm.diagnostics.check()` for sampler statistics.
+An unavailable diagnostic such as R-hat for a single chain is not evidence that sampling succeeded.
+To examine one equation on its training labels:
+
+```python
+checks = scm.diagnostics
+prior = checks.prior_predictive("response", random_seed=42)
+replicates = checks.posterior_predictive("response", conditional=True, random_seed=42)
+errors = checks.residuals("response", random_seed=42)
+log_density = checks.log_likelihood("response")
+```
+
+`errors` is the observation minus each replicated draw, not the difference from a fitted mean.
+Residuals hold upstream measurements fixed by default. Pass `conditional=False` to propagate their uncertainty instead.
+The log density is pointwise over likelihood events, not necessarily independent observations.
+A joint marginalized state-space likelihood cannot be split into separate equation scores.
+
 Use `scm.compile(terms, data=..., vary=...)` to compare deterministic expressions without setting up an optimizer.
 `scorer.inputs` gives a labeled template for the varying predictors; all other selected inputs stay fixed.
 `vary=()` binds the entire scenario, so `scorer.evaluate()` needs no plan.
@@ -155,6 +172,8 @@ Both formats check the posterior against the fitted variables and coordinates, t
   SCM
   Scenario
   Evaluator
+  Diagnostics
+  DiagnosticReport
   LatentStateSpace
   MediaTransform
   OptimizationResult

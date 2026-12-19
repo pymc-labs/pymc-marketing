@@ -475,6 +475,41 @@ def fitted_with_latent(data):
     return scm, lat, next(term for term in a.mu.terms if isinstance(term, Data))
 
 
+def test_pointwise_scores_do_not_split_a_marginalized_likelihood(fitted_with_latent):
+    scm, _, _ = fitted_with_latent
+    for equation in (None, "a", "b"):
+        with pytest.raises(ValueError, match="joint marginalized"):
+            scm.diagnostics.log_likelihood(equation)
+
+
+def test_single_marginalized_member_does_not_hide_ordinary_equation_scores(data):
+    a, _ = equations(latent())
+    independent = Equation(
+        observed="c",
+        mu=Data("z"),
+        likelihood=Prior("Normal", sigma=Prior("HalfNormal")),
+    )
+    scm = SCM(a, independent)
+    posterior = scm.fit(
+        data,
+        draws=6,
+        tune=10,
+        chains=1,
+        cores=1,
+        random_seed=13,
+        progressbar=False,
+        compute_convergence_checks=False,
+    )["posterior"].to_dataset()
+    with pytest.raises(ValueError, match="joint marginalized"):
+        scm.diagnostics.log_likelihood("a")
+    density = scm.diagnostics.log_likelihood("c")
+    sigma = posterior.c_sigma
+    expected = (
+        -np.log(np.sqrt(2 * np.pi) * sigma) - 0.5 * ((data.c - data.z) / sigma) ** 2
+    )
+    xr.testing.assert_allclose(density.c, expected.transpose(*density.c.dims))
+
+
 def test_optimizer_runs_on_terms_that_do_not_touch_the_latent(data, fitted_with_latent):
     scm, _, z = fitted_with_latent
     dates = data.get_index("date")[-4:]
