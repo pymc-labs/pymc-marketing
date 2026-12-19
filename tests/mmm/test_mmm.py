@@ -79,7 +79,7 @@ from pymc_marketing.mmm.scaling import (
 from pymc_marketing.mmm.transformers import ConvMode
 from pymc_marketing.model_builder import DifferentModelError
 from pymc_marketing.serialization import serialization
-from pymc_marketing.special_priors import LogNormalPrior
+from pymc_marketing.special_priors import LogNormalPrior, MaskedPrior
 
 
 @pytest.fixture
@@ -11303,3 +11303,420 @@ def test_cost_per_target_persistence_object_selectors(
         np.testing.assert_allclose(
             loaded_grad(p), original_grad(p), rtol=1e-11, atol=1e-8
         )
+
+
+# ---------------------------------------------------------------------------
+# Masked (unbalanced-panel) likelihoods
+#
+# The panel grid stays rectangular, but a MaskedPrior likelihood observes only
+# the active cells: a geo that launches late, or a brand that enters a geo
+# panel mid-way, contributes no observation for its pre-launch cells instead
+# of a fitted zero.
+# ---------------------------------------------------------------------------
+
+MASKED_DATES = pd.date_range("2025-01-06", periods=4, freq="W-MON")
+MASKED_GEOS = ["A", "B"]
+# Geo A is observed in weeks 1-3, geo B in weeks 2-4 (staggered entry).
+MASKED_MASK_VALS = np.array(
+    [
+        [True, False],
+        [True, True],
+        [True, True],
+        [False, True],
+    ]
+)
+
+MASKED_SPEND = {
+    ("A", 0): (100, 80),
+    ("A", 1): (120, 70),
+    ("A", 2): (90, 95),
+    ("A", 3): (110, 85),
+    ("B", 0): (95, 75),
+    ("B", 1): (80, 60),
+    ("B", 2): (95, 75),
+    ("B", 3): (85, 65),
+}
+MASKED_TARGET = {
+    ("A", 0): 230,
+    ("A", 1): 260,
+    ("A", 2): 220,
+    ("A", 3): 240,
+    ("B", 0): 215,
+    ("B", 1): 200,
+    ("B", 2): 240,
+    ("B", 3): 215,
+}
+
+
+def _masked_panel_mask(geo_order=MASKED_GEOS) -> xr.DataArray:
+    order = [MASKED_GEOS.index(geo) for geo in geo_order]
+    return xr.DataArray(
+        MASKED_MASK_VALS[:, order],
+        dims=("date", "geo"),
+        coords={"date": MASKED_DATES, "geo": list(geo_order)},
+    )
+
+
+def _masked_panel_frame(
+    *, garbage_masked_cells: bool = False, garbage_spend: bool = False
+) -> pd.DataFrame:
+    """Panel frame over observed cells, or the full grid with masked garbage.
+
+    Garbage rows carry zero spend (as absent rows do after zero-filling), so
+    only their target is garbage unless ``garbage_spend`` is set; spend in a
+    masked cell legitimately carries into later active cells via adstock.
+    """
+    rows = []
+    for geo in MASKED_GEOS:
+        for week, date in enumerate(MASKED_DATES):
+            active = MASKED_MASK_VALS[week, MASKED_GEOS.index(geo)]
+            if not active and not garbage_masked_cells:
+                continue
+            c1, c2 = MASKED_SPEND[(geo, week)] if active else (0, 0)
+            if not active and garbage_spend:
+                c1, c2 = 99999, 99999
+            rows.append(
+                {
+                    "date": date,
+                    "geo": geo,
+                    "C1": c1,
+                    "C2": c2,
+                    "y": MASKED_TARGET[(geo, week)] if active else 100000,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _masked_panel_mmm(mask: xr.DataArray) -> MMM:
+    return MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        dims=("geo",),
+        model_config={
+            "likelihood": MaskedPrior(
+                Prior(
+                    "Normal",
+                    sigma=Prior("HalfNormal", sigma=2),
+                    dims=("date", "geo"),
+                ),
+                mask,
+            )
+        },
+    )
+
+
+def _masked_panel_logp_at(mmm: MMM, point: dict) -> float:
+    return float(np.asarray(mmm.model.compile_logp()(point)).ravel()[0])
+
+
+def test_masked_likelihood_builds_without_response_scale_warning():
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    assert not any("response-scale" in str(w.message) for w in caught)
+    assert "y_active" in mmm.model.named_vars
+    active_coord = next(
+        name for name in mmm.model.coords if name.startswith("non_null_dims:")
+    )
+    assert len(mmm.model.coords[active_coord]) == int(MASKED_MASK_VALS.sum())
+
+
+def test_masked_cells_do_not_affect_logp_or_scales():
+    clean = _masked_panel_mmm(_masked_panel_mask())
+    df = _masked_panel_frame()
+    clean.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    garbage = _masked_panel_mmm(_masked_panel_mask())
+    df_garbage = _masked_panel_frame(garbage_masked_cells=True)
+    garbage.build_model(df_garbage.drop(columns="y"), df_garbage["y"].rename("y"))
+
+    point = clean.model.initial_point()
+    assert _masked_panel_logp_at(garbage, point) == _masked_panel_logp_at(clean, point)
+    xr.testing.assert_equal(garbage.scalers["_target"], clean.scalers["_target"])
+    xr.testing.assert_equal(garbage.scalers["_channel"], clean.scalers["_channel"])
+
+
+def test_masked_spend_scales_normally_but_masked_target_does_not():
+    """Masked spend is an input, not an observation: it stays in the channel scale.
+
+    Masked-cell spend carries into later active cells through adstock, so it
+    must enter the channel scale statistics. The masked target cells are
+    never observed, so their values stay out of the target scale.
+    """
+    clean = _masked_panel_mmm(_masked_panel_mask())
+    df = _masked_panel_frame()
+    clean.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    garbage = _masked_panel_mmm(_masked_panel_mask())
+    df_garbage = _masked_panel_frame(garbage_masked_cells=True, garbage_spend=True)
+    garbage.build_model(df_garbage.drop(columns="y"), df_garbage["y"].rename("y"))
+
+    assert not garbage.scalers["_channel"].identical(clean.scalers["_channel"])
+    xr.testing.assert_equal(garbage.scalers["_target"], clean.scalers["_target"])
+
+
+def test_mask_label_order_is_aligned_by_label():
+    canonical = _masked_panel_mmm(_masked_panel_mask())
+    df = _masked_panel_frame()
+    canonical.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    reversed_mask = _masked_panel_mmm(_masked_panel_mask(geo_order=["B", "A"]))
+    reversed_mask.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    point = canonical.model.initial_point()
+    assert _masked_panel_logp_at(reversed_mask, point) == _masked_panel_logp_at(
+        canonical, point
+    )
+
+
+def test_mask_unknown_label_raises():
+    df = _masked_panel_frame()
+    mask = xr.DataArray(
+        MASKED_MASK_VALS,
+        dims=("date", "geo"),
+        coords={"date": MASKED_DATES, "geo": ["A", "C"]},
+    )
+    mmm = _masked_panel_mmm(mask)
+    with pytest.raises(ValueError, match="do not match the data labels"):
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
+def test_mask_wrong_dim_order_raises():
+    df = _masked_panel_frame()
+    mask = xr.DataArray(
+        MASKED_MASK_VALS.T,
+        dims=("geo", "date"),
+        coords={"geo": MASKED_GEOS, "date": MASKED_DATES},
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        dims=("geo",),
+        model_config={
+            "likelihood": MaskedPrior(
+                Prior(
+                    "Normal",
+                    sigma=Prior("HalfNormal", sigma=2),
+                    dims=("geo", "date"),
+                ),
+                mask,
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="must have mask dims"):
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
+def test_mask_without_coordinates_but_wrong_shape_raises():
+    """A coordinate-free mask is aligned positionally, so its shape must match.
+
+    Deserialized masks carry no coordinates and are trusted positionally; a
+    grid of the wrong size cannot be aligned that way and is rejected instead
+    of silently shifting cells.
+    """
+    df = _masked_panel_frame()
+    mask = xr.DataArray(MASKED_MASK_VALS[:3], dims=("date", "geo"))
+    mmm = _masked_panel_mmm(mask)
+    with pytest.raises(ValueError, match="but the data grid is"):
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
+def test_mask_with_float_dtype_is_rejected():
+    """A non-boolean mask is rejected instead of silently cast to bool.
+
+    The obvious way to build a mask is to pivot a launch flag over the full
+    grid, which leaves NaN in exactly the pre-launch cells; ``astype(bool)``
+    turns every NaN into an observed cell, silently refitting the cells the
+    mask exists to exclude. The mask must arrive as booleans.
+    """
+    df = _masked_panel_frame()
+    vals = MASKED_MASK_VALS.astype(float)
+    vals[0, 1] = np.nan
+    mask = xr.DataArray(
+        vals,
+        dims=("date", "geo"),
+        coords={"date": MASKED_DATES, "geo": MASKED_GEOS},
+    )
+    mmm = _masked_panel_mmm(mask)
+    with pytest.raises(ValueError, match="must have boolean dtype"):
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
+def test_new_brand_panel_builds_with_staggered_entry():
+    dates = MASKED_DATES[:3]
+    geos = ["A", "B"]
+    brands = ["old", "new"]
+    # The new brand enters geo A in week 2 and geo B in week 3.
+    observed = np.array(
+        [
+            [[True, False], [True, False]],
+            [[True, True], [True, False]],
+            [[True, True], [True, True]],
+        ]
+    )  # (date, geo, brand)
+    mask = xr.DataArray(
+        observed,
+        dims=("date", "geo", "brand"),
+        coords={"date": dates, "geo": geos, "brand": brands},
+    )
+
+    rows = []
+    for week, date in enumerate(dates):
+        for gi, geo in enumerate(geos):
+            for bi, brand in enumerate(brands):
+                if not observed[week, gi, bi]:
+                    continue
+                rows.append(
+                    {
+                        "date": date,
+                        "geo": geo,
+                        "brand": brand,
+                        "C1": 100 + 10 * week + gi,
+                        "C2": 80 + 5 * week + bi,
+                        "y": 200 + 10 * week + gi + bi,
+                    }
+                )
+    df = pd.DataFrame(rows)
+
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        dims=("geo", "brand"),
+        model_config={
+            "likelihood": MaskedPrior(
+                Prior(
+                    "Normal",
+                    sigma=Prior("HalfNormal", sigma=2),
+                    dims=("date", "geo", "brand"),
+                ),
+                mask,
+            )
+        },
+    )
+    mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    assert "y_active" in mmm.model.named_vars
+    active_coord = next(
+        name for name in mmm.model.coords if name.startswith("non_null_dims:")
+    )
+    assert len(mmm.model.coords[active_coord]) == int(observed.sum())
+
+
+def test_mock_fit_posterior_predictive_and_contributions():
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    full_grid = _masked_panel_frame(garbage_masked_cells=True)
+    mmm.sample_posterior_predictive(full_grid.drop(columns="y"))
+    posterior_predictive = mmm.idata.posterior_predictive
+    assert "y_active" in posterior_predictive.data_vars
+
+    contributions = mmm.summary.contributions()
+    assert not contributions.empty
+
+
+def test_save_load_roundtrip_preserves_masked_likelihood(tmp_path):
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    path = tmp_path / "masked_mmm.nc"
+    mmm.save(path)
+    loaded = MMM.load(path)
+
+    assert "y_active" in loaded.model.named_vars
+    mask = loaded._likelihood_mask()
+    assert mask is not None
+    assert tuple(mask.dims) == ("date", "geo")
+    assert int(np.asarray(mask.values, dtype=bool).sum()) == int(MASKED_MASK_VALS.sum())
+
+
+def test_masked_likelihood_prior_predictive_summary_has_y():
+    """The summary reads ``prior_predictive['y']``, which only exists with a mask
+    once the full-grid ``y`` Deterministic draws are copied over."""
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    mmm.sample_prior_predictive(X=df.drop(columns="y"), y=df["y"].rename("y"))
+    summary = mmm.summary.prior_predictive()
+    assert not summary.empty
+
+
+def test_masked_likelihood_prior_predictive_without_extending_idata():
+    """The temporary extend needed to copy ``y`` is undone when asked not to."""
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+    idata = mmm.idata
+    group_before = idata["/prior_predictive"].to_dataset()
+
+    samples = mmm.sample_prior_predictive(
+        X=df.drop(columns="y"), y=df["y"].rename("y"), extend_idata=False
+    )
+
+    assert "y" in samples
+    assert mmm.idata is idata
+    xr.testing.assert_equal(idata["/prior_predictive"].to_dataset(), group_before)
+
+    # A caller whose tree has no prior_predictive group must not gain one.
+    del idata["prior_predictive"]
+    mmm.sample_prior_predictive(
+        X=df.drop(columns="y"), y=df["y"].rename("y"), extend_idata=False
+    )
+    assert "prior_predictive" not in idata
+
+    # A model with no idata at all must end with none.
+    fresh = _masked_panel_mmm(_masked_panel_mask())
+    samples = fresh.sample_prior_predictive(
+        X=df.drop(columns="y"), y=df["y"].rename("y"), extend_idata=False
+    )
+    assert "y" in samples
+    assert fresh.idata is None
+
+
+def test_masked_likelihood_refuses_other_dates_in_posterior_predictive():
+    """The mask is built into the graph with the fitted grid's shape.
+
+    A smaller date axis fails inside pytensor, and a larger one applies the
+    training mask by position, silently marking future cells observed or
+    ignored, so any other set of dates is refused outright.
+    """
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    future_dates = MASKED_DATES[:2] + pd.Timedelta(weeks=4)
+    future = pd.DataFrame(
+        [
+            {"date": date, "geo": geo, "C1": 100, "C2": 80}
+            for date in future_dates
+            for geo in MASKED_GEOS
+        ]
+    )
+    with pytest.raises(NotImplementedError, match="fixes its mask to the 4 dates"):
+        mmm.sample_posterior_predictive(future)
+    with pytest.raises(
+        NotImplementedError, match="including include_last_observations=True"
+    ):
+        mmm.sample_posterior_predictive(future, include_last_observations=True)
