@@ -205,7 +205,12 @@ class CLVModel(ModelBuilder):
     def build_from_idata(cls, idata: xr.DataTree) -> None:
         """Build the model from the DataTree object."""
         kwargs = cls.idata_to_init_kwargs(idata)
-        model = cls(**kwargs)
+        # Saved attrs hold the merged config: keys a subclass itself deprecates
+        # (or BG/NBD's old default covariate keys) come back in as user keys and
+        # would warn on every load. The loaded model must reconstruct silently.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            model = cls(**kwargs)
 
         model.idata = idata
         fit_data = idata.fit_data.dataset

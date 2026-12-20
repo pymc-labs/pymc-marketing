@@ -148,6 +148,11 @@ class ModifiedBetaGeoModel(BetaGeoModel):
 
     _model_type = "MBG/NBD"
 
+    # The covariate config keys are not deprecated here: MBG/NBD's build path
+    # still reads them, and pointing users at term recipes it cannot consume
+    # would contradict the recipe guard in ``__init__`` (see #2962).
+    _DEPRECATED_CONFIG_KEYS: dict = {}
+
     def __init__(
         self,
         *,
