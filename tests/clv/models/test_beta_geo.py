@@ -27,10 +27,10 @@ from pymc_marketing.clv.distributions import BetaGeoNBD
 from pymc_marketing.clv.models.beta_geo import (
     BetaGeoModel,
     _covariate_dataset,
-    _iter_dots,
     create_dropout_covariates,
     create_purchase_covariates,
 )
+from pymc_marketing.names import Attr
 from pymc_marketing.serialization import serialization
 from pymc_marketing.terms import (
     Dot,
@@ -1126,16 +1126,20 @@ def covariate_data():
 
 
 def _mock_recipe_fit(model):
-    """Mock a fit for a covariate recipe model (nested a/b)."""
+    """Mock a fit for a covariate recipe model (pooled a/b)."""
     rng = np.random.default_rng(42)
     chains, draws = 1, 20
+    phi = rng.uniform(0.2, 0.8, size=(chains, draws))
+    kappa = rng.uniform(1.0, 3.0, size=(chains, draws))
     mock_fit = az.from_dict(
         {
             "posterior": {
                 "r": rng.normal(2.0, 1e-2, size=(chains, draws)),
                 "alpha_scale": rng.normal(5.0, 1e-2, size=(chains, draws)),
-                "a_scale": rng.normal(0.5, 1e-2, size=(chains, draws)),
-                "b_scale": rng.normal(1.5, 1e-2, size=(chains, draws)),
+                "phi_dropout": phi,
+                "kappa_dropout": kappa,
+                "a_scale": phi * kappa,
+                "b_scale": (1 - phi) * kappa,
                 "purchase_coefficient_alpha": rng.normal(
                     0.0, 1e-2, size=(chains, draws, len(PURCHASE_COLS))
                 ),
@@ -1219,6 +1223,42 @@ class TestParameterRecipes:
         ):
             assert name in names
 
+    def test_load_old_saved_model_does_not_warn(self, covariate_data):
+        """Old saved models carry the merged config; loading must stay silent.
+
+        Saved attrs include the full merged config, so keys the user never
+        passed (old defaults, empty covariate column lists, coefficient
+        priors) come back in as user keys on load. Those must not raise or
+        warn --- strict setups run with ``-W error::DeprecationWarning``.
+        """
+        model = BetaGeoModel(model_config=_recipe_config())
+        model.build_model(data=covariate_data)
+        _mock_recipe_fit(model)
+
+        idata = model.idata.copy()
+        config = json.loads(idata.attrs[Attr.MODEL_CONFIG])
+        config["purchase_covariate_cols"] = []
+        config["dropout_covariate_cols"] = []
+        config["purchase_coefficient"] = Prior("Normal").to_dict()
+        config["dropout_coefficient"] = Prior("Normal").to_dict()
+        idata.attrs[Attr.MODEL_CONFIG] = json.dumps(config)
+
+        # keep the DataTree self-consistent: the id must match the tampered
+        # config, the way a genuinely old save file would
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            probe = BetaGeoModel(
+                model_config=BetaGeoModel._model_config_formatting(
+                    json.loads(idata.attrs[Attr.MODEL_CONFIG])
+                )
+            )
+        idata.attrs[Attr.ID] = probe.id
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            loaded = BetaGeoModel.build_from_idata(idata)
+        assert loaded.purchase_covariate_cols == PURCHASE_COLS
+
     def test_deprecated_config_keys_warn(self, covariate_data):
         with pytest.warns(DeprecationWarning) as record:
             BetaGeoModel(
@@ -1264,6 +1304,23 @@ class TestParameterRecipes:
         a, _ = create_dropout_covariates(DROPOUT_COLS)
         with pytest.raises(ValueError, match="both 'a' and 'b'"):
             BetaGeoModel(model_config={"a": a})
+
+    def test_shared_coefficient_prior(self, covariate_data):
+        """One Prior object passed to both helpers must not cross-contaminate."""
+        shared = Prior("Normal", mu=0, sigma=1)
+        alpha = create_purchase_covariates(PURCHASE_COLS, coefficient_prior=shared)
+        a, b = create_dropout_covariates(DROPOUT_COLS, coefficient_prior=shared)
+
+        model = BetaGeoModel(model_config={"alpha": alpha, "a": a, "b": b})
+        model.build_model(data=covariate_data)
+
+        # each recipe kept the dims the second helper call would have clobbered
+        assert model.model["purchase_coefficient_alpha"].type.dims == (
+            "purchase_covariate",
+        )
+        assert model.model["dropout_coefficient_a"].type.dims == ("dropout_covariate",)
+        # the caller's Prior object is left untouched
+        assert shared.dims is None
 
     def test_custom_recipe_prediction_not_implemented(self, modeling_dataset):
         alpha = Named(
@@ -1438,8 +1495,8 @@ _EXPECTED_FREE_RVS = {
     "hierarchical": {"phi_dropout", "kappa_dropout"},
     "nested": {"a", "b"},
     "dropout-helper": {
-        "a_scale",
-        "b_scale",
+        "phi_dropout",
+        "kappa_dropout",
         "dropout_coefficient_a",
         "dropout_coefficient_b",
     },
@@ -1530,8 +1587,8 @@ class TestAllCombinations:
         assert {
             "alpha_scale",
             "purchase_coefficient_alpha",
-            "a_scale",
-            "b_scale",
+            "phi_dropout",
+            "kappa_dropout",
             "dropout_coefficient_a",
             "dropout_coefficient_b",
         } <= free
@@ -1567,7 +1624,7 @@ class TestStructureAsData:
         tweaked.build_model(data=covariate_data)
 
         assert serialization.serialize(tweaked.model_config["alpha"]) != spec
-        coef_prior = next(_iter_dots(restored)).prior
+        coef_prior = restored.expr.right.inner.right.prior
         assert coef_prior.parameters["sigma"] == 10.0
 
 
