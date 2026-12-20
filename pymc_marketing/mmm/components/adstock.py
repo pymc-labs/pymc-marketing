@@ -507,6 +507,12 @@ class GeometricAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
         Either ``"alpha"`` or ``"halflife"``. When left unset it is inferred
         from the priors, defaulting to ``"alpha"``. Passing a prior for the
         parameter of the other parametrisation raises a ``ValueError``.
+    fused : bool, optional
+        If ``True``, evaluate via the Numba-lowered
+        :class:`~pymc_marketing.mmm.fused_ops.FusedGeometricAdstockOp`. Helps
+        most with multi-geo models under Numba. Numba and C backends only (not
+        JAX samplers); second-order derivatives with respect to ``alpha`` are
+        not implemented. By default ``False``.
 
     Examples
     --------
@@ -539,30 +545,18 @@ class GeometricAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
 
     """
 
-    @validate_call
     def __init__(
         self,
-        l_max: int = Field(
-            ..., gt=0, description="Maximum lag for the adstock transformation."
-        ),
-        normalize: bool = Field(
-            True, description="Whether to normalize the adstock values."
-        ),
-        mode: ConvMode = Field(ConvMode.After, description="Convolution mode."),
-        priors: dict[str, SupportedPrior] | None = Field(
-            default=None, description="Priors for the parameters."
-        ),
-        prefix: str | None = Field(None, description="Prefix for the parameters."),
-        parametrization: Literal["alpha", "halflife"] | None = Field(
-            None, description="Whether to parametrize the decay by alpha or half-life."
-        ),
-        fused: bool = Field(
-            False,
-            description=(
-                "Whether to evaluate using the Numba-lowered FusedGeometricAdstockOp."
-            ),
-        ),
+        l_max: int,
+        normalize: bool = True,
+        mode: ConvMode = ConvMode.After,
+        priors: dict[str, SupportedPrior] | None = None,
+        prefix: str | None = None,
+        parametrization: Literal["alpha", "halflife"] | None = None,
+        fused: bool = False,
     ) -> None:
+        if not isinstance(fused, bool):
+            raise TypeError(f"fused must be a bool, got {type(fused).__name__}")
         self.fused = fused
         super().__init__(
             l_max=l_max,
@@ -572,6 +566,13 @@ class GeometricAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
             prefix=prefix,
             parametrization=parametrization,
         )
+
+    def __repr__(self) -> str:
+        """Representation of the geometric adstock transformation."""
+        base = super().__repr__()
+        if self.fused:
+            return f"{base[:-1]}, fused=True)"
+        return base
 
     def to_dict(self) -> dict:
         """Convert the geometric adstock transformation to a dictionary."""
@@ -658,6 +659,12 @@ class DelayedAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
         Either ``"alpha"`` or ``"halflife"``. When left unset it is inferred
         from the priors, defaulting to ``"alpha"``. Passing a prior for the
         parameter of the other parametrisation raises a ``ValueError``.
+    fused : bool, optional
+        If ``True``, evaluate via the Numba-lowered
+        :class:`~pymc_marketing.mmm.fused_ops.FusedGeometricAdstockOp`. Helps
+        most with multi-geo models under Numba. Numba and C backends only (not
+        JAX samplers); second-order derivatives with respect to ``alpha`` are
+        not implemented. By default ``False``.
 
     Examples
     --------

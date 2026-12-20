@@ -14,7 +14,7 @@
 """Media transformation functions for Marketing Mix Models."""
 
 from enum import StrEnum
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import numpy as np
 import pytensor.tensor as pt
@@ -303,7 +303,10 @@ def geometric_adstock(
     fused : bool, by default False
         If ``True``, evaluate via :class:`~pymc_marketing.mmm.fused_ops.FusedGeometricAdstockOp`
         (single-pass Numba-lowered kernel with analytic reverse-mode VJP) instead
-        of materializing lag powers, padding, and ``convolve1d``.
+        of materializing lag powers, padding, and ``convolve1d``. Helps most with
+        multi-geo models under Numba. Numba and C backends only (not JAX
+        samplers); second-order derivatives with respect to ``alpha`` are not
+        implemented.
 
     Returns
     -------
@@ -316,22 +319,18 @@ def geometric_adstock(
        with carryover and shape effects." (2017).
 
     """
-    if fused:
-        return cast(
-            XTensorVariable,
-            fused_geometric_adstock(
-                x,
-                alpha=alpha,
-                l_max=l_max,
-                dim=dim,
-                normalize=normalize,
-                mode=mode,
-            ),
-        )
-
     kernel_dim = f"{dim}_kernel"
     x = as_xtensor(x)
     alpha = _check_alpha(as_xtensor(alpha))
+    if fused and dim not in alpha.dims:
+        return fused_geometric_adstock(
+            x,
+            alpha=alpha,
+            l_max=l_max,
+            dim=dim,
+            normalize=normalize,
+            mode=mode,
+        )
     lags = ptx.as_xtensor(pt.arange(l_max, dtype=x.dtype), dims=(kernel_dim,))
     w = ptx.math.power(alpha, lags)
     w = w / w.sum(dim=kernel_dim) if normalize else w

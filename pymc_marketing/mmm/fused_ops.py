@@ -15,187 +15,284 @@
 
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytensor
 import pytensor.tensor as pt
-from pymc.logprob.utils import CheckParameterValue
-from pytensor.graph.basic import Apply
+import pytensor.xtensor as ptx
+from pytensor.graph.basic import Apply, Variable
 from pytensor.graph.op import Op
+from pytensor.link.numba.dispatch import basic as numba_basic
+from pytensor.link.numba.dispatch.basic import (
+    default_hash_key_from_props,
+    register_funcify_and_cache_key,
+)
 from pytensor.scalar.basic import upcast
 from pytensor.tensor.type import tensor
 from pytensor.tensor.variable import TensorVariable
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorVariable
 
-try:
-    from numba.np.unsafe.ndarray import to_fixed_tuple
-    from pytensor.link.numba.dispatch import basic as numba_basic
-    from pytensor.link.numba.dispatch.basic import (
-        default_hash_key_from_props,
-        register_funcify_and_cache_key,
-    )
-
-    _HAS_NUMBA = True
-except ImportError:  # pragma: no cover - optional runtime dependency
-    _HAS_NUMBA = False
-
-_ALPHA_CHECK_OP = CheckParameterValue(
-    msg="0 < alpha <= 1", can_be_replaced_by_ninf=False
-)
 _VALID_MODES = ("After", "Before", "Overlap")
 _MODE_TO_CODE = {"After": 0, "Before": 1, "Overlap": 2}
+_SOURCE_HASH = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
-def _mode_offset(l_max: int, mode_code: int) -> int:
+def compute_mode_offset(l_max: int, mode_code: int) -> int:
+    """Return the lag-window index offset for a convolution mode.
+
+    Parameters
+    ----------
+    l_max : int
+        Maximum lag length (number of convolution taps).
+    mode_code : int
+        Integer code for the convolution mode: ``0`` for ``After``,
+        ``1`` for ``Before``, and ``2`` for ``Overlap``.
+
+    Returns
+    -------
+    int
+        Offset ``delta`` such that output index ``t`` reads input index
+        ``t + delta - k`` at lag ``k``.
+    """
     if mode_code == 0:
         return 0
     return l_max - 1 if mode_code == 1 else (l_max - 1) - (l_max // 2)
 
 
-def _promote_float_dtype(*dtypes: str) -> str:
+def promote_float_dtype(*dtypes: str) -> str:
+    """Promote input dtypes to a floating-point dtype.
+
+    Parameters
+    ----------
+    *dtypes : str
+        One or more NumPy/PyTensor dtype names.
+
+    Returns
+    -------
+    str
+        Upcast floating-point dtype name, defaulting to
+        ``pytensor.config.floatX`` when all inputs are non-floating.
+    """
     dt = upcast(*dtypes)
     return str(pytensor.config.floatX) if np.dtype(dt).kind != "f" else str(dt)
 
 
-def _static_broadcast_dim(s1: int | None, s2: int | None) -> int | None:
-    if s1 == 1:
-        return s2
-    if s2 == 1:
-        return s1
-    if s1 is not None and s2 is not None and s1 != s2:
-        raise ValueError(f"Incompatible batch shapes in fused adstock op: {s1} vs {s2}")
-    return s1 if s1 is not None else s2
-
-
-def _check_alpha_tensor(alpha: TensorVariable) -> TensorVariable:
-    sh = alpha.type.shape
-    checked = _ALPHA_CHECK_OP(alpha, ((alpha >= 0) & (alpha <= 1)).all())
-    return pt.specify_shape(checked, sh) if any(s is not None for s in sh) else checked
-
-
-# --- Vectorized NumPy fallback kernels (used by Op.perform) ---
-
-
-def _np_prepare_tb(x: np.ndarray, alpha: np.ndarray, time_axis: int):
-    ax = time_axis % x.ndim
-    perm = (ax, *[i for i in range(x.ndim) if i != ax])
-    inv_perm = tuple(int(i) for i in np.argsort(perm))
-    x_t = x if ax == 0 else np.transpose(x, perm)
-    t_len, x_batch = x_t.shape[0], x_t.shape[1:]
-    out_batch = np.broadcast_shapes(x_batch, alpha.shape)
-    b_total = int(np.prod(out_batch, dtype=np.int64)) if out_batch else 1
-    if x_batch != out_batch:
-        x_t = np.broadcast_to(x_t, (t_len, *out_batch))
-    x_tb = np.ascontiguousarray(x_t).reshape(t_len, b_total)
-    alpha_b = np.ascontiguousarray(
-        alpha if alpha.shape == out_batch else np.broadcast_to(alpha, out_batch)
-    ).reshape(b_total)
-    return x_tb, alpha_b, out_batch, t_len, ax, perm, inv_perm
-
-
-def _np_to_tb(arr: np.ndarray, ax: int, perm: tuple[int, ...], t_len: int, b_tot: int):
-    return (arr if ax == 0 else np.transpose(arr, perm)).reshape(t_len, b_tot)
-
-
-def _np_sum_to_shape(
-    arr: np.ndarray, target_shape: tuple[int, ...], dtype: np.dtype
-) -> np.ndarray:
-    padded = (1,) * (arr.ndim - len(target_shape)) + target_shape
-    if arr.shape != padded:
-        axes = tuple(
-            i
-            for i, (sa, st) in enumerate(zip(arr.shape, padded, strict=True))
-            if st == 1 and sa != 1
-        )
-        if axes:
-            arr = arr.sum(axis=axes, keepdims=True, dtype=np.float64)
-    return arr.astype(dtype, copy=False).reshape(target_shape)
-
-
-def _np_lag_corr_tb(
-    src_tb: np.ndarray,
+@numba_basic.numba_njit(fastmath=False, final_function=True)
+def compute_geometric_weights(  # pragma: no cover
     alpha_b: np.ndarray,
     l_max: int,
     normalize: bool,
-    mode_code: int,
-    adjoint: bool = False,
 ) -> np.ndarray:
-    t_len, b_total = src_tb.shape
-    out_tb = np.zeros((t_len, b_total), dtype=np.float64)
-    if t_len > 0 and b_total > 0:
-        a64 = alpha_b.astype(np.float64)
-        w = np.empty((l_max, b_total), dtype=np.float64)
-        w[0, :] = 1.0
-        for k in range(1, l_max):
-            w[k, :] = w[k - 1, :] * a64
-        if normalize:
-            w /= w.sum(axis=0, keepdims=True)
-        offset = _mode_offset(l_max, mode_code)
-        for k in range(l_max):
-            t0, t1 = max(0, k - offset), min(t_len, t_len + k - offset)
-            if t0 < t1:
-                s0, s1 = t0 + offset - k, t1 + offset - k
-                if adjoint:
-                    out_tb[s0:s1, :] += w[k, :][None, :] * src_tb[t0:t1, :]
-                else:
-                    out_tb[t0:t1, :] += w[k, :][None, :] * src_tb[s0:s1, :]
+    """Compute geometric decay weights for each flattened batch element.
+
+    Parameters
+    ----------
+    alpha_b : np.ndarray
+        1-D array of retention rates with shape ``(B,)`` and dtype ``float64``.
+    l_max : int
+        Maximum lag length.
+    normalize : bool
+        If ``True``, divide each batch column by its sum across lags.
+
+    Returns
+    -------
+    np.ndarray
+        Weight matrix with shape ``(l_max, B)`` and dtype ``float64``.
+    """
+    b_tot = alpha_b.shape[0]
+    weights = np.empty((l_max, b_tot), dtype=np.float64)
+    for b in range(b_tot):
+        weights[0, b] = 1.0
+    for k in range(1, l_max):
+        for b in range(b_tot):
+            weights[k, b] = weights[k - 1, b] * alpha_b[b]
+    if normalize:
+        for b in range(b_tot):
+            total = 0.0
+            for k in range(l_max):
+                total += weights[k, b]
+            inv_total = 1.0 / total
+            for k in range(l_max):
+                weights[k, b] *= inv_total
+    return weights
+
+
+@numba_basic.numba_njit(fastmath=False, final_function=True)
+def geometric_adstock_forward_kernel(  # pragma: no cover
+    x_tb: np.ndarray,
+    alpha_b: np.ndarray,
+    l_max: int,
+    normalize: bool,
+    offset: int,
+) -> np.ndarray:
+    """Evaluate geometric adstock over a 2-D ``(time, batch)`` array.
+
+    Parameters
+    ----------
+    x_tb : np.ndarray
+        Contiguous 2-D input array of shape ``(T, B)``.
+    alpha_b : np.ndarray
+        1-D retention-rate array of shape ``(B,)`` and dtype ``float64``.
+    l_max : int
+        Maximum lag length.
+    normalize : bool
+        Whether weights are normalized across lags.
+    offset : int
+        Index offset returned by :func:`compute_mode_offset`.
+
+    Returns
+    -------
+    np.ndarray
+        Adstocked output array of shape ``(T, B)`` and dtype ``float64``.
+    """
+    t_len, b_tot = x_tb.shape
+    out_tb = np.zeros((t_len, b_tot), dtype=np.float64)
+    if t_len == 0 or b_tot == 0:
+        return out_tb
+
+    weights = compute_geometric_weights(alpha_b, l_max, normalize)
+    for k in range(l_max):
+        t0 = k - offset if k - offset > 0 else 0
+        t1 = t_len + k - offset if k - offset < 0 else t_len
+        delta = offset - k
+        for t in range(t0, t1):
+            src_idx = t + delta
+            for b in range(b_tot):
+                out_tb[t, b] += weights[k, b] * float(x_tb[src_idx, b])
     return out_tb
 
 
-def _np_grad_alpha_tb(
+@numba_basic.numba_njit(fastmath=False, final_function=True)
+def geometric_adstock_grad_alpha_kernel(  # pragma: no cover
     x_tb: np.ndarray,
     alpha_b: np.ndarray,
-    u_tb: np.ndarray,
-    gu_tb: np.ndarray,
+    y_tb: np.ndarray,
+    dy_tb: np.ndarray,
     l_max: int,
     normalize: bool,
-    mode_code: int,
+    offset: int,
 ) -> np.ndarray:
-    t_len, b_total = x_tb.shape
-    da_b = np.zeros(b_total, dtype=np.float64)
-    if t_len > 0 and b_total > 0:
-        a64 = alpha_b.astype(np.float64)
-        vk = np.ones(b_total, dtype=np.float64)
-        sw = np.ones(b_total, dtype=np.float64)
-        dsw = np.zeros(b_total, dtype=np.float64)
-        offset = _mode_offset(l_max, mode_code)
-        for k in range(1, l_max):
-            dvk = float(k) * vk
-            t0, t1 = max(0, k - offset), min(t_len, t_len + k - offset)
-            if t0 < t1:
-                s0, s1 = t0 + offset - k, t1 + offset - k
-                da_b += dvk * (gu_tb[t0:t1, :] * x_tb[s0:s1, :]).sum(
-                    axis=0, dtype=np.float64
-                )
-            vk = vk * a64
-            sw += vk
-            dsw += dvk
-        if normalize:
-            da_b = (da_b - dsw * (gu_tb * u_tb).sum(axis=0, dtype=np.float64)) / sw
-    return da_b
+    """Evaluate the reverse-mode VJP with respect to ``alpha``.
+
+    Parameters
+    ----------
+    x_tb : np.ndarray
+        Contiguous 2-D forward input of shape ``(T, B)``.
+    alpha_b : np.ndarray
+        1-D retention-rate array of shape ``(B,)`` and dtype ``float64``.
+    y_tb : np.ndarray
+        Contiguous 2-D forward output of shape ``(T, B)``.
+    dy_tb : np.ndarray
+        Contiguous 2-D upstream gradient of shape ``(T, B)``.
+    l_max : int
+        Maximum lag length.
+    normalize : bool
+        Whether weights are normalized across lags.
+    offset : int
+        Index offset returned by :func:`compute_mode_offset`.
+
+    Returns
+    -------
+    np.ndarray
+        1-D gradient with respect to ``alpha_b`` of shape ``(B,)`` and dtype
+        ``float64``.
+    """
+    t_len, b_tot = x_tb.shape
+    d_alpha = np.zeros(b_tot, dtype=np.float64)
+    if t_len == 0 or b_tot == 0:
+        return d_alpha
+
+    w = np.ones(b_tot, dtype=np.float64)
+    sw = np.ones(b_tot, dtype=np.float64)
+    dsw = np.zeros(b_tot, dtype=np.float64)
+    lag_dot = np.empty(b_tot, dtype=np.float64)
+
+    for k in range(1, l_max):
+        fk = float(k)
+        for b in range(b_tot):
+            lag_dot[b] = 0.0
+        t0 = k - offset if k - offset > 0 else 0
+        t1 = t_len + k - offset if k - offset < 0 else t_len
+        delta = offset - k
+        for t in range(t0, t1):
+            src_idx = t + delta
+            for b in range(b_tot):
+                lag_dot[b] += float(dy_tb[t, b]) * float(x_tb[src_idx, b])
+        for b in range(b_tot):
+            dvk = fk * w[b]
+            d_alpha[b] += dvk * lag_dot[b]
+            vk = w[b] * alpha_b[b]
+            w[b] = vk
+            sw[b] += vk
+            dsw[b] += dvk
+
+    if normalize:
+        ydot = np.zeros(b_tot, dtype=np.float64)
+        for t in range(t_len):
+            for b in range(b_tot):
+                ydot[b] += float(dy_tb[t, b]) * float(y_tb[t, b])
+        for b in range(b_tot):
+            d_alpha[b] = (d_alpha[b] - dsw[b] * ydot[b]) / sw[b]
+
+    return d_alpha
 
 
-# --- PyTensor Op Definitions ---
+def build_numba_cache_key(op: _BaseFusedAdstockOp, node: Apply) -> str:
+    """Build a Numba compilation cache key tied to op properties and source.
+
+    Parameters
+    ----------
+    op : _BaseFusedAdstockOp
+        Op instance being compiled.
+    node : Apply
+        PyTensor Apply node providing input and output static types.
+
+    Returns
+    -------
+    str
+        SHA-256 hex digest suitable for PyTensor's Numba cache.
+    """
+    return default_hash_key_from_props(
+        op,
+        x_ndim=node.inputs[0].type.ndim,
+        x_dtype=str(node.inputs[0].type.dtype),
+        alpha_dtype=str(node.inputs[1].type.dtype),
+        out_dtype=str(node.outputs[0].type.dtype),
+        src=_SOURCE_HASH,
+    )
 
 
 class _BaseFusedAdstockOp(Op):
-    __props__ = ("l_max", "normalize", "mode", "time_axis")
+    """Base PyTensor Op shared by forward and ``alpha``-gradient adstock Ops.
+
+    Parameters
+    ----------
+    l_max : int
+        Maximum lag length (must be positive).
+    normalize : bool, optional
+        Whether to normalize the geometric weights across lags, by default False.
+    mode : str or ConvMode, optional
+        Convolution boundary mode (``"After"``, ``"Before"``, or ``"Overlap"``),
+        by default ``"After"``.
+    """
+
+    __props__ = ("l_max", "normalize", "mode")
 
     def __init__(
         self,
         l_max: int,
         normalize: bool = False,
         mode: Any = "After",
-        time_axis: int = -1,
     ) -> None:
         if isinstance(l_max, bool) or not isinstance(l_max, int | np.integer):
             raise TypeError(f"l_max must be an integer, got {l_max!r}")
         if l_max <= 0:
             raise ValueError(f"l_max must be greater than 0, got {l_max}")
-        if isinstance(time_axis, bool) or not isinstance(time_axis, int | np.integer):
-            raise TypeError(f"time_axis must be an integer, got {time_axis!r}")
         mode_str = str(getattr(mode, "value", mode))
         if mode_str not in _VALID_MODES:
             raise ValueError(
@@ -204,496 +301,309 @@ class _BaseFusedAdstockOp(Op):
         self.l_max = int(l_max)
         self.normalize = bool(normalize)
         self.mode = mode_str
-        self.time_axis = int(time_axis)
 
     @property
     def mode_code(self) -> int:
-        """Integer code for ``self.mode``."""
+        """Return integer code for ``self.mode``."""
         return _MODE_TO_CODE[self.mode]
 
     @staticmethod
     def _cast_vars(*raw_vars: Any) -> list[TensorVariable]:
+        """Convert inputs to tensor variables with a shared floating dtype."""
         vs = [pt.as_tensor_variable(v) for v in raw_vars]
-        dt = _promote_float_dtype(*(v.dtype for v in vs))
+        dt = promote_float_dtype(*(v.dtype for v in vs))
         return [v.astype(dt) for v in vs]
 
 
 class FusedGeometricAdstockGradAlphaOp(_BaseFusedAdstockOp):
-    """Analytic reverse-mode VJP wrt ``alpha`` for :class:`FusedGeometricAdstockOp`."""
+    """Analytic reverse-mode VJP with respect to ``alpha``.
 
-    def make_node(self, x, alpha, y, dy) -> Apply:
+    Expects time on axis 0 of ``x``, ``y``, and ``dy`` with shape ``(T, *batch)``
+    and ``alpha`` already broadcast to ``(*batch)``.
+    """
+
+    def make_node(self, x: Any, alpha: Any, y: Any, dy: Any) -> Apply:  # type: ignore[override]
         """Create Apply node for ``dalpha``."""
         vc = self._cast_vars(x, alpha, y, dy)
         return Apply(self, vc, [vc[1].type()])
 
-    def infer_shape(self, node, input_shapes):
+    def infer_shape(self, node: Apply, input_shapes: list[tuple[Any, ...]]) -> list:
         """Infer output shape matching ``alpha``."""
         return [input_shapes[1]]
 
-    def perform(self, node, inputs, outputs) -> None:
-        """Evaluate ``dalpha`` in Python/NumPy."""
+    def perform(
+        self, node: Apply, inputs: Sequence[Any], outputs: Sequence[list[Any]]
+    ) -> None:
+        """Evaluate ``dalpha`` using the compiled Numba kernel."""
         x, alpha, y, dy = inputs
-        x_tb, a_b, out_b, t_len, ax, perm, _ = _np_prepare_tb(x, alpha, self.time_axis)
-        y_tb = _np_to_tb(y, ax, perm, t_len, a_b.shape[0])
-        dy_tb = _np_to_tb(dy, ax, perm, t_len, a_b.shape[0])
-        da_b = _np_grad_alpha_tb(
-            x_tb, a_b, y_tb, dy_tb, self.l_max, self.normalize, self.mode_code
+        t_len, b_tot = x.shape[0], alpha.size
+        x_tb = np.ascontiguousarray(x).reshape((t_len, b_tot))
+        y_tb = np.ascontiguousarray(y).reshape((t_len, b_tot))
+        dy_tb = np.ascontiguousarray(dy).reshape((t_len, b_tot))
+        a_b = np.ascontiguousarray(alpha, dtype=np.float64).reshape((b_tot,))
+        offset = compute_mode_offset(self.l_max, self.mode_code)
+        da_b = geometric_adstock_grad_alpha_kernel(
+            x_tb, a_b, y_tb, dy_tb, self.l_max, self.normalize, offset
         )
-        outputs[0][0] = _np_sum_to_shape(da_b.reshape(out_b), alpha.shape, alpha.dtype)
-
-
-class FusedGeometricAdstockGradXOp(_BaseFusedAdstockOp):
-    """Analytic reverse-mode VJP wrt ``x`` for :class:`FusedGeometricAdstockOp`."""
-
-    def make_node(self, x, alpha, dy) -> Apply:
-        """Create Apply node for ``dx``."""
-        vc = self._cast_vars(x, alpha, dy)
-        return Apply(self, vc, [vc[0].type()])
-
-    def infer_shape(self, node, input_shapes):
-        """Infer output shape matching ``x``."""
-        return [input_shapes[0]]
-
-    def perform(self, node, inputs, outputs) -> None:
-        """Evaluate ``dx`` in Python/NumPy."""
-        x, alpha, dy = inputs
-        _, a_b, out_b, t_len, ax, perm, inv = _np_prepare_tb(x, alpha, self.time_axis)
-        dy_tb = _np_to_tb(dy, ax, perm, t_len, a_b.shape[0])
-        dx_tb = _np_lag_corr_tb(
-            dy_tb, a_b, self.l_max, self.normalize, self.mode_code, adjoint=True
-        )
-        x_b = x.shape[:ax] + x.shape[ax + 1 :]
-        dx_t = _np_sum_to_shape(dx_tb.reshape((t_len, *out_b)), (t_len, *x_b), x.dtype)
-        outputs[0][0] = (
-            dx_t if ax == 0 else np.ascontiguousarray(np.transpose(dx_t, inv))
-        ).reshape(x.shape)
+        outputs[0][0] = da_b.astype(alpha.dtype, copy=False).reshape(alpha.shape)
 
 
 class FusedGeometricAdstockOp(_BaseFusedAdstockOp):
-    """Fused Geometric Adstock PyTensor Op with analytic VJP and Numba lowering."""
+    """Fused Geometric Adstock PyTensor Op with analytic VJP and Numba lowering.
 
-    def make_node(self, x, alpha) -> Apply:
+    Expects ``x`` with time on axis 0 and shape ``(T, *batch)``, and ``alpha``
+    already broadcast to ``(*batch)``. Broadcasting and axis alignment are
+    handled symbolically by :func:`align_xtensor_inputs`.
+    """
+
+    def make_node(self, x: Any, alpha: Any) -> Apply:  # type: ignore[override]
         """Create Apply node for fused geometric adstock."""
         x_var = pt.as_tensor_variable(x)
         if x_var.ndim < 1:
             raise ValueError(f"Input x must have ndim >= 1, got {x_var.ndim}")
-        if self.time_axis < -x_var.ndim or self.time_axis >= x_var.ndim:
+        alpha_var = pt.as_tensor_variable(alpha)
+        expected_alpha_ndim = x_var.ndim - 1
+        if alpha_var.ndim != expected_alpha_ndim:
             raise ValueError(
-                f"time_axis={self.time_axis} out of bounds for x.ndim={x_var.ndim}"
+                f"Parameter alpha has ndim={alpha_var.ndim}, "
+                f"expected {expected_alpha_ndim} to match x batch dims"
             )
-        ax_pos, batch_ndim = self.time_axis % x_var.ndim, x_var.ndim - 1
-        alpha_raw = pt.as_tensor_variable(alpha)
-        if alpha_raw.ndim > batch_ndim:
-            raise ValueError(
-                f"Parameter alpha has ndim={alpha_raw.ndim}, expected <= {batch_ndim}"
-            )
-        dtype = _promote_float_dtype(x_var.dtype, alpha_raw.dtype)
-        x_var, alpha_var = x_var.astype(dtype), alpha_raw.astype(dtype)
-        if alpha_var.ndim < batch_ndim:
-            alpha_var = pt.shape_padleft(alpha_var, batch_ndim - alpha_var.ndim)
-        x_batch = x_var.type.shape[:ax_pos] + x_var.type.shape[ax_pos + 1 :]
-        out_batch = tuple(
-            _static_broadcast_dim(a, b)
-            for a, b in zip(x_batch, alpha_var.type.shape, strict=True)
-        )
-        out_shape = (*out_batch[:ax_pos], x_var.type.shape[ax_pos], *out_batch[ax_pos:])
+        out_batch: list[int | None] = []
+        for sx, sa in zip(x_var.type.shape[1:], alpha_var.type.shape, strict=True):
+            if sx is not None and sa is not None and sx != sa:
+                raise ValueError(
+                    f"Incompatible batch shapes in fused adstock op: {sx} vs {sa}"
+                )
+            out_batch.append(sx if sx is not None else sa)
+        dtype = promote_float_dtype(x_var.dtype, alpha_var.dtype)
+        x_var, alpha_var = x_var.astype(dtype), alpha_var.astype(dtype)
+        out_shape = (x_var.type.shape[0], *out_batch)
         return Apply(self, [x_var, alpha_var], [tensor(dtype=dtype, shape=out_shape)])
 
-    def infer_shape(self, node, input_shapes):
-        """Infer symbolic output shape."""
-        x_sh, a_sh = input_shapes
-        ax = self.time_axis % len(x_sh)
-        x_b = x_sh[:ax] + x_sh[ax + 1 :]
-        b_out = tuple(pt.maximum(sx, sa) for sx, sa in zip(x_b, a_sh, strict=True))
-        return [(*b_out[:ax], x_sh[ax], *b_out[ax:])]
+    def infer_shape(self, node: Apply, input_shapes: list[tuple[Any, ...]]) -> list:
+        """Infer symbolic output shape matching ``x``."""
+        return [input_shapes[0]]
 
-    def perform(self, node, inputs, outputs) -> None:
-        """Evaluate fused geometric adstock in Python/NumPy."""
+    def perform(
+        self, node: Apply, inputs: Sequence[Any], outputs: Sequence[list[Any]]
+    ) -> None:
+        """Evaluate fused geometric adstock using the compiled Numba kernel."""
         x, alpha = inputs
-        x_tb, a_b, out_b, t_len, ax, _, inv = _np_prepare_tb(x, alpha, self.time_axis)
-        y_tb = _np_lag_corr_tb(
-            x_tb, a_b, self.l_max, self.normalize, self.mode_code, adjoint=False
+        if x.shape[1:] != alpha.shape:
+            raise ValueError(
+                f"Incompatible batch shapes in fused adstock op: "
+                f"{x.shape[1:]} vs {alpha.shape}"
+            )
+        t_len, b_tot = x.shape[0], alpha.size
+        x_tb = np.ascontiguousarray(x).reshape((t_len, b_tot))
+        a_b = np.ascontiguousarray(alpha, dtype=np.float64).reshape((b_tot,))
+        offset = compute_mode_offset(self.l_max, self.mode_code)
+        y_tb = geometric_adstock_forward_kernel(
+            x_tb, a_b, self.l_max, self.normalize, offset
         )
-        arr_t = y_tb.astype(x.dtype, copy=False).reshape((t_len, *out_b))
-        outputs[0][0] = (
-            arr_t if ax == 0 else np.ascontiguousarray(np.transpose(arr_t, inv))
-        )
+        outputs[0][0] = y_tb.astype(x.dtype, copy=False).reshape(x.shape)
 
-    def pullback(self, inputs, outputs, output_grads):
-        """Compute reverse-mode VJP wrt ``(x, alpha)``."""
+    def pullback(
+        self,
+        inputs: Sequence[Variable],
+        outputs: Sequence[Variable],
+        output_grads: Sequence[Variable],
+    ) -> list[Variable]:
+        """Compute reverse-mode VJP with respect to ``(x, alpha)``.
+
+        The gradient with respect to ``x`` is the forward operator applied to
+        time-reversed ``dy`` and reversed back, avoiding a separate Op and
+        preserving higher-order derivatives with respect to ``x``.
+        """
         x, alpha = inputs
         (y,), (dy,) = outputs, output_grads
-        kw = {
-            "l_max": self.l_max,
-            "normalize": self.normalize,
-            "mode": self.mode,
-            "time_axis": self.time_axis,
-        }
-        return [
-            FusedGeometricAdstockGradXOp(**kw)(x, alpha, dy),
-            FusedGeometricAdstockGradAlphaOp(**kw)(x, alpha, y, dy),
-        ]
+        dy_rev = cast(TensorVariable, dy)[::-1]
+        dx_rev = cast(TensorVariable, self(dy_rev, alpha))
+        dx = dx_rev[::-1]
+        dalpha = cast(
+            Variable,
+            FusedGeometricAdstockGradAlphaOp(
+                l_max=self.l_max,
+                normalize=self.normalize,
+                mode=self.mode,
+            )(x, alpha, y, dy),
+        )
+        return [dx, dalpha]
 
 
-# --- Numba nopython Lowering (active when Numba is installed) ---
+@register_funcify_and_cache_key(FusedGeometricAdstockOp)
+def _numba_funcify_fwd(op: FusedGeometricAdstockOp, node: Apply, **kwargs):
+    """Lower :class:`FusedGeometricAdstockOp` to a Numba nopython function."""
+    dt = np.dtype(node.outputs[0].type.dtype)
+    alpha_dt = np.dtype(node.inputs[1].type.dtype)
+    l_max = op.l_max
+    norm = op.normalize
+    offset = compute_mode_offset(l_max, op.mode_code)
+    key = build_numba_cache_key(op, node)
 
-if _HAS_NUMBA:
-
-    @numba_basic.numba_njit(fastmath=False)
-    def _nb_1d_tb(arr: np.ndarray) -> np.ndarray:
-        return np.ascontiguousarray(arr).reshape((-1, 1))
-
-    @numba_basic.numba_njit(fastmath=False)
-    def _nb_1d_alpha(alpha: np.ndarray) -> np.ndarray:
-        return np.ascontiguousarray(alpha).reshape((1,)).astype(np.float64)
-
-    @numba_basic.numba_njit(fastmath=False)
-    def _nb_out_shapes(
-        t_len: int, xb_sh: tuple[int, ...], a_sh: tuple[int, ...]
-    ) -> tuple[np.ndarray, np.ndarray, int]:
-        k_dims = len(xb_sh)
-        out_b = np.empty(k_dims, dtype=np.int64)
-        out_sh = np.empty(k_dims + 1, dtype=np.int64)
-        out_sh[0] = t_len
-        b_tot = 1
-        for i in range(k_dims):
-            sx, sa = xb_sh[i], a_sh[i]
-            so = sa if sa > sx else sx
-            if (sx != so and sx != 1) or (sa != so and sa != 1):
-                raise ValueError("Incompatible batch shapes")
-            out_b[i] = so
-            out_sh[i + 1] = so
-            b_tot *= so
-        return out_b, out_sh, b_tot
-
-    @numba_basic.numba_njit(fastmath=False)
-    def _nb_reduce_tb(
-        grad_tb: np.ndarray, b_sh: tuple[int, ...], out_b: np.ndarray
-    ) -> np.ndarray:
-        t_len, b_tot = grad_tb.shape
-        k_dims = out_b.shape[0]
-        same = True
-        cols = 1
-        for i in range(k_dims):
-            cols *= b_sh[i]
-            if b_sh[i] != out_b[i]:
-                same = False
-        if same:
-            return grad_tb
-        out = np.zeros((t_len, cols), dtype=np.float64)
-        for b in range(b_tot):
-            rem, fp, st = b, 0, 1
-            for i in range(k_dims - 1, -1, -1):
-                os, ps = out_b[i], b_sh[i]
-                coord = rem % os
-                rem //= os
-                if ps != 1:
-                    fp += coord * st
-                st *= ps
-            for t in range(t_len):
-                out[t, fp] += grad_tb[t, b]
-        return out
-
-    @numba_basic.numba_njit(fastmath=False)
-    def _nb_core_lag_pass(
-        src_tb: np.ndarray,
-        alpha_b: np.ndarray,
-        l_max: int,
-        normalize: bool,
-        offset: int,
-        adjoint: bool,
-    ) -> np.ndarray:
-        t_len, b_tot = src_tb.shape
-        out_tb = np.zeros((t_len, b_tot), dtype=np.float64)
-        if t_len == 0 or b_tot == 0:
-            return out_tb
-        w = np.empty((l_max, b_tot), dtype=np.float64)
-        for b in range(b_tot):
-            w[0, b] = 1.0
-        for k in range(1, l_max):
-            for b in range(b_tot):
-                w[k, b] = w[k - 1, b] * alpha_b[b]
-        if normalize:
-            for b in range(b_tot):
-                sw = 0.0
-                for k in range(l_max):
-                    sw += w[k, b]
-                invs = 1.0 / sw
-                for k in range(l_max):
-                    w[k, b] *= invs
-        for k in range(l_max):
-            t0 = k - offset if k - offset > 0 else 0
-            t1 = t_len + k - offset if k - offset < 0 else t_len
-            delta = offset - k
-            if adjoint:
-                for t in range(t0, t1):
-                    s = t + delta
-                    for b in range(b_tot):
-                        out_tb[s, b] += w[k, b] * float(src_tb[t, b])
-            else:
-                for t in range(t0, t1):
-                    s = t + delta
-                    for b in range(b_tot):
-                        out_tb[t, b] += w[k, b] * float(src_tb[s, b])
-        return out_tb
-
-    @numba_basic.numba_njit(fastmath=False)
-    def _nb_core_grad_alpha(
-        x_tb: np.ndarray,
-        alpha_b: np.ndarray,
-        y_tb: np.ndarray,
-        dy_tb: np.ndarray,
-        l_max: int,
-        normalize: bool,
-        offset: int,
-    ) -> np.ndarray:
-        t_len, b_tot = x_tb.shape
-        d_alpha = np.zeros(b_tot, dtype=np.float64)
-        if t_len == 0 or b_tot == 0:
-            return d_alpha
-        w = np.ones(b_tot, dtype=np.float64)
-        sw = np.ones(b_tot, dtype=np.float64)
-        dsw = np.zeros(b_tot, dtype=np.float64)
-        c_row = np.empty(b_tot, dtype=np.float64)
-        for k in range(1, l_max):
-            fk = float(k)
-            for b in range(b_tot):
-                c_row[b] = 0.0
-            t0 = k - offset if k - offset > 0 else 0
-            t1 = t_len + k - offset if k - offset < 0 else t_len
-            delta = offset - k
-            for t in range(t0, t1):
-                s = t + delta
-                for b in range(b_tot):
-                    c_row[b] += float(dy_tb[t, b]) * float(x_tb[s, b])
-            for b in range(b_tot):
-                dvk = fk * w[b]
-                d_alpha[b] += dvk * c_row[b]
-                vk = w[b] * alpha_b[b]
-                w[b] = vk
-                sw[b] += vk
-                dsw[b] += dvk
-        if normalize:
-            ydot = np.zeros(b_tot, dtype=np.float64)
-            for t in range(t_len):
-                for b in range(b_tot):
-                    ydot[b] += float(dy_tb[t, b]) * float(y_tb[t, b])
-            for b in range(b_tot):
-                d_alpha[b] = (d_alpha[b] - dsw[b] * ydot[b]) / sw[b]
-        return d_alpha
-
-    def _op_meta(op: _BaseFusedAdstockOp, node):
-        x_ndim = node.inputs[0].type.ndim
-        dt = np.dtype(node.outputs[0].type.dtype)
-        ax = op.time_axis % x_ndim
-        perm = (ax, *[i for i in range(x_ndim) if i != ax])
-        inv = tuple(int(i) for i in np.argsort(perm))
-        key = default_hash_key_from_props(op, x_ndim=x_ndim, dtype=str(dt), ver=2)
-        return x_ndim, x_ndim - 1, dt, ax, perm, inv, key
-
-    def _make_prep_ax0(x_ndim: int, k_dims: int):
-        @numba_basic.numba_njit(fastmath=False)
-        def _prep(x_t, alpha):
-            t_len = x_t.shape[0]
-            out_b, out_sh, b_tot = _nb_out_shapes(t_len, x_t.shape[1:], alpha.shape)
-            sh_tup = to_fixed_tuple(out_sh, x_ndim)
-            b_tup = to_fixed_tuple(out_b, k_dims)
-            x_exp = x_t if x_t.shape == sh_tup else np.broadcast_to(x_t, sh_tup)
-            a_exp = alpha if alpha.shape == b_tup else np.broadcast_to(alpha, b_tup)
-            x_tb = np.ascontiguousarray(x_exp).reshape((t_len, b_tot))
-            a_b = np.ascontiguousarray(a_exp).reshape((b_tot,)).astype(np.float64)
-            return t_len, out_b, sh_tup, b_tot, x_tb, a_b
-
-        return _prep
-
-    @register_funcify_and_cache_key(FusedGeometricAdstockOp)
-    def _numba_funcify_fwd(op: FusedGeometricAdstockOp, node, **kwargs):
-        x_ndim, k_dims, dt, ax, perm, inv, key = _op_meta(op, node)
-        l_max, norm, off = op.l_max, op.normalize, _mode_offset(op.l_max, op.mode_code)
-        if k_dims == 0:
-
-            @numba_basic.numba_njit(fastmath=False)
-            def impl_1d(x, alpha):
-                y = _nb_core_lag_pass(
-                    _nb_1d_tb(x), _nb_1d_alpha(alpha), l_max, norm, off, False
-                )
-                return y.reshape(x.shape).astype(dt)
-
-            return impl_1d, key
-
-        prep = _make_prep_ax0(x_ndim, k_dims)
+    if dt == np.float64 and alpha_dt == np.float64:
 
         @numba_basic.numba_njit(fastmath=False)
-        def _ax0(x_t, alpha):
-            _, _, sh_tup, _, x_tb, a_b = prep(x_t, alpha)
-            y_tb = _nb_core_lag_pass(x_tb, a_b, l_max, norm, off, False)
-            return y_tb.reshape(sh_tup).astype(dt)
+        def impl_f64(x, alpha):  # pragma: no cover
+            t_len = x.shape[0]
+            b_tot = alpha.size
+            x_tb = np.ascontiguousarray(x).reshape((t_len, b_tot))
+            a_b = np.ascontiguousarray(alpha).reshape((b_tot,))
+            y_tb = geometric_adstock_forward_kernel(x_tb, a_b, l_max, norm, offset)
+            return y_tb.reshape(x.shape)
 
-        if ax == 0:
-            return _ax0, key
+        return impl_f64, key
+
+    @numba_basic.numba_njit(fastmath=False)
+    def impl_cast(x, alpha):  # pragma: no cover
+        t_len = x.shape[0]
+        b_tot = alpha.size
+        x_tb = np.ascontiguousarray(x).reshape((t_len, b_tot))
+        a_b = np.ascontiguousarray(alpha).reshape((b_tot,)).astype(np.float64)
+        y_tb = geometric_adstock_forward_kernel(x_tb, a_b, l_max, norm, offset)
+        return y_tb.reshape(x.shape).astype(dt)
+
+    return impl_cast, key
+
+
+@register_funcify_and_cache_key(FusedGeometricAdstockGradAlphaOp)
+def _numba_funcify_grad_alpha(
+    op: FusedGeometricAdstockGradAlphaOp, node: Apply, **kwargs
+):
+    """Lower :class:`FusedGeometricAdstockGradAlphaOp` to a Numba nopython function."""
+    dt = np.dtype(node.outputs[0].type.dtype)
+    alpha_dt = np.dtype(node.inputs[1].type.dtype)
+    l_max = op.l_max
+    norm = op.normalize
+    offset = compute_mode_offset(l_max, op.mode_code)
+    key = build_numba_cache_key(op, node)
+
+    if dt == np.float64 and alpha_dt == np.float64:
 
         @numba_basic.numba_njit(fastmath=False)
-        def _perm(x, alpha):
-            return np.ascontiguousarray(
-                np.transpose(_ax0(np.transpose(x, perm), alpha), inv)
+        def impl_f64(x, alpha, y, dy):  # pragma: no cover
+            t_len = x.shape[0]
+            b_tot = alpha.size
+            x_tb = np.ascontiguousarray(x).reshape((t_len, b_tot))
+            y_tb = np.ascontiguousarray(y).reshape((t_len, b_tot))
+            dy_tb = np.ascontiguousarray(dy).reshape((t_len, b_tot))
+            a_b = np.ascontiguousarray(alpha).reshape((b_tot,))
+            da_b = geometric_adstock_grad_alpha_kernel(
+                x_tb, a_b, y_tb, dy_tb, l_max, norm, offset
             )
+            return da_b.reshape(alpha.shape)
 
-        return _perm, key
+        return impl_f64, key
 
-    @register_funcify_and_cache_key(FusedGeometricAdstockGradAlphaOp)
-    def _numba_funcify_grad_alpha(op: FusedGeometricAdstockGradAlphaOp, node, **kwargs):
-        x_ndim, k_dims, dt, ax, perm, _, key = _op_meta(op, node)
-        l_max, norm, off = op.l_max, op.normalize, _mode_offset(op.l_max, op.mode_code)
-        if k_dims == 0:
+    @numba_basic.numba_njit(fastmath=False)
+    def impl_cast(x, alpha, y, dy):  # pragma: no cover
+        t_len = x.shape[0]
+        b_tot = alpha.size
+        x_tb = np.ascontiguousarray(x).reshape((t_len, b_tot))
+        y_tb = np.ascontiguousarray(y).reshape((t_len, b_tot))
+        dy_tb = np.ascontiguousarray(dy).reshape((t_len, b_tot))
+        a_b = np.ascontiguousarray(alpha).reshape((b_tot,)).astype(np.float64)
+        da_b = geometric_adstock_grad_alpha_kernel(
+            x_tb, a_b, y_tb, dy_tb, l_max, norm, offset
+        )
+        return da_b.astype(dt).reshape(alpha.shape)
 
-            @numba_basic.numba_njit(fastmath=False)
-            def impl_1d(x, alpha, y, dy):
-                a_b = _nb_1d_alpha(alpha)
-                da = _nb_core_grad_alpha(
-                    _nb_1d_tb(x), a_b, _nb_1d_tb(y), _nb_1d_tb(dy), l_max, norm, off
-                )
-                return da.astype(dt).reshape(alpha.shape)
-
-            return impl_1d, key
-
-        prep = _make_prep_ax0(x_ndim, k_dims)
-
-        @numba_basic.numba_njit(fastmath=False)
-        def _ax0(x_t, alpha, y_t, dy_t):
-            t_len, out_b, _, b_tot, x_tb, a_b = prep(x_t, alpha)
-            y_tb = np.ascontiguousarray(y_t).reshape((t_len, b_tot))
-            dy_tb = np.ascontiguousarray(dy_t).reshape((t_len, b_tot))
-            da_b = _nb_core_grad_alpha(x_tb, a_b, y_tb, dy_tb, l_max, norm, off)
-            da_red = _nb_reduce_tb(da_b.reshape((1, b_tot)), alpha.shape, out_b)
-            return da_red.astype(dt).reshape(alpha.shape)
-
-        if ax == 0:
-            return _ax0, key
-
-        @numba_basic.numba_njit(fastmath=False)
-        def _perm(x, alpha, y, dy):
-            y_p, dy_p = np.transpose(y, perm), np.transpose(dy, perm)
-            return _ax0(np.transpose(x, perm), alpha, y_p, dy_p)
-
-        return _perm, key
-
-    @register_funcify_and_cache_key(FusedGeometricAdstockGradXOp)
-    def _numba_funcify_grad_x(op: FusedGeometricAdstockGradXOp, node, **kwargs):
-        _, k_dims, dt, ax, perm, inv, key = _op_meta(op, node)
-        l_max, norm, off = op.l_max, op.normalize, _mode_offset(op.l_max, op.mode_code)
-        if k_dims == 0:
-
-            @numba_basic.numba_njit(fastmath=False)
-            def impl_1d(x, alpha, dy):
-                dx = _nb_core_lag_pass(
-                    _nb_1d_tb(dy), _nb_1d_alpha(alpha), l_max, norm, off, True
-                )
-                return dx.reshape(x.shape).astype(dt)
-
-            return impl_1d, key
-
-        @numba_basic.numba_njit(fastmath=False)
-        def _ax0(x_t, alpha, dy_t):
-            t_len = dy_t.shape[0]
-            out_b, _, b_tot = _nb_out_shapes(t_len, x_t.shape[1:], alpha.shape)
-            b_tup = to_fixed_tuple(out_b, k_dims)
-            a_exp = alpha if alpha.shape == b_tup else np.broadcast_to(alpha, b_tup)
-            dy_tb = np.ascontiguousarray(dy_t).reshape((t_len, b_tot))
-            a_b = np.ascontiguousarray(a_exp).reshape((b_tot,)).astype(np.float64)
-            dx_tb = _nb_core_lag_pass(dy_tb, a_b, l_max, norm, off, True)
-            return (
-                _nb_reduce_tb(dx_tb, x_t.shape[1:], out_b).astype(dt).reshape(x_t.shape)
-            )
-
-        if ax == 0:
-            return _ax0, key
-
-        @numba_basic.numba_njit(fastmath=False)
-        def _perm(x, alpha, dy):
-            dx_t = _ax0(np.transpose(x, perm), alpha, np.transpose(dy, perm))
-            return np.ascontiguousarray(np.transpose(dx_t, inv))
-
-        return _perm, key
+    return impl_cast, key
 
 
-# --- XTensor / Tensor Alignment & High-Level Helper ---
+def align_xtensor_inputs(
+    x: XTensorVariable,
+    alpha: XTensorVariable,
+    dim: str,
+) -> tuple[TensorVariable, TensorVariable, tuple[str, ...]]:
+    """Broadcast and align XTensor inputs so ``dim`` is axis 0.
 
+    Parameters
+    ----------
+    x : XTensorVariable
+        Input media tensor containing ``dim``.
+    alpha : XTensorVariable
+        Retention-rate tensor without ``dim``.
+    dim : str
+        Name of the time dimension along which adstock is applied.
 
-def _align_xtensor_inputs(
-    x: XTensorVariable, alpha: XTensorVariable, dim: str
-) -> tuple[TensorVariable, TensorVariable, tuple[str, ...], int]:
+    Returns
+    -------
+    x_val : TensorVariable
+        Underlying tensor for ``x`` transposed and broadcast to
+        ``(dim, *batch_dims)``.
+    alpha_val : TensorVariable
+        Underlying tensor for ``alpha`` transposed and broadcast to
+        ``(*batch_dims)``.
+    out_dims : tuple of str
+        Dimension names ``(dim, *batch_dims)`` of the returned output.
+
+    Raises
+    ------
+    ValueError
+        If ``dim`` is not present in ``x.dims``.
+    """
     if dim not in x.dims:
         raise ValueError(f"dim={dim!r} not found in x.dims={x.dims}")
-    batch_dims = tuple(dict.fromkeys([*(d for d in x.dims if d != dim), *alpha.dims]))
-    if x.dims == (dim, *batch_dims):
-        x_val, out_dims, time_axis = x.values, (dim, *batch_dims), 0
-    elif x.dims == (*batch_dims, dim):
-        x_val, out_dims, time_axis = x.values, (*batch_dims, dim), -1
-    else:
-        x_perm = x.transpose(dim, *(d for d in batch_dims if d in x.dims))
-        x_val = x_perm.values
-        for idx, b_dim in enumerate(batch_dims, start=1):
-            if b_dim not in x_perm.dims:
-                x_val = pt.expand_dims(x_val, axis=idx)
-        out_dims, time_axis = (dim, *batch_dims), 0
-
-    present_a = [d for d in batch_dims if d in alpha.dims]
-    a_val = (alpha.transpose(*present_a) if present_a else alpha).values
-    for idx, b_dim in enumerate(batch_dims):
-        if b_dim not in alpha.dims:
-            a_val = pt.expand_dims(a_val, axis=idx)
-    return x_val, a_val, out_dims, time_axis
+    x_bcast, alpha_bcast = ptx.broadcast(x, alpha, exclude=(dim,))
+    batch_dims = tuple(d for d in x_bcast.dims if d != dim)
+    out_dims = (dim, *batch_dims)
+    x_aligned = x_bcast.transpose(*out_dims)
+    alpha_aligned = alpha_bcast.transpose(*batch_dims) if batch_dims else alpha_bcast
+    return x_aligned.values, alpha_aligned.values, out_dims
 
 
 def fused_geometric_adstock(
-    x: Any,
-    alpha: Any = 0.0,
+    x: XTensorVariable,
+    alpha: XTensorVariable,
     l_max: int = 12,
     *,
-    dim: str | None = None,
+    dim: str,
     normalize: bool = False,
     mode: Any = "After",
-    time_axis: int = -1,
-    check_alpha: bool = True,
-) -> TensorVariable | XTensorVariable:
-    """Apply fused geometric adstock to an ``XTensorVariable`` or ``TensorVariable``."""
-    if dim is not None or isinstance(x, XTensorVariable):
-        if dim is None:
-            raise ValueError("`dim` is required when `x` is an XTensorVariable.")
-        x_xt, alpha_xt = as_xtensor(x), as_xtensor(alpha)
-        if check_alpha:
-            alpha_xt = as_xtensor(
-                _check_alpha_tensor(alpha_xt.values), dims=alpha_xt.dims
-            )
-        if dim in alpha_xt.dims:
-            from pymc_marketing.mmm.transformers import geometric_adstock
+) -> XTensorVariable:
+    """Apply fused geometric adstock to aligned ``XTensorVariable`` inputs.
 
-            return geometric_adstock(
-                x_xt,
-                alpha=alpha_xt,
-                l_max=l_max,
-                dim=dim,
-                normalize=normalize,
-                mode=mode,
-                fused=False,
-            )
-        x_val, a_val, out_dims, ax = _align_xtensor_inputs(x_xt, alpha_xt, dim)
-        out_val = FusedGeometricAdstockOp(
-            l_max=l_max, normalize=normalize, mode=mode, time_axis=ax
-        )(x_val, a_val)
-        return as_xtensor(out_val, dims=out_dims)
+    Parameters
+    ----------
+    x : XTensorVariable
+        Input media tensor containing ``dim``.
+    alpha : XTensorVariable
+        Checked retention-rate tensor with values in ``[0, 1]`` and without
+        ``dim``.
+    l_max : int, optional
+        Maximum lag length, by default 12.
+    dim : str
+        Name of the time dimension along which to apply adstock.
+    normalize : bool, optional
+        Whether to normalize the geometric weights, by default False.
+    mode : str or ConvMode, optional
+        Convolution boundary mode (``"After"``, ``"Before"``, or ``"Overlap"``),
+        by default ``"After"``.
 
-    x_t, a_t = pt.as_tensor_variable(x), pt.as_tensor_variable(alpha)
-    if check_alpha:
-        a_t = _check_alpha_tensor(a_t)
-    return FusedGeometricAdstockOp(
-        l_max=l_max, normalize=normalize, mode=mode, time_axis=time_axis
-    )(x_t, a_t)
+    Returns
+    -------
+    XTensorVariable
+        Adstocked tensor with dimensions ``(dim, *batch_dims)``.
+    """
+    x_val, alpha_val, out_dims = align_xtensor_inputs(x, alpha, dim)
+    out_val = FusedGeometricAdstockOp(
+        l_max=l_max,
+        normalize=normalize,
+        mode=mode,
+    )(x_val, alpha_val)
+    return as_xtensor(out_val, dims=out_dims)
 
 
 __all__ = [
     "FusedGeometricAdstockGradAlphaOp",
-    "FusedGeometricAdstockGradXOp",
     "FusedGeometricAdstockOp",
+    "align_xtensor_inputs",
+    "build_numba_cache_key",
+    "compute_geometric_weights",
+    "compute_mode_offset",
     "fused_geometric_adstock",
+    "geometric_adstock_forward_kernel",
+    "geometric_adstock_grad_alpha_kernel",
+    "promote_float_dtype",
 ]
