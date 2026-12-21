@@ -79,21 +79,44 @@ def test_fit_rejects_changed_training_cells(data, change, mock_pymc_sample):
     assert m.model is original_model
 
 
-def test_explicit_rebuild_clears_factors_and_refit_clears_saved_mask(
+def test_explicit_rebuild_clears_factors_and_refit_clears_saved_state(
     data, mock_pymc_sample
 ):
     X, y = data
     m = make_model()
     m.build_model(X, y)
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
-    assert "contribution_factor_data" in m.fit(X, y).children
+    fitted = m.fit(X, y)
+    assert "contribution_factors" in fitted.attrs
+    assert "contribution_factor_data" in fitted.children
 
     X = X.assign(search=X.search * 2)
     m.build_model(X, y.fillna(0))
     assert not m._contribution_factors.specs
     assert "belief" not in m.model.named_vars
     assert not m.model.potentials
-    assert "contribution_factor_data" not in m.fit(X, y.fillna(0)).children
+    refitted = m.fit(X, y.fillna(0))
+    assert "contribution_factors" not in refitted.attrs
+    assert "contribution_factor_data" not in refitted.children
+
+
+def test_ordinary_save_omits_factor_state_and_load_accepts_legacy_empty_attrs(
+    data, tmp_path, mock_pymc_sample
+):
+    m = make_model()
+    m.fit(*data)
+    path = tmp_path / "ordinary.nc"
+    m.save(path)
+    loaded = MMM.load(path)
+    assert "contribution_factors" not in loaded.idata.attrs
+    assert "contribution_factor_data" not in loaded.idata.children
+
+    loaded.idata.attrs["contribution_factors"] = json.dumps({"version": 1, "specs": []})
+    legacy_path = tmp_path / "legacy-empty-factors.nc"
+    loaded.idata.to_netcdf(legacy_path)
+    legacy = MMM.load(legacy_path)
+    assert not legacy.model.potentials
+    assert "contribution_factors" not in legacy.fit(*data).attrs
 
 
 def test_save_load_restore_original_missingness(data, tmp_path, mock_pymc_sample):
@@ -156,6 +179,50 @@ def test_save_load_restore_original_missingness(data, tmp_path, mock_pymc_sample
     assert loaded.model is model
     np.testing.assert_array_equal(
         loaded.idata.contribution_factor_data.observed_mask, observed
+    )
+
+
+def test_dataset_with_unused_data_round_trips_with_factor(
+    data, tmp_path, mock_pymc_sample
+):
+    X, y = data
+    m = make_model()
+    ds = xr.Dataset(
+        {
+            "_channel": (("date", "channel"), X[m.channel_columns].to_numpy()),
+            "_target": ("date", y.to_numpy()),
+            "notes": ("date", ["unused"] * len(X)),
+        },
+        coords={"date": X.date, "channel": m.channel_columns},
+    )
+    m.build_model(ds)
+    m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
+    m.fit(ds)
+    expected = evaluate(
+        m.model, [m.model["belief"], m.model.logp(vars=m.model.potentials)]
+    )
+
+    path = tmp_path / "selected-groups.nc"
+    groups = ["posterior", "fit_data"]
+    m.save(path, groups=groups)
+    with pytest.raises(
+        ValueError,
+        match=r"without the 'contribution_factor_data' group.*Re-save.*omit groups=",
+    ):
+        MMM.load(path)
+
+    m.save(path, groups=[*groups, "contribution_factor_data"])
+    loaded = MMM.load(path)
+    assert "notes" not in loaded.idata.fit_data.data_vars
+    assert [potential.name for potential in loaded.model.potentials] == [
+        "belief_factor"
+    ]
+    np.testing.assert_allclose(
+        evaluate(
+            loaded.model,
+            [loaded.model["belief"], loaded.model.logp(vars=loaded.model.potentials)],
+        ),
+        expected,
     )
 
 
@@ -238,8 +305,15 @@ def test_time_slice_cv_rejects_rebinding_historical_factors(data):
     assert "belief" in m.model.named_vars
 
 
-@pytest.mark.parametrize("corruption", ["missing_mask", "unknown_version"])
-def test_failed_load_restoration_preserves_existing_model(data, corruption):
+@pytest.mark.parametrize(
+    ("corruption", "match"),
+    [
+        ("missing_group", r"without the 'contribution_factor_data' group"),
+        ("missing_mask", r"without the 'observed_mask' variable"),
+        ("unknown_version", "Unsupported contribution-factor serialization version"),
+    ],
+)
+def test_failed_load_restoration_preserves_existing_model(data, corruption, match):
     m = make_model()
     m.build_model(*data)
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
@@ -247,17 +321,13 @@ def test_failed_load_restoration_preserves_existing_model(data, corruption):
     before = evaluate(model, [model["belief"], model.logp()])
     broken = xr.DataTree.from_dict({"fit_data": m.create_fit_data(*data)})
     broken.attrs.update(m.create_idata_attrs())
-    error: type[Exception] = KeyError
-    match = "contribution_factor_data"
-    if corruption == "unknown_version":
+    if corruption == "missing_mask":
+        broken["contribution_factor_data"] = xr.Dataset({"other": True})
+    elif corruption == "unknown_version":
         metadata = json.loads(broken.attrs["contribution_factors"])
         metadata["version"] = 2
         broken.attrs["contribution_factors"] = json.dumps(metadata)
-        error, match = (
-            ValueError,
-            "Unsupported contribution-factor serialization version",
-        )
-    with pytest.raises(error, match=match):
+    with pytest.raises(ValueError, match=match):
         m.build_from_idata(broken)
     assert m.model is model
     assert m.idata is None

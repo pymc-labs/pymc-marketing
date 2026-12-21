@@ -1501,6 +1501,8 @@ class MMM(RegressionModelBuilder):
         the effects were fitted with; a missing one is taken from its effect now.
         Warns when calibration was added, removed or changed since the last fit,
         because the file carries the calibration recorded at fit time.
+        When selecting ``groups`` for a model with contribution factors, include
+        ``contribution_factor_data`` so the model can be loaded.
         """
         if self.idata is None or "posterior" not in self.idata:
             raise RuntimeError("The model hasn't been fit yet, call .fit() first")

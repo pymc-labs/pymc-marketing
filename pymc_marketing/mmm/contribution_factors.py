@@ -315,6 +315,8 @@ class ContributionFactorState:
 
     def to_attrs(self) -> dict[str, str]:
         """Store factor definitions as model metadata."""
+        if not self.specs:
+            return {}
         return {
             Attr.CONTRIBUTION_FACTORS: json.dumps(
                 {Attr.VERSION: 1, "specs": self.specs}
@@ -337,10 +339,21 @@ class ContributionFactorState:
         if metadata and metadata.get(Attr.VERSION) != 1:
             raise ValueError("Unsupported contribution-factor serialization version")
         specs = metadata.get("specs", [])
-        mask = (
-            idata[Group.CONTRIBUTION_FACTOR_DATA][Var.OBSERVED_MASK] if specs else None
+        if not specs:
+            return cls()
+
+        group_name = Group.CONTRIBUTION_FACTOR_DATA
+        mask_name = Var.OBSERVED_MASK
+        if group_name not in idata.children:
+            missing = f"the {group_name!r} group"
+        elif mask_name not in idata[group_name].data_vars:
+            missing = f"the {mask_name!r} variable in the {group_name!r} group"
+        else:
+            return cls(specs=specs, mask=idata[group_name][mask_name])
+        raise ValueError(
+            f"Cannot restore contribution factors without {missing}. "
+            f"Re-save the model including the {group_name!r} group, or omit groups=."
         )
-        return cls(specs=specs, mask=mask)
 
     def restore_training_target(self, dataset: xr.Dataset) -> xr.Dataset:
         """Apply the original target missingness and label order before building."""
