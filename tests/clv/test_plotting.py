@@ -19,6 +19,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 from pytensor.tensor import TensorVariable
+from scipy.stats import nbinom
 
 from pymc_marketing.clv import (
     plot_customer_exposure,
@@ -239,6 +240,23 @@ def test_simultaneous_band_coverage():
     )
     coverage = ((ecdfs >= lower) & (ecdfs <= upper)).all(axis=1).mean()
     assert 0.87 < coverage < 0.93
+
+
+def test_simultaneous_band_contains_its_own_simulations():
+    # Integer counts make the simulated levels tie, so the quantile can land on one exactly; the band
+    # must still hold at least `prob` of the ECDFs it was simulated from (same seed, same draws).
+    n, z = 20, nbinom.cdf(np.arange(15), 2, 0.4)
+    lower, upper = _simultaneous_band(
+        z, n, prob=0.95, n_simulations=500, rng=np.random.default_rng(1)
+    )
+    rng = np.random.default_rng(1)
+    ecdfs = np.stack(
+        [
+            np.searchsorted(np.sort(rng.uniform(size=n)), z, side="right") / n
+            for _ in range(500)
+        ]
+    )
+    assert ((ecdfs >= lower) & (ecdfs <= upper)).all(axis=1).mean() >= 0.95
 
 
 def test_plot_expected_purchases_ecdf_warns_on_small_ppc():

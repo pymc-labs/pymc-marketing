@@ -874,7 +874,9 @@ def _simultaneous_band(
         lower_tail = np.min(bdtr(counts, n, z))
         upper_tail = np.min(1 - bdtr(counts - 1, n, z))
         gamma[i] = 1 - 2 * min(lower_tail, upper_tail)
-    tail = (1 - np.quantile(gamma, prob)) / 2
+    # Integer counts make gamma tie, so the quantile can equal a simulated level exactly; widen by
+    # far more than rounding error so the band keeps the ECDF that set it, as the simulation did.
+    tail = (1 - np.quantile(gamma, prob)) / 2 - 1e-12
     return binom.ppf(tail, n, z) / n, binom.ppf(1 - tail, n, z) / n
 
 
