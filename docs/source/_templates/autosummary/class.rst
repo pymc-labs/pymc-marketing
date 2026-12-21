@@ -22,11 +22,10 @@
      block registers a stub page per attribute (#3024) they added 136
      pages to the build for nothing. model_config stays: it is a real,
      documented attribute of every ModelBuilder subclass.
-   - type attributes (e.g. ConstraintIterationInfo.type) shadow the builtin
-     in bare `type[...]` annotation cross-references (#3040): Sphinx's
-     Python domain resolves `type` by fuzzy-matching any local `*.type`
-     target before falling back to intersphinx, and a second `type`
-     attribute triggers a build-breaking ambiguity warning.
+   - type: a local ``*.type`` attribute captures ``type`` in docstring
+     type fields (e.g. ``TypeRegistry.lookup``'s return type) before
+     intersphinx can, and two of them make the reference ambiguous, which
+     fails ``-W`` (#3040).
 
    The list is matched by name against the Methods and Attributes of every
    documented class, not only the base classes that motivated each entry: a
