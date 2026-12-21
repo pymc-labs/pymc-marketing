@@ -28,7 +28,11 @@ dependencies = [
     "arviz-plots[matplotlib]>=1.2.0,<2.0",
     # clv.plotting imports arviz_stats.ecdf_utils directly, so declare it rather than relying on
     # the arviz meta-package to pull it in.
-    "arviz-stats>=1.2.0,<2.0",
+    # 1.4.0 removed compute_ecdf, simulate_confidence_bands and
+    # get_pointwise_confidence_band, which the PPC ECDF plot needs (the
+    # simultaneous band of Sailynoja et al. 2021), so the ceiling holds the
+    # suite on 1.3.x until they return or the plot migrates.
+    "arviz-stats>=1.2.0,<1.4",
     "arviz>=1.2.0,<2.0",
     # bundle.py imports cloudpickle directly, to serialize a Model; declare it
     # rather than relying on pymc to pull it in.
