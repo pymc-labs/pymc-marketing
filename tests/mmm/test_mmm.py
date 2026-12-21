@@ -363,6 +363,61 @@ def test_simple_fit(fit_mmm):
     assert isinstance(cd, xr.Dataset)
 
 
+def test_fit_records_the_target_inputs_as_constant_data(fit_mmm):
+    """target_data and target_scale stay in constant_data, and the likelihood
+    observes their quotient.
+
+    pymc >= 6.5 keeps every ancestor of an observed value out of
+    constant_data, so the likelihood has to observe the scaled target as data
+    of its own rather than as an expression of the two containers.
+    """
+    constant_data = fit_mmm.idata.constant_data
+    assert {"target_data", "target_scale"} <= set(constant_data.data_vars)
+    assert "target_scaled" not in constant_data.data_vars
+
+    expected = constant_data["target_data"] / constant_data["target_scale"]
+    observed = fit_mmm.idata.observed_data[fit_mmm.output_var]
+    xr.testing.assert_allclose(
+        observed.transpose(*expected.dims), expected, check_dim_order=False
+    )
+
+
+def test_scale_target_sets_nan_and_inf_to_zero():
+    from pymc_marketing.mmm.mmm import _scale_target
+
+    target = xr.DataArray(
+        [[0.0, 1.0, 2.0], [0.0, 3.0, 4.0]],
+        dims=("date", "geo"),
+        coords={"geo": ["zero", "zero_scale", "ok"]},
+    )
+    scale = xr.DataArray([0.0, 0.0, 2.0], dims="geo", coords={"geo": target.geo})
+
+    scaled = _scale_target(target, scale)
+
+    np.testing.assert_array_equal(scaled.values, [[0.0, 0.0, 1.0], [0.0, 0.0, 2.0]])
+    assert scaled.dims == target.dims
+
+
+def test_new_data_updates_the_scaled_target(fit_mmm, df, target_column):
+    """Setting new data through the MMM moves target_data and the observed
+    scaled target together."""
+    fitted = fit_mmm.model["target_data"].get_value().copy()
+    new = df.copy()
+    new[target_column] = new[target_column] * 10
+    model = fit_mmm._set_xarray_data(
+        fit_mmm._posterior_predictive_data_transformation(
+            new.drop(columns=[target_column]), new[target_column]
+        ),
+        model=fit_mmm.model,
+        clone_model=True,
+    )
+
+    target = model["target_data"].get_value()
+    scale = model["target_scale"].get_value()
+    np.testing.assert_allclose(target, fitted * 10)
+    np.testing.assert_allclose(model["target_scaled"].get_value(), target / scale)
+
+
 def test_fit_with_dataset_embedded_target(single_dim_data):
     """Fit with an xr.Dataset that already contains the target variable.
 
