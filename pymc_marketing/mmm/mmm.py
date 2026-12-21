@@ -3251,8 +3251,6 @@ class MMM(RegressionModelBuilder):
                 xdist=True,
             )
 
-        self._contribution_factors.capture_inputs(self)
-
     def add_contribution_factor(
         self,
         name: str,
@@ -3302,9 +3300,11 @@ class MMM(RegressionModelBuilder):
         domain knowledge. It adds an observed likelihood term on the ratio.
 
         Factors retain their historical period through prediction and budget
-        allocation. Fitting reuses the graph and requires the original training
-        cells. Explicitly rebuilding the model clears its factors. Time-slice
-        cross-validation does not support models carrying factors.
+        allocation. Set any custom mutable inputs outside the stored MMM training
+        data to their training values before adding the first factor. Fitting
+        reuses the graph and requires the original training cells. Explicitly
+        rebuilding the model clears its factors. Time-slice cross-validation
+        does not support models carrying factors.
         Each factor adds a scalar aggregate and Potential to the graph.
 
         Use :meth:`sample_effective_prior` to inspect the resulting prior.

@@ -358,6 +358,60 @@ def test_effective_prior_restores_historical_inputs_after_public_prediction(
     np.testing.assert_array_equal(m.model.coords["date"], future["date"])
 
 
+def test_effective_prior_without_factors_uses_training_inputs_after_prediction(
+    data, mock_pymc_sample
+):
+    from unittest.mock import patch
+
+    X, y = data
+    # The training graph uses positional time indices even on an irregular grid.
+    X = X.assign(date=X.date + pd.to_timedelta([0, 0, 1, 2, 2], unit="D"))
+    m = make_model(time_varying_media=True)
+    m.fit(X, y)
+    names = (
+        "channel_data",
+        "target_data",
+        "channel_scale",
+        "target_scale",
+        "time_index",
+    )
+    training = [m.model[name].get_value() for name in names]
+    changes = {
+        "channel_data": np.full((len(X), 2), 100.0),
+        "channel_scale": np.array([3.0, 7.0]),
+        "target_scale": np.array(2.0),
+        "time_index": np.arange(len(X)) + 100,
+    }
+    pm.set_data(changes, model=m.model)
+    future = pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-01", periods=8),
+            "search": 100.0,
+            "tiktok": 200.0,
+        }
+    )
+    predicted = m.sample_posterior_predictive(
+        future, clone_model=False, extend_idata=False, random_seed=123
+    )
+    np.testing.assert_array_equal(predicted.date, future.date)
+    live_dates = m.model.coords["date"]
+
+    def inspect(**kwargs):
+        sampling = pm.modelcontext(None)
+        np.testing.assert_array_equal(sampling.coords["date"], X.date)
+        for name, expected in zip(names, training, strict=True):
+            np.testing.assert_array_equal(sampling[name].eval(), expected)
+        prior = pm.sample_prior_predictive(draws=2, random_seed=123).prior.dataset
+        return xr.DataTree.from_dict({"posterior": prior})
+
+    with patch("pymc.sample", side_effect=inspect):
+        result = m.sample_effective_prior(random_seed=123, progressbar=False)
+    np.testing.assert_array_equal(result.prior_predictive[m.output_var].date, X.date)
+    np.testing.assert_array_equal(m.model.coords["date"], live_dates)
+    for name, expected in changes.items():
+        np.testing.assert_array_equal(m.model[name].get_value(), expected)
+
+
 def test_effective_prior_with_permuted_control_axes(labeled_panel):
     from unittest.mock import patch
 

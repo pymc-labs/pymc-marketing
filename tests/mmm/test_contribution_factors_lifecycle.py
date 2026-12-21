@@ -58,6 +58,53 @@ def test_frozen_reference_after_data_update(data):
     np.testing.assert_allclose(evaluate(m.model, [m.model["second"]])[0], before[0])
 
 
+def test_training_graph_is_captured_only_once(data):
+    m = make_model()
+    m.build_model(*data)
+    state = m._contribution_factors
+    assert not state.inputs
+    assert state.frozen_graph is None
+
+    with pytest.raises(ValueError, match="unknown channel"):
+        m.add_contribution_factor("invalid", ["unknown"], "total", Prior("Normal"))
+    assert not state.inputs
+    assert state.frozen_graph is None
+
+    m.add_contribution_factor("first", ["search"], "total", Prior("Normal"))
+    graph, inputs = state.frozen_graph, state.inputs
+    assert graph is not None
+    assert inputs
+    m.add_contribution_factor("second", ["tiktok"], "total", Prior("Normal"))
+    assert state.frozen_graph is graph
+    assert state.inputs is inputs
+
+
+def test_first_factor_after_data_update_uses_training_inputs(data):
+    X, y = data
+    m = make_model(time_varying_media=True)
+    m.build_model(X, y)
+    contribution, scale = evaluate(
+        m.model, [m.model["channel_contribution"], m.model["target_scale"]]
+    )
+    expected = (contribution[y.notna(), 0] * scale).sum()
+
+    future = pd.date_range("2026-01-01", periods=8)
+    changes = {
+        "channel_data": np.full((8, 2), 1000.0),
+        "target_data": np.full(8, 999.0),
+        "channel_scale": np.array([3.0, 7.0]),
+        "target_scale": np.array(0.0),
+        "time_index": np.arange(100, 108),
+    }
+    pm.set_data(changes, coords={"date": future}, model=m.model)
+    m.add_contribution_factor("belief", ["search"], "total", Prior("Normal"))
+
+    np.testing.assert_allclose(evaluate(m.model, [m.model["belief"]])[0], expected)
+    np.testing.assert_array_equal(m.model.coords["date"], future)
+    for name, values in changes.items():
+        np.testing.assert_array_equal(m.model[name].get_value(), values)
+
+
 @pytest.mark.parametrize("change", ["spend", "target", "missingness", "date"])
 def test_fit_rejects_changed_training_cells(data, change, mock_pymc_sample):
     X, y = data

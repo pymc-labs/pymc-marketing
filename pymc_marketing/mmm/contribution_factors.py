@@ -191,14 +191,34 @@ class ContributionFactorState:
                 )
             yield
 
-    def capture_inputs(self, mmm: MMM) -> None:
+    def _capture_training_inputs(self, mmm: MMM, source: Any) -> dict[str, np.ndarray]:
         """Copy only mutable ancestors of the original-scale contribution."""
-        source = mmm.model[Var.CHANNEL_CONTRIBUTION] * mmm.model[Var.TARGET_SCALE]
-        inputs = set(ancestors([source]))
-        self.inputs = {
-            v.name: np.array(v.get_value(), copy=True)
+        dependencies = set(ancestors([source]))
+        dataset = mmm.xarray_dataset
+        historical = {
+            Var.CHANNEL_DATA: dataset[DatasetVar.CHANNEL],
+            Var.TARGET_DATA: dataset[DatasetVar.TARGET],
+            **mmm.get_scales_as_xarray(),
+        }
+        if mmm.control_columns:
+            historical[Var.CONTROL_DATA] = dataset[DatasetVar.CONTROL]
+        if (
+            mmm.yearly_seasonality is not None
+            and mmm.model[Var.DAYOFYEAR] in dependencies
+        ):
+            historical[Var.DAYOFYEAR] = dataset[Dim.DATE].dt.dayofyear
+        if mmm.time_varying_intercept or mmm.time_varying_media:
+            historical[Var.TIME_INDEX] = mmm._time_index
+        return {
+            v.name: np.array(
+                historical[v.name]
+                if v.name in historical
+                else v.get_value(borrow=True),
+                dtype=v.dtype,
+                copy=True,
+            )
             for v in mmm.model.data_vars
-            if v in inputs
+            if v in dependencies
         }
 
     def _validate_model(self, mmm: MMM) -> None:
@@ -250,9 +270,8 @@ class ContributionFactorState:
             raise ValueError(
                 "Contributions require real observed outcomes, not a placeholder target"
             )
-        if not np.all(np.isfinite(self.inputs[Var.TARGET_SCALE])) or not np.all(
-            self.inputs[Var.TARGET_SCALE] > 0
-        ):
+        target_scale = mmm.scalers[DatasetVar.TARGET].values
+        if not np.all(np.isfinite(target_scale)) or not np.all(target_scale > 0):
             raise ValueError(
                 "Original-unit contributions require finite positive target scaling"
             )
@@ -267,19 +286,23 @@ class ContributionFactorState:
             )
         self._register_factor(mmm, spec, density, self.mask, denominator)
 
-    def _freeze_training_contribution_graph(self, mmm: MMM) -> Any:
-        """Reuse the original-scale transform, sharing RVs but fixing Data."""
+    def _freeze_training_contribution_graph(
+        self, mmm: MMM
+    ) -> tuple[Any, dict[str, np.ndarray]]:
+        """Share the model's RVs and fix Data at training values."""
         source = mmm._link_spec.original_scale_transform(
             mmm.model[Var.CHANNEL_CONTRIBUTION], mmm.model[Var.TARGET_SCALE]
         )
+        inputs = self._capture_training_inputs(mmm, source)
         replacements = {
             mmm.model[k]: mmm.model[k].type.constant_type(
                 type=mmm.model[k].type, data=v
             )
-            for k, v in self.inputs.items()
+            for k, v in inputs.items()
         }
         replacements.update({v: v for v in mmm.model.free_RVs})
-        return graph_replace([source], replace=replacements, strict=False)[0]
+        frozen = graph_replace([source], replace=replacements, strict=False)[0]
+        return frozen, inputs
 
     def _register_factor(
         self,
@@ -290,9 +313,9 @@ class ContributionFactorState:
         denominator: float,
     ) -> None:
         """Register one scalar aggregate and differentiable log-density factor."""
-        source = self.frozen_graph
+        source, inputs = self.frozen_graph, self.inputs
         if source is None:
-            source = self._freeze_training_contribution_graph(mmm)
+            source, inputs = self._freeze_training_contribution_graph(mmm)
         indices = pd.Index(mmm.model_coords[Dim.CHANNEL]).get_indexer(spec["channels"])
         total = source.isel(channel=indices).where(as_xtensor(mask), 0).sum()
         value = total / denominator if spec["quantity"] == "share" else total
@@ -310,6 +333,7 @@ class ContributionFactorState:
         with mmm.model:
             pmd.Deterministic(spec["name"], value)
             pm.Potential(contribution_factor_name(spec["name"]), logp)
+        self.inputs = inputs
         self.frozen_graph = source
         self.specs.append(spec)
 
@@ -413,8 +437,12 @@ class ContributionFactorState:
         mmm._set_xarray_data(mmm.xarray_dataset, model=sampling_copy)
         for effect in mmm.mu_effects:
             effect.set_data(mmm, sampling_copy, mmm.xarray_dataset)
-        with sampling_copy:
-            pm.set_data(self.inputs)
+        fixed_inputs = {
+            name: scale.to_numpy() for name, scale in mmm.get_scales_as_xarray().items()
+        }
+        if mmm.time_varying_intercept or mmm.time_varying_media:
+            fixed_inputs[Var.TIME_INDEX] = mmm._time_index.to_numpy()
+        pm.set_data({**fixed_inputs, **self.inputs}, model=sampling_copy)
         frozen = freeze_dims_and_data(sampling_copy)
         output = frozen[mmm.output_var]
         if prior_predictive:
