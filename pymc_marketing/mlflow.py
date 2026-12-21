@@ -43,7 +43,8 @@ are patched:
     - :func:`log_mmm_configuration`: Log the configuration of the MMM model.
     - Stamp the active MLflow run id on ``idata.attrs["mlflow_run_id"]``.
     - :func:`log_inference_data`: Log the DataTree as ``idata.nc`` or, with
-      ``autolog(idata_format="zarr")``, as ``idata.zarr``.
+      ``autolog(idata_format="zarr")``, as ``idata.zarr``, then stamp the
+      ``pymc_marketing.idata_logged`` tag for :func:`idata_logged`.
 
 - `CLVModel.fit`:
 
@@ -51,7 +52,8 @@ are patched:
     - Model type and fit method
     - Stamp the active MLflow run id on ``idata.attrs["mlflow_run_id"]``.
     - :func:`log_inference_data`: Log the DataTree as ``idata.nc`` or, with
-      ``autolog(idata_format="zarr")``, as ``idata.zarr``.
+      ``autolog(idata_format="zarr")``, as ``idata.zarr``, then stamp the
+      ``pymc_marketing.idata_logged`` tag for :func:`idata_logged`.
 
 - `BassModel.fit`:
 
@@ -59,7 +61,8 @@ are patched:
     - :func:`log_bass_configuration`: Log the configuration of the Bass model.
     - Stamp the active MLflow run id on ``idata.attrs["mlflow_run_id"]``.
     - :func:`log_inference_data`: Log the DataTree as ``idata.nc`` or, with
-      ``autolog(idata_format="zarr")``, as ``idata.zarr``.
+      ``autolog(idata_format="zarr")``, as ``idata.zarr``, then stamp the
+      ``pymc_marketing.idata_logged`` tag for :func:`idata_logged`.
 
 Live tracking during sampling
 -----------------------------
@@ -294,6 +297,10 @@ if version.parse(mlflow.__version__) < version.parse("2.11.0"):
     raise ImportError("pymc_marketing.mlflow requires mlflow>=2.11.0")
 
 FLAVOR_NAME = "pymc"
+
+# Stamped on a run once ``log_inference_data`` finished uploading the
+# inference data. A failed or partial upload leaves the tag absent.
+IDATA_LOGGED_TAG = "pymc_marketing.idata_logged"
 
 
 def _exclude_tuning(func):
@@ -1353,6 +1360,12 @@ def log_inference_data(
     because another process still holds a file open on Windows, the directory
     is left behind rather than failing a fit whose artifact is already logged.
 
+    The active run gets the ``pymc_marketing.idata_logged`` tag, with the
+    artifact name as its value, only after the upload succeeds. Callers can
+    check it with :func:`idata_logged`: since the error handling of
+    ``autolog`` keeps a failed upload from reaching the ``fit`` caller, this
+    is how a partial upload of the artifact stays detectable.
+
     Parameters
     ----------
     idata : xr.DataTree
@@ -1379,6 +1392,80 @@ def log_inference_data(
         local = save_idata(idata, Path(tmp) / save_file.name)
         # log_artifact uploads a directory recursively (mlflow >= 2.0).
         mlflow.log_artifact(str(local))
+        mlflow.set_tag(IDATA_LOGGED_TAG, save_file.name)
+
+
+def idata_logged(run_id: str, artifact: str | None = None) -> bool:
+    """Whether the run's inference-data upload finished without error.
+
+    :func:`log_inference_data`, which also carries every ``autolog`` upload,
+    stamps the ``pymc_marketing.idata_logged`` tag on the run only after the
+    upload succeeds. A failed upload, including a partial upload of an
+    ``idata.zarr`` store, leaves the tag absent while the run itself ends
+    ``FINISHED``, so this is the check to run before loading the inference
+    data from a run.
+
+    Parameters
+    ----------
+    run_id : str
+        MLflow run id, for example ``idata.attrs["mlflow_run_id"]`` of the
+        DataTree returned by the fit.
+    artifact : str or Path, optional
+        When given, also require the logged artifact name to match, as in
+        ``idata_logged(run_id, artifact="idata.zarr")``. Like
+        :func:`load_mmm_from_run`, this must be a plain name at the root of
+        the run, not a local path; a value with directory components or a
+        trailing slash raises ``ValueError``.
+
+    Notes
+    -----
+    The tag is single-valued, so a second ``log_inference_data`` call in the
+    same run overwrites it and only the last upload is reported; the tag
+    value is ``save_file.name``. It is a completion signal, not an integrity
+    guarantee: a client with write access to the run can set tags.
+
+    Raises
+    ------
+    mlflow.exceptions.MlflowException
+        If the run does not exist or is inaccessible.
+
+    Examples
+    --------
+    Check a run before loading the model from it:
+
+    .. code-block:: python
+
+        import mlflow
+
+        from pymc_marketing.mmm import MMM
+        import pymc_marketing.mlflow
+
+        pymc_marketing.mlflow.autolog(log_mmm=True)
+
+        with mlflow.start_run():
+            mmm = MMM(...)
+            idata = mmm.fit(X, y)
+            run_id = idata.attrs["mlflow_run_id"]
+
+        if pymc_marketing.mlflow.idata_logged(run_id, artifact="idata.zarr"):
+            mmm = pymc_marketing.mlflow.load_mmm_from_run(run_id)
+    """
+    if artifact is not None and (
+        str(artifact) in ("", ".", "..") or Path(artifact).name != str(artifact)
+    ):
+        # Same check as load_mmm_from_run: the tag lookup assumes a plain name,
+        # and a path-looking value would silently never match the tag.
+        raise ValueError(
+            "artifact must be a plain name at the root of the run, "
+            f"such as 'idata.nc'; got {artifact!r}. For an artifact in a subdirectory, "
+            "download it with mlflow.artifacts.download_artifacts and inspect the "
+            "run's tags directly."
+        )
+    tags = mlflow.tracking.MlflowClient().get_run(run_id).data.tags
+    logged = tags.get(IDATA_LOGGED_TAG)
+    if logged is None:
+        return False
+    return artifact is None or logged == str(artifact)
 
 
 def log_mmm_evaluation_metrics(
@@ -1933,6 +2020,8 @@ def autolog(
     during autologging". If the error happens before the fit, nothing from
     that fit is logged. The fit itself still runs and its return value is
     unchanged. ``silent=True`` suppresses that warning too.
+    See :func:`idata_logged` for how to tell whether the inference-data
+    upload of a fit finished.
 
     Calling ``autolog`` again replaces its earlier patches instead of stacking
     them, so the last call decides what is logged, and ``autolog(disable=True)``
