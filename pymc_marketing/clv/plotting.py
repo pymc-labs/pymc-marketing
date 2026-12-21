@@ -23,7 +23,8 @@ import pandas as pd
 import pymc as pm
 from matplotlib.lines import Line2D
 from narwhals.stable.v2.typing import IntoFrame
-from scipy.special import bdtr, bdtrik
+from scipy.special import bdtr
+from scipy.stats import binom
 
 from pymc_marketing.clv import BetaGeoModel, ParetoNBDModel
 from pymc_marketing.clv._narwhals_utils import (
@@ -874,10 +875,7 @@ def _simultaneous_band(
         upper_tail = np.min(1 - bdtr(counts - 1, n, z))
         gamma[i] = 1 - 2 * min(lower_tail, upper_tail)
     tail = (1 - np.quantile(gamma, prob)) / 2
-    return (
-        np.ceil(bdtrik(tail, n, z)) / n,
-        np.ceil(bdtrik(1 - tail, n, z)) / n,
-    )
+    return binom.ppf(tail, n, z) / n, binom.ppf(1 - tail, n, z) / n
 
 
 def _force_aspect(ax: plt.Axes, aspect=1):
