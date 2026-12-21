@@ -12,7 +12,7 @@ repos:
           - --exclude=scripts/
           - --start-year=2022
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.5
+    rev: v0.17.7
     hooks:
       - id: ruff-check
         types_or: [python, pyi, jupyter]
@@ -26,6 +26,11 @@ repos:
         args: [--ignore-missing-imports]
         files: ^pymc_marketing/
         additional_dependencies: [numpy>=1.20, pandas-stubs]
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: v1.33.1
+    hooks:
+      - id: zizmor
+        args: [--no-online-audits, --no-progress]
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:
@@ -69,6 +74,12 @@ repos:
         additional_dependencies: [nbformat]
         files: \.ipynb$
         exclude: ^docs/source/notebooks/(mmm/mmm_components|mmm/mmm_dims_migration_guide|mmm/mmm_quickstart)\.ipynb$
+      - id: validate-ga-content-groups
+        name: Validate GA4 content groups cover docs sections
+        entry: python scripts/validate_ga_content_groups.py
+        language: python
+        pass_filenames: false
+        files: ^docs/source/
       - id: gallery-in-sync
         name: gallery.md is in sync with gallery.yaml
         entry: python3 scripts/generate_gallery.py --check --no-thumbnails

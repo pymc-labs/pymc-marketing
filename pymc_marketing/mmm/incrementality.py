@@ -322,7 +322,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast, get_args
@@ -365,6 +365,7 @@ from pymc_marketing.mmm.spend_reach import (
     _PKG_PREFIX,
     ProbeStatistics,
     SpendProbe,
+    TemporalReach,
     completeness_tolerance,
     linear_predictor,
     refuse_blocked_spend_paths,
@@ -375,6 +376,9 @@ from pymc_marketing.mmm.transformers import ConvMode
 from pymc_marketing.mmm.utils import infer_frequency
 from pymc_marketing.names.mmm import Dim, IncrementalityResult, Var
 from pymc_marketing.pytensor_utils import (
+    _frozen_renames_read_elsewhere,
+    _reached_frozen_names,
+    _refuse_frozen_deterministic_renames,
     needed_posterior_names,
     reorder_to_model_coords,
     transpose_to_model_dims,
@@ -402,6 +406,7 @@ __all__ = [
     "Incrementality",
     "LogLinkReducer",
     "kernel_trailing_lags",
+    "subsample_draws_per_chain",
 ]
 
 CentralTendency = Literal["median", "mean"]
@@ -689,9 +694,9 @@ def kernel_trailing_lags(l_max: int, mode: ConvMode) -> int:
 
     The one definition of how far a plain kernel carries.  :class:`Incrementality`
     passes it to :meth:`~pymc_marketing.mmm.spend_reach.SpendProbe.measure` as
-    the floor under the measured horizon, and under full-axis evaluation, where
-    no horizon was measured, uses it as a lower bound on how far a period's
-    carryover runs.
+    the floor under the measured horizon, and, where no horizon is reported,
+    uses it as the floor under the lower bound on how far a period's carryover
+    runs.
 
     Parameters
     ----------
@@ -940,9 +945,9 @@ def _transformation_parameters(
     )
 
 
-# Differs from the public subsample_draws, which the MMM curve methods still use;
-# moving them to this scheme would leave one subsampler (#3305).
-def _subsample_draws_per_chain(
+# Differs from subsample_draws, which the MMM curve methods still use; moving
+# them to this scheme would leave one subsampler (#3305).
+def subsample_draws_per_chain(
     dataset: xr.Dataset,
     *,
     num_samples: int | None,
@@ -954,10 +959,19 @@ def _subsample_draws_per_chain(
     subsample is a block of *dataset* under its own ``chain`` and ``draw``
     labels: a result computed from it lines up with *dataset* by label.
 
+    The :class:`Incrementality` methods subsample the posterior with it.
+    Called on the model's posterior with the ``num_samples`` and integer
+    ``random_state`` passed to one of those methods, it returns the draws that
+    method computes from, so other readouts computed on it pair with that
+    method's result by ``chain`` and ``draw``.  A ``Generator`` advances each
+    time it draws, so pass the same integer seed to both calls rather than one
+    shared generator.
+
     Parameters
     ----------
     dataset : xr.Dataset
-        Dataset with ``chain`` and ``draw`` dimensions.
+        Dataset with ``chain`` and ``draw`` dimensions, such as
+        ``mmm.idata.posterior.dataset``.
     num_samples : int or None
         Total number of draws to keep, rounded up to a multiple of the number
         of chains.  If ``None``, or if that leaves no draw out, returns
@@ -980,6 +994,27 @@ def _subsample_draws_per_chain(
         If *num_samples* is less than 1, or if the ``chain`` or ``draw``
         labels repeat, so a draw cannot be found by label, as when two runs
         are concatenated along ``draw``.
+
+    See Also
+    --------
+    pymc_marketing.data.idata.utils.subsample_draws :
+        Returns the draws it picks as one chain without ``chain`` or ``draw``
+        labels, so its result cannot be matched to the posterior by label.
+        With more than one chain it also picks other draws for the same seed.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        from pymc_marketing.mmm.incrementality import subsample_draws_per_chain
+
+        increments = mmm.incrementality.compute_incremental_contribution(
+            frequency="all_time", num_samples=500, random_state=42
+        )
+        # The draws `increments` was computed from.
+        posterior = subsample_draws_per_chain(
+            mmm.idata.posterior.dataset, num_samples=500, random_state=42
+        )
     """
     # Checked on the whole posterior: a subsample rarely keeps a repeat.
     for dim in ("chain", "draw"):
@@ -1012,6 +1047,24 @@ def _subsample_draws_per_chain(
         }
     )
     return dataset.isel(draw=positions)
+
+
+def _subsample_draws_per_chain(
+    dataset: xr.Dataset,
+    *,
+    num_samples: int | None,
+    random_state: RandomState | Generator | None = None,
+) -> xr.Dataset:
+    """Warn that this name is deprecated, then call :func:`subsample_draws_per_chain`."""
+    warnings.warn(
+        f"{__name__}._subsample_draws_per_chain is deprecated and will be removed "
+        f"in a future release; use {__name__}.subsample_draws_per_chain.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    return subsample_draws_per_chain(
+        dataset, num_samples=num_samples, random_state=random_state
+    )
 
 
 def _missing_variables(
@@ -1286,11 +1339,13 @@ class ReadoutContext:
         order callers see.
     tail_lags : int
         Lags after a period's last fitted spend date that its carryover is
-        known to reach: the measured
-        :attr:`~pymc_marketing.mmm.spend_reach.SpendReach.max_lag`, or where
-        the probe could not bound it, the kernel's own trailing lags.
-        Required, so that no readout gets a band without its unobserved tail
-        by leaving it out; a total does not read it.
+        known to reach: the longest lag the probe measured for a node whose
+        reach it bounded, floored at the kernel's own trailing lags; see
+        :meth:`~pymc_marketing.mmm.spend_reach.TemporalReach.longest_bounded_lag`.
+        Under a window that is the measured
+        :attr:`~pymc_marketing.mmm.spend_reach.SpendReach.max_lag`.  Required,
+        so that no readout gets a band without its unobserved tail by leaving
+        it out; a total does not read it.
     freq_offset : BaseOffset
         The data's date frequency, which ``lags`` and *tail_lags* are counted
         in.
@@ -1736,6 +1791,9 @@ class ProbedReach:
         predictor.  ``False`` when it had no date to probe or no predictor.
     has_predictor : bool
         Whether the evaluator computes the linear predictor.
+    windowed_outputs : tuple of str
+        The response variables evaluated on each window: all of them but the
+        linear predictor, which only a path request reads there.
     """
 
     lease: EvaluatorLease
@@ -1746,6 +1804,7 @@ class ProbedReach:
     effect_names: tuple[str, ...]
     trailing_lags: int
     channel_data_dims: list[str]
+    windowed_outputs: tuple[str, ...]
     compared: bool = False
     has_predictor: bool = False
 
@@ -2216,10 +2275,10 @@ class Incrementality:
             Their numbers are then lower bounds on the periods' effects, not
             totals, provided more spend never lowers the response on a later
             date (as with the library's adstocks and saturations and
-            non-negative coefficients, under either link) and the periods were
-            evaluated on a window, the usual case (see ``assumptions`` in
-            :meth:`split_incremental_contribution_over_time`).  The shortfall
-            grows with the spend late in the data;
+            non-negative coefficients, under either link) and the spend probe
+            bounded the reach, the usual case (``effective_horizon`` is then in
+            the ``attrs`` of :meth:`split_incremental_contribution_over_time`).
+            The shortfall grows with the spend late in the data;
             :meth:`split_incremental_contribution_current_future` flags those
             periods with ``complete=False``.
 
@@ -2276,6 +2335,12 @@ class Incrementality:
             which is correct but slower, and the completeness check above is
             skipped for lack of anything to compare it against.  See
             :meth:`~pymc_marketing.mmm.spend_reach.SpendProbe.measure`.
+
+            If a date-indexed posterior variable that is not cut to windows
+            meets a windowed ``date`` axis in a term the request reads on each
+            window, every period is evaluated on the full date axis, which is
+            correct but slower.  The message names the variables; see
+            :attr:`~pymc_marketing.mmm.additive_effect.MuEffect.frozen_deterministics`.
 
         See Also
         --------
@@ -2985,9 +3050,10 @@ class Incrementality:
               where the period's carryover runs past the end of the fitted data.
               Those entries are ``NaN``, and they run from the first date after
               the last fitted date to the period's last spend date plus
-              ``effective_horizon``.  The allocation never has such entries:
-              its ``realization_date`` is the fitted dates, and ``observed`` is
-              ``True`` throughout.
+              ``effective_horizon``, or, where no ``effective_horizon`` is
+              reported, plus the lags described below.  The allocation never
+              has such entries: its ``realization_date`` is the fitted dates,
+              and ``observed`` is ``True`` throughout.
             - ``complete`` on ``spend_date``, for ``estimand="allocation"``
               only: ``False`` for a period whose carryover runs past the last
               fitted date, so that its row is the part of its effect the data
@@ -2996,8 +3062,12 @@ class Incrementality:
             Entries outside a period's evaluated dates are ``0``.  With a
             windowed evaluation (the usual case) the probe measured every date
             the period's spend moves, so these are zero by construction.  When
-            the probe could not bound the reach, or ``adstock.mode`` is not
-            ``ConvMode.After``, every period is evaluated on the full date axis
+            the probe could not bound the reach, when ``adstock.mode`` is not
+            ``ConvMode.After``, or when a date-indexed posterior variable that
+            is not cut to windows meets a windowed ``date`` axis in a term the
+            request reads on each window
+            (see :attr:`~pymc_marketing.mmm.additive_effect.MuEffect.frozen_deterministics`),
+            every period is evaluated on the full date axis
             (``assumptions["evaluation"] == "full_axis"``), and two things
             change.
 
@@ -3010,13 +3080,24 @@ class Incrementality:
             ``ConvMode.Before`` and ``ConvMode.Overlap`` a row runs from the
             start of the axis to its end.
 
-            Second, when the probe could not bound the reach, no horizon was
-            measured, so the unobserved tail runs to the period's last spend
-            date plus the kernel's own trailing lags
+            Second, when the reach needs the full axis, because the probe
+            could not bound it or an effect declares
+            ``evaluation_mode="full"``, no horizon is reported, and the
+            unobserved tail runs to the period's last spend date plus the
+            longest lag the probe measured for a node whose reach it bounded,
+            or plus the kernel's own trailing lags if those are longer
             (``l_max - 1`` under ``After``, ``l_max // 2`` under ``Overlap``,
-            none under ``Before``).  ``observed=False`` is then a lower bound
-            on what the data cannot show, because a node that reduces over
-            ``date``, or a mediated path, can carry the effect further.
+            none under ``Before``).  A node whose reach the probe could not
+            bound does not count.  One still moving at the last date only
+            shows that the axis ended first.  One that reduces over ``date``
+            moves dates that carryover does not reach: dividing spend by its
+            date-mean moves every date that carries spend.  One that moves
+            earlier dates through a ``Before`` or ``Overlap`` kernel, such as an
+            effect whose term reads ``channel_contribution``, is left out as
+            well, even though its forward lag is carryover: the probe keeps one
+            flag for both kinds of backward move.  ``observed=False`` is then a
+            lower bound on what the data cannot show, because such a node can
+            carry the effect further.
             ``observed`` only ever marks the trailing side: a leading kernel's
             mass before the first fitted date has no date on the axis to mark.
 
@@ -3027,8 +3108,8 @@ class Incrementality:
               (:attr:`~pymc_marketing.mmm.spend_reach.SpendReach.max_lag`).
               The kernel's own trailing lags for a plain adstock, ``l_max - 1``
               under ``ConvMode.After``, and longer where the probe measured a
-              mediated path that outlives them.  Absent under full-axis
-              evaluation, where there is no measured horizon;
+              mediated path that outlives them.  Absent when the probe could
+              not bound the reach, where there is no measured horizon;
               ``attrs.get("effective_horizon")`` then gives ``None``.
             - ``assumptions``: a JSON string (``json.loads`` it) recording the
               model settings the matrix depends on and ``"evaluation"``,
@@ -3075,6 +3156,10 @@ class Incrementality:
             If ``adstock.mode`` is not ``ConvMode.After``.  The entries remain
             correct, and dates before the spend period carry the kernel's
             leading mass, but "realized now vs later" does not describe them.
+
+            If a date-indexed posterior variable that is not cut to windows
+            meets a windowed ``date`` axis in a term the request reads on each
+            window; see :meth:`compute_incremental_contribution`.
 
         Notes
         -----
@@ -3137,9 +3222,9 @@ class Incrementality:
         what :meth:`compute_incremental_contribution` reports.  For a row with
         ``observed=False`` cells, that sum is a lower bound on the period's
         effect, not its total, under the conditions given in
-        :meth:`compute_incremental_contribution`: ``ConvMode.After``, a
-        windowed evaluation (``assumptions["evaluation"] == "window"``), and a
-        response that more spend never lowers on a later date.  Pass
+        :meth:`compute_incremental_contribution`: ``ConvMode.After``, a reach
+        the probe bounded (``effective_horizon`` in ``attrs``), and a response
+        that more spend never lowers on a later date.  Pass
         ``skipna=False`` to get ``NaN`` for those rows instead.
 
         At ``frequency="original"`` the matrix's size is
@@ -3361,7 +3446,7 @@ class Incrementality:
                 "those entries are NaN with observed=False, and the row sums "
                 "count only the part the data covers"
             )
-            # Only a forward-only kernel on a measured window keeps the observed
+            # Only a forward-only kernel with a measured reach keeps the observed
             # cells independent of what comes after the data, so that the
             # skipped tail is all a row sum misses.
             if mode == ConvMode.After and not reach.requires_full_axis:
@@ -3448,7 +3533,7 @@ class Incrementality:
         # One subset for both computations below: drawing twice from a
         # Generator would give each a different one.
         posterior_sub = self._posterior_in_data_order(
-            _subsample_draws_per_chain(
+            subsample_draws_per_chain(
                 self.idata.posterior.dataset,
                 num_samples=num_samples,
                 random_state=random_state,
@@ -5290,7 +5375,11 @@ class Incrementality:
         adstock is not ``ConvMode.After`` always gets it: its windowed sum ends
         at most ``l_max // 2`` dates past the period, which cuts the forward
         carryover of an effect with its own adstock, even when the probe
-        measured that carryover.
+        measured that carryover.  So does a request in which a date-indexed
+        posterior variable the evaluator does not cut to windows meets a
+        windowed ``date`` axis in a term read on each window
+        (:attr:`~pymc_marketing.mmm.spend_reach.SpendReach.uncut_date_paths`):
+        only on the full axis does it line up with the other inputs' dates.
 
         Parameters
         ----------
@@ -5302,7 +5391,11 @@ class Incrementality:
         bool
             True for full-axis evaluation.
         """
-        return reach.requires_full_axis or self.model.adstock.mode != ConvMode.After
+        return (
+            reach.requires_full_axis
+            or bool(reach.uncut_date_paths)
+            or self.model.adstock.mode != ConvMode.After
+        )
 
     def _carryover_attrs(
         self,
@@ -5336,21 +5429,23 @@ class Incrementality:
         Returns
         -------
         dict
-            ``estimand``, ``method``, ``effective_horizon`` (omitted under
-            full-axis evaluation), and ``assumptions`` and ``warnings`` as JSON
-            strings.  A list attribute would not survive ``to_netcdf``: the
-            scipy engine, the one a plain install has, refuses it, and h5netcdf
-            reads an empty list back as a float array and a single note as a
-            bare string.
+            ``estimand``, ``method``, ``effective_horizon`` (omitted when the
+            probe could not bound the reach), and ``assumptions`` and
+            ``warnings`` as JSON strings.  A list attribute would not survive
+            ``to_netcdf``: the scipy engine, the one a plain install has,
+            refuses it, and h5netcdf reads an empty list back as a float array
+            and a single note as a bare string.
         """
         notes = list(notes)
         if reach.requires_full_axis:
             note = (
-                "The spend probe could not bound the perturbation's reach, so each "
-                "period was evaluated on the full date axis.  There is no "
-                "measured carryover horizon: observed=False marks only the "
-                "adstock kernel's own trailing lags past the fitted axis, a lower "
-                "bound on what the data cannot show."
+                "The spend probe could not bound the perturbation's reach, or an "
+                "effect asks for evaluation_mode='full', so each period was "
+                "evaluated on the full date axis.  No carryover horizon is "
+                "reported.  observed=False marks the dates past the fitted axis "
+                "up to the longest lag the probe measured for a node whose reach "
+                "it could bound, and at least the adstock kernel's own trailing "
+                "lags.  This is a lower bound on what the data cannot show."
             )
             if self.model.adstock.mode == ConvMode.After:
                 # Under a leading kernel the dates before a period are kept, and
@@ -5360,6 +5455,15 @@ class Incrementality:
                     "than measured to be zero."
                 )
             notes.append(note)
+        elif reach.uncut_date_paths and self.model.adstock.mode == ConvMode.After:
+            # Any other mode is on the full axis anyway.
+            listing = ", ".join(repr(name) for name in reach.uncut_date_paths)
+            notes.append(
+                f"The posterior variables {listing} have a 'date' dimension and "
+                "are not cut to evaluation windows, so every period uses the "
+                "full date axis, where they line up with the dates they were "
+                "fitted on."
+            )
         if self.model.time_varying_media:
             notes.append(
                 "time_varying_media scales the contribution on each realization "
@@ -5396,8 +5500,64 @@ class Incrementality:
         """
         return constant_data_fingerprint(self.idata)
 
-    def _evaluator_cache_key(
+    def _evaluator_frozen(
         self, response_vars: Sequence[str | Variable]
+    ) -> tuple[str, ...]:
+        """Return the frozen deterministics the evaluator holds fixed.
+
+        An unread frozen name changes nothing in the graphs, except a Deterministic
+        that only renames a free random variable: on the evaluator's clone it would
+        hold every read of the variable.  See
+        ``pymc_marketing.pytensor_utils._reached_frozen_names``.  For the same
+        reason, a frozen rename of a free random variable over ``date`` that the
+        responses also read without going through the rename is left out with a
+        warning: on the clone, freezing it would cut every read of the variable to
+        the evaluation windows.
+
+        Parameters
+        ----------
+        response_vars : sequence of str or Variable
+            Responses the evaluator is built for.
+
+        Returns
+        -------
+        tuple of str
+            The names, in the order of the MMM's ``frozen_deterministics``.
+        """
+        model = self.model.model
+        resolved = [
+            model[var] if isinstance(var, str) else var for var in response_vars
+        ]
+        reached = _reached_frozen_names(
+            model, resolved, self.model.frozen_deterministics
+        )
+        shared = {
+            name: var
+            for name, var in _frozen_renames_read_elsewhere(
+                model, resolved, reached
+            ).items()
+            if Dim.DATE in (model.named_vars_to_dims.get(var) or ())
+        }
+        if shared:
+            listing = ", ".join(
+                f"{name!r} (a view of {var!r})" for name, var in shared.items()
+            )
+            warnings.warn(
+                f"frozen_deterministics includes {listing}, but the responses also "
+                "read the variable without going through the rename.  A "
+                "Deterministic that only renames a variable cannot be frozen apart "
+                "from it, so the rename is left out, as if it were not listed.  When "
+                "every read of the variable is date by date, freeze the variable "
+                "itself instead: "
+                f"{', '.join(map(repr, dict.fromkeys(shared.values())))}.  Otherwise, "
+                "see MuEffect.frozen_deterministics for the paths to freeze.",
+                UserWarning,
+                skip_file_prefixes=(_PKG_PREFIX,),
+            )
+        return tuple(name for name in reached if name not in shared)
+
+    def _evaluator_cache_key(
+        self, response_vars: Sequence[str | Variable], frozen: tuple[str, ...]
     ) -> EvaluatorCacheKey:
         """Return the cache identity of the evaluator :meth:`_compute_increments` needs.
 
@@ -5409,6 +5569,9 @@ class Incrementality:
         response_vars : sequence of str or Variable
             Responses in order.  A node is keyed by its name, which is how the
             evaluator resolves it against its intervened clone.
+        frozen : tuple of str
+            The frozen deterministics the evaluator holds fixed, from
+            :meth:`_evaluator_frozen`.
 
         Returns
         -------
@@ -5434,7 +5597,7 @@ class Incrementality:
             response_vars=cast(tuple[str, ...], names),
             intervention_target=Var.CHANNEL_DATA,
             intervention_mode="replace",
-            frozen_deterministics=tuple(self.model.frozen_deterministics),
+            frozen_deterministics=frozen,
             dates=tuple(self.data.dates),
             data_fingerprint=self._data_fingerprint,
         )
@@ -5515,7 +5678,7 @@ class Incrementality:
         posterior_sub = self._posterior_in_data_order(
             posterior
             if posterior is not None
-            else _subsample_draws_per_chain(
+            else subsample_draws_per_chain(
                 self.idata.posterior.dataset,
                 num_samples=num_samples,
                 random_state=random_state,
@@ -5554,6 +5717,9 @@ class Incrementality:
             # increment.
             accounting_rests_on_probe=bool(reads.wanted) and not reads.is_path,
             mediators_need_full_axis=any(mediator.full_axis for mediator in mediators),
+            # A path request checks its rows against the predictor on each
+            # window; a total reads the predictor only through the probe.
+            predictor_on_windows=reads.is_path,
         )
 
         # The stretch of dates each period is evaluated over, which of them enter
@@ -5561,6 +5727,25 @@ class Incrementality:
         # return the leased evaluator; the caller only releases once it has a
         # prepared evaluation.
         try:
+            reach = probed.reach
+            if (
+                reach.uncut_date_paths
+                and not reach.requires_full_axis
+                and self.model.adstock.mode == ConvMode.After
+            ):
+                listing = ", ".join(repr(name) for name in reach.uncut_date_paths)
+                warnings.warn(
+                    f"The posterior variables {listing} have a 'date' dimension, "
+                    "are not cut to evaluation windows, and meet a windowed "
+                    "'date' axis in a term this request reads on each window, so "
+                    "every period is evaluated on the full date axis.  The result "
+                    "is correct but slower than a window.  To keep the windows, "
+                    "list a Deterministic of each variable's own path in its mu "
+                    "effect's frozen_deterministics; see "
+                    "MuEffect.frozen_deterministics.",
+                    UserWarning,
+                    skip_file_prefixes=(_PKG_PREFIX,),
+                )
             windows = EvaluationWindows.build(
                 periods=periods,
                 dates=self.data.dates,
@@ -5589,7 +5774,10 @@ class Incrementality:
         )
 
     def _evaluator_posterior(
-        self, posterior: xr.Dataset, response_vars: Sequence[str | Variable]
+        self,
+        posterior: xr.Dataset,
+        response_vars: Sequence[str | Variable],
+        frozen: tuple[str, ...],
     ) -> xr.Dataset:
         """Return the posterior variables the evaluator's graphs read.
 
@@ -5608,6 +5796,9 @@ class Incrementality:
             Responses the evaluator is built for.  A response given as a raw node
             is resolved against the model for the traversal only; the evaluator
             still receives the node.
+        frozen : tuple of str
+            The frozen deterministics the evaluator holds fixed, from
+            :meth:`_evaluator_frozen`.
 
         Returns
         -------
@@ -5619,14 +5810,20 @@ class Incrementality:
             every channel parameter being fixed in the model config -- the result
             holds no variable, only the ``chain`` and ``draw`` coordinates the
             evaluator still broadcasts over; an empty selection would drop them.
+
+        Raises
+        ------
+        ValueError
+            If a frozen name the responses read only renames another
+            Deterministic, or is renamed by one: the clone the evaluator reads
+            keeps one of the two names.
         """
         model = self.model.model
+        _refuse_frozen_deterministic_renames(model, frozen)
         resolved = [
             model[var] if isinstance(var, str) else var for var in response_vars
         ]
-        read = set(
-            needed_posterior_names(model, resolved, self.model.frozen_deterministics)
-        )
+        read = set(needed_posterior_names(model, resolved, frozen))
         names = [name for name in posterior.data_vars if name in read]
         if names:
             return posterior[names]
@@ -5644,6 +5841,7 @@ class Incrementality:
         mediators: Sequence[str] = (),
         accounting_rests_on_probe: bool = True,
         mediators_need_full_axis: bool = False,
+        predictor_on_windows: bool = False,
     ) -> ProbedReach:
         """Compile the batched evaluator, evaluate the baseline and probe the reach.
 
@@ -5676,6 +5874,11 @@ class Incrementality:
             Whether an effect that declares a node in *mediators* asks for
             ``evaluation_mode="full"``; see
             :meth:`~pymc_marketing.mmm.spend_reach.SpendProbe.measure`.
+        predictor_on_windows : bool, default=False
+            Whether the request reads the linear predictor on each window, as a
+            path request does to check its rows.  Otherwise the predictor is
+            left out of the windowed evaluation, and an uncut date path only it
+            reads does not send the periods to the full date axis.
 
         Returns
         -------
@@ -5732,13 +5935,16 @@ class Incrementality:
         # evaluator is leased for the whole request: it leaves the cache here and
         # comes back below, so a concurrent call misses and compiles its own
         # rather than rebinding the draws under this one.
-        posterior_for_evaluator = self._evaluator_posterior(posterior, response_vars)
+        frozen = self._evaluator_frozen(response_vars)
+        posterior_for_evaluator = self._evaluator_posterior(
+            posterior, response_vars, frozen
+        )
         build_evaluator = partial(
             CounterfactualEvaluator,
             pymc_model=posterior_predictive_model,
             posterior=posterior_for_evaluator,
             response_vars=response_vars,
-            frozen_deterministics=self.model.frozen_deterministics,
+            frozen_deterministics=list(frozen),
             dates=dates,
             expected_aux_values=(
                 self.idata.constant_data
@@ -5747,7 +5953,9 @@ class Incrementality:
             ),
         )
         cache = self.model._incrementality_evaluator_cache()
-        lease = cache.lease(self._evaluator_cache_key(response_vars), build_evaluator)
+        lease = cache.lease(
+            self._evaluator_cache_key(response_vars, frozen), build_evaluator
+        )
         evaluator = lease.evaluator
         # A hit carries the draws of the request that built it; a miss was just
         # conditioned on this request's posterior, so rebinding it would copy the
@@ -5800,7 +6008,7 @@ class Incrementality:
             # copy without it would leave the probe holding the predictor.
             baseline.pop(Var.MU, None)
             # The adstock kernel's own trailing lags: the floor under the measured
-            # horizon, and the lower bound on the unobserved tail when the probe
+            # horizon, and the floor under the unobserved tail when the probe
             # sends every period to the full date axis.
             trailing_lags = kernel_trailing_lags(
                 self.model.adstock.l_max, self.model.adstock.mode
@@ -5815,6 +6023,19 @@ class Incrementality:
                     bool(self.model.mu_effects) and accounting_rests_on_probe
                 ),
                 mediators_need_full_axis=mediators_need_full_axis,
+            )
+            # A date-indexed posterior variable the evaluator does not cut lines
+            # up with the other inputs only on the full date axis; the reach the
+            # probe measured there stands.  Only the responses evaluated on
+            # windows count: a total reads the predictor through the probe alone.
+            windowed_outputs = tuple(
+                name
+                for name in evaluator.response_vars
+                if predictor is None or predictor_on_windows or name != predictor.name
+            )
+            reach = replace(
+                reach,
+                uncut_date_paths=evaluator.uncut_date_paths(windowed_outputs),
             )
             if validate_reach is not None:
                 validate_reach(reach)
@@ -5833,6 +6054,7 @@ class Incrementality:
             effect_names=effect_names,
             trailing_lags=trailing_lags,
             channel_data_dims=channel_data_dims,
+            windowed_outputs=windowed_outputs,
             compared=compared,
             has_predictor=predictor is not None,
         )
@@ -6185,7 +6407,9 @@ class Incrementality:
             name: [[] for _ in windows.windows] for name in reduction.result_names
         }
         with closing(
-            probed.evaluator.iter_counterfactual(scenarios, windows=windows)
+            probed.evaluator.iter_counterfactual(
+                scenarios, windows=windows, outputs=probed.windowed_outputs
+            )
         ) as blocks:
             for block in blocks:
                 # A slice, so the baseline's share of the block is a view.
@@ -6236,12 +6460,12 @@ class Incrementality:
                 dim: data_order.coords[dim].values for dim in self.model.dims
             },
             # How far past a period's last spend date its carryover is known to
-            # land: the measured reach, or, where the probe could not bound it,
-            # the kernel's own trailing lags, which bound it from below.
-            tail_lags=(
-                probed.reach.max_lag
-                if probed.reach.max_lag is not None
-                else probed.trailing_lags
+            # land: the measured horizon under a window, a lower bound on the
+            # full axis.  Where no probe could be placed nothing was measured,
+            # and this is the kernel's lags alone: a declared carryover can
+            # overstate the reach, which a lower bound must not.
+            tail_lags=TemporalReach.longest_bounded_lag(
+                probed.reach.measured.values(), floor=probed.trailing_lags
             ),
             freq_offset=prepared.freq_offset,
         )
@@ -7777,9 +8001,10 @@ class Incrementality:
     ) -> bool:
         """Whether a period's carryover lands past the last date its result sums.
 
-        That date is the last fitted date at most.  On the full date axis,
-        which every adstock ``mode`` other than ``After`` uses, it is the last
-        fitted date; on an ``After`` window it is the window's own bound.
+        That date is the last fitted date at most.  On the full date axis (every
+        adstock ``mode`` other than ``After``, and an ``After`` model that
+        :meth:`_evaluates_on_full_axis` sends there) it is the last fitted date;
+        on an ``After`` window it is the window's own bound.
 
         Parameters
         ----------
@@ -7827,9 +8052,10 @@ class Incrementality:
         partway through lies past any spend there is.  When the probe bounded
         the reach, *tail_lags* is the reach it measured, on a window or on the
         full axis.  When it could not, no horizon was measured, and *tail_lags*
-        is the kernel's own trailing lags, so the appended dates are a lower
-        bound on what the data cannot show: a node that reduces over ``date``,
-        or a mediated path, can reach further.
+        is the longest lag it measured for a node whose reach it bounded,
+        floored at the kernel's own trailing lags, so the appended dates are a
+        lower bound on what the data cannot show: a node it could not bound,
+        such as one that reduces over ``date``, can reach further.
 
         Only the trailing side is extended.  A kernel with leading mass also
         loses the mass that falls before the first fitted date, which no date
@@ -7888,12 +8114,11 @@ class Incrementality:
           are zero by construction.  Under full-axis evaluation the band
           follows ``adstock.mode``.  With ``ConvMode.After`` it starts at the
           period itself and runs to the axis end, and the dates before the
-          period are excluded by convention, not measured: a node that reduces
-          over ``date`` can move them, and keeping them would make rows
-          overlap.  A leading kernel keeps the dates before the period, where
-          it places real mass: under ``ConvMode.Before`` and
-          ``ConvMode.Overlap`` the band starts at the axis start and ends at
-          the axis end.
+          period are excluded by convention: a node that reduces over ``date``
+          can move them, and keeping them would make rows overlap.  A leading
+          kernel keeps the dates before the period, where it places real mass:
+          under ``ConvMode.Before`` and ``ConvMode.Overlap`` the band starts at
+          the axis start and ends at the axis end.
 
         A sum over ``realization_date`` with xarray's default ``skipna`` therefore
         reproduces :meth:`compute_incremental_contribution` exactly.

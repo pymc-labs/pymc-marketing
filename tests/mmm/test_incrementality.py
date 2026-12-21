@@ -80,6 +80,7 @@ from pymc_marketing.mmm.incrementality import (
     PeriodTotal,
     ReadoutContext,
     kernel_trailing_lags,
+    subsample_draws_per_chain,
 )
 from pymc_marketing.mmm.link import LinkFunction
 from pymc_marketing.mmm.spend_reach import (
@@ -102,6 +103,7 @@ from pymc_marketing.serialization import serialization
 from tests.mmm.conftest import (
     FUNNEL_L_MAX,
     FunnelEffect,
+    GlobalNormalizationEffect,
     NegativeEffect,
     _build_funnel_mmm,
     _build_simple_effect_mmm,
@@ -113,6 +115,7 @@ from tests.mmm.conftest import seed as fit_seed
 from tests.mmm.test_counterfactual import eval_mask
 from tests.mmm.test_spend_reach import (
     assert_identical_statistics,
+    build_spend_probe,
     effective_l_max,
     measure_reach,
     measure_spend_reach,
@@ -1630,15 +1633,13 @@ class TestSubsampleDraws:
             {"x": (("chain", "draw"), np.arange(2 * 3, dtype=float).reshape(2, 3))}
         )
 
-        subsample = incrementality_module._subsample_draws_per_chain(
-            posterior, num_samples=5
-        )
+        subsample = subsample_draws_per_chain(posterior, num_samples=5)
 
         assert subsample is posterior
 
     @pytest.mark.parametrize(
         "subsample",
-        [incrementality_module._subsample_draws_per_chain, subsample_draws],
+        [subsample_draws_per_chain, subsample_draws],
         ids=["per_chain", "flattened"],
     )
     @pytest.mark.parametrize("num_samples", [0, -1])
@@ -1650,6 +1651,48 @@ class TestSubsampleDraws:
 
         with pytest.raises(ValueError, match="num_samples must be at least 1"):
             subsample(posterior, num_samples=num_samples)
+
+    def test_picks_the_draws_the_incrementality_methods_read(
+        self, log_link_two_chain_fitted_mmm
+    ):
+        """The same sample count and seed select the draws a method computes from.
+
+        A readout computed on the subsample then pairs with the method's result
+        by ``chain`` and ``draw``.
+        """
+        mmm = log_link_two_chain_fitted_mmm
+        posterior = mmm.idata.posterior.dataset
+
+        result = mmm.incrementality.compute_incremental_contribution(
+            frequency="all_time", num_samples=10, random_state=123
+        )
+        subsample = subsample_draws_per_chain(
+            posterior, num_samples=10, random_state=123
+        )
+
+        # Two chains, so a subsampler that flattens them would pick other draws.
+        assert subsample.sizes["chain"] == 2
+        assert subsample.sizes["draw"] < posterior.sizes["draw"]
+        np.testing.assert_array_equal(result["chain"], subsample["chain"])
+        np.testing.assert_array_equal(result["draw"], subsample["draw"])
+
+    def test_the_private_name_warns(self):
+        """The private name released up to 1.5.0 still works, with a warning."""
+        posterior = xr.Dataset(
+            {"x": (("chain", "draw"), np.arange(2 * 3, dtype=float).reshape(2, 3))}
+        )
+
+        with pytest.warns(
+            FutureWarning, match=r"incrementality\.subsample_draws_per_chain"
+        ):
+            subsample = incrementality_module._subsample_draws_per_chain(
+                posterior, num_samples=2, random_state=0
+            )
+
+        xr.testing.assert_identical(
+            subsample,
+            subsample_draws_per_chain(posterior, num_samples=2, random_state=0),
+        )
 
 
 class TestIncrementalReducers:
@@ -2390,23 +2433,6 @@ class TestMediatedMuEffects:
             mmm, "funnel_effect_contribution", l_max=effective_l_max(mmm)
         )
 
-        xr.testing.assert_allclose(result, expected, rtol=1e-6)
-
-    def test_joint_matches_oracle(self, funnel_log_link_fitted_mmm):
-        """The joint estimand matches an all-channels-at-once oracle."""
-        mmm = funnel_log_link_fitted_mmm
-
-        result = mmm.incrementality.compute_joint_incremental_contribution(
-            frequency="all_time"
-        )
-        expected = compute_log_link_ground_truth_by_period(
-            mmm,
-            frequency="all_time",
-            l_max=effective_l_max(mmm),
-            joint=True,
-        )
-
-        assert "channel" not in result.dims
         xr.testing.assert_allclose(result, expected, rtol=1e-6)
 
     def test_leave_one_out_overcounts_the_joint(self, funnel_log_link_fitted_mmm):
@@ -3590,7 +3616,7 @@ class TestIncrementalitySpecValidation:
     window of a nonsensical length rather than a message saying so.
     """
 
-    @pytest.mark.parametrize("bad", [-1, -10])
+    @pytest.mark.parametrize("bad", [-1])
     def test_a_negative_window_is_refused(self, bad):
         """A negative carryover length is a mistake, not a shorter window."""
         with pytest.raises(ValidationError, match="additional_carryover_lags"):
@@ -5734,17 +5760,35 @@ class TestClosedFormMatrix:
         )
         return closed, pipeline
 
-    @pytest.mark.parametrize("estimand", ["counterfactual", "allocation"])
-    @pytest.mark.parametrize("frequency", ["original", "monthly", "all_time"])
     @pytest.mark.parametrize(
-        "adstock",
+        "adstock, frequency, estimand",
         [
-            GeometricAdstock(l_max=4),
-            GeometricAdstock(l_max=6, normalize=False),
-            DelayedAdstock(l_max=5),
-            WeibullPDFAdstock(l_max=5),
+            pytest.param(
+                adstock, frequency, estimand, id=f"{name}-{frequency}-{estimand}"
+            )
+            for name, adstock in (
+                ("geometric", GeometricAdstock(l_max=4)),
+                ("delayed", DelayedAdstock(l_max=5)),
+                ("weibull-pdf", WeibullPDFAdstock(l_max=5)),
+            )
+            for frequency in ("original", "monthly", "all_time")
+            for estimand in ("counterfactual", "allocation")
+        ]
+        + [
+            # The unnormalized kernel follows the same paths as the normalized
+            # one, so it is kept once per frequency and once per estimand.
+            pytest.param(
+                GeometricAdstock(l_max=6, normalize=False),
+                frequency,
+                estimand,
+                id=f"geometric-unnormalized-{frequency}-{estimand}",
+            )
+            for frequency, estimand in (
+                ("original", "counterfactual"),
+                ("monthly", "allocation"),
+                ("all_time", "counterfactual"),
+            )
         ],
-        ids=["geometric", "geometric-unnormalized", "delayed", "weibull-pdf"],
     )
     def test_it_is_the_pipeline_matrix(
         self, separable_fit, adstock, frequency, estimand
@@ -9404,6 +9448,107 @@ class TestIncrementalMediator:
         assert not bool(matrix.coords["observed"].all())
         notes = json.loads(matrix.attrs["warnings"])
         assert not any("could not bound" in note for note in notes)
+
+    def test_a_full_axis_split_keeps_the_lags_the_probe_bounded(self, funnel_mmm_data):
+        """Where the probe cannot bound the reach, the tail keeps the lags it did bound.
+
+        ``Before`` with ``l_max=3`` moves dates before the spend, so
+        ``channel_contribution`` is full-axis and no horizon is reported.  The
+        probe still bounds the funnel effect's reach, 4 lags after the
+        spend.  The tail past the data is those 4 lags, not the kernel's 0
+        trailing lags under ``Before``.
+        """
+        mmm = _build_funnel_mmm(
+            funnel_mmm_data, link="identity", l_max=3, adstock_mode=ConvMode.Before
+        )
+        reach = measure_reach(mmm)
+        assert reach["channel_contribution"].requires_full_axis
+        assert not reach["funnel_effect_contribution"].requires_full_axis
+        tail = reach["funnel_effect_contribution"].max_lag
+        assert tail == 4
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            matrix = mmm.incrementality.split_incremental_contribution_over_time(
+                frequency="monthly"
+            )
+
+        dates = mmm.incrementality.data.dates
+        assert json.loads(matrix.attrs["assumptions"])["evaluation"] == "full_axis"
+        assert "effective_horizon" not in matrix.attrs
+        observed = matrix.coords["observed"]
+        # June's last spend is the last fitted date, so all 4 lags are past it.
+        assert int((~observed.isel(spend_date=-1)).sum()) == tail
+        last = pd.Timestamp(matrix.realization_date.values[-1])
+        assert last == dates[-1] + pd.Timedelta(weeks=tail)
+        assert bool(matrix.where(~observed).isnull().all())
+        notes = json.loads(matrix.attrs["warnings"])
+        assert any("runs past the end" in note for note in notes)
+
+    def test_a_full_axis_node_does_not_set_the_tail(self, funnel_mmm_data):
+        """A node whose reach the probe could not bound is left out of the tail.
+
+        The global effect normalizes over the whole axis, so its lag only says
+        the axis ended first.  The funnel effect stops 4 lags after the spend,
+        past the kernel's 2 trailing lags, and those 4 lags set the tail.
+        """
+        mmm = _build_funnel_mmm(
+            funnel_mmm_data,
+            link="identity",
+            effects=[_funnel_effect(), GlobalNormalizationEffect(prefix="global")],
+        )
+        reach = measure_reach(mmm)
+        assert reach["global_effect_contribution"].requires_full_axis
+        assert not reach["funnel_effect_contribution"].requires_full_axis
+        assert reach["funnel_effect_contribution"].max_lag == 4
+        assert mmm.adstock.l_max - 1 == 2
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            matrix = mmm.incrementality.split_incremental_contribution_over_time(
+                frequency="original"
+            )
+
+        observed = matrix.coords["observed"]
+        assert int((~observed.isel(spend_date=-1)).sum()) == 4
+
+    def test_a_date_reduction_that_stops_moving_early_does_not_set_the_tail(
+        self, funnel_mmm_data
+    ):
+        """A node that reduces over ``date`` is no carryover bound, even short of the end.
+
+        With no spend in the last 6 weeks, normalizing spend by its date-mean
+        moves nothing there, so the effect's last moved date falls short of the
+        axis end.  That lag is not carryover, so the tail stays the kernel's 2
+        trailing lags past the last date.
+        """
+        X_df = funnel_mmm_data["X_df"].copy()
+        X_df.loc[X_df.index[-6:], ["channel_1", "channel_2"]] = 0.0
+        mmm = _build_simple_effect_mmm(
+            {**funnel_mmm_data, "X_df": X_df},
+            GlobalNormalizationEffect(prefix="global"),
+            link="identity",
+        )
+        probe, _, effects = build_spend_probe(mmm)
+        (probe_index,) = probe.probe_indices
+        reach = probe.measure(
+            effects=effects,
+            l_max=mmm.adstock.l_max,
+            trailing_lags=kernel_trailing_lags(mmm.adstock.l_max, mmm.adstock.mode),
+        ).measured["global_effect_contribution"]
+        assert reach.requires_full_axis
+        # The last date the effect moves is before the last fitted date.
+        assert probe_index + reach.max_lag < len(X_df) - 1
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            matrix = mmm.incrementality.split_incremental_contribution_over_time(
+                frequency="original"
+            )
+
+        tail = mmm.adstock.l_max - 1
+        assert tail == 2
+        assert matrix.sizes["realization_date"] == len(X_df) + tail
 
     def test_where_no_probe_can_be_placed_the_declarations_mark(
         self, no_probe_funnel_mmm

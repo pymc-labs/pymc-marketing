@@ -164,6 +164,89 @@ The skill is stored once in `.agents/skills/`, which Codex and Cursor discover d
 Update the canonical skill when changing this policy so all three agents use the same instructions.
 Existing unrelated skills keep their current locations.
 
+## Releasing
+
+Release cuts are maintainer work. The PyPI publish is fully automated from the GitHub release; the manual parts are the version bump and making sure the generated release notes classify each merged pull request correctly.
+
+### 1. Audit pull request labels for the notes
+
+Release notes are generated from pull request labels, using the categories configured in [`.github/release.yml`](.github/release.yml) (`major`, `deprecation`, `enhancement`, `bug`, `docs`, everything else under Maintenance; `no releasenotes` is excluded). Labels are read at generation time, so merged pull requests can still be relabeled before a release is cut.
+
+Before cutting:
+
+1. List the pull requests merged since the previous tag, for example from `git log --oneline <previous-tag>..origin/main`.
+2. Fix clear misclassifications: `feat` titles without `enhancement`, `fix` titles without `bug`, `docs` titles without `docs`. A pull request with labels from several categories appears under the first matching category in `.github/release.yml`, so check that landing spot is the intended one.
+3. Keep `no releasenotes` for dependency bumps, CI and other maintenance pull requests that should not appear in the notes. User-facing features and documentation should not carry it.
+
+### 2. Open the version bump pull request
+
+Branch from `main` as `bump-version-X.Y.Z`, for example `bump-version-1.6.0`. It changes exactly two files:
+
+- `pymc_marketing/version.py`: set `__version__` to the new version. This is the only place the version is defined; the build reads it dynamically, so the bump alone does not change `uv.lock`.
+- `uv.lock`: relock with `uv lock --upgrade` so the lockfile pins the latest versions compatible with `pyproject.toml`, then confirm `uv lock --check` passes. Use a current `uv` (for example `uvx uv@latest lock --upgrade`): an older `uv` can generate different resolution markers in the lockfile than CI resolves with.
+
+The pull request is titled `Bump version to X.Y.Z` and its body lists the dependency changes from the relock (package, previous version, new version), collapsed in a `<details>` block when the list is long. Label it `no releasenotes` plus `bump-minor` or `bump-patch`, matching the bump. Because the relock moves dependencies, let the full CI run, notebooks included, before merging.
+
+### 3. Dry run the release notes
+
+Preview the generated notes without creating anything, pointing `tag_name` at the next version and `target_commitish` at the current `main`:
+
+```bash
+gh api repos/pymc-labs/pymc-marketing/releases/generate-notes \
+  -f tag_name=1.6.0 \
+  -f previous_tag_name=1.5.0 \
+  -f target_commitish="$(git rev-parse origin/main)"
+```
+
+Check the category counts and that the pull requests you relabeled land where intended. Fix labels and repeat if needed. The `target_commitish` can be the bump commit: the bump pull request itself is excluded by its `no releasenotes` label, so the preview matches what the real release will contain.
+
+### 4. Create the release
+
+Verify `origin/main` is at the bump commit and the new tag does not exist yet, then create the release, tagged at that commit:
+
+```bash
+gh release create 1.6.0 \
+  --target "$(git rev-parse origin/main)" \
+  --title "1.6.0" \
+  --generate-notes \
+  --notes-start-tag 1.5.0
+```
+
+Diff the created release body against the dry run (`gh release view 1.6.0 --json body`) to confirm they match. Publishing the release triggers [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml): it builds the source distribution and wheel, checks that both install and import with the tag's version number, uploads to test PyPI, verifies the install from there, and then publishes to PyPI from the `release` environment. Watch that workflow run to completion and confirm the new version on [PyPI](https://pypi.org/project/pymc-marketing/).
+
+### Conda-forge packages
+
+Conda users do not get packages from this repository. Two conda-forge feedstocks track the PyPI releases instead:
+
+- [`conda-forge/pymc-marketing-feedstock`](https://github.com/conda-forge/pymc-marketing-feedstock): packages `pymc-marketing` from the PyPI sdist (single noarch output, core run requirements only; the `dag`, `pie`, `var` and `zarr` extras are not packaged).
+- [`conda-forge/pymc-feedstock`](https://github.com/conda-forge/pymc-feedstock): packages PyMC itself as `pymc-base` plus a `pymc` metapackage, and is a dependency of the marketing recipe, so its version constrains what conda can solve.
+
+Neither feedstock needs action at PyPI release time. The conda-forge bot polls PyPI for new releases matching each recipe's source, and opens a version-update pull request that bumps the version and source hash, resets the build number to 0, and proposes updated run requirements (via grayskull). A feedstock maintainer reviews those pins, hand-syncs any drift on the bot branch, and merges; the package uploads to the channel a few minutes after the merge.
+
+```mermaid
+flowchart LR
+    A[GitHub release published] --> B[PyPI sdist and wheel]
+    B --> C[Autotick bot detects the new version]
+    C --> D[Bot PR on the feedstock]
+    D --> E[Maintainer reviews and syncs pins]
+    E --> F{CI green?}
+    F -->|no| E
+    F -->|yes| G[Merge feedstock PR]
+    G --> H[conda-forge upload]
+    H --> I["conda install"]
+```
+
+Observed timeline (pymc-marketing 1.x on conda-forge; see the feedstock pull request history for the raw timestamps):
+
+| Stage | Typical | Range observed |
+|---|---|---|
+| PyPI release to bot PR | a few hours | 0.9h to 10h (1.0.0 took 19h) |
+| Bot PR to merge | same day, when a maintainer is watching | 39 minutes to 13 days; this is almost all of the variance |
+| Merge to channel upload | minutes | 2 to 8 minutes |
+| PyPI release to `conda install` | roughly half a day to two days | 4h49m (1.4.0) to 13 days (1.3.0); 1.6.0 took 12h30m end to end |
+
+Build time is never the bottleneck: both recipes are noarch, a single CI job produces the package for every platform, and it passes in about two minutes. If a bot pull request has not appeared within about 48 hours of a PyPI release, check the [conda-forge status page](https://conda-forge.org/status/) and the feedstock's open pull requests (the bot stops opening version PRs at three or more open ones), or open a "@conda-forge-admin, please update version" issue on the feedstock, which usually produces the pull request within the hour. One more maintainer check after merging: version caps in `requires_dist` can silently exclude same-week upstream releases from conda solves. For example, 1.6.0 caps `pymc >=6.4.0,<6.5.0`, so conda paired it with pymc 6.4.x even though pymc 6.5.0 was already on the channel.
+
 ## Translations
 
 ### For translators

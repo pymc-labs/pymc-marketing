@@ -61,6 +61,28 @@ are patched:
     - :func:`log_inference_data`: Log the DataTree as ``idata.nc`` or, with
       ``autolog(idata_format="zarr")``, as ``idata.zarr``.
 
+Live tracking during sampling
+-----------------------------
+Metrics can be written while the sampler runs rather than only afterwards.
+
+- :func:`create_log_callback` is passed to ``pm.sample(callback=...)`` and is
+  invoked once per draw, for the "pymc" sampler only. It can log parameter
+  values as well as stats. Every metric is a write to the tracking store, so
+  ``take_every`` (default 100 draws) is what bounds the cost.
+
+- :func:`create_nutpie_log_callback` is passed to
+  ``nutpie.sample(progress_callback=...)``. nutpie reports progress
+  periodically, per chain, from a background thread of its own, so it logs
+  stats only (no parameter values) and at a coarser resolution. The
+  callback slot already exists for nutpie's progress bar, so sampling
+  throughput is unaffected, though a slow callback can delay the return of
+  ``nutpie.sample``, which waits for the in-flight and final callbacks.
+  ``pm.sample`` cannot forward it. See
+  https://github.com/pymc-devs/pymc/issues/8292.
+
+Both log the cumulative ``divergences`` counter rather than the per-draw
+``diverging`` indicator, which makes bursts visible at ``take_every=100``.
+
 Examples
 --------
 Autologging for a PyMC model:
@@ -195,14 +217,17 @@ Autologging for a PyMC-Marketing Bass model:
 
 """
 
+import hashlib
 import inspect
+import json
 import logging
 import os
 import tempfile
+import threading
+import time
 import traceback
 import warnings
-import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from importlib import metadata
 from pathlib import Path
@@ -210,13 +235,13 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import arviz as az
+import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import pymc as pm
 import pytensor.scalar as ps
 import xarray as xr
 from pymc.model.core import Model
-from pytensor.tensor import TensorVariable
 
 try:
     import mlflow
@@ -224,9 +249,15 @@ except ImportError:  # pragma: no cover
     msg = "This module requires mlflow. Install using `pip install mlflow`"
     raise ImportError(msg)
 
+from mlflow.data.code_dataset_source import CodeDatasetSource
+from mlflow.data.dataset import Dataset
+from mlflow.data.schema import TensorDatasetSchema
+from mlflow.entities import Metric
+from mlflow.tracking.context.registry import resolve_tags
+from mlflow.types.schema import Schema, TensorSpec
 from mlflow.utils.autologging_utils import (
     autologging_integration,
-    autologging_is_disabled,
+    safe_patch,
 )
 from packaging import version
 
@@ -257,10 +288,12 @@ _MLFLOW_PROXY_DROPS_ZARR_CHUNKS = version.parse(mlflow.__version__) < version.pa
 )
 _PROXIED_ARTIFACT_SCHEMES = frozenset({"mlflow-artifacts", "http", "https"})
 
-FLAVOR_NAME = "pymc"
+# ``DataTreeDataset`` records its schema and profile by overriding ``Dataset.to_dict``,
+# which only became the hook ``log_input`` reads in mlflow 2.11.0.
+if version.parse(mlflow.__version__) < version.parse("2.11.0"):
+    raise ImportError("pymc_marketing.mlflow requires mlflow>=2.11.0")
 
-# Wrappers installed by autolog, so a later call can strip them and leave other wrappers alone.
-_AUTOLOG_WRAPPERS: weakref.WeakSet[Callable] = weakref.WeakSet()
+FLAVOR_NAME = "pymc"
 
 
 def _exclude_tuning(func):
@@ -273,19 +306,6 @@ def _exclude_tuning(func):
     return callback
 
 
-def _take_every(n: int):
-    def decorator(func):
-        def callback(trace, draw):
-            if draw.draw_idx % n != 0:
-                return
-
-            return func(trace, draw)
-
-        return callback
-
-    return decorator
-
-
 def _recorded_point(trace, draw) -> Mapping[str, Any]:
     """Return the values PyMC recorded for ``draw``.
 
@@ -295,7 +315,8 @@ def _recorded_point(trace, draw) -> Mapping[str, Any]:
     and the deterministics. ``draw.point`` holds only the value variables.
 
     Traces that do not expose recorded draws, such as ``ZarrChain``, raise
-    ``NotImplementedError``; those fall back to ``draw.point``.
+    ``NotImplementedError``; those fall back to ``draw.point``, so no zarr
+    read happens here.
     """
     try:
         return trace.point(len(trace) - 1)
@@ -308,7 +329,8 @@ def create_log_callback(
     parameters: list[str] | None = None,
     exclude_tuning: bool = True,
     take_every: int = 100,
-):
+    rebase_steps: bool = False,
+) -> Callable[[Any, Any], None]:
     """Create callback function to log sample stats and parameter values to MLflow during sampling.
 
     This callback only works for the "pymc" sampler.
@@ -316,17 +338,37 @@ def create_log_callback(
     Parameters
     ----------
     stats : list of str, optional
-        List of sample statistics to log from the Draw
+        List of sample statistics to log from the Draw. Prefer the
+        cumulative ``divergences`` over the per-draw ``diverging`` indicator:
+        a counter makes divergence bursts visible as changes in slope,
+        whereas a ``0/1`` that is only sampled every ``take_every`` draws
+        usually misses the rare events it exists to catch.
     parameters : list of str, optional
         Names of variables to log from the draw PyMC has just recorded. A
         model-level name such as ``sigma`` is logged on its constrained scale,
         a value variable name such as ``sigma_log__`` on the sampler's
         unconstrained scale. Deterministics can be logged too. Each value must
-        be a scalar, since ``mlflow.log_metric`` only accepts scalars.
+        be a scalar, since ``mlflow.log_metrics`` only accepts scalars.
     exclude_tuning : bool, optional
         Whether to exclude tuning steps from logging. Defaults to True.
     take_every : int, optional
-        Specifies the interval at which to log values. Defaults to 100.
+        Specifies the interval at which to log values, counted on the logged
+        step. Defaults to 100. Each logged metric is a write to the tracking
+        store, so the number of writes is bounded by the interval rather
+        than by the number of draws. With ``rebase_steps=True`` the grid
+        sits on the rebased axis, so step 0 is logged first.
+    rebase_steps : bool, optional
+        Log post-tuning draws starting at step 0 instead of at their position
+        in the full ``tune + draws`` sequence. Defaults to False, which keeps
+        the raw ``draw_idx`` axis. Requires ``exclude_tuning=True``.
+
+    Notes
+    -----
+    In pymc 6, the default ``nuts_sampler`` is nutpie, and pymc only selects
+    it when no callback is given, so passing this callback switches sampling
+    to the "pymc" sampler. Keep nutpie either by passing
+    ``nuts_sampler="nutpie"`` explicitly, or better, log the same numbers
+    live with :func:`create_nutpie_log_callback` through ``nutpie.sample``.
 
     Returns
     -------
@@ -355,7 +397,7 @@ def create_log_callback(
         from pymc_marketing.mlflow import create_log_callback
 
         callback = create_log_callback(
-            stats=["diverging", "model_logp"],
+            stats=["divergences", "model_logp"],
             take_every=100,
         )
 
@@ -363,6 +405,19 @@ def create_log_callback(
 
         with mlflow.start_run():
             idata = pm.sample(model=model, callback=callback)
+
+    Log the running number of divergences instead of a per-draw ``0/1``.
+    PyMC's HMC samplers never count divergences during tuning, so the
+    counter is zero throughout warmup whatever ``exclude_tuning`` is:
+
+    .. code-block:: python
+
+        from pymc_marketing.mlflow import create_log_callback
+
+        callback = create_log_callback(
+            stats=["divergences"],
+            take_every=100,
+        )
 
     Log the parameters `mu` and `sigma` every 100th draw. PyMC samples
     `sigma` on the unconstrained scale as `sigma_log__`; the callback logs
@@ -389,16 +444,35 @@ def create_log_callback(
     if not stats and not parameters:
         raise ValueError("At least one of `stats` or `parameters` must be provided.")
 
+    if rebase_steps and not exclude_tuning:
+        raise ValueError("`rebase_steps=True` requires `exclude_tuning=True`.")
+
+    offsets: dict[int, int] = {}
+
+    def _step(chain: int, draw_idx: int) -> int:
+        if not rebase_steps:
+            return draw_idx
+
+        # First draw of a chain after tuning is where its axis starts.
+        return draw_idx - offsets.setdefault(chain, draw_idx)
+
     def callback(trace, draw):
-        prefix = f"chain_{draw.chain}"
-        for stat in stats or []:
-            mlflow.log_metric(
-                key=f"{prefix}/{stat}",
-                value=draw.stats[0][stat],
-                step=draw.draw_idx,
-            )
+        chain, draw_idx = draw.chain, draw.draw_idx
+        prefix = f"chain_{chain}"
+        step = _step(chain, draw_idx)
+        # The interval sits on the logged step, so with rebasing the grid is
+        # 0, 100, 200 ... and step 0 itself is logged.
+        if take_every and step % take_every != 0:
+            return
+
+        metrics = {
+            f"{prefix}/{stat}": value
+            for stat, value in ((s, draw.stats[0][s]) for s in stats or [])
+        }
 
         if not parameters:
+            if metrics:
+                mlflow.log_metrics(metrics, step=step)
             return
 
         point = _recorded_point(trace, draw)
@@ -408,35 +482,257 @@ def create_log_callback(
                     f"Parameter {parameter!r} not found in the recorded draw. "
                     f"Available keys: {sorted(point)}."
                 )
-            # `mlflow.log_metric` is scalar-only. Vector-valued parameters
+            # `mlflow.log_metrics` is scalar-only. Vector-valued parameters
             # (Dirichlet, Ordered, ZeroSumNormal, ...) raise `MlflowException`
             # here. Expanding them into per-component metrics is left to a
             # follow-up PR.
-            mlflow.log_metric(
-                key=f"{prefix}/{parameter}",
-                value=point[parameter],
-                step=draw.draw_idx,
-            )
+            metrics[f"{prefix}/{parameter}"] = point[parameter]
+
+        mlflow.log_metrics(metrics, step=step)
 
     if exclude_tuning:
         callback = _exclude_tuning(callback)
 
-    if take_every:
-        callback = _take_every(n=take_every)(callback)
-
     return callback
 
 
-def _log_and_remove_artifact(path: str | Path) -> None:
-    """Log an artifact to MLflow and then remove the local file.
+# ChainProgress exposes aggregate progress only, and the names differ from
+# pymc's sample_stats. `divergences` is the one to chart: like pymc's
+# `divergences` it is a running total (over recorded draws only; warmup is
+# not counted), so divergence bursts show up as a change in slope instead
+# of a spike that `take_every` may miss. `divergences_new` is not a
+# ChainProgress field; the callback derives it as a delta since the last
+# poll.
+NUTPIE_CHAIN_STATS: Mapping[str, Callable[[Any], float]] = {
+    "divergences": lambda chain: chain.divergences,
+    "step_size": lambda chain: chain.step_size,
+    "num_steps": lambda chain: chain.latest_num_steps,
+    "total_num_steps": lambda chain: chain.total_num_steps,
+    "progress_fraction": lambda chain: chain.finished_draws / chain.total_draws,
+    "runtime_seconds": lambda chain: chain.runtime_ms / 1000,
+}
+
+
+def create_nutpie_log_callback(
+    stats: list[str] | None = None,
+    exclude_tuning: bool = True,
+    take_every: int | None = None,
+    min_interval: float = 1000.0,
+    run_id: str | None = None,
+) -> Callable[[list[Any]], None]:
+    """Create a ``progress_callback`` that logs nutpie progress to MLflow.
+
+    Unlike :func:`create_log_callback`, which pymc invokes once per draw,
+    nutpie invokes this periodically (every ``progress_rate`` ms) from a
+    background thread of its own with the progress of *all* chains. Three
+    consequences are handled here:
+
+    - **The run must be addressed explicitly.** MLflow keeps the active run
+      in a thread-local, so ``mlflow.log_metric`` called from the sampler
+      thread does not reach the run started in the main thread; it starts a
+      new run of its own. The run id is therefore captured now, while we
+      are still on the calling thread, and metrics are logged through
+      ``MlflowClient``.
+    - **Writes are batched and throttled.** Each poll becomes a single
+      ``log_batch`` call, and ``min_interval`` keeps those to one round per
+      interval, which is what makes it safe to leave this on for a long
+      run. The last poll of the run, where every chain has finished, is
+      always logged, so each chain's end state lands even under a coarse
+      ``min_interval``.
+    - **State is single-use.** The callback tracks per-chain counters, so
+      pass a fresh callback to each ``nutpie.sample`` call; a reused one
+      would log negative ``divergences_new`` deltas and stale steps.
 
     Parameters
     ----------
-    path : str | Path
-        Path to the artifact file to log and remove.
+    stats : list of str, optional
+        Chain-level statistics to log, including the entries in
+        ``NUTPIE_CHAIN_STATS`` and the derived ``divergences_new`` statistic:
+
+        - ``divergences``: Running divergence count per chain.
+        - ``divergences_new``: Divergence count since the previous poll.
+        - ``step_size``: Current step size.
+        - ``num_steps``: Steps in the latest trajectory.
+        - ``total_num_steps``: Running total of steps taken.
+        - ``progress_fraction``: ``finished_draws / total_draws``.
+        - ``runtime_seconds``: Elapsed sampling time in seconds.
+
+        Defaults to ``["divergences", "step_size"]``. ``divergences_new``
+        is also accepted and logs the delta since the previous poll, so a
+        burst is visible as a spike rather than only a change in slope.
+    exclude_tuning : bool, optional
+        Whether to skip chains that are still tuning. Defaults to True.
+    take_every : int, optional
+        Log a chain's stat at most once per this many draws, mirroring
+        :func:`create_log_callback`. This bounds the number of write rounds
+        to roughly ``total_draws / take_every`` per chain and stat, rather
+        than to the poll rate, which depends on how fast the sampler happens
+        to be running. Defaults to None, i.e. ``min_interval`` alone bounds
+        the writes. ``divergences_new`` ignores this, so a burst is never
+        throttled away.
+    min_interval : float, optional
+        Minimum number of milliseconds between rounds of writes. Defaults to
+        1000.0 (one second). Matches the units of ``progress_rate`` on
+        ``nutpie.sample``.
+        Polls that write nothing, such as when every chain is still tuning,
+        do not spend it. A failed write round does spend it, so a dead
+        tracking server is retried at the poll rate but bounded to once per
+        interval.
+    run_id : str, optional
+        Run to log to. Defaults to the active run in the calling thread.
+
+    Returns
+    -------
+    callback : Callable
+        A function suitable for ``nutpie.sample(progress_callback=...)``.
+
+    Notes
+    -----
+    ``pm.sample`` cannot be used to pass this through: it sets
+    ``progress_callback`` itself for the progress bar, and raises if a
+    ``callback`` is given with ``nuts_sampler="nutpie"``. Call
+    ``nutpie.sample`` directly. See https://github.com/pymc-devs/pymc/issues/8292.
+
+    Logged steps are ``finished_draws`` counts, including tuning draws, so
+    they cannot be compared one-to-one with the 0-based ``draw_idx`` steps
+    the :func:`create_log_callback` writes under the same metric keys.
+
+    Pass at least one tuning draw: nuts-rs asserts ``early_end < num_tune``
+    and panics on ``tune=0``. ``pm.sample`` works around this by raising a
+    zero tune to one, but a direct call to ``nutpie.sample`` does not.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        import mlflow
+        import nutpie
+
+        from pymc_marketing.mlflow import create_nutpie_log_callback
+
+        compiled = nutpie.compile_pymc_model(model)
+
+        # The callback has to be built inside the run: it captures the run id
+        # now, because it will be called from a thread that cannot see it.
+        with mlflow.start_run():
+            callback = create_nutpie_log_callback(stats=["divergences"])
+            idata = nutpie.sample(compiled, progress_callback=callback)
+
     """
-    mlflow.log_artifact(str(path))
-    os.remove(path)
+    if stats is None:
+        stats = ["divergences", "step_size"]
+    elif not stats:
+        raise ValueError("At least one stat must be provided.")
+    stats = list(stats)
+
+    known_stats = [*sorted(NUTPIE_CHAIN_STATS), "divergences_new"]
+    if unknown := sorted(set(stats) - set(known_stats)):
+        raise ValueError(f"Unknown stats {unknown}. Available: {known_stats}.")
+
+    resolved_run_id = run_id
+    if resolved_run_id is None:
+        active_run = mlflow.active_run()
+        if active_run is not None:
+            resolved_run_id = active_run.info.run_id
+    if resolved_run_id is None:
+        raise ValueError(
+            "No active run found in the calling thread. Pass `run_id` "
+            "explicitly, or create the callback inside `mlflow.start_run()`."
+        )
+
+    client = mlflow.tracking.MlflowClient()
+    lock = threading.Lock()
+    # Step of the last write per (chain, stat), for the `take_every` grid.
+    logged: dict[tuple[int, str], int] = {}
+    # Running divergence count per chain, for the `divergences_new` delta.
+    divergences: dict[int, int] = {}
+    last_write = 0.0
+    errored = False
+
+    def callback(chains: list[Any]) -> None:
+        nonlocal last_write, errored
+        try:
+            with lock:
+                # The rate check and the writes share one lock. nutpie
+                # documents a background thread, and several callbacks may
+                # still land at the same instant, so the check-then-act has
+                # to be atomic.
+                now = time.monotonic()
+                finished = all(
+                    chain.finished_draws == chain.total_draws for chain in chains
+                )
+                # The final poll of the run is always logged: without this a
+                # coarse `min_interval` would drop each chain's end state.
+                if not finished and (now - last_write) * 1000 < min_interval:
+                    return
+
+                items: list[tuple[tuple[int, str], float, Any, str]] = []
+                pending_divergences: dict[int, int] = {}
+                for chain_id, chain in enumerate(chains):
+                    if exclude_tuning and chain.tuning:
+                        continue
+                    # nutpie reports `finished_draws` as a count of draws,
+                    # tuning included.
+                    step = chain.finished_draws
+                    for stat in stats:
+                        if stat == "divergences_new":
+                            # `divergences` is cumulative, so the delta since
+                            # the previous poll is what marks a burst. Chains
+                            # are identified by position: nutpie hands out a
+                            # fresh object per poll, so `id()` is no use.
+                            previous = divergences.get(chain_id, 0)
+                            value = float(chain.divergences - previous)
+                            if value == 0:
+                                # Only the bursts are interesting;
+                                # `divergences` already carries the total.
+                                continue
+                            pending_divergences[chain_id] = chain.divergences
+                        else:
+                            value = float(NUTPIE_CHAIN_STATS[stat](chain))
+
+                        key = (chain_id, stat)
+                        last_step = logged.get(key)
+                        if (
+                            take_every
+                            and stat != "divergences_new"
+                            and last_step is not None
+                            and chain.finished_draws - last_step < take_every
+                        ):
+                            continue
+                        items.append((key, value, step, f"chain_{chain_id}/{stat}"))
+
+                if not items:
+                    # A poll during warmup writes nothing, and counting it
+                    # would spend the whole interval before the first real
+                    # metric.
+                    return
+
+                client.log_batch(
+                    resolved_run_id,
+                    metrics=[
+                        Metric(key, value, int(time.time() * 1000), step)
+                        for _, value, step, key in items
+                    ],
+                )
+                # Only commit the state for numbers that reached the store,
+                # so a failed write does not eat a `divergences_new` delta.
+                for (chain_id, stat), _, step, _ in items:
+                    logged[(chain_id, stat)] = step
+                divergences.update(pending_divergences)
+                last_write = now
+        except Exception:
+            # nutpie prints callback exceptions and carries on, so without
+            # this a broken callback would look like a silent no-op. A
+            # failed round spends the interval, and only the first failure
+            # logs a full traceback.
+            last_write = now
+            if errored:
+                logger.debug("Failed to log nutpie progress to MLflow.")
+            else:
+                logger.exception("Failed to log nutpie progress to MLflow.")
+                errored = True
+
+    return callback
 
 
 def _idata_artifact_name(idata_format: IdataFormat | str) -> str:
@@ -619,17 +915,6 @@ def _find_idata_artifact(run_id: str) -> str:
     return found[0]
 
 
-def _autolog_wrapper(wrapper: Callable) -> Callable:
-    """Register ``wrapper`` as one that ``autolog`` installed."""
-    _AUTOLOG_WRAPPERS.add(wrapper)
-    return wrapper
-
-
-def _without_autolog_wrappers(func: Callable) -> Callable:
-    """Strip the wrappers ``autolog`` installed on ``func``. Other wrappers stay in place."""
-    return inspect.unwrap(func, stop=lambda f: f not in _AUTOLOG_WRAPPERS)
-
-
 def _check_idata_format(idata_format: IdataFormat | str, *, preflight: bool) -> None:
     """Reject an unknown format and, when ``preflight`` is set, prove the Zarr writer works."""
     try:
@@ -698,6 +983,14 @@ def _attach_run_id(idata: xr.DataTree) -> None:
     idata.attrs["mlflow_run_id"] = run.info.run_id
 
 
+def _artifact_file_name(path: str | Path) -> str:
+    """Return the file name in ``path``, which a logger uses as the artifact name."""
+    name = Path(path).name
+    if name in ("", "..") or str(path).endswith(("/", os.sep)):
+        raise ValueError(f"path must end in a file name; got {str(path)!r}.")
+    return name
+
+
 def log_arviz_summary(
     idata: xr.DataTree,
     path: str | Path,
@@ -706,78 +999,174 @@ def log_arviz_summary(
 ) -> None:
     """Log the ArviZ summary as an artifact on MLflow.
 
-    Automatically removes the file after logging.
+    The HTML file is written to a temporary directory that is removed afterwards,
+    also when the upload fails, so nothing is left in the working directory.
 
     Parameters
     ----------
     idata : xr.DataTree
         The DataTree object returned by the sampling method.
     path : str | Path
-        The path to save the summary as HTML.
+        File name of the logged artifact, such as ``"summary.html"``. Any directory
+        part is ignored.
     var_names : list[str], optional
         The names of the variables to include in the summary. Default is
         all the variables in the DataTree object.
     summary_kwargs : dict
         Additional keyword arguments to pass to `az.summary`.
 
+    Raises
+    ------
+    ValueError
+        If ``path`` does not end in a file name.
+
     """
+    name = _artifact_file_name(path)
     df_summary = az.summary(idata, var_names=var_names, **summary_kwargs)
-    df_summary.to_html(path)
-    mlflow.log_artifact(str(path))
-    os.remove(path)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir) / name
+        df_summary.to_html(tmp_path)
+        mlflow.log_artifact(str(tmp_path))
 
 
-def log_metadata(model: Model, idata: xr.DataTree) -> None:
+def _schema_dtype(dtype: np.dtype) -> np.dtype:
+    """Map an array dtype to a dtype ``TensorSpec`` accepts.
+
+    ``TensorSpec`` rejects sized flexible string and bytes dtypes (``<U``, ``S``),
+    so they are logged as ``object`` instead.
+    """
+    if dtype.char in "US":
+        return np.dtype(object)
+    return dtype
+
+
+class DataTreeDataset(Dataset):
+    """A dataset wrapping an ``xr.DataTree`` of PyMC model data.
+
+    Unlike ``mlflow.data.from_numpy``, the schema is built explicitly, so scalars
+    (0-d arrays) are represented truthfully and no inference is attempted. One
+    tensor spec is created per variable of the selected groups, named
+    ``"<group>/<var>"`` with the variable's original shape. The profile carries
+    the variables' shapes (``vars``); the coordinates and values themselves are
+    in the logged ``idata`` artifact.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        tree: xr.DataTree,
+        groups: Sequence[str] = ("constant_data", "observed_data"),
+    ) -> None:
+        if isinstance(groups, str):
+            groups = (groups,)
+        self._tree = tree
+        self._groups = tuple(group for group in groups if group in tree)
+        specs = [
+            TensorSpec(_schema_dtype(array.dtype), array.shape, f"{group}/{var_name}")
+            for group in self._groups
+            for var_name, array in tree[group].data_vars.items()
+        ]
+        if not specs:
+            msg = f"No variables found in the selected groups: {groups}"
+            raise ValueError(msg)
+        self._schema = Schema(specs)
+        super().__init__(source=CodeDatasetSource(tags=resolve_tags()), name=name)
+
+    def _compute_digest(self) -> str:
+        hasher = hashlib.sha256()
+        hasher.update(str(self._schema).encode())
+        for group in self._groups:
+            for var_name, array in self._tree[group].data_vars.items():
+                hasher.update(f"{group}/{var_name}".encode())
+                values = array.to_numpy()
+                if values.dtype.kind == "O":
+                    # Object arrays hash memory addresses; hash their strings.
+                    values = values.astype(str)
+                hasher.update(np.ascontiguousarray(values))
+        return hasher.hexdigest()[:8]
+
+    def to_dict(self) -> dict[str, str]:
+        """Serialize the dataset, including its schema and profile."""
+        tensor_schema = TensorDatasetSchema(features=self._schema)
+        return {
+            **super().to_dict(),
+            "schema": json.dumps(tensor_schema.to_dict()),
+            "profile": json.dumps(self.profile),
+        }
+
+    @property
+    def schema(self) -> Schema:
+        """The explicit schema, one tensor spec per model-data variable."""
+        return self._schema
+
+    @property
+    def profile(self) -> dict[str, Any]:
+        """The variables' shapes, keyed by group."""
+        return {
+            "vars": {
+                group: {
+                    var_name: list(array.shape)
+                    for var_name, array in self._tree[group].data_vars.items()
+                }
+                for group in self._groups
+            },
+        }
+
+
+def log_metadata(
+    model: Model | None,
+    idata: xr.DataTree,
+    groups: Sequence[str] = ("constant_data", "observed_data"),
+) -> None:
     """Log the metadata of the data used in the model to MLflow.
 
-    Saved in the form of numpy arrays based on all the constant and observed data
-    in the model.
+    The given ``idata`` groups are logged as a single :class:`DataTreeDataset`
+    with an explicit schema of the original shapes, so scalars stay 0-d.
 
     Parameters
     ----------
-    model : Model
-        The PyMC model object.
+    model : Model, optional
+        The PyMC model object. Unused; kept for call-site compatibility.
     idata : xr.DataTree
         The DataTree object returned by the sampling method.
+    groups : Sequence[str]
+        The ``idata`` groups to include in the dataset record. Defaults to the
+        data groups; predictive groups such as ``prior_predictive`` or
+        ``posterior_predictive`` can be added. Keep ``posterior`` out of the
+        default use, since the digest would then fingerprint the fit instead
+        of the data.
 
     """
-    data_vars: list[TensorVariable] = model.data_vars
-
-    if "constant_data" in idata:
-        features = {
-            var.name: idata.constant_data[var.name].to_numpy()
-            for var in data_vars
-            if var.name in idata.constant_data
-        }
-    else:
-        features = {}
-
-    targets = {
-        var.name: idata.observed_data[var.name].to_numpy()
-        for var in model.observed_RVs
-        if var.name in idata.observed_data
-    }
-
-    if not features and not targets:
+    if isinstance(groups, str):
+        groups = (groups,)
+    if not any(group in idata and len(idata[group].data_vars) for group in groups):
         return
 
-    data = mlflow.data.from_numpy(features=features, targets=targets)
-    mlflow.log_input(data, context="sample")
+    mlflow.log_input(DataTreeDataset("inference_data", idata, groups), context="sample")
 
 
 def log_model_graph(model: Model, path: str | Path) -> None:
     """Log the model graph PDF as artifact on MLflow.
 
-    Automatically removes the file after logging.
+    The graph is rendered in a temporary directory that is removed afterwards, also
+    when rendering or the upload fails, so nothing is left in the working directory.
 
     Parameters
     ----------
     model : Model
         The PyMC model object.
     path : str | Path
-        The path to save the model graph
+        Name of the logged artifact without the ``.pdf`` extension, which Graphviz
+        appends: ``"model_graph"`` is logged as ``model_graph.pdf``. Any directory
+        part is ignored.
+
+    Raises
+    ------
+    ValueError
+        If ``path`` does not end in a file name.
 
     """
+    name = _artifact_file_name(path)
     try:
         graph = pm.model_to_graphviz(model)
     except ImportError as e:
@@ -793,15 +1182,17 @@ def log_model_graph(model: Model, path: str | Path) -> None:
         logger.info(msg)
         return None
 
-    try:
-        saved_path = graph.render(path)
-    except Exception as e:
-        msg = f"Unable to render the model graph. {e}"
-        logger.info(msg)
-        return None
-    else:
-        _log_and_remove_artifact(saved_path)
-        os.remove(path)
+    # `graph.render` writes the DOT source before it invokes `dot`, so a render
+    # that raises would leave the source file behind. Rendering in a temporary
+    # directory avoids that, for both the source and the PDF.
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        try:
+            saved_path = graph.render(Path(tmp_dir) / name)
+        except Exception as e:
+            msg = f"Unable to render the model graph. {e}"
+            logger.info(msg)
+            return None
+        mlflow.log_artifact(saved_path)
 
 
 def _get_random_variable_name(rv) -> str:
@@ -925,7 +1316,11 @@ def log_sample_diagnostics(
     draws = posterior.sizes["draw"]
     posterior_samples = chains * draws
 
-    tuning_step = sample_stats.attrs.get("tuning_steps", tune)
+    # External NUTS samplers stamp these on `posterior` rather than
+    # `sample_stats` (see `pymc.backends.arviz.patch_nutpie_idata`), so look in
+    # both before falling back to the caller-supplied `tune`.
+    attrs = {**posterior.attrs, **sample_stats.attrs}
+    tuning_step = attrs.get("tuning_steps", tune)
     if tuning_step is not None:
         tuning_samples = tuning_step * chains
         mlflow.log_param("tuning_steps", tuning_step)
@@ -933,7 +1328,7 @@ def log_sample_diagnostics(
 
     total_divergences = diverging.sum().item()
     mlflow.log_metric("total_divergences", total_divergences)
-    if sampling_time := sample_stats.attrs.get("sampling_time"):
+    if sampling_time := attrs.get("sampling_time"):
         mlflow.log_metric("sampling_time", sampling_time)
         mlflow.log_metric(
             "time_per_draw",
@@ -1515,7 +1910,8 @@ def autolog(
     disable : bool, optional
         Whether to disable autologging. Default is False.
     silent : bool, optional
-        Whether to suppress all warnings. Default is False.
+        Whether to suppress all warnings, including the autologging error
+        warning described below. Default is False.
 
     Notes
     -----
@@ -1537,12 +1933,19 @@ def autolog(
     warn about this; other downloads, such as
     ``mlflow.artifacts.download_artifacts``, do not. Logging is not affected.
 
+    Errors raised in the autologging or logging code do not reach the caller:
+    mlflow catches them and logs one warning, "Encountered unexpected error
+    during autologging". If the error happens before the fit, nothing from
+    that fit is logged. The fit itself still runs and its return value is
+    unchanged. ``silent=True`` suppresses that warning too.
+
     Calling ``autolog`` again replaces its earlier patches instead of stacking
     them, so the last call decides what is logged, and ``autolog(disable=True)``
-    switches the patches off until the next call. A wrapper that other code
-    installs on top of an ``autolog`` patch is left in place together with the
-    patch beneath it, so a later ``autolog`` call adds a second patch above it
-    and each fit is logged twice. The argument checks run before mlflow records
+    switches the patches off until the next call. The patches use mlflow's
+    standard autologging registry, so a wrapper that other code installs on
+    top of an ``autolog`` patch is removed by the next ``autolog`` call, the
+    same as for every other mlflow autologging integration. The argument
+    checks run before mlflow records
     the call, so a rejected call leaves the previous state in place, including
     ``disable=True``; with ``idata_format="zarr"`` they write a tiny probe store
     to the temporary directory.
@@ -1697,131 +2100,92 @@ def autolog(
     idata_artifact = _idata_artifact_name(idata_format)
     arviz_summary_kwargs = arviz_summary_kwargs or {}
 
-    def patch_sample(sample: Callable) -> Callable:
-        @wraps(sample)
-        def new_sample(*args, **kwargs):
-            log_versions()
+    def patched_sample(original: Callable, *args, **kwargs):
+        log_versions()
 
-            model = pm.modelcontext(kwargs.get("model"))
+        model = pm.modelcontext(kwargs.get("model"))
 
-            mlflow.log_param("nuts_sampler", kwargs.get("nuts_sampler", "pymc"))
+        mlflow.log_param("nuts_sampler", kwargs.get("nuts_sampler", "pymc"))
 
-            if log_model_info:
-                log_model_derived_info(model)
+        if log_model_info:
+            log_model_derived_info(model)
 
-            idata = sample(*args, **kwargs)
-            _attach_run_id(idata)
+        # Only errors from sampling itself go to sample-error.txt.
+        sample = (
+            log_error(original, sample_error_file) if sample_error_file else original
+        )
+        idata = sample(*args, **kwargs)
+        _attach_run_id(idata)
 
-            # Align with the default values in pymc.sample
-            tune = kwargs.get("tune", 1000)
+        # Align with the default values in pymc.sample
+        tune = kwargs.get("tune", 1000)
 
-            if log_sampler_info:
-                log_sample_diagnostics(idata, tune=tune)
-                log_arviz_summary(
-                    idata,
-                    "summary.html",
-                    var_names=summary_var_names,
-                    **arviz_summary_kwargs,
-                )
+        if log_sampler_info:
+            log_sample_diagnostics(idata, tune=tune)
+            log_arviz_summary(
+                idata,
+                "summary.html",
+                var_names=summary_var_names,
+                **arviz_summary_kwargs,
+            )
 
-            if log_metadata_info:
-                log_metadata(model=model, idata=idata)
+        if log_metadata_info:
+            log_metadata(model=model, idata=idata)
 
-            return idata
+        return idata
 
-        logged: Callable = new_sample
-        if sample_error_file:
-            logged = log_error(logged, sample_error_file)
+    safe_patch(FLAVOR_NAME, pm, "sample", patched_sample)
 
-        @wraps(sample)
-        def dispatch(*args, **kwargs):
-            # Outermost layer, so a disabled integration skips error logging too.
-            if autologging_is_disabled(FLAVOR_NAME):
-                return sample(*args, **kwargs)
-            return logged(*args, **kwargs)
+    def patched_find_MAP(original, *args, **kwargs):
+        model = pm.modelcontext(kwargs.get("model"))
 
-        return _autolog_wrapper(dispatch)
+        if log_model_info:
+            log_model_derived_info(model)
 
-    pm.sample = patch_sample(_without_autolog_wrappers(pm.sample))
+        return original(*args, **kwargs)
 
-    def patch_find_MAP(find_MAP):
-        @wraps(find_MAP)
-        def new_find_MAP(*args, **kwargs):
-            if autologging_is_disabled(FLAVOR_NAME):
-                return find_MAP(*args, **kwargs)
-            model = pm.modelcontext(kwargs.get("model"))
+    safe_patch(FLAVOR_NAME, pm, "find_MAP", patched_find_MAP)
 
-            if log_model_info:
-                log_model_derived_info(model)
+    def patched_mmm_fit(original, self, *args, **kwargs):
+        log_mmm_configuration(self)
 
-            return find_MAP(*args, **kwargs)
+        idata = original(self, *args, **kwargs)
+        _attach_run_id(idata)
 
-        return _autolog_wrapper(new_find_MAP)
+        log_inference_data(idata, save_file=idata_artifact)
 
-    pm.find_MAP = patch_find_MAP(_without_autolog_wrappers(pm.find_MAP))
+        return idata
 
-    def patch_mmm_fit(fit: Callable) -> Callable:
-        @wraps(fit)
-        def new_fit(self, *args, **kwargs):
-            if autologging_is_disabled(FLAVOR_NAME):
-                return fit(self, *args, **kwargs)
-            log_mmm_configuration(self)
-
-            idata = fit(self, *args, **kwargs)
-            _attach_run_id(idata)
-
-            log_inference_data(idata, save_file=idata_artifact)
-
-            return idata
-
-        return _autolog_wrapper(new_fit)
-
-    # Unwrap even when not re-patching, so autolog(log_mmm=False) removes an earlier patch.
-    MMM.fit = _without_autolog_wrappers(MMM.fit)
     if log_mmm:
-        MMM.fit = patch_mmm_fit(MMM.fit)
+        safe_patch(FLAVOR_NAME, MMM, "fit", patched_mmm_fit)
 
-    def patch_clv_fit(fit):
-        @wraps(fit)
-        def new_fit(self, data=None, method: str = "mcmc", **kwargs):
-            if autologging_is_disabled(FLAVOR_NAME):
-                return fit(self, data=data, method=method, **kwargs)
-            mlflow.log_param("model_type", self._model_type)
-            mlflow.log_param(
-                "fit_method",
-                method,
-            )
-            idata = fit(self, data=data, method=method, **kwargs)
-            mlflow.log_params(
-                idata.attrs,
-            )
-            _attach_run_id(idata)
-            log_inference_data(idata, save_file=idata_artifact)
+    def patched_clv_fit(original, self, data=None, method: str = "mcmc", **kwargs):
+        mlflow.log_param("model_type", self._model_type)
+        mlflow.log_param(
+            "fit_method",
+            method,
+        )
+        idata = original(self, data=data, method=method, **kwargs)
+        mlflow.log_params(
+            idata.attrs,
+        )
+        _attach_run_id(idata)
+        log_inference_data(idata, save_file=idata_artifact)
 
-            return idata
+        return idata
 
-        return _autolog_wrapper(new_fit)
-
-    CLVModel.fit = _without_autolog_wrappers(CLVModel.fit)
     if log_clv:
-        CLVModel.fit = patch_clv_fit(CLVModel.fit)
+        safe_patch(FLAVOR_NAME, CLVModel, "fit", patched_clv_fit)
 
-    def patch_bass_fit(fit: Callable) -> Callable:
-        @wraps(fit)
-        def new_fit(self, *args, **kwargs):
-            if autologging_is_disabled(FLAVOR_NAME):
-                return fit(self, *args, **kwargs)
-            log_bass_configuration(self)
+    def patched_bass_fit(original, self, *args, **kwargs):
+        log_bass_configuration(self)
 
-            idata = fit(self, *args, **kwargs)
-            _attach_run_id(idata)
+        idata = original(self, *args, **kwargs)
+        _attach_run_id(idata)
 
-            log_inference_data(idata, save_file=idata_artifact)
+        log_inference_data(idata, save_file=idata_artifact)
 
-            return idata
+        return idata
 
-        return _autolog_wrapper(new_fit)
-
-    BassModel.fit = _without_autolog_wrappers(BassModel.fit)  # type: ignore[method-assign]
     if log_bass:
-        BassModel.fit = patch_bass_fit(BassModel.fit)  # type: ignore[method-assign]
+        safe_patch(FLAVOR_NAME, BassModel, "fit", patched_bass_fit)

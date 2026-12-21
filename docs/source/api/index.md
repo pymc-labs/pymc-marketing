@@ -8,6 +8,7 @@
   :toctree: generated/
 
   bass
+  bundle
   causal_utils
   clv
   customer_choice
@@ -17,6 +18,7 @@
   metrics
   mlflow
   mmm
+  coupled
   model_builder
   model_config
   model_graph
@@ -29,9 +31,43 @@
   serialization
   serialization_migration
   special_priors
+  testing
   terms
-  terms_gp
   utils
+```
+
+## Observed equations
+
+`pymc_marketing.terms` hosts the observed-equation language: declare a likelihood
+statement whose parameters are model expressions or dataset variables, and fit
+or forecast it through `pymc_marketing.experimental.terms.SCM`.
+
+```{eval-rst}
+.. currentmodule:: pymc_marketing.terms
+.. autosummary::
+  :toctree: generated/
+
+  Bart
+  Data
+  Equation
+  Observed
+```
+
+## Gaussian process terms
+
+`pymc_marketing.terms.gp` composes Hilbert Space Gaussian Processes into a
+term recipe: a trend, seasonality, or time-varying multiplier over the time
+reference, serialized with the rest of the recipe.
+
+```{eval-rst}
+.. currentmodule:: pymc_marketing.terms.gp
+.. autosummary::
+  :toctree: generated/
+
+  GPDataTerm
+  HSGPTerm
+  HSGPPeriodicTerm
+  SoftPlusHSGPTerm
 ```
 
 ## Experimental graph-first terms
@@ -47,8 +83,7 @@ See the [term-first optimization guide](../guide/mmm/experimental_optimizer.md) 
   :toctree: generated/
 
   SCM
-  Data
-  Equation
+  LatentStateSpace
   MediaTransform
   OptimizationResult
   Problem

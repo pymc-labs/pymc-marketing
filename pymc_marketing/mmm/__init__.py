@@ -52,7 +52,12 @@ from pymc_marketing.mmm.components.saturation import (
     TanhSaturationBaselined,
 )
 from pymc_marketing.mmm.estimand_label import EstimandLabel
-from pymc_marketing.mmm.fourier import MonthlyFourier, WeeklyFourier, YearlyFourier
+from pymc_marketing.mmm.fourier import (
+    MonthlyFourier,
+    WeeklyFourier,
+    WindowedYearlyFourier,
+    YearlyFourier,
+)
 from pymc_marketing.mmm.hsgp import (
     HSGP,
     CovFunc,
@@ -76,6 +81,10 @@ from pymc_marketing.mmm.media_transformation import (
 from pymc_marketing.mmm.mmm import (
     MMM,
     BudgetOptimizerWrapper,
+    WindowLayout,
+)
+from pymc_marketing.mmm.nested_media import (
+    NestedMediaEffect,
 )
 from pymc_marketing.mmm.optimization_variables import (
     OptimizationVariable,
@@ -142,6 +151,7 @@ __all__ = [
     "MediatorSpec",
     "MichaelisMentenSaturation",
     "MonthlyFourier",
+    "NestedMediaEffect",
     "NoAdstock",
     "NoSaturation",
     "OptimizationVariable",
@@ -165,6 +175,8 @@ __all__ = [
     "WeeklyFourier",
     "WeibullCDFAdstock",
     "WeibullPDFAdstock",
+    "WindowLayout",
+    "WindowedYearlyFourier",
     "YearlyFourier",
     "approx_hsgp_hyperparams",
     "create_complexity_penalizing_prior",
