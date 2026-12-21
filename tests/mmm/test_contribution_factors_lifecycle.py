@@ -97,38 +97,66 @@ def test_explicit_rebuild_clears_factors_and_refit_clears_saved_mask(
 
 
 def test_save_load_restore_original_missingness(data, tmp_path, mock_pymc_sample):
+    from scipy.stats import norm
+
     X, y = data
     m = make_model()
     m.build_model(X, y)
-    m.add_contribution_factor(
-        "belief", ["search"], "share", Prior("Normal", mu=0.3, sigma=0.1)
+    point = m.model.initial_point()
+    observed = y.notna().to_numpy()
+    contribution, target_scale = evaluate(
+        m.model, [m.model["channel_contribution"], m.model["target_scale"]], point
     )
-    before = evaluate(
-        m.model, [m.model["belief"], m.model.logp(vars=m.model.potentials)]
+    totals = (contribution[observed] * target_scale).sum(axis=0)
+    expected = [totals.sum(), totals[0] / y.sum()]
+    expected_logp = norm.logpdf(expected, loc=[50, 0.25], scale=[10, 0.15])
+    m.add_contribution_factor(
+        "media_total",
+        ["search", "tiktok"],
+        "total",
+        density=Prior("Normal", mu=50, sigma=10),
+    )
+    m.add_contribution_factor(
+        "search_share",
+        ["search"],
+        "share",
+        density=Prior("Normal", mu=0.25, sigma=0.15),
     )
     m.fit(X, y)
-    # Exercise the zero-filled fit_data case: the saved mask supplies missingness.
+    # The original mask must survive even when fit_data stores missing targets as zeros.
     m.idata["fit_data"]["y"] = m.idata.fit_data["y"].fillna(0)
-    m.save(tmp_path / "belief.nc")
-    loaded = MMM.load(tmp_path / "belief.nc")
-    assert loaded._contribution_factors.specs == m._contribution_factors.specs
-    np.testing.assert_allclose(
-        evaluate(
-            loaded.model,
-            [loaded.model["belief"], loaded.model.logp(vars=loaded.model.potentials)],
-        ),
-        before,
-    )
+    path = tmp_path / "belief.nc"
+    m.save(path)
+    loaded = MMM.load(path)
+
+    def check_factors(model):
+        assert [p.name for p in model.potentials] == [
+            "media_total_factor",
+            "search_share_factor",
+        ]
+        aggregates = evaluate(
+            model, [model["media_total"], model["search_share"]], point
+        )
+        logp = evaluate(model, model.logp(vars=model.potentials, sum=False), point)
+        np.testing.assert_allclose(aggregates, expected)
+        np.testing.assert_allclose(logp, expected_logp)
+
+    check_factors(m.model)
+    check_factors(loaded.model)
     loaded.build_from_idata(loaded.idata)
-    assert len(loaded.model.potentials) == 1
-    assert np.isfinite(loaded.model.compile_dlogp()(loaded.model.initial_point())).all()
-    assert not bool(loaded.idata.contribution_factor_data.observed_mask.isel(date=2))
+    check_factors(loaded.model)
+    assert np.isfinite(loaded.model.compile_dlogp()(point)).all()
+    np.testing.assert_array_equal(
+        loaded.idata.contribution_factor_data.observed_mask, observed
+    )
     model = loaded.model
     with pytest.raises(ValueError, match="original training cells"):
         loaded.fit(X, y.fillna(0))
     loaded.fit(X, y)
     assert loaded.model is model
-    assert not bool(loaded.idata.contribution_factor_data.observed_mask.isel(date=2))
+    np.testing.assert_array_equal(
+        loaded.idata.contribution_factor_data.observed_mask, observed
+    )
 
 
 @pytest.mark.parametrize(

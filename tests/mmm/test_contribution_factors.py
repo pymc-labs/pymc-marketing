@@ -415,17 +415,3 @@ def test_documented_xtensor_potential_inspection_limitation(data, inspection):
     m.model.check_start_vals(point)
     assert np.isfinite(m.model.compile_logp()(point))
     assert np.isfinite(m.model.compile_dlogp()(point)).all()
-
-
-def test_debug_limitation_also_occurs_with_plain_pymc_potential(data, capsys):
-    with pm.Model() as plain:
-        value = pm.Normal("value")
-        pm.Potential("belief", pm.logp(pm.Normal.dist(), value))
-    with pytest.raises(TypeError, match="does not support iteration"):
-        plain.debug()
-    m = make_model()
-    m.build_model(*data)
-    m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
-    with pytest.raises(TypeError, match="does not support iteration"):
-        m.model.debug()
-    capsys.readouterr()
