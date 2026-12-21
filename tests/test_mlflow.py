@@ -45,10 +45,12 @@ from pymc_marketing.clv import BetaGeoModel
 from pymc_marketing.clv.models.basic import CLVModel
 from pymc_marketing.data.idata.io import load_idata
 from pymc_marketing.mlflow import (
+    IDATA_LOGGED_TAG,
     _idata_artifact_name,
     autolog,
     create_log_callback,
     create_nutpie_log_callback,
+    idata_logged,
     load_mmm,
     load_mmm_from_run,
     log_arviz_summary,
@@ -854,7 +856,7 @@ def test_autolog_mmm(idata_format, mmm, toy_X, toy_y) -> None:
         "model_repr.txt",
         "summary.html",
     }
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert len(inputs) == 1
     profile = json.loads(inputs[0].dataset.profile)
@@ -1003,7 +1005,7 @@ def test_autolog_multidimensional_mmm(
         "model_repr.txt",
         "summary.html",
     }
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert len(inputs) == 1
 
@@ -1206,6 +1208,60 @@ def test_log_inference_data_tolerates_an_undeletable_temp_file(
     ]
     (leftover,) = tmp_path.iterdir()
     assert leftover.name.startswith(".pymc_marketing_idata_")
+
+
+@pytest.mark.parametrize("artifact", ["idata.nc", "idata.zarr"], ids=["netcdf", "zarr"])
+def test_log_inference_data_stamps_the_idata_logged_tag(
+    small_idata, tmp_path, artifact
+) -> None:
+    with mlflow.start_run() as run:
+        log_inference_data(small_idata, save_file=tmp_path / artifact)
+
+    tags = get_run_data(run.info.run_id).tags
+    assert tags[IDATA_LOGGED_TAG] == artifact
+
+
+def test_log_inference_data_leaves_no_tag_on_a_failed_upload(
+    small_idata, tmp_path, monkeypatch
+) -> None:
+    def flaky_log_artifact(*args, **kwargs):
+        raise ConnectionError("simulated upload failure")
+
+    monkeypatch.setattr(mlflow, "log_artifact", flaky_log_artifact)
+
+    with mlflow.start_run() as run, pytest.raises(ConnectionError):
+        log_inference_data(small_idata, save_file=tmp_path / "idata.zarr")
+
+    assert IDATA_LOGGED_TAG not in get_run_data(run.info.run_id).tags
+
+
+def test_idata_logged_without_the_tag() -> None:
+    with mlflow.start_run() as run:
+        mlflow.log_param("not_idata", True)
+
+    run_id = run.info.run_id
+    assert not idata_logged(run_id)
+    assert not idata_logged(run_id, artifact="idata.zarr")
+
+
+@pytest.mark.parametrize("artifact", ["idata.nc", "idata.zarr"], ids=["netcdf", "zarr"])
+def test_idata_logged_after_a_complete_upload(small_idata, tmp_path, artifact) -> None:
+    with mlflow.start_run() as run:
+        log_inference_data(small_idata, save_file=tmp_path / artifact)
+
+    run_id = run.info.run_id
+    other = "idata.zarr" if artifact == "idata.nc" else "idata.nc"
+    assert idata_logged(run_id)
+    assert idata_logged(run_id, artifact=artifact)
+    assert idata_logged(run_id, artifact=Path(artifact))
+    assert not idata_logged(run_id, artifact=other)
+
+
+@pytest.mark.parametrize("idata_format", ["netcdf", "zarr"], indirect=True)
+def test_an_autologged_fit_reports_idata_logged(idata_format, fitted_mmm_run) -> None:
+    _, run_id = fitted_mmm_run
+
+    assert idata_logged(run_id, artifact=_idata_artifact_name(idata_format))
 
 
 def test_log_versions_logs_only_installed_idata_backends(monkeypatch) -> None:
@@ -1623,7 +1679,7 @@ def test_clv_fit_mcmc(idata_format, model_cls, clv_data) -> None:
         f"Expected exactly one divergence metric, got {divergence_metric} from {set(metrics.keys())}"
     )
 
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert set(artifacts) == {
         "coords.json",
@@ -1654,7 +1710,7 @@ def test_clv_fit_map(idata_format, model_cls, clv_data) -> None:
 
     assert set(metrics.keys()) == set()
 
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert set(artifacts) == {
         "coords.json",
@@ -1733,7 +1789,7 @@ def test_autolog_bass(idata_format, bass_data) -> None:
         "time_per_draw",
     }
 
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert set(artifacts) == {
         "coords.json",
