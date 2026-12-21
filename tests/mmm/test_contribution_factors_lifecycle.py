@@ -219,7 +219,7 @@ def test_failed_load_restoration_preserves_existing_model(data, corruption):
     before = evaluate(model, [model["belief"], model.logp()])
     broken = xr.DataTree.from_dict({"fit_data": m.create_fit_data(*data)})
     broken.attrs.update(m.create_idata_attrs())
-    error: type[Exception] = AttributeError
+    error: type[Exception] = KeyError
     match = "contribution_factor_data"
     if corruption == "unknown_version":
         metadata = json.loads(broken.attrs["contribution_factors"])
@@ -236,6 +236,29 @@ def test_failed_load_restoration_preserves_existing_model(data, corruption):
     np.testing.assert_allclose(
         evaluate(m.model, [m.model["belief"], m.model.logp()]), before
     )
+
+
+def test_replay_accepts_legacy_prior_spec(data):
+    m = make_model()
+    m.build_model(*data)
+    m.add_contribution_factor(
+        "belief", ["search"], "share", density=Prior("Normal", mu=0.3)
+    )
+    saved = xr.DataTree.from_dict({"fit_data": m.create_fit_data(*data)})
+    saved.attrs.update(m.create_idata_attrs())
+    m._contribution_factors.attach_mask(saved)
+    metadata = json.loads(saved.attrs["contribution_factors"])
+    spec = metadata["specs"][0]
+    spec["prior"] = spec.pop("density")
+    saved.attrs["contribution_factors"] = json.dumps(metadata)
+
+    loaded = make_model()
+    loaded.build_from_idata(saved)
+
+    assert loaded._contribution_factors.specs == m._contribution_factors.specs
+    assert [potential.name for potential in loaded.model.potentials] == [
+        "belief_factor"
+    ]
 
 
 def test_factor_mask_order_matches_denominator_on_load(

@@ -111,22 +111,22 @@ def test_aggregation_logdensity_and_unchanged_likelihood(data, panel):
         ({"channels": ["search", "search"]}, "distinct"),
         ({"channels": ["missing"]}, "unknown"),
         ({"quantity": "average"}, "quantity"),
-        ({"prior": Prior("Normal", mu=[0.2, 0.3], sigma=1)}, "fixed finite scalars"),
+        ({"density": Prior("Normal", mu=[0.2, 0.3], sigma=1)}, "fixed finite scalars"),
         (
-            {"prior": Prior("Normal", mu=Prior("Normal"), sigma=1)},
+            {"density": Prior("Normal", mu=Prior("Normal"), sigma=1)},
             "fixed finite scalars",
         ),
-        ({"prior": Prior("Normal", dims="channel")}, "scalar Prior"),
-        ({"prior": Prior("Normal", transform="exp")}, "scalar Prior"),
-        ({"prior": Prior("Uniform", lower=0, upper=0.05)}, "full real line"),
-        ({"prior": Prior("Beta", alpha=2, beta=5)}, "full real line"),
-        ({"prior": Prior("LogNormal", mu=-1, sigma=0.5)}, "full real line"),
-        ({"prior": Prior("HalfNormal", sigma=0.5)}, "full real line"),
-        ({"prior": Prior("Poisson", mu=2)}, "scalar continuous"),
-        ({"prior": Prior("Gamma", alpha=0.5, beta=1)}, "full real line"),
-        ({"prior": Prior("Gamma", alpha=2, beta=1)}, "full real line"),
-        ({"prior": Prior("Weibull", alpha=0.5, beta=1)}, "full real line"),
-        ({"prior": Prior("Normal", mu=0.2, sigma=-1)}, "sigma"),
+        ({"density": Prior("Normal", dims="channel")}, "scalar Prior"),
+        ({"density": Prior("Normal", transform="exp")}, "scalar Prior"),
+        ({"density": Prior("Uniform", lower=0, upper=0.05)}, "full real line"),
+        ({"density": Prior("Beta", alpha=2, beta=5)}, "full real line"),
+        ({"density": Prior("LogNormal", mu=-1, sigma=0.5)}, "full real line"),
+        ({"density": Prior("HalfNormal", sigma=0.5)}, "full real line"),
+        ({"density": Prior("Poisson", mu=2)}, "scalar continuous"),
+        ({"density": Prior("Gamma", alpha=0.5, beta=1)}, "full real line"),
+        ({"density": Prior("Gamma", alpha=2, beta=1)}, "full real line"),
+        ({"density": Prior("Weibull", alpha=0.5, beta=1)}, "full real line"),
+        ({"density": Prior("Normal", mu=0.2, sigma=-1)}, "sigma"),
     ],
 )
 def test_invalid_input_does_not_mutate_graph(data, kwargs, match):
@@ -137,7 +137,7 @@ def test_invalid_input_does_not_mutate_graph(data, kwargs, match):
         "name": "belief",
         "channels": ["search"],
         "quantity": "share",
-        "prior": Prior("Normal", mu=0.3, sigma=0.1),
+        "density": Prior("Normal", mu=0.3, sigma=0.1),
     } | kwargs
     with pytest.raises(ValueError, match=match):
         m.add_contribution_factor(**values)
@@ -213,7 +213,7 @@ def test_channel_collections(data, channels):
 
 
 @pytest.mark.parametrize(
-    "prior",
+    "density",
     [
         Prior("Normal", mu=0.3, sigma=0.1),
         Prior("StudentT", nu=4, mu=0.3, sigma=0.1),
@@ -222,13 +222,13 @@ def test_channel_collections(data, channels):
         Prior("AsymmetricLaplace", mu=0.3, b=10, kappa=1.5),
     ],
 )
-def test_density_gradient_matches_finite_differences(data, prior):
+def test_density_gradient_matches_finite_differences(data, density):
     from pymc.blocking import DictToArrayBijection, RaveledVars
 
     m = make_model()
     m.build_model(*data)
     original = m.model.compile_logp()
-    m.add_contribution_factor("belief", ["search"], "share", prior)
+    m.add_contribution_factor("belief", ["search"], "share", density=density)
     logp = m.model.compile_logp()
     gradient = m.model.compile_dlogp()
     point = m.model.initial_point()
@@ -261,7 +261,7 @@ def test_density_gradient_matches_finite_differences(data, prior):
         np.testing.assert_allclose(gradient(current), expected, rtol=2e-5, atol=2e-5)
         share = evaluate(m.model, [m.model["belief"]], current)[0]
         expected_logp = pm.logp(
-            prior.pymc_distribution.dist(**prior.parameters), share
+            density.pymc_distribution.dist(**density.parameters), share
         ).eval()
         np.testing.assert_allclose(logp(current) - original(current), expected_logp)
 

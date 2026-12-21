@@ -3256,7 +3256,7 @@ class MMM(RegressionModelBuilder):
         name: str,
         channels: Sequence[str],
         quantity: Literal["total", "share"],
-        prior: Prior,
+        density: Prior,
     ) -> Self:
         """Weight the joint prior by a density on historical media contribution.
 
@@ -3269,10 +3269,12 @@ class MMM(RegressionModelBuilder):
         quantity : {"total", "share"}
             Original-unit total over observed training cells, or that total
             divided by their fixed observed outcome sum. Extra dimensions pool.
-        prior : Prior
+        density : Prior
             Scalar, centered, untransformed continuous density with support
-            over the full real line and fixed finite scalar parameters. Its
-            density multiplies the existing parameter priors.
+            over the full real line and fixed finite scalar parameters. The
+            density is evaluated on the aggregate and multiplies the existing
+            parameter priors. The resulting marginal also depends on the
+            parameter priors and any other contribution factors.
 
         Returns
         -------
@@ -3285,6 +3287,17 @@ class MMM(RegressionModelBuilder):
         Factors require an identity link and inspectable, spend-independent
         effects. Missing original targets are excluded from both aggregates.
         Shares require a finite positive observed outcome sum and can exceed one.
+        The sales likelihood remains a separate term when fitting the model.
+
+        On nonnegative contributions, ``Prior("Normal", mu=0, sigma=s)``
+        gives the same relative weights as a HalfNormal of scale ``s``,
+        because their densities differ by a constant factor on that range.
+
+        Use this method for a contribution total or share of observed outcome,
+        including for overlapping channel groups. Use
+        :meth:`add_cost_per_target_calibration` for channel-level ROAS or CPA
+        estimates with uncertainty, whether they come from an experiment or
+        domain knowledge. It adds an observed likelihood term on the ratio.
 
         Factors retain their historical period through prediction and budget
         allocation. Fitting reuses the graph and requires the original training
@@ -3295,14 +3308,12 @@ class MMM(RegressionModelBuilder):
         Use :meth:`sample_effective_prior` to inspect the resulting prior.
         Ordinary forward prior-predictive sampling ignores the factors.
 
-        PyMC's XTensor Potential-gradient support requires a value-variable logp
-        representation. After adding factors, :meth:`graphviz`, :meth:`table`,
-        and ``pymc.model_to_networkx`` cannot infer all graph shapes; inspect the
-        base graph before adding factors. ``Model.debug()`` also fails on ordinary
-        PyMC Potentials in the supported version. Use ``model.check_start_vals``
-        and the logp/gradient functions for numerical checks, and inspect named
-        aggregate Deterministics in sampled results. These inspection limitations
-        do not affect logp, gradient evaluation, or the effective-prior sampler.
+        This feature is experimental. PyMC's current XTensor Potential
+        representation prevents :meth:`graphviz`, :meth:`table`, and
+        ``pymc.model_to_networkx`` from inferring all graph shapes after a factor
+        is added. Inspect the base graph before adding factors, then inspect
+        the named aggregate draws and use ``model.check_start_vals`` and the
+        logp and gradient functions for numerical checks.
         """
         self._validate_model_was_built()
         if self.idata is not None and "posterior" in self.idata:
@@ -3310,7 +3321,7 @@ class MMM(RegressionModelBuilder):
                 "Add contribution factors before fitting; the existing posterior would be stale. "
                 "Use a fresh MMM to add factors after a fit."
             )
-        self._contribution_factors.add(self, name, channels, quantity, prior)
+        self._contribution_factors.add(self, name, channels, quantity, density)
         return self
 
     def sample_effective_prior(self, **kwargs: Any) -> xr.DataTree:
@@ -5377,6 +5388,13 @@ class MMM(RegressionModelBuilder):
 
         Notes
         -----
+        Use this method when your estimate is ROAS or CPA for a channel and
+        a model dimension cell. The estimate can come from an experiment or
+        domain knowledge. For a historical contribution total or share of
+        observed outcome, including for a group of channels, use
+        :meth:`add_contribution_factor`. A contribution factor weights the
+        existing parameter priors with a density evaluated on that aggregate.
+
         Every error is raised before the increment node is registered, so a
         refused call leaves the model unchanged.
 

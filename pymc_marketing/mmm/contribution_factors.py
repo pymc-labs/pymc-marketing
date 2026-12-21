@@ -38,7 +38,16 @@ from pytensor.xtensor import as_xtensor
 
 from pymc_marketing.mmm.data_conversion import to_mmm_dataset
 from pymc_marketing.mmm.spend_reach import resolve_channel_dependent_effects
-from pymc_marketing.names.mmm import ORIGINAL_SCALE_SUFFIX, Attr, DatasetVar, Dim, Var
+from pymc_marketing.names.mmm import (
+    CONTRIBUTION_FACTOR_SUFFIX,
+    ORIGINAL_SCALE_SUFFIX,
+    Attr,
+    DatasetVar,
+    Dim,
+    Group,
+    Var,
+    contribution_factor_name,
+)
 from pymc_marketing.serialization import serialization
 
 if TYPE_CHECKING:
@@ -49,7 +58,7 @@ def _validate_factor_spec(
     name: str,
     channels: Collection[str],
     quantity: str,
-    prior: Prior,
+    density: Prior,
     *,
     channel_columns: Collection[str],
     reserved_names: Collection[str],
@@ -57,9 +66,9 @@ def _validate_factor_spec(
     """Normalize a scalar specification without changing a model graph."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name):
         raise ValueError("name must be an identifier starting with a letter")
-    if name.endswith((ORIGINAL_SCALE_SUFFIX, "_factor")) or {
+    if name.endswith((ORIGINAL_SCALE_SUFFIX, CONTRIBUTION_FACTOR_SUFFIX)) or {
         name,
-        f"{name}_factor",
+        contribution_factor_name(name),
     }.intersection(reserved_names):
         raise ValueError(
             f"Contribution factor name {name!r} is already in use or reserved"
@@ -80,28 +89,28 @@ def _validate_factor_spec(
     if quantity not in ("total", "share"):
         raise ValueError("quantity must be 'total' or 'share'")
     if (
-        not isinstance(prior, Prior)
-        or prior.dims
-        or prior.transform
-        or not prior.centered
+        not isinstance(density, Prior)
+        or density.dims
+        or density.transform
+        or not density.centered
     ):
-        raise ValueError("prior must be a centered scalar Prior without a transform")
+        raise ValueError("density must be a centered scalar Prior without a transform")
     if any(
         not isinstance(v, (int, float, np.number)) or not np.isfinite(v)
-        for v in prior.parameters.values()
+        for v in density.parameters.values()
     ):
-        raise ValueError("prior parameters must be fixed finite scalars")
-    distribution = prior.pymc_distribution.dist(**prior.parameters)
+        raise ValueError("density parameters must be fixed finite scalars")
+    distribution = density.pymc_distribution.dist(**density.parameters)
     if distribution.ndim or not distribution.dtype.startswith("float"):
-        raise ValueError("prior must be a scalar continuous distribution")
-    if prior.preliz.support != (-np.inf, np.inf):
-        raise ValueError("prior must have support over the full real line")
+        raise ValueError("density must be a scalar continuous distribution")
+    if density.preliz.support != (-np.inf, np.inf):
+        raise ValueError("density must have support over the full real line")
     pm.logp(distribution, 1.0).eval()
     return {
         "name": name,
         "channels": channels,
         "quantity": quantity,
-        "prior": prior.to_dict(),
+        **serialization.serialize_model_config({"density": density}),
     }
 
 
@@ -165,7 +174,7 @@ class ContributionFactorState:
     @contextmanager
     def predicting(self, mmm: MMM) -> Iterator[None]:
         """Hide only PyMC's redundant warning for classified contribution factors."""
-        expected = {f"{spec['name']}_factor" for spec in self.specs}
+        expected = {contribution_factor_name(spec["name"]) for spec in self.specs}
         only_factors = (
             bool(expected) and {v.name for v in mmm.model.potentials} == expected
         )
@@ -219,7 +228,7 @@ class ContributionFactorState:
         name: str,
         channels: Collection[str],
         quantity: str,
-        prior: Prior,
+        density: Prior,
     ) -> None:
         """Validate everything before attaching nodes or committing definitions."""
         self._validate_model(mmm)
@@ -227,7 +236,7 @@ class ContributionFactorState:
             name,
             channels,
             quantity,
-            prior,
+            density,
             channel_columns=mmm.channel_columns,
             reserved_names=set(mmm.model.named_vars)
             | set(mmm.model.coords)
@@ -252,7 +261,7 @@ class ContributionFactorState:
             raise ValueError(
                 "Shares require a finite positive sum of observed training outcomes"
             )
-        self._register_factor(mmm, spec, prior, self.mask, denominator)
+        self._register_factor(mmm, spec, density, self.mask, denominator)
 
     def _freeze_training_contribution_graph(self, mmm: MMM) -> Any:
         """Reuse the original-scale transform, sharing RVs but fixing Data."""
@@ -272,7 +281,7 @@ class ContributionFactorState:
         self,
         mmm: MMM,
         spec: dict[str, Any],
-        prior: Prior,
+        density: Prior,
         mask: xr.DataArray,
         denominator: float,
     ) -> None:
@@ -289,38 +298,44 @@ class ContributionFactorState:
         # https://github.com/pymc-devs/pymc/issues/8506
         logp = rewrite_graph(
             pm.logp(
-                prior.pymc_distribution.dist(**prior.parameters),
+                density.pymc_distribution.dist(**density.parameters),
                 value_aggregate.values,
             ),
             include=("lower_xtensor",),
         )
         with mmm.model:
             pmd.Deterministic(spec["name"], value)
-            pm.Potential(f"{spec['name']}_factor", logp)
+            pm.Potential(contribution_factor_name(spec["name"]), logp)
         self.frozen_graph = source
         self.specs.append(spec)
 
     def to_attrs(self) -> dict[str, str]:
         """Store factor definitions as model metadata."""
         return {
-            "contribution_factors": json.dumps({Attr.VERSION: 1, "specs": self.specs})
+            Attr.CONTRIBUTION_FACTORS: json.dumps(
+                {Attr.VERSION: 1, "specs": self.specs}
+            )
         }
 
     def attach_mask(self, idata: xr.DataTree) -> None:
         """Store missingness independently of zero-filled targets."""
         if self.specs:
-            idata["contribution_factor_data"] = xr.Dataset({"observed_mask": self.mask})
-        elif "contribution_factor_data" in idata.children:
-            del idata["contribution_factor_data"]
+            idata[Group.CONTRIBUTION_FACTOR_DATA] = xr.Dataset(
+                {Var.OBSERVED_MASK: self.mask}
+            )
+        elif Group.CONTRIBUTION_FACTOR_DATA in idata.children:
+            del idata[Group.CONTRIBUTION_FACTOR_DATA]
 
     @classmethod
     def from_idata(cls, idata: xr.DataTree) -> ContributionFactorState:
         """Read the definitions and training mask required to recreate factors."""
-        metadata = json.loads(idata.attrs.get("contribution_factors", "{}"))
+        metadata = json.loads(idata.attrs.get(Attr.CONTRIBUTION_FACTORS, "{}"))
         if metadata and metadata.get(Attr.VERSION) != 1:
             raise ValueError("Unsupported contribution-factor serialization version")
         specs = metadata.get("specs", [])
-        mask = idata.contribution_factor_data["observed_mask"] if specs else None
+        mask = (
+            idata[Group.CONTRIBUTION_FACTOR_DATA][Var.OBSERVED_MASK] if specs else None
+        )
         return cls(specs=specs, mask=mask)
 
     def restore_training_target(self, dataset: xr.Dataset) -> xr.Dataset:
@@ -350,10 +365,14 @@ class ContributionFactorState:
     def replay(self, mmm: MMM) -> None:
         """Recreate each saved factor using the same validation as a new factor."""
         for spec in self.specs:
-            prior = serialization.deserialize_model_config({"prior": spec["prior"]})[
-                "prior"
+            # Earlier version-1 records stored the density under "prior".
+            density_spec = spec["density"] if "density" in spec else spec["prior"]
+            density = serialization.deserialize_model_config({"density": density_spec})[
+                "density"
             ]
-            mmm._contribution_factors.add(mmm, **{**spec, "prior": prior})
+            mmm._contribution_factors.add(
+                mmm, spec["name"], spec["channels"], spec["quantity"], density
+            )
 
     def sample(self, mmm: MMM, **kwargs: Any) -> xr.DataTree:
         """Construct an isolated historical sampling model, without observations."""
@@ -362,7 +381,7 @@ class ContributionFactorState:
             raise ValueError(
                 "sample_effective_prior controls its model and requires inference-data output"
             )
-        expected = {f"{s['name']}_factor" for s in self.specs}
+        expected = {contribution_factor_name(spec["name"]) for spec in self.specs}
         if {v.name for v in mmm.model.potentials} != expected or len(
             mmm.model.observed_RVs
         ) != 1:
@@ -401,7 +420,7 @@ class ContributionFactorState:
         if "sample_stats" in result:
             result["sample_stats_prior"] = result.sample_stats.dataset
             result = result.drop_nodes("sample_stats")
-        result.attrs["sampling_target"] = (
+        result.attrs[Attr.SAMPLING_TARGET] = (
             "parameter priors multiplied by historical contribution factors"
         )
         return result

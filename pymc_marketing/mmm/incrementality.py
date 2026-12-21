@@ -5478,7 +5478,9 @@ class Incrementality:
             "link": str(self.model.link),
             "time_varying_media": bool(self.model.time_varying_media),
             "frequency": frequency,
-            "counterfactual_spend_factor": float(counterfactual_spend_factor),
+            IncrementalityResult.COUNTERFACTUAL_SPEND_FACTOR: float(
+                counterfactual_spend_factor
+            ),
             "evaluation": (
                 "full_axis" if self._evaluates_on_full_axis(reach) else "window"
             ),
