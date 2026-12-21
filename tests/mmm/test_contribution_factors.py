@@ -385,12 +385,8 @@ def test_predictive_warning_is_specific_to_unclassified_potentials(
     if extra_potential:
         with m.model:
             pm.Potential("unclassified", pm.math.constant(0.0))
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", UserWarning)
+    with pytest.raises(ValueError, match="Use sample_effective_prior"):
         m.sample_prior_predictive(*data, samples=2, random_seed=123)
-    messages = [str(w.message) for w in caught]
-    assert sum("not the effective prior" in msg for msg in messages) == 1
-    assert any("The effect of Potentials" in msg for msg in messages) == extra_potential
     m.fit(*data)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", UserWarning)

@@ -3306,7 +3306,8 @@ class MMM(RegressionModelBuilder):
         Each factor adds a scalar aggregate and Potential to the graph.
 
         Use :meth:`sample_effective_prior` to inspect the resulting prior.
-        Ordinary forward prior-predictive sampling ignores the factors.
+        :meth:`sample_prior_predictive` raises because ordinary forward
+        sampling would ignore these factors.
 
         This feature is experimental. PyMC's current XTensor Potential
         representation prevents :meth:`graphviz`, :meth:`table`, and
@@ -3324,16 +3325,21 @@ class MMM(RegressionModelBuilder):
         self._contribution_factors.add(self, name, channels, quantity, density)
         return self
 
-    def sample_effective_prior(self, **kwargs: Any) -> xr.DataTree:
-        """Sample parameter priors and contribution factors without the sales likelihood.
+    def sample_effective_prior(
+        self, *, prior_predictive: bool = True, **kwargs: Any
+    ) -> xr.DataTree:
+        """Sample the joint prior reweighted by historical contribution factors.
 
         Requires a built model. Uses its original training inputs even after
         prediction, and leaves this model and any fitted posterior unchanged.
-        Observed outcomes enter only through fixed scaling and historical share
-        denominators. This is not conditioning on the sales likelihood.
+        Observed outcomes enter the sampling target only through fixed scaling
+        and historical share denominators.
 
         Parameters
         ----------
+        prior_predictive : bool, default True
+            Generate an outcome on the historical grid for each parameter draw.
+            Set to False to skip this forward simulation.
         **kwargs : Any
             Passed to :func:`pymc.sample`, including draws, tune, chains,
             random_seed and nuts_sampler. Sampling uses MCMC and requires the
@@ -3343,17 +3349,25 @@ class MMM(RegressionModelBuilder):
         -------
         xr.DataTree
             Independent result with ``prior`` parameter/Deterministic draws and
-            ``sample_stats_prior`` diagnostics. No sales predictive draws are
-            generated. Use these parameter draws for a separate forward
-            predictive step; preserve the parameters when generating outcomes.
+            ``sample_stats_prior`` diagnostics. When ``prior_predictive=True``,
+            ``prior_predictive[self.output_var]`` contains the simulated
+            outcomes in original units.
 
         Notes
         -----
-        Models containing additional likelihoods or unclassified Potentials
-        are rejected rather than accidentally conditioning on measurements.
+        Effective-prior MCMC excludes the sales likelihood. Models containing
+        additional likelihoods or unclassified Potentials raise a ValueError.
         """
         self._validate_model_was_built()
-        return self._contribution_factors.sample(self, **kwargs)
+        result = self._contribution_factors.sample(
+            self, prior_predictive=prior_predictive, **kwargs
+        )
+        if prior_predictive:
+            self._warn_on_degenerate_lognormal_draws(
+                result.prior_predictive.dataset,
+                group_label="effective-prior-predictive",
+            )
+        return result
 
     def set_idata_attrs(self, idata: xr.DataTree | None = None) -> xr.DataTree:
         """Attach model metadata and the labeled contribution-factor mask."""
@@ -4188,14 +4202,14 @@ class MMM(RegressionModelBuilder):
         later :meth:`fit` on it, which reuses the built model and would
         train on the placeholder rather than the real target, warns again
         (see issue #2956).
+
+        Models with contribution factors require :meth:`sample_effective_prior`
+        for prior predictive draws.
         """
         if self._contribution_factors.specs:
-            warnings.warn(
-                "Prior predictive sampling ignores contribution-factor Potentials; "
-                "these are base parameter-prior draws, not the effective prior. "
-                "Use sample_effective_prior() for prior-only MCMC on the historical reference.",
-                UserWarning,
-                stacklevel=2,
+            raise ValueError(
+                "This model has contribution factors. Use sample_effective_prior() "
+                "to draw from the reweighted prior and simulate historical outcomes."
             )
         placeholder_target = False
         if y is None and has_embedded_target(X, self.target_column):
@@ -4230,15 +4244,14 @@ class MMM(RegressionModelBuilder):
                 UserWarning,
                 stacklevel=2,
             )
-        with self._contribution_factors.predicting(self):
-            prior_predictive_samples = super().sample_prior_predictive(
-                X,
-                y=y,
-                samples=samples,
-                extend_idata=extend_idata,
-                combined=combined,
-                **kwargs,
-            )
+        prior_predictive_samples = super().sample_prior_predictive(
+            X,
+            y=y,
+            samples=samples,
+            extend_idata=extend_idata,
+            combined=combined,
+            **kwargs,
+        )
         if placeholder_target:
             # Set after delegating: build_model, which runs inside the base
             # call, resets the flag.
@@ -4397,9 +4410,8 @@ class MMM(RegressionModelBuilder):
         log-scale sigma NaN so the draw is NaN. A genuine LogNormal draw is
         finite and never exactly zero except through float underflow of an
         extremely negative log-scale draw, so either signature almost always
-        indicates this failure mode. Called from both
-        :meth:`sample_posterior_predictive` and :meth:`sample_prior_predictive`
-        (``stacklevel=3`` assumes exactly that one intermediate frame).
+        indicates this failure mode. Predictive sampling methods call this
+        helper directly (``stacklevel=3`` assumes that one intermediate frame).
 
         Parameters
         ----------

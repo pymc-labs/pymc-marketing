@@ -324,7 +324,7 @@ def test_factor_reference_with_supplementary_effect_data(
         return xr.DataTree.from_dict({"posterior": xr.Dataset()})
 
     with patch("pymc.sample", side_effect=sample):
-        loaded.sample_effective_prior()
+        loaded.sample_effective_prior(prior_predictive=False)
 
 
 @pytest.mark.parametrize("initial_reversed", [False, True])

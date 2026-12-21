@@ -54,10 +54,9 @@ def test_effective_prior_removes_sales_likelihood_retains_factors(data):
         )
 
     with patch("pymc.sample", side_effect=inspect_model):
-        result = m.sample_effective_prior()
+        result = m.sample_effective_prior(prior_predictive=False)
     assert "prior" in result and "posterior" not in result
-    with pytest.warns(UserWarning, match="not the effective prior"):
-        m.sample_prior_predictive(*data, samples=2, random_seed=123)
+    assert "prior_predictive" not in result
 
 
 def test_public_prediction_optimizer_and_effective_prior(data, mock_pymc_sample):
@@ -101,6 +100,7 @@ def test_public_prediction_optimizer_and_effective_prior(data, mock_pymc_sample)
             compute_convergence_checks=False,
         )
     assert "prior" in draws
+    assert draws.prior_predictive[m.output_var].sizes["draw"] == 3
     xr.testing.assert_equal(
         m.idata.posterior.dataset[list(posterior.data_vars)], posterior
     )
@@ -112,10 +112,16 @@ def test_effective_prior_panel_target_and_predictive_parameter_preservation(
     from unittest.mock import patch
 
     ds, _, _ = labeled_panel
-    m = make_model(dims=("region", "product"))
+    m = make_model(
+        dims=("region", "product"),
+        model_config={"likelihood": Prior("Normal", sigma=0.001)},
+        scaling={"target": {"method": "max", "dims": ()}},
+    )
     m.build_model(ds)
     m.add_original_scale_contribution_variable(["channel_contribution"])
-    m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
+    m.add_contribution_factor(
+        "belief", ["search"], "share", Prior("Normal", mu=0.3, sigma=0.1)
+    )
     point = m.model.initial_point()
     before = evaluate(
         m.model, [m.model["belief"], m.model.logp(vars=m.model.potentials)], point
@@ -138,16 +144,20 @@ def test_effective_prior_panel_target_and_predictive_parameter_preservation(
             prior = pm.sample_prior_predictive(draws=4, random_seed=123).prior.dataset
         return xr.DataTree.from_dict({"posterior": prior})
 
+    seed = [89, 123]
     with patch("pymc.sample", side_effect=check_sampling_target):
-        result = m.sample_effective_prior()
-    with m.model, warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        predictive = pm.sample_posterior_predictive(
-            result.prior.dataset, var_names=["y", "belief"], random_seed=123
-        )
-    xr.testing.assert_allclose(
-        predictive.posterior_predictive.belief, result.prior.belief
-    )
+        result = m.sample_effective_prior(random_seed=seed, progressbar=False)
+        replay = m.sample_effective_prior(random_seed=seed, progressbar=False)
+    outcomes = result.prior_predictive[m.output_var]
+    assert set(outcomes.dims) == {"chain", "draw", "date", "region", "product"}
+    for dim in ("date", "region", "product"):
+        xr.testing.assert_equal(outcomes[dim], ds[dim])
+    scale = ds["_target"].max("date")
+    residuals = outcomes / scale - result.prior.mu
+    # The likelihood adds small noise around each sampled mean on the model scale.
+    assert float(np.abs(residuals).max()) < 0.005
+    assert float(np.abs(residuals).max()) > 0.0005
+    xr.testing.assert_identical(outcomes, replay.prior_predictive[m.output_var])
 
 
 def test_effective_prior_rejects_target_override(data):
@@ -155,6 +165,20 @@ def test_effective_prior_rejects_target_override(data):
     m.build_model(*data)
     with pytest.raises(ValueError, match="controls its model"):
         m.sample_effective_prior(model=m.model)
+
+
+def test_effective_prior_predictive_rejects_partial_parameter_traces(data):
+    from unittest.mock import patch
+
+    m = make_model()
+    m.build_model(*data)
+    m.add_contribution_factor(
+        "belief", ["search"], "share", Prior("Normal", mu=0.3, sigma=0.1)
+    )
+    with patch("pymc.sample") as sample:
+        with pytest.raises(ValueError, match=r"y_sigma.*prior_predictive=False"):
+            m.sample_effective_prior(var_names=["belief"])
+        sample.assert_not_called()
 
 
 def test_effective_prior_preserves_user_parameters_and_deterministics(data):
@@ -177,7 +201,7 @@ def test_effective_prior_preserves_user_parameters_and_deterministics(data):
         return xr.DataTree.from_dict({"posterior": xr.Dataset()})
 
     with patch("pymc.sample", side_effect=inspect):
-        m.sample_effective_prior()
+        m.sample_effective_prior(prior_predictive=False)
 
 
 @pytest.mark.parametrize("extra_term", ["potential", "observation"])
@@ -223,6 +247,7 @@ def test_effective_prior_returns_prior_sampling_diagnostics(data, monkeypatch):
     assert bool((result.prior.belief >= 0).all())
     assert "sample_stats" not in result
     assert result.prior.sizes["draw"] == 8
+    assert result.prior_predictive[m.output_var].sizes["draw"] == 8
     assert result.sample_stats_prior.sizes["draw"] == 8
     assert "diverging" in result.sample_stats_prior
     assert np.isfinite(result.prior.belief).all()
@@ -239,7 +264,7 @@ def test_effective_prior_merges_sampler_defaults(data):
     with patch(
         "pymc.sample", return_value=xr.DataTree.from_dict({"posterior": xr.Dataset()})
     ) as sample:
-        m.sample_effective_prior(draws=12, random_seed=42)
+        m.sample_effective_prior(prior_predictive=False, draws=12, random_seed=42)
     assert sample.call_args.kwargs == {**config, "draws": 12, "random_seed": 42}
     assert m.sampler_config == config
 
@@ -309,6 +334,8 @@ def test_effective_prior_restores_historical_inputs_after_public_prediction(
     m.sample_posterior_predictive(
         future, clone_model=False, extend_idata=False, random_seed=123
     )
+    live_model = m.model
+    fitted_idata = m.idata
 
     def inspect(**kwargs):
         sampling = pm.modelcontext(None)
@@ -316,12 +343,19 @@ def test_effective_prior_restores_historical_inputs_after_public_prediction(
         np.testing.assert_allclose(
             evaluate(sampling, [sampling["historical_user_sum"]])[0], expected
         )
-        return xr.DataTree.from_dict({"posterior": xr.Dataset()})
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            prior = pm.sample_prior_predictive(draws=2, random_seed=123).prior.dataset
+        return xr.DataTree.from_dict({"posterior": prior})
 
     with patch("pymc.sample", side_effect=inspect):
-        m.sample_effective_prior()
-    # Sampling does not undo the caller's prediction data update.
-    assert len(m.model.coords["date"]) == 8
+        result = m.sample_effective_prior(random_seed=123, progressbar=False)
+    np.testing.assert_array_equal(
+        result.prior_predictive[m.output_var].date, data[0]["date"]
+    )
+    assert m.model is live_model
+    assert m.idata is fitted_idata
+    np.testing.assert_array_equal(m.model.coords["date"], future["date"])
 
 
 def test_effective_prior_with_permuted_control_axes(labeled_panel):
@@ -347,4 +381,4 @@ def test_effective_prior_with_permuted_control_axes(labeled_panel):
         return xr.DataTree.from_dict({"posterior": xr.Dataset()})
 
     with patch("pymc.sample", side_effect=sample):
-        m.sample_effective_prior()
+        m.sample_effective_prior(prior_predictive=False)

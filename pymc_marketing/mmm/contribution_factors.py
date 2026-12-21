@@ -30,6 +30,7 @@ import pymc.dims as pmd
 import xarray as xr
 from pymc.model.fgraph import clone_model
 from pymc.model.transform.optimization import freeze_dims_and_data
+from pymc.util import get_random_generator
 from pymc_extras.prior import Prior
 from pytensor.graph.replace import graph_replace
 from pytensor.graph.rewriting import rewrite_graph
@@ -182,7 +183,10 @@ class ContributionFactorState:
             if only_factors:
                 warnings.filterwarnings(
                     "ignore",
-                    message="The effect of Potentials on other parameters is ignored during .*predictive sampling.*",
+                    message=(
+                        "The effect of Potentials on other parameters is ignored "
+                        "during posterior predictive sampling.*"
+                    ),
                     category=UserWarning,
                 )
             yield
@@ -374,7 +378,7 @@ class ContributionFactorState:
                 mmm, spec["name"], spec["channels"], spec["quantity"], density
             )
 
-    def sample(self, mmm: MMM, **kwargs: Any) -> xr.DataTree:
+    def sample(self, mmm: MMM, *, prior_predictive: bool, **kwargs: Any) -> xr.DataTree:
         """Construct an isolated historical sampling model, without observations."""
         config = {**mmm.sampler_config, **kwargs}
         if "model" in config or config.get("return_inferencedata") is False:
@@ -400,6 +404,19 @@ class ContributionFactorState:
             pm.set_data(self.inputs)
         frozen = freeze_dims_and_data(sampling_copy)
         output = frozen[mmm.output_var]
+        if prior_predictive:
+            dependencies = set(ancestors([output]))
+            predictive_parameters = [
+                rv.name for rv in frozen.free_RVs if rv in dependencies
+            ]
+            if (var_names := config.get("var_names")) is not None:
+                missing = set(predictive_parameters).difference(var_names)
+                if missing:
+                    raise ValueError(
+                        "Effective prior predictive sampling requires draws for "
+                        f"{sorted(missing)}. Include them in var_names or set "
+                        "prior_predictive=False."
+                    )
         fixed = output.type.constant_type(
             type=output.type,
             data=np.zeros(
@@ -415,6 +432,19 @@ class ContributionFactorState:
             )
         with sampling_model:
             result = pm.sample(**config)
+        if prior_predictive:
+            # All free RVs in the likelihood graph must come from the MCMC trace.
+            # Draw new observation noise from the frozen historical likelihood.
+            with self.predicting(mmm):
+                predictive = pm.sample_posterior_predictive(
+                    result,
+                    model=frozen,
+                    sample_vars=[mmm.output_var],
+                    freeze_vars=predictive_parameters,
+                    random_seed=get_random_generator(config.get("random_seed")),
+                    progressbar=config.get("progressbar", True),
+                ).posterior_predictive.dataset
+            result["prior_predictive"] = predictive * mmm.scalers[DatasetVar.TARGET]
         result["prior"] = result.posterior.dataset
         result = result.drop_nodes("posterior")
         if "sample_stats" in result:
