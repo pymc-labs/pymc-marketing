@@ -21,13 +21,9 @@ import narwhals.stable.v2 as nw
 import numpy as np
 import pandas as pd
 import pymc as pm
-from arviz_stats.ecdf_utils import (
-    compute_ecdf,
-    get_pointwise_confidence_band,
-    simulate_confidence_bands,
-)
 from matplotlib.lines import Line2D
 from narwhals.stable.v2.typing import IntoFrame
+from scipy.special import bdtr, bdtrik
 
 from pymc_marketing.clv import BetaGeoModel, ParetoNBDModel
 from pymc_marketing.clv._narwhals_utils import (
@@ -59,6 +55,41 @@ _MIN_PPC_RATIO = 20
 # linear in the draws while the coverage above saturates well before this: at 20k customers a ratio
 # of 1000 costs 646 MB and 171 s, against 38 MB and 9 s at 50, for no measurable gain.
 _REFERENCE_DRAWS = 100
+
+
+def _compute_ecdf(sample: np.ndarray, eval_points: np.ndarray) -> np.ndarray:
+    """Evaluate an empirical CDF at the requested points."""
+    sample = np.sort(sample)
+    return np.searchsorted(sample, eval_points, side="right") / len(sample)
+
+
+def _simulate_ecdf_confidence_level(
+    n_draws: int,
+    eval_points: np.ndarray,
+    confidence_level: float,
+    num_trials: int,
+    rng: np.random.Generator,
+) -> float:
+    """Simulate the confidence level of a simultaneous ECDF band."""
+    gamma = np.empty(num_trials)
+    for i in range(num_trials):
+        sample = rng.uniform(0, 1, size=n_draws)
+        counts = (_compute_ecdf(sample, eval_points) * n_draws).astype(int)
+        lower_tail = np.min(bdtr(counts, n_draws, eval_points))
+        upper_tail = np.min(1 - bdtr(counts - 1, n_draws, eval_points))
+        gamma[i] = 1 - 2 * min(lower_tail, upper_tail)
+    return float(np.quantile(gamma, confidence_level))
+
+
+def _pointwise_ecdf_confidence_band(
+    confidence_level: float, n_draws: int, eval_points: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert a simultaneous confidence level to binomial count bounds."""
+    lower_ci = (1 - confidence_level) / 2
+    upper_ci = 1 - lower_ci
+    lower = np.ceil(bdtrik(lower_ci, n_draws, eval_points)) / n_draws
+    upper = np.ceil(bdtrik(upper_ci, n_draws, eval_points)) / n_draws
+    return lower, upper
 
 
 def plot_customer_exposure(
@@ -823,21 +854,20 @@ def _plot_expected_purchases_ecdf(
     # purchase counts are integers, so evaluate on the attainable counts
     x = np.arange(observed.min(), observed.max() + 1)
     # reference cdf estimated from the (prior or posterior) predictive samples
-    z = compute_ecdf(ppc, x)
+    z = _compute_ecdf(ppc, x)
     n = len(observed)
     # simulation-based simultaneous confidence band of Sailynoja et al. (2021)
-    gamma = simulate_confidence_bands(
+    gamma = _simulate_ecdf_confidence_level(
         n_draws=n,
-        n_chains=1,
         eval_points=z,
-        prob=confidence_level,
-        n_simulations=num_trials,
+        confidence_level=confidence_level,
+        num_trials=num_trials,
         rng=rng,
     )
-    lower, upper = get_pointwise_confidence_band(gamma, n, z)
+    lower, upper = _pointwise_ecdf_confidence_band(gamma, n, z)
 
     band_label = f"{confidence_level * 100:.4g}% simultaneous band"
-    observed_ecdf = compute_ecdf(observed, x)
+    observed_ecdf = _compute_ecdf(observed, x)
 
     ax_ecdf.step(x, observed_ecdf, where="post", label="Observed")
     ax_ecdf.fill_between(x, lower, upper, step="post", alpha=0.2, label=band_label)
