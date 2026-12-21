@@ -191,6 +191,49 @@ def test_aggregation_logdensity_and_unchanged_likelihood(data, panel):
     assert len(m.model.observed_RVs) == 1
 
 
+def test_log_link_joint_removal_matches_original_scale_and_density(data):
+    X, y = data
+    y = y.fillna(25.0)
+    m = make_model(link="log", model_config={"intercept": Prior("Normal", mu=0.4)})
+    m.build_model(X, y)
+    model = m.model
+    point = model.initial_point()
+    base_logp = model.compile_logp()(point)
+    mu, media, scale, sigma, singleton = evaluate(
+        model,
+        [model[n] for n in ("mu", "channel_contribution", "target_scale", "y_sigma")]
+        + [m._channel_increment()],
+        point,
+    )
+    assert np.all(media > 0)
+    median = scale * (np.exp(mu) - np.exp(mu - media.sum(axis=-1)))
+    density = Prior("Normal", mu=10, sigma=100)
+    m.add_contribution_factor(
+        "media_median",
+        ["search", "tiktok"],
+        "total",
+        density,
+        central_tendency="median",
+    )
+    m.add_contribution_factor("media_share", ["search", "tiktok"], "share", density)
+    for channel in m.channel_columns:
+        m.add_contribution_factor(
+            f"{channel}_median", [channel], "total", density, central_tendency="median"
+        )
+
+    names = ("media_median", "media_share", "search_median", "tiktok_median")
+    actual = evaluate(model, [model[n] for n in names], point)
+    expected = [median.sum(), (median * np.exp(sigma**2 / 2)).sum() / y.sum()]
+    np.testing.assert_allclose(actual[:2], expected)
+    np.testing.assert_allclose(actual[2:], singleton.sum(axis=0))
+    assert actual[0] < sum(actual[2:])
+
+    logp = model.compile_logp()(point)
+    assert np.isfinite(logp)
+    assert np.isfinite(model.compile_dlogp()(point)).all()
+    np.testing.assert_allclose(logp - base_logp, norm.logpdf(actual, 10, 100).sum())
+
+
 def test_xarray_two_dimensions_and_missing_cells(labeled_panel):
     """Label alignment, rather than axis position, defines pooled training cells."""
     ds, _, _ = labeled_panel
@@ -347,10 +390,29 @@ def test_duplicates_and_unsupported_models(data):
     with pytest.raises(ValueError, match="already in use"):
         m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
     assert set(m.model.named_vars) == names
-    log_model = make_model(link="log")
-    log_model.build_model(data[0], data[1].fillna(1))
-    with pytest.raises(ValueError, match="identity-link"):
-        log_model.add_contribution_factor("other", ["search"], "share", Prior("Normal"))
+
+
+def test_log_link_rejected_central_tendencies_leave_graph_unchanged(data):
+    X, y = data
+    m = make_model(
+        link="log", model_config={"likelihood": Prior("LogNormal", sigma=0.2)}
+    )
+    m.build_model(X, y.fillna(25.0))
+    names = set(m.model.named_vars)
+    factor = ("search_belief", ["search"], "total", Prior("Normal"))
+
+    with pytest.raises(ValueError, match="central_tendency"):
+        m.add_contribution_factor(*factor, central_tendency="mode")
+    with pytest.raises(ValueError, match="Give sigma a prior"):
+        m.add_contribution_factor(*factor)
+
+    assert set(m.model.named_vars) == names
+    assert not m.model.potentials
+    assert not m._contribution_factors.specs
+    assert m._contribution_factors.frozen_graph is None
+
+    m.add_contribution_factor(*factor, central_tendency="median")
+    assert evaluate(m.model, [m.model["search_belief"]])[0] > 0
 
 
 @pytest.mark.parametrize("target", [np.zeros(5), -np.ones(5), np.full(5, np.nan)])
@@ -539,6 +601,32 @@ def test_first_factor_after_data_update_uses_training_inputs(data):
         np.testing.assert_array_equal(m.model[name].get_value(), values)
 
 
+def test_log_link_first_factor_uses_historical_effect_data(data):
+    X, y = data
+    X = X.assign(external=np.arange(len(X), dtype=float))
+    m = make_model(link="log")
+    m.add_mu_effect(
+        ControlMuEffect(
+            data_vars=["external"], prefix="macro", prior=Prior("Normal", mu=0.2)
+        )
+    )
+    m.build_model(X, y.fillna(25.0))
+    model = m.model
+    mu, media, scale = evaluate(
+        model, [model[n] for n in ("mu", "channel_contribution", "target_scale")]
+    )
+    expected = (scale * (np.exp(mu) - np.exp(mu - media.sum(axis=-1)))).sum()
+
+    pm.set_data({"external": X.external.to_numpy() + 3}, model=model)
+    m.add_contribution_factor(
+        "media", m.channel_columns, "total", Prior("Normal"), central_tendency="median"
+    )
+
+    actual, live_mu = evaluate(model, [model["media"], model["mu"]])
+    np.testing.assert_allclose(actual, expected)
+    np.testing.assert_allclose(live_mu - mu, 0.6)
+
+
 @pytest.mark.parametrize("change", ["spend", "target", "missingness", "date"])
 def test_fit_rejects_changed_training_cells(data, change, mock_pymc_sample):
     X, y = data
@@ -690,6 +778,70 @@ def test_save_load_restore_original_missingness(data, tmp_path, mock_pymc_sample
     )
 
 
+def test_log_link_panel_factors_freeze_training_inputs_and_round_trip(
+    labeled_panel, tmp_path, mock_pymc_sample
+):
+    _, X, y = labeled_panel
+    X = X.assign(promo=np.linspace(0.5, 2, len(X)))
+    y = y.fillna(25.0)
+    m = make_model(
+        link="log",
+        dims=("region", "product"),
+        control_columns=["promo"],
+        scaling={"target": {"method": "max", "dims": ()}},
+    )
+    m.build_model(X, y)
+    model = m.model
+    point = model.initial_point()
+    point["gamma_control"] = np.full_like(point["gamma_control"], 0.35)
+    point["y_sigma_log__"] = np.log([[0.25, 0.5], [0.75, 1.0]])
+    mu, media, scale, sigma = evaluate(
+        model,
+        [model[n] for n in ("mu", "channel_contribution", "target_scale", "y_sigma")],
+        point,
+    )
+    assert np.unique(scale).size > 1
+    median = scale * (np.exp(mu) - np.exp(mu - media.sum(axis=-1)))
+    expected = [(median * np.exp(sigma**2 / 2)).sum(), median.sum()]
+    density = Prior("Normal", mu=50, sigma=100)
+
+    names = ("channel_data", "channel_scale", "control_data", "target_scale")
+    training = {name: model[name].get_value() for name in names}
+    dates = m.model_coords["date"].copy()
+    future = dates + np.timedelta64(365, "D")
+    # Replace live inputs before the first freeze and again before the next factor.
+    live = {name: np.full_like(values, 4.0) for name, values in training.items()}
+    pm.set_data(live, coords={"date": future}, model=model)
+    m.add_contribution_factor("media_mean", m.channel_columns, "total", density)
+
+    live["control_data"] *= 2
+    pm.set_data(live, model=model)
+    m.add_contribution_factor(
+        "media_median", m.channel_columns, "total", density, central_tendency="median"
+    )
+    factor_names = ("media_mean", "media_median")
+    np.testing.assert_allclose(
+        evaluate(model, [model[n] for n in factor_names], point), expected
+    )
+    np.testing.assert_array_equal(model.coords["date"], future)
+    for name, values in live.items():
+        np.testing.assert_array_equal(model[name].get_value(), values)
+
+    pm.set_data(training, coords={"date": dates}, model=model)
+    m.fit(X, y, random_seed=123)
+    path = tmp_path / "log-link-factors.nc"
+    m.save(path)
+    loaded = MMM.load(path)
+    np.testing.assert_allclose(
+        evaluate(loaded.model, [loaded.model[n] for n in factor_names], point),
+        expected,
+    )
+    logp = loaded.model.logp(vars=loaded.model.potentials, sum=False)
+    np.testing.assert_allclose(
+        evaluate(loaded.model, logp, point), norm.logpdf(expected, 50, 100)
+    )
+
+
 def test_dataset_with_unused_data_round_trips_with_factor(
     data, tmp_path, mock_pymc_sample
 ):
@@ -835,6 +987,7 @@ def test_replay_accepts_legacy_prior_spec(data, built_model):
     metadata = json.loads(saved.attrs["contribution_factors"])
     spec = metadata["specs"][0]
     spec["prior"] = spec.pop("density")
+    spec.pop("central_tendency")
     saved.attrs["contribution_factors"] = json.dumps(metadata)
 
     loaded = make_model()

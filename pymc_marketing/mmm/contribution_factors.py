@@ -21,7 +21,7 @@ import warnings
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -38,6 +38,7 @@ from pytensor.graph.traversal import ancestors
 from pytensor.xtensor import as_xtensor
 
 from pymc_marketing.mmm.data_conversion import to_mmm_dataset
+from pymc_marketing.mmm.link import LinkFunction
 from pymc_marketing.mmm.spend_reach import resolve_channel_dependent_effects
 from pymc_marketing.names.mmm import (
     CONTRIBUTION_FACTOR_SUFFIX,
@@ -52,6 +53,8 @@ from pymc_marketing.names.mmm import (
 from pymc_marketing.serialization import serialization
 
 if TYPE_CHECKING:
+    from pytensor.xtensor.type import XTensorVariable
+
     from pymc_marketing.mmm.mmm import MMM
 
 
@@ -61,6 +64,7 @@ def _validate_factor_spec(
     quantity: str,
     density: Prior,
     *,
+    central_tendency: Literal["mean", "median"],
     channel_columns: Collection[str],
     reserved_names: Collection[str],
 ) -> dict[str, Any]:
@@ -89,6 +93,10 @@ def _validate_factor_spec(
         raise ValueError("channels contains unknown channel names")
     if quantity not in ("total", "share"):
         raise ValueError("quantity must be 'total' or 'share'")
+    if central_tendency not in ("mean", "median"):
+        raise ValueError(
+            f"central_tendency must be 'mean' or 'median', got {central_tendency!r}"
+        )
     if (
         not isinstance(density, Prior)
         or density.dims
@@ -111,6 +119,7 @@ def _validate_factor_spec(
         "name": name,
         "channels": channels,
         "quantity": quantity,
+        "central_tendency": central_tendency,
         **serialization.serialize_model_config({"density": density}),
     }
 
@@ -124,6 +133,15 @@ def _ordered_training_cells(dataset: xr.Dataset) -> xr.Dataset:
     )
 
 
+def _clone_at_training_data(mmm: MMM) -> pm.Model:
+    """Restore MMM and effect inputs on a model clone."""
+    model = clone_model(mmm.model)
+    mmm._set_xarray_data(mmm.xarray_dataset, model=model)
+    for effect in mmm.mu_effects:
+        effect.set_data(mmm, model, mmm.xarray_dataset)
+    return model
+
+
 @dataclass
 class ContributionFactorState:
     """Store factor definitions and the inputs of the training contribution graph."""
@@ -131,7 +149,7 @@ class ContributionFactorState:
     specs: list[dict[str, Any]] = field(default_factory=list)
     mask: xr.DataArray | None = None
     inputs: dict[str, np.ndarray] = field(default_factory=dict)
-    frozen_graph: Any = None
+    frozen_graph: list[XTensorVariable] | None = None
 
     def validate_reference(self, mmm: MMM, X: Any, y: Any) -> None:
         """Compare labeled cells before reusing the built model in fit."""
@@ -195,9 +213,11 @@ class ContributionFactorState:
                 )
             yield
 
-    def _capture_training_inputs(self, mmm: MMM, source: Any) -> dict[str, np.ndarray]:
-        """Copy only mutable ancestors of the original-scale contribution."""
-        dependencies = set(ancestors([source]))
+    def _capture_training_inputs(
+        self, mmm: MMM, sources: list[XTensorVariable]
+    ) -> dict[str, np.ndarray]:
+        """Copy only mutable ancestors of the contribution graph."""
+        dependencies = set(ancestors(sources))
         dataset = mmm.xarray_dataset
         historical = {
             Var.CHANNEL_DATA: dataset[DatasetVar.CHANNEL],
@@ -213,11 +233,14 @@ class ContributionFactorState:
             historical[Var.DAYOFYEAR] = dataset[Dim.DATE].dt.dayofyear
         if mmm.time_varying_intercept or mmm.time_varying_media:
             historical[Var.TIME_INDEX] = mmm._time_index
+        reference = mmm.model
+        if mmm.link == LinkFunction.LOG and mmm.mu_effects:
+            reference = _clone_at_training_data(mmm)
         return {
             v.name: np.array(
                 historical[v.name]
                 if v.name in historical
-                else v.get_value(borrow=True),
+                else reference[v.name].get_value(borrow=True),
                 dtype=v.dtype,
                 copy=True,
             )
@@ -227,10 +250,6 @@ class ContributionFactorState:
 
     def _validate_model(self, mmm: MMM) -> None:
         """Check the built attribution graph, allowing spend-independent effects."""
-        if mmm.link != "identity":
-            raise ValueError(
-                "Contribution factors require additive identity-link models"
-            )
         if resolve_channel_dependent_effects(mmm):
             raise ValueError(
                 "Contribution factors do not support spend-dependent MuEffects"
@@ -257,6 +276,8 @@ class ContributionFactorState:
         channels: Collection[str],
         quantity: str,
         density: Prior,
+        *,
+        central_tendency: Literal["mean", "median"],
     ) -> None:
         """Validate everything before attaching nodes or committing definitions."""
         self._validate_model(mmm)
@@ -265,6 +286,7 @@ class ContributionFactorState:
             channels,
             quantity,
             density,
+            central_tendency=central_tendency,
             channel_columns=mmm.channel_columns,
             reserved_names=set(mmm.model.named_vars)
             | set(mmm.model.coords)
@@ -292,12 +314,15 @@ class ContributionFactorState:
 
     def _freeze_training_contribution_graph(
         self, mmm: MMM
-    ) -> tuple[Any, dict[str, np.ndarray]]:
+    ) -> tuple[list[XTensorVariable], dict[str, np.ndarray]]:
         """Share the model's RVs and fix Data at training values."""
-        source = mmm._link_spec.original_scale_transform(
-            mmm.model[Var.CHANNEL_CONTRIBUTION], mmm.model[Var.TARGET_SCALE]
-        )
-        inputs = self._capture_training_inputs(mmm, source)
+        channel = mmm.model[Var.CHANNEL_CONTRIBUTION]
+        target_scale = mmm.model[Var.TARGET_SCALE]
+        if mmm.link == LinkFunction.LOG:
+            sources = [channel, mmm.model[Var.MU], target_scale]
+        else:
+            sources = [mmm._link_spec.original_scale_transform(channel, target_scale)]
+        inputs = self._capture_training_inputs(mmm, sources)
         replacements = {
             mmm.model[k]: mmm.model[k].type.constant_type(
                 type=mmm.model[k].type, data=v
@@ -305,7 +330,7 @@ class ContributionFactorState:
             for k, v in inputs.items()
         }
         replacements.update({v: v for v in mmm.model.free_RVs})
-        frozen = graph_replace([source], replace=replacements, strict=False)[0]
+        frozen = graph_replace(sources, replace=replacements, strict=False)
         return frozen, inputs
 
     def _register_factor(
@@ -317,11 +342,23 @@ class ContributionFactorState:
         denominator: float,
     ) -> None:
         """Register one scalar aggregate and differentiable log-density factor."""
-        source, inputs = self.frozen_graph, self.inputs
-        if source is None:
-            source, inputs = self._freeze_training_contribution_graph(mmm)
+        sources, inputs = self.frozen_graph, self.inputs
+        if sources is None:
+            sources, inputs = self._freeze_training_contribution_graph(mmm)
         indices = pd.Index(mmm.model_coords[Dim.CHANNEL]).get_indexer(spec["channels"])
-        total = source.isel(channel=indices).where(as_xtensor(mask), 0).sum()
+        contribution = sources[0].isel(channel=indices)
+        if mmm.link == LinkFunction.LOG:
+            _, mu, target_scale = sources
+            contribution = mmm._link_spec.channel_incremental_contribution(
+                mu, contribution.sum(dim=Dim.CHANNEL), target_scale
+            )
+            if spec["central_tendency"] == "mean":
+                mean_ratio = mmm._link_spec.mean_ratio_tensor(
+                    mmm.model, mmm.model_config["likelihood"], mmm.output_var
+                )
+                if mean_ratio is not None:
+                    contribution = contribution * mean_ratio
+        total = contribution.where(as_xtensor(mask), 0).sum()
         value = total / denominator if spec["quantity"] == "share" else total
         value_aggregate = mmm.model.replace_rvs_by_values([value])[0]
         # XTensor Potential logp is not lowered by conditional_logp. Keep
@@ -338,7 +375,7 @@ class ContributionFactorState:
             pmd.Deterministic(spec["name"], value)
             pm.Potential(contribution_factor_name(spec["name"]), logp)
         self.inputs = inputs
-        self.frozen_graph = source
+        self.frozen_graph = sources
         self.specs.append(spec)
 
     def to_attrs(self) -> dict[str, str]:
@@ -416,7 +453,12 @@ class ContributionFactorState:
                 "density"
             ]
             mmm._contribution_factors.add_contribution_factor(
-                mmm, spec["name"], spec["channels"], spec["quantity"], density
+                mmm,
+                spec["name"],
+                spec["channels"],
+                spec["quantity"],
+                density,
+                central_tendency=spec.get("central_tendency", "mean"),
             )
 
     def sample(self, mmm: MMM, *, prior_predictive: bool, **kwargs: Any) -> xr.DataTree:
@@ -462,10 +504,7 @@ class ContributionFactorState:
         # Reset standard MMM inputs on a clone. User-added RVs, Data, and
         # Deterministics remain intact; fitted results and configuration are shared
         # read-only, with no rebuild or deep copy of the MMM needed.
-        sampling_copy = clone_model(mmm.model)
-        mmm._set_xarray_data(mmm.xarray_dataset, model=sampling_copy)
-        for effect in mmm.mu_effects:
-            effect.set_data(mmm, sampling_copy, mmm.xarray_dataset)
+        sampling_copy = _clone_at_training_data(mmm)
         fixed_inputs = {
             name: scale.to_numpy() for name, scale in mmm.get_scales_as_xarray().items()
         }

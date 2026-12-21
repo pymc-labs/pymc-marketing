@@ -3257,6 +3257,8 @@ class MMM(RegressionModelBuilder):
         channels: Sequence[str],
         quantity: Literal["total", "share"],
         density: Prior,
+        *,
+        central_tendency: Literal["mean", "median"] = "mean",
     ) -> Self:
         """Weight the joint prior by a density on historical media contribution.
 
@@ -3275,6 +3277,12 @@ class MMM(RegressionModelBuilder):
             density is evaluated on the aggregate and multiplies the existing
             parameter priors. The resulting marginal also depends on the
             parameter priors and any other contribution factors.
+        central_tendency : {"mean", "median"}, default "mean"
+            Response scale for log-link contributions. The conditional mean
+            requires a plain LogNormal likelihood with a modeled sigma.
+            The conditional median is the latent response median for a wrapped
+            likelihood. Both choices use the same additive contribution under
+            the identity link.
 
         Returns
         -------
@@ -3284,10 +3292,14 @@ class MMM(RegressionModelBuilder):
         Notes
         -----
         Call after building and before fitting. Configure MuEffects first.
-        Factors require an identity link and inspectable, spend-independent
-        effects. Missing original targets are excluded from both aggregates.
-        Shares require a finite positive observed outcome sum and can exceed one.
-        The sales likelihood remains a separate term when fitting the model.
+        Factors require inspectable, spend-independent effects. With the log
+        link, each cell's contribution is the original-unit response with all
+        terms minus the response after removing the selected channels together
+        from the linear predictor. These group contributions are nonadditive.
+        Missing original targets are excluded from both aggregates. Shares use
+        the same fixed observed outcome sum on either response scale. This sum
+        must be finite and positive, and shares can exceed one. The sales
+        likelihood remains a separate term when fitting the model.
 
         On nonnegative contributions, ``Prior("Normal", mu=0, sigma=s)``
         gives the same relative weights as a HalfNormal of scale ``s``,
@@ -3325,7 +3337,7 @@ class MMM(RegressionModelBuilder):
                 "Use a fresh MMM to add factors after a fit."
             )
         self._contribution_factors.add_contribution_factor(
-            self, name, channels, quantity, density
+            self, name, channels, quantity, density, central_tendency=central_tendency
         )
         return self
 
