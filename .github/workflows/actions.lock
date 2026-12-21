@@ -57,6 +57,7 @@ workflows:
     '.github/workflows/test_notebook.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
+        - 'actions/upload-artifact@v7.0.2'
         - 'astral-sh/setup-uv@v10.4.2'
     '.github/workflows/triage.yml':
         - 'actions/checkout@v7.0.1'
