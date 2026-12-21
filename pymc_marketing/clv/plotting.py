@@ -21,13 +21,9 @@ import narwhals.stable.v2 as nw
 import numpy as np
 import pandas as pd
 import pymc as pm
-from arviz_stats.ecdf_utils import (
-    compute_ecdf,
-    get_pointwise_confidence_band,
-    simulate_confidence_bands,
-)
 from matplotlib.lines import Line2D
 from narwhals.stable.v2.typing import IntoFrame
+from scipy.special import bdtr, bdtrik
 
 from pymc_marketing.clv import BetaGeoModel, ParetoNBDModel
 from pymc_marketing.clv._narwhals_utils import (
@@ -819,25 +815,20 @@ def _plot_expected_purchases_ecdf(
     else:
         ax_ecdf, ax_diff = ax
 
-    rng = np.random.default_rng(random_seed)
     # purchase counts are integers, so evaluate on the attainable counts
     x = np.arange(observed.min(), observed.max() + 1)
     # reference cdf estimated from the (prior or posterior) predictive samples
-    z = compute_ecdf(ppc, x)
-    n = len(observed)
-    # simulation-based simultaneous confidence band of Sailynoja et al. (2021)
-    gamma = simulate_confidence_bands(
-        n_draws=n,
-        n_chains=1,
-        eval_points=z,
+    z = _ecdf(ppc, x)
+    lower, upper = _simultaneous_band(
+        z,
+        n=len(observed),
         prob=confidence_level,
         n_simulations=num_trials,
-        rng=rng,
+        rng=np.random.default_rng(random_seed),
     )
-    lower, upper = get_pointwise_confidence_band(gamma, n, z)
 
     band_label = f"{confidence_level * 100:.4g}% simultaneous band"
-    observed_ecdf = compute_ecdf(observed, x)
+    observed_ecdf = _ecdf(observed, x)
 
     ax_ecdf.step(x, observed_ecdf, where="post", label="Observed")
     ax_ecdf.fill_between(x, lower, upper, step="post", alpha=0.2, label=band_label)
@@ -856,6 +847,37 @@ def _plot_expected_purchases_ecdf(
     ax_diff.legend()
 
     return ax_ecdf, ax_diff
+
+
+def _ecdf(sample: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Empirical CDF of ``sample`` evaluated at ``x``."""
+    return np.searchsorted(np.sort(sample), x, side="right") / len(sample)
+
+
+def _simultaneous_band(
+    z: np.ndarray,
+    n: int,
+    prob: float,
+    n_simulations: int,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Simultaneous ``prob`` band for the ECDF of ``n`` draws, at points where the true CDF is ``z``.
+
+    Simulation method of Sailynoja et al. (2021): the band is the pointwise binomial band whose
+    level is the ``prob`` quantile, over ECDFs of uniform samples, of the smallest pointwise level
+    that contains the whole ECDF. arviz-stats provided this until 1.4.0 removed it.
+    """
+    gamma = np.empty(n_simulations)
+    for i in range(n_simulations):
+        counts = np.searchsorted(np.sort(rng.uniform(size=n)), z, side="right")
+        lower_tail = np.min(bdtr(counts, n, z))
+        upper_tail = np.min(1 - bdtr(counts - 1, n, z))
+        gamma[i] = 1 - 2 * min(lower_tail, upper_tail)
+    tail = (1 - np.quantile(gamma, prob)) / 2
+    return (
+        np.ceil(bdtrik(tail, n, z)) / n,
+        np.ceil(bdtrik(1 - tail, n, z)) / n,
+    )
 
 
 def _force_aspect(ax: plt.Axes, aspect=1):

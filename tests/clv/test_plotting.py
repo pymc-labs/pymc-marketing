@@ -27,7 +27,10 @@ from pymc_marketing.clv import (
     plot_frequency_recency_matrix,
     plot_probability_alive_matrix,
 )
-from pymc_marketing.clv.plotting import _plot_expected_purchases_ecdf
+from pymc_marketing.clv.plotting import (
+    _plot_expected_purchases_ecdf,
+    _simultaneous_band,
+)
 
 
 class MockModel:
@@ -221,6 +224,21 @@ def test_plot_expected_purchases_ppc_exceptions(fitted_model):
         )
 
     plt.close("all")
+
+
+def test_simultaneous_band_coverage():
+    # ECDFs of fresh uniform samples should fall wholly inside the band at about the nominal rate
+    rng = np.random.default_rng(0)
+    n, z = 100, np.linspace(0.02, 0.98, 49)
+    lower, upper = _simultaneous_band(z, n, prob=0.9, n_simulations=2000, rng=rng)
+    ecdfs = np.stack(
+        [
+            np.searchsorted(np.sort(rng.uniform(size=n)), z, side="right") / n
+            for _ in range(4000)
+        ]
+    )
+    coverage = ((ecdfs >= lower) & (ecdfs <= upper)).all(axis=1).mean()
+    assert 0.87 < coverage < 0.93
 
 
 def test_plot_expected_purchases_ecdf_warns_on_small_ppc():
