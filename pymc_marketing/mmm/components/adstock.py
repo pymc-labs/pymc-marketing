@@ -659,12 +659,6 @@ class DelayedAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
         Either ``"alpha"`` or ``"halflife"``. When left unset it is inferred
         from the priors, defaulting to ``"alpha"``. Passing a prior for the
         parameter of the other parametrisation raises a ``ValueError``.
-    fused : bool, optional
-        If ``True``, evaluate via the Numba-lowered
-        :class:`~pymc_marketing.mmm.fused_ops.FusedGeometricAdstockOp`. Helps
-        most with multi-geo models under Numba. Numba and C backends only (not
-        JAX samplers); second-order derivatives with respect to ``alpha`` are
-        not implemented. By default ``False``.
 
     Examples
     --------

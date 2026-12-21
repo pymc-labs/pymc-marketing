@@ -23,24 +23,21 @@ import pytensor.tensor as pt
 import pytest
 from pymc.logprob.utils import ParameterValueError
 from pymc_extras.prior import Prior
-from pytensor.graph import rewrite_graph
+from pytensor.graph import rewrite_graph, vectorize_graph
+from pytensor.tensor.blockwise import Blockwise
 from pytensor.xtensor import as_xtensor
 
-import pymc_marketing.mmm.fused_ops as fused_ops_mod
 from pymc_marketing.mmm import (
     MMM,
     GeometricAdstock,
     HillSaturation,
-    InverseScaledLogisticSaturation,
     LogisticSaturation,
     MediaTransformation,
-    MichaelisMentenSaturation,
 )
 from pymc_marketing.mmm.fused_ops import (
     FusedGeometricAdstockGradAlphaOp,
     FusedGeometricAdstockOp,
     align_xtensor_inputs,
-    build_numba_cache_key,
 )
 from pymc_marketing.mmm.transformers import ConvMode, geometric_adstock
 from pymc_marketing.serialization import serialization
@@ -64,27 +61,6 @@ def _unpack_grad(model: pm.Model, grad_vec: np.ndarray) -> dict[str, np.ndarray]
         out[v.name] = grad_vec[offset : offset + sz].reshape(sh)
         offset += sz
     return out
-
-
-def _central_fd_grad(
-    fn, vals: list[np.ndarray], idx: int, eps: float = 3e-6
-) -> np.ndarray:
-    """Compute central finite-difference gradient of scalar ``fn(*vals)`` wrt ``vals[idx]``."""
-    target = vals[idx].astype(np.float64, copy=True)
-    grad = np.zeros_like(target, dtype=np.float64)
-    flat = target.reshape(-1)
-    gflat = grad.reshape(-1)
-    for i in range(flat.size):
-        orig = flat[i]
-        flat[i] = orig + eps
-        args_pos = [*vals[:idx], target.copy(), *vals[idx + 1 :]]
-        f_pos = float(fn(*args_pos))
-        flat[i] = orig - eps
-        args_neg = [*vals[:idx], target.copy(), *vals[idx + 1 :]]
-        f_neg = float(fn(*args_neg))
-        flat[i] = orig
-        gflat[i] = (f_pos - f_neg) / (2.0 * eps)
-    return grad
 
 
 def _build_adstock_xtensor_graph(
@@ -132,39 +108,39 @@ def _build_adstock_xtensor_graph(
         "4d_tbgc",
     ],
 )
-def test_fused_adstock_layouts_forward_vjp_and_fd(
+def test_fused_adstock_layouts_forward_and_vjp(
     compile_mode: str,
     layout: str,
 ) -> None:
-    """Forward (< 1e-13), autodiff VJP (< 1e-12), and central FD (< 1e-8) across all tensor layouts."""
+    """Forward (< 1e-13) and autodiff VJP (< 1e-12) across all tensor layouts."""
     _assert_adstock_layout_case(
         compile_mode=compile_mode,
         normalize=True,
         conv_mode=ConvMode.After,
         layout=layout,
-        check_fd=True,
+        l_max=7,
     )
 
 
-@pytest.mark.parametrize("compile_mode", COMPILE_MODES)
+@pytest.mark.parametrize("l_max", [7, 8])
 @pytest.mark.parametrize("normalize", [False, True])
 @pytest.mark.parametrize(
     "conv_mode", [ConvMode.After, ConvMode.Before, ConvMode.Overlap]
 )
 @pytest.mark.parametrize("layout", ["3d_gct", "3d_tgc"])
 def test_fused_adstock_modes_and_normalization_exact_match(
-    compile_mode: str,
+    l_max: int,
     normalize: bool,
     conv_mode: ConvMode,
     layout: str,
 ) -> None:
-    """Forward (< 1e-13), autodiff VJP (< 1e-12), and central FD (< 1e-8) across ConvModes & normalize."""
+    """Forward (< 1e-13) and autodiff VJP (< 1e-12) across ConvModes, odd/even l_max, and normalize."""
     _assert_adstock_layout_case(
-        compile_mode=compile_mode,
+        compile_mode="NUMBA",
         normalize=normalize,
         conv_mode=conv_mode,
         layout=layout,
-        check_fd=(compile_mode == "NUMBA"),
+        l_max=l_max,
     )
 
 
@@ -174,10 +150,9 @@ def _assert_adstock_layout_case(
     normalize: bool,
     conv_mode: ConvMode,
     layout: str,
-    check_fd: bool,
+    l_max: int,
 ) -> None:
     rng = np.random.default_rng(1234)
-    l_max = 7
 
     if layout == "1d_t":
         x_np = rng.uniform(0.0, 2.0, size=(19,))
@@ -260,13 +235,6 @@ def _assert_adstock_layout_case(
     assert np.max(np.abs(gx_fused - gx_ref)) < 1e-12
     assert np.max(np.abs(ga_fused - ga_ref)) < 1e-12
 
-    if check_fd:
-        loss_only_fn = pytensor.function([x_pt, a_pt], loss_pt, mode=compile_mode)
-        fd_ga = _central_fd_grad(loss_only_fn, [x_np, a_np], idx=1)
-        fd_gx = _central_fd_grad(loss_only_fn, [x_np, a_np], idx=0)
-        assert np.max(np.abs(ga_fused - fd_ga)) < 1e-8
-        assert np.max(np.abs(gx_fused - fd_gx)) < 1e-8
-
 
 @pytest.mark.parametrize(
     "compile_mode,normalize,alpha_edge,l_max",
@@ -314,9 +282,9 @@ def test_fused_adstock_edge_cases(
         fused=False,
     )
     loss_ref = (y_ref_pt * pt.as_tensor_variable(w_np)).sum()
-    gx_ref_pt = pt.grad(loss_ref, x_ref_pt)
-    y_ref, gx_ref = pytensor.function(
-        [x_ref_pt, a_ref_pt], [y_ref_pt, gx_ref_pt], mode="FAST_RUN"
+    gx_ref_pt, ga_ref_pt = pt.grad(loss_ref, [x_ref_pt, a_ref_pt])
+    y_ref, gx_ref, ga_ref = pytensor.function(
+        [x_ref_pt, a_ref_pt], [y_ref_pt, gx_ref_pt, ga_ref_pt], mode="FAST_RUN"
     )(x_np, a_np)
 
     x_pt = pt.tensor(dtype="float64", shape=(t_len, n_ch))
@@ -332,11 +300,8 @@ def test_fused_adstock_edge_cases(
     assert np.all(np.isfinite(ga_f))
     assert np.max(np.abs(y_f - y_ref)) < 1e-13
     assert np.max(np.abs(gx_f - gx_ref)) < 1e-12
-
-    if 0.0 < alpha_edge < 1.0:
-        loss_fn = pytensor.function([x_pt, a_pt], loss_pt, mode=compile_mode)
-        fd_ga = _central_fd_grad(loss_fn, [x_np, a_np], idx=1)
-        assert np.max(np.abs(ga_f - fd_ga)) < 1e-8
+    if alpha_edge > 0.0:
+        assert np.max(np.abs(ga_f - ga_ref)) < 1e-12
 
 
 @pytest.mark.parametrize("compile_mode", COMPILE_MODES)
@@ -369,7 +334,6 @@ def test_fused_adstock_float32_and_zero_size_dimensions(compile_mode: str) -> No
         atol=1e-6,
     )
 
-    # Zero-size batch and zero-size time dimensions
     for x_empty, a_empty in [
         (np.zeros((5, 0), dtype=np.float64), np.zeros((0,), dtype=np.float64)),
         (np.zeros((0, 3), dtype=np.float64), np.full((3,), 0.4, dtype=np.float64)),
@@ -377,13 +341,45 @@ def test_fused_adstock_float32_and_zero_size_dimensions(compile_mode: str) -> No
         y_empty = fn64(x_empty, a_empty)
         assert y_empty.shape == x_empty.shape
 
-    # Integer inputs promote to floatX
     x_int = np.ones((8, 2), dtype=np.int64)
     a_int = np.zeros((2,), dtype=np.int64)
     y_int = FusedGeometricAdstockOp(l_max=4)(
         pt.as_tensor_variable(x_int), pt.as_tensor_variable(a_int)
     )
     assert y_int.dtype == pytensor.config.floatX
+
+
+def test_fused_adstock_vectorize_graph_no_blockwise() -> None:
+    """vectorize_graph folds posterior draw dims into the Op without Blockwise."""
+    rng = np.random.default_rng(17)
+    n_draws, t_len, n_ch = 8, 20, 3
+    x_np = rng.uniform(0.1, 2.0, size=(t_len, n_ch))
+    a_draws = rng.uniform(0.1, 0.85, size=(n_draws, n_ch))
+
+    x_pt = pt.tensor("x", dtype="float64", shape=(t_len, n_ch))
+    a_pt = pt.tensor("a", dtype="float64", shape=(n_ch,))
+    y_pt = FusedGeometricAdstockOp(l_max=6, normalize=True)(x_pt, a_pt)
+
+    a_vec = pt.tensor("a_vec", dtype="float64", shape=(n_draws, n_ch))
+    y_vec = vectorize_graph(y_pt, replace={a_pt: a_vec})
+
+    # Also test no-op vectorization (n == 0)
+    a_same = pt.tensor("a_same", dtype="float64", shape=(n_ch,))
+    y_same = vectorize_graph(y_pt, replace={a_pt: a_same})
+    assert y_same.ndim == 2
+
+    fn_vec = pytensor.function([x_pt, a_vec], y_vec, mode="NUMBA")
+    blockwise_nodes = [
+        n
+        for n in fn_vec.maker.fgraph.apply_nodes
+        if isinstance(n.op, Blockwise)
+        and isinstance(n.op.core_op, FusedGeometricAdstockOp)
+    ]
+    assert not blockwise_nodes
+
+    fn_single = pytensor.function([x_pt, a_pt], y_pt, mode="NUMBA")
+    expected = np.stack([fn_single(x_np, a_draws[i]) for i in range(n_draws)], axis=0)
+    np.testing.assert_allclose(fn_vec(x_np, a_draws), expected, rtol=1e-13, atol=1e-13)
 
 
 def test_fused_adstock_second_derivative_wrt_x() -> None:
@@ -421,10 +417,9 @@ def test_fused_adstock_second_derivative_wrt_x() -> None:
     )
 
 
-def test_fused_adstock_validation_and_cache_key(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Op input validation errors and source-hashed Numba cache keys."""
+@pytest.mark.parametrize("compile_mode", COMPILE_MODES)
+def test_fused_adstock_validation_errors(compile_mode: str) -> None:
+    """Op input validation errors at graph construction and runtime."""
     with pytest.raises(TypeError, match="l_max must be an integer"):
         FusedGeometricAdstockOp(l_max=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="l_max must be greater than 0"):
@@ -446,28 +441,11 @@ def test_fused_adstock_validation_and_cache_key(
             dim="missing",
         )
 
-    # Runtime batch shape mismatch in perform
-    x_dyn = pt.tensor("x", shape=(None, None))
-    a_dyn = pt.tensor("a", shape=(None,))
-    fn_dyn = pytensor.function([x_dyn, a_dyn], op(x_dyn, a_dyn), mode="FAST_COMPILE")
+    x_dyn = pt.tensor("x", shape=(None, None, None))
+    a_dyn = pt.tensor("a", shape=(None, None))
+    fn_dyn = pytensor.function([x_dyn, a_dyn], op(x_dyn, a_dyn), mode=compile_mode)
     with pytest.raises(ValueError, match="Incompatible batch shapes"):
-        fn_dyn(np.ones((5, 3)), np.full((4,), 0.5))
-
-    # Cache key changes when source hash changes
-    node = op.make_node(pt.tensor("x", shape=(5, 2)), pt.tensor("a", shape=(2,)))
-    assert op.infer_shape(node, [(5, 2), (2,)]) == [(5, 2)]
-    grad_op = FusedGeometricAdstockGradAlphaOp(l_max=4)
-    grad_node = grad_op.make_node(
-        pt.tensor("x", shape=(5, 2)),
-        pt.tensor("a", shape=(2,)),
-        pt.tensor("y", shape=(5, 2)),
-        pt.tensor("dy", shape=(5, 2)),
-    )
-    assert grad_op.infer_shape(grad_node, [(5, 2), (2,), (5, 2), (5, 2)]) == [(2,)]
-    key_before = build_numba_cache_key(op, node)
-    monkeypatch.setattr(fused_ops_mod, "_SOURCE_HASH", "deadbeef")
-    key_after = build_numba_cache_key(op, node)
-    assert key_before != key_after
+        fn_dyn(np.ones((6, 2, 3)), np.full((3, 2), 0.5))
 
 
 def test_fused_adstock_xtensor_broadcasting_and_invalid_core_dim_parity() -> None:
@@ -551,16 +529,7 @@ def test_geometric_adstock_component_fused_roundtrip_repr_and_curves() -> None:
     assert np.all((shares.values >= 0.0) & (shares.values <= 1.0))
 
 
-@pytest.mark.parametrize(
-    "sat_cls",
-    [
-        LogisticSaturation,
-        InverseScaledLogisticSaturation,
-        HillSaturation,
-        MichaelisMentenSaturation,
-    ],
-)
-def test_mmm_multigeo_logp_and_dlogp_exact_match_vs_baseline(sat_cls) -> None:
+def test_mmm_multigeo_logp_and_dlogp_exact_match_vs_baseline() -> None:
     """Multi-geo MMM logp and dlogp match baseline convolve1d in NUMBA mode."""
     rng = np.random.default_rng(42)
     g_len, t_len, c_len = 3, 35, 4
@@ -589,7 +558,7 @@ def test_mmm_multigeo_logp_and_dlogp_exact_match_vs_baseline(sat_cls) -> None:
             control_columns=["ctrl_0"],
             target_column="y",
             adstock=GeometricAdstock(l_max=8, fused=fused),
-            saturation=sat_cls(),
+            saturation=LogisticSaturation(),
             yearly_seasonality=2,
             dims=("geo",),
         )

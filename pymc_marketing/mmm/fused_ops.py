@@ -26,6 +26,7 @@ import pytensor.tensor as pt
 import pytensor.xtensor as ptx
 from pytensor.graph.basic import Apply, Variable
 from pytensor.graph.op import Op
+from pytensor.graph.replace import _vectorize_node
 from pytensor.link.numba.dispatch import basic as numba_basic
 from pytensor.link.numba.dispatch.basic import (
     default_hash_key_from_props,
@@ -38,20 +39,18 @@ from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorVariable
 
 _VALID_MODES = ("After", "Before", "Overlap")
-_MODE_TO_CODE = {"After": 0, "Before": 1, "Overlap": 2}
 _SOURCE_HASH = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
-def compute_mode_offset(l_max: int, mode_code: int) -> int:
+def compute_mode_offset(l_max: int, mode: str) -> int:
     """Return the lag-window index offset for a convolution mode.
 
     Parameters
     ----------
     l_max : int
         Maximum lag length (number of convolution taps).
-    mode_code : int
-        Integer code for the convolution mode: ``0`` for ``After``,
-        ``1`` for ``Before``, and ``2`` for ``Overlap``.
+    mode : str
+        Convolution mode name: ``"After"``, ``"Before"``, or ``"Overlap"``.
 
     Returns
     -------
@@ -59,9 +58,12 @@ def compute_mode_offset(l_max: int, mode_code: int) -> int:
         Offset ``delta`` such that output index ``t`` reads input index
         ``t + delta - k`` at lag ``k``.
     """
-    if mode_code == 0:
-        return 0
-    return l_max - 1 if mode_code == 1 else (l_max - 1) - (l_max // 2)
+    offsets = {
+        "After": 0,
+        "Before": l_max - 1,
+        "Overlap": (l_max - 1) - (l_max // 2),
+    }
+    return offsets[mode]
 
 
 def promote_float_dtype(*dtypes: str) -> str:
@@ -302,18 +304,6 @@ class _BaseFusedAdstockOp(Op):
         self.normalize = bool(normalize)
         self.mode = mode_str
 
-    @property
-    def mode_code(self) -> int:
-        """Return integer code for ``self.mode``."""
-        return _MODE_TO_CODE[self.mode]
-
-    @staticmethod
-    def _cast_vars(*raw_vars: Any) -> list[TensorVariable]:
-        """Convert inputs to tensor variables with a shared floating dtype."""
-        vs = [pt.as_tensor_variable(v) for v in raw_vars]
-        dt = promote_float_dtype(*(v.dtype for v in vs))
-        return [v.astype(dt) for v in vs]
-
 
 class FusedGeometricAdstockGradAlphaOp(_BaseFusedAdstockOp):
     """Analytic reverse-mode VJP with respect to ``alpha``.
@@ -324,8 +314,8 @@ class FusedGeometricAdstockGradAlphaOp(_BaseFusedAdstockOp):
 
     def make_node(self, x: Any, alpha: Any, y: Any, dy: Any) -> Apply:  # type: ignore[override]
         """Create Apply node for ``dalpha``."""
-        vc = self._cast_vars(x, alpha, y, dy)
-        return Apply(self, vc, [vc[1].type()])
+        inputs = [pt.as_tensor_variable(v) for v in (x, alpha, y, dy)]
+        return Apply(self, inputs, [inputs[1].type()])
 
     def infer_shape(self, node: Apply, input_shapes: list[tuple[Any, ...]]) -> list:
         """Infer output shape matching ``alpha``."""
@@ -341,7 +331,7 @@ class FusedGeometricAdstockGradAlphaOp(_BaseFusedAdstockOp):
         y_tb = np.ascontiguousarray(y).reshape((t_len, b_tot))
         dy_tb = np.ascontiguousarray(dy).reshape((t_len, b_tot))
         a_b = np.ascontiguousarray(alpha, dtype=np.float64).reshape((b_tot,))
-        offset = compute_mode_offset(self.l_max, self.mode_code)
+        offset = compute_mode_offset(self.l_max, self.mode)
         da_b = geometric_adstock_grad_alpha_kernel(
             x_tb, a_b, y_tb, dy_tb, self.l_max, self.normalize, offset
         )
@@ -397,7 +387,7 @@ class FusedGeometricAdstockOp(_BaseFusedAdstockOp):
         t_len, b_tot = x.shape[0], alpha.size
         x_tb = np.ascontiguousarray(x).reshape((t_len, b_tot))
         a_b = np.ascontiguousarray(alpha, dtype=np.float64).reshape((b_tot,))
-        offset = compute_mode_offset(self.l_max, self.mode_code)
+        offset = compute_mode_offset(self.l_max, self.mode)
         y_tb = geometric_adstock_forward_kernel(
             x_tb, a_b, self.l_max, self.normalize, offset
         )
@@ -431,20 +421,44 @@ class FusedGeometricAdstockOp(_BaseFusedAdstockOp):
         return [dx, dalpha]
 
 
+@_vectorize_node.register(FusedGeometricAdstockOp)
+def _vectorize_fused_adstock(
+    op: FusedGeometricAdstockOp,
+    node: Apply,
+    x: TensorVariable,
+    alpha: TensorVariable,
+) -> list[TensorVariable]:
+    """Vectorize :class:`FusedGeometricAdstockOp` by folding new batch dims after time."""
+    k = x.ndim - node.inputs[0].type.ndim
+    ka = alpha.ndim - node.inputs[1].type.ndim
+    n = max(k, ka)
+    if n == 0:
+        return [cast(TensorVariable, op(x, alpha))]
+    x = pt.shape_padleft(x, n - k)
+    alpha = pt.shape_padleft(alpha, n - ka)
+    x, alpha_b = pt.broadcast_arrays(x, pt.shape_padaxis(alpha, n))
+    alpha = alpha_b[(slice(None),) * n + (0,)]
+    perm = (n, *range(n), *range(n + 1, x.ndim))
+    inv_perm = tuple(int(i) for i in np.argsort(perm))
+    out = cast(TensorVariable, op(x.transpose(perm), alpha))
+    return [out.transpose(inv_perm)]
+
+
 @register_funcify_and_cache_key(FusedGeometricAdstockOp)
 def _numba_funcify_fwd(op: FusedGeometricAdstockOp, node: Apply, **kwargs):
     """Lower :class:`FusedGeometricAdstockOp` to a Numba nopython function."""
     dt = np.dtype(node.outputs[0].type.dtype)
-    alpha_dt = np.dtype(node.inputs[1].type.dtype)
     l_max = op.l_max
     norm = op.normalize
-    offset = compute_mode_offset(l_max, op.mode_code)
+    offset = compute_mode_offset(l_max, op.mode)
     key = build_numba_cache_key(op, node)
 
-    if dt == np.float64 and alpha_dt == np.float64:
+    if dt == np.float64:
 
         @numba_basic.numba_njit(fastmath=False)
         def impl_f64(x, alpha):  # pragma: no cover
+            if x.shape[1:] != alpha.shape:
+                raise ValueError("Incompatible batch shapes in fused adstock op")
             t_len = x.shape[0]
             b_tot = alpha.size
             x_tb = np.ascontiguousarray(x).reshape((t_len, b_tot))
@@ -456,6 +470,8 @@ def _numba_funcify_fwd(op: FusedGeometricAdstockOp, node: Apply, **kwargs):
 
     @numba_basic.numba_njit(fastmath=False)
     def impl_cast(x, alpha):  # pragma: no cover
+        if x.shape[1:] != alpha.shape:
+            raise ValueError("Incompatible batch shapes in fused adstock op")
         t_len = x.shape[0]
         b_tot = alpha.size
         x_tb = np.ascontiguousarray(x).reshape((t_len, b_tot))
@@ -472,13 +488,12 @@ def _numba_funcify_grad_alpha(
 ):
     """Lower :class:`FusedGeometricAdstockGradAlphaOp` to a Numba nopython function."""
     dt = np.dtype(node.outputs[0].type.dtype)
-    alpha_dt = np.dtype(node.inputs[1].type.dtype)
     l_max = op.l_max
     norm = op.normalize
-    offset = compute_mode_offset(l_max, op.mode_code)
+    offset = compute_mode_offset(l_max, op.mode)
     key = build_numba_cache_key(op, node)
 
-    if dt == np.float64 and alpha_dt == np.float64:
+    if dt == np.float64:
 
         @numba_basic.numba_njit(fastmath=False)
         def impl_f64(x, alpha, y, dy):  # pragma: no cover
