@@ -39,6 +39,7 @@ MODULE_LEVEL = {
         "LATENT_EQUATION_SUFFIX",
         "original_scale_name",
         "lift_test_dim_name",
+        "cost_per_target_ratio_name",
         "effect_contribution_name",
     },
     clv: {"NewCustomerVar", "NEW_CUSTOMER_VARS"},
@@ -303,6 +304,7 @@ def test_mmm_module_level_names() -> None:
     assert mmm.LATENT_EQUATION_SUFFIX == "_equation"
     assert mmm.original_scale_name("mu") == "mu_original_scale"
     assert mmm.lift_test_dim_name("lift") == "_lift_dim"
+    assert mmm.cost_per_target_ratio_name("cpt") == "cpt_model_estimated_ratio"
     assert mmm.effect_contribution_name("trend") == "trend_effect_contribution"
 
 

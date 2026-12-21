@@ -303,6 +303,7 @@ from pymc_marketing.names.mmm import (
     DatasetVar,
     Dim,
     Var,
+    cost_per_target_ratio_name,
     lift_test_dim_name,
     original_scale_name,
 )
@@ -5841,7 +5842,9 @@ class MMM(RegressionModelBuilder):
             negative, or is not one of the three families;
             if ``target_column`` is ``"channel"``, ``"sigma"`` or a model dim;
             if ``name_prefix`` is the name of the increment node or of any
-            model variable other than a prior calibration with that prefix;
+            model variable other than a prior calibration with that prefix,
+            or ``<name_prefix>_model_estimated_ratio`` is the name of a model
+            variable;
             if a calibration value or ``sigma`` is not numeric, or a
             calibration value is not positive under ``LogNormal``; if
             ``likelihood`` is ``LogNormal`` and ``paths="total"`` calibrates a
@@ -6040,8 +6043,10 @@ class MMM(RegressionModelBuilder):
             )
 
         # A name that is, or will be, a model variable is refused before any
-        # graph change. Only a prior calibration with the same prefix -- its
-        # observed variable plus its `_<prefix>` coord -- is skipped.
+        # graph change: the observed variable and the ratio this call
+        # registers. Only a prior calibration with the same prefix -- its
+        # observed variable plus its `_<prefix>` coord -- is skipped, and it
+        # owns the ratio name, so that name is checked after the skip.
         if name_prefix == self._link_spec.channel_increment_var:
             raise ValueError(
                 f"name_prefix {name_prefix!r} is reserved for the increment node "
@@ -6064,6 +6069,13 @@ class MMM(RegressionModelBuilder):
                 stacklevel=2,
             )
             return self
+        ratio_name = cost_per_target_ratio_name(name_prefix)
+        if ratio_name in self.model.named_vars:
+            raise ValueError(
+                f"name_prefix {name_prefix!r} would register the ratio "
+                f"{ratio_name!r}, which is already the name of a model "
+                "variable; choose another name."
+            )
 
         # Validate required columns in calibration_data
         if "channel" not in calibration_data.columns:

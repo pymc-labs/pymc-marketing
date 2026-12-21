@@ -230,6 +230,32 @@ def lift_test_dim_name(name: str) -> str:
     return f"_{name}_dim"
 
 
+def cost_per_target_ratio_name(name_prefix: str) -> str:
+    """Return the name of the ratio that a cost-per-target calibration constrains.
+
+    Parameters
+    ----------
+    name_prefix : str
+        Name of the calibration likelihood, the ``name_prefix`` argument of
+        ``MMM.add_cost_per_target_calibration``.
+
+    Returns
+    -------
+    str
+        The deterministic holding the model ratio, one entry per calibration row.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        from pymc_marketing.names.mmm import cost_per_target_ratio_name
+
+        cost_per_target_ratio_name("cpt_calibration")
+        # 'cpt_calibration_model_estimated_ratio'
+    """
+    return f"{name_prefix}_model_estimated_ratio"
+
+
 EFFECT_CONTRIBUTION_SUFFIX: Final = "_effect_contribution"
 """Suffix of the default contribution name of an additive effect, see :func:`effect_contribution_name`."""
 

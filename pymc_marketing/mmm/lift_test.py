@@ -36,7 +36,12 @@ from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.mmm.components.saturation import SaturationTransformation
-from pymc_marketing.names.mmm import Dim, Var, lift_test_dim_name
+from pymc_marketing.names.mmm import (
+    Dim,
+    Var,
+    cost_per_target_ratio_name,
+    lift_test_dim_name,
+)
 
 CalibrationPaths = Literal["total", "direct"]
 """Paths from spend to the response that a calibration constrains."""
@@ -1525,7 +1530,7 @@ def _add_cost_per_target_likelihood(
 
     with model:
         model.add_coord(dim, length=len(target_values))
-        ratio = pmd.Deterministic(f"{name_prefix}_model_estimated_ratio", ratio)
+        ratio = pmd.Deterministic(cost_per_target_ratio_name(name_prefix), ratio)
         if likelihood.distribution != "LogNormal":
             # Normal and StudentT are centred on the ratio itself.
             mu = ratio

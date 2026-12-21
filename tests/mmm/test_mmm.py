@@ -6335,6 +6335,27 @@ def test_add_cost_per_target_calibration_taken_name_prefix_fails_before_graph_ch
     assert (set(mmm.model.named_vars), set(mmm.model.coords)) == initial
 
 
+def test_cost_per_target_taken_ratio_name_fails_before_graph_changes() -> None:
+    """A taken ratio name is refused with the other names, before any graph change.
+
+    Otherwise the increment node and the ``_cpt`` coord are added before the
+    ratio's own registration fails.
+    """
+    mmm, X, _ = _mmm_for_calibration(link="identity")
+    with mmm.model:
+        pm.Data("cpt_model_estimated_ratio", np.zeros(1))
+    initial = set(mmm.model.named_vars), set(mmm.model.coords)
+    with pytest.raises(ValueError, match="would register the ratio"):
+        mmm.add_cost_per_target_calibration(
+            data=X,
+            calibration_data=_roas_rows(),
+            name_prefix="cpt",
+            target_column="roas",
+            target_per_cost=True,
+        )
+    assert (set(mmm.model.named_vars), set(mmm.model.coords)) == initial
+
+
 def test_add_lift_test_measurements_no_model() -> None:
     adstock = GeometricAdstock(l_max=4)
     saturation = LogisticSaturation()
