@@ -360,10 +360,15 @@ class ContributionFactorState:
                     contribution = contribution * mean_ratio
         total = contribution.where(as_xtensor(mask), 0).sum()
         value = total / denominator if spec["quantity"] == "share" else total
+        # TODO: When https://github.com/pymc-devs/pymc/issues/8506 is resolved,
+        # reassess both steps against the supported PyMC API. We substitute value
+        # variables for RVs and explicitly lower the XTensor logp before registering
+        # the Potential because conditional_logp does not lower it for gradients.
+        # Remove or replace either step only after verifying that the contribution
+        # factor's log density and gradient match the current implementation.
+        # If upstream closes the issue without a usable replacement, keep the
+        # workaround and document why.
         value_aggregate = mmm.model.replace_rvs_by_values([value])[0]
-        # XTensor Potential logp is not lowered by conditional_logp. Keep
-        # this explicit lowering until upstream supports its pullbacks.
-        # https://github.com/pymc-devs/pymc/issues/8506
         logp = rewrite_graph(
             pm.logp(
                 density.pymc_distribution.dist(**density.parameters),

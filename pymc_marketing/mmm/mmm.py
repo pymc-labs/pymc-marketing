@@ -3330,6 +3330,10 @@ class MMM(RegressionModelBuilder):
         the named aggregate draws and use ``model.check_start_vals`` and the
         logp and gradient functions for numerical checks.
         """
+        # TODO: When https://github.com/pymc-devs/pymc/issues/8506 is resolved,
+        # check graph inspection separately from gradient compilation. Exercise
+        # graphviz(), table(), and pm.model_to_networkx() with a registered factor,
+        # then revisit the caveat above and the tutorial's hand-drawn schematic.
         self._validate_model_was_built()
         if self.idata is not None and "posterior" in self.idata:
             raise ValueError(
