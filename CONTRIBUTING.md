@@ -214,6 +214,39 @@ gh release create 1.6.0 \
 
 Diff the created release body against the dry run (`gh release view 1.6.0 --json body`) to confirm they match. Publishing the release triggers [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml): it builds the source distribution and wheel, checks that both install and import with the tag's version number, uploads to test PyPI, verifies the install from there, and then publishes to PyPI from the `release` environment. Watch that workflow run to completion and confirm the new version on [PyPI](https://pypi.org/project/pymc-marketing/).
 
+### Conda-forge packages
+
+Conda users do not get packages from this repository. Two conda-forge feedstocks track the PyPI releases instead:
+
+- [`conda-forge/pymc-marketing-feedstock`](https://github.com/conda-forge/pymc-marketing-feedstock): packages `pymc-marketing` from the PyPI sdist (single noarch output, core run requirements only; the `dag`, `pie`, `var` and `zarr` extras are not packaged).
+- [`conda-forge/pymc-feedstock`](https://github.com/conda-forge/pymc-feedstock): packages PyMC itself as `pymc-base` plus a `pymc` metapackage, and is a dependency of the marketing recipe, so its version constrains what conda can solve.
+
+Neither feedstock needs action at PyPI release time. The conda-forge bot polls PyPI for new releases matching each recipe's source, and opens a version-update pull request that bumps the version and source hash, resets the build number to 0, and proposes updated run requirements (via grayskull). A feedstock maintainer reviews those pins, hand-syncs any drift on the bot branch, and merges; the package uploads to the channel a few minutes after the merge.
+
+```mermaid
+flowchart LR
+    A[GitHub release published] --> B[PyPI sdist and wheel]
+    B --> C[Autotick bot detects the new version]
+    C --> D[Bot PR on the feedstock]
+    D --> E[Maintainer reviews and syncs pins]
+    E --> F{CI green?}
+    F -->|no| E
+    F -->|yes| G[Merge feedstock PR]
+    G --> H[conda-forge upload]
+    H --> I["conda install"]
+```
+
+Observed timeline (pymc-marketing 1.x on conda-forge; see the feedstock pull request history for the raw timestamps):
+
+| Stage | Typical | Range observed |
+|---|---|---|
+| PyPI release to bot PR | a few hours | 0.9h to 10h (1.0.0 took 19h) |
+| Bot PR to merge | same day, when a maintainer is watching | 39 minutes to 13 days; this is almost all of the variance |
+| Merge to channel upload | minutes | 2 to 8 minutes |
+| PyPI release to `conda install` | roughly half a day to two days | 4h49m (1.4.0) to 13 days (1.3.0); 1.6.0 took 12h30m end to end |
+
+Build time is never the bottleneck: both recipes are noarch, a single CI job produces the package for every platform, and it passes in about two minutes. If a bot pull request has not appeared within about 48 hours of a PyPI release, check the [conda-forge status page](https://conda-forge.org/status/) and the feedstock's open pull requests (the bot stops opening version PRs at three or more open ones), or open a "@conda-forge-admin, please update version" issue on the feedstock, which usually produces the pull request within the hour. One more maintainer check after merging: version caps in `requires_dist` can silently exclude same-week upstream releases from conda solves. For example, 1.6.0 caps `pymc >=6.4.0,<6.5.0`, so conda paired it with pymc 6.4.x even though pymc 6.5.0 was already on the channel.
+
 ## Translations
 
 ### For translators
