@@ -19,6 +19,10 @@ load `mmm/multidimensional_model.nc` fail on the LFS pointer file.
 Runs notebooks with `pm.sample` replaced by a fast mock. Use for CI or quick
 local checks.
 
+The mock returns at most `MAX_POSTERIOR_DRAWS` (250) draws per chain and `pm.sample_prior_predictive` at most `MAX_PRIOR_DRAWS` (50), whatever the notebook asks for, so the CI runners do not run out of memory (#3582).
+Notebook code must therefore read draw counts from the data (`idata.posterior.sizes["draw"]`) instead of the sampler settings.
+See `injected.py`.
+
 ### All notebooks
 
 ```bash
@@ -52,8 +56,14 @@ python scripts/run_notebooks/runner.py --notebooks mmm --start-idx 2 --end-idx 5
 # Exclude directories
 python scripts/run_notebooks/runner.py --exclude-dirs mmm clv
 
-# Run in parallel
-python scripts/run_notebooks/runner.py --parallel
+# Run with bounded parallelism (e.g. 4 kernels, as in CI)
+python scripts/run_notebooks/runner.py --jobs 4
+
+# Run with one kernel per core
+python scripts/run_notebooks/runner.py --jobs -1
+
+# Record per-notebook and per-cell durations as JSON
+python scripts/run_notebooks/runner.py --jobs 4 --durations-file durations.json
 ```
 
 ### Listing a selection

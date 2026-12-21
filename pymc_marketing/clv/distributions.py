@@ -119,6 +119,19 @@ class ParetoNBD(PositiveContinuous):
         {(\beta +T)^{r+s+x}} \right]
         \end{aligned}
 
+    Notes
+    -----
+    Following the Fader, Hardie, Lee (2005) convention (also used by
+    ``lifetimes``), the logp is the joint density of (recency, frequency)
+    up to the data-dependent factor :math:`t_x^{x-1}/\Gamma(x)`: ``exp(logp)``
+    is proportional to that joint density, not equal to it. Integrating
+    ``exp(logp)`` over recency does not recover :math:`P(X = x)`; the
+    integrand needs the :math:`t^{x-1}/\Gamma(x)` factor. Inference is
+    unaffected because the factor is constant with respect to the
+    parameters, as are within-family ``elpd_diff`` comparisons. Absolute
+    log-likelihood and ELPD values are shifted by a data-dependent constant.
+
+
     ========  ===============================================
     Support   :math:`t_j >= 0` for :math:`j = 1, \dots, x`
     Mean      :math:`\mathbb{E}[X(t) | r, \alpha, s, \beta] = \frac{r\beta}{\alpha(s-1)}[1-(\frac{\beta}{\beta + t})^{s-1}]`
@@ -461,6 +474,19 @@ class BetaGeoNBD(PositiveContinuous):
     Mean      :math:`\mathbb{E}[X(n) | r, \alpha, a, b] = \frac{a+b-1}{a-1} \left[ 1 - \left(\frac{\alpha}{\alpha + T}\right)^r {}_2F_1\left(r,b;a+b-1;\frac{t}{\alpha + t}\right) \right]`
     ========  ===============================================
 
+    Notes
+    -----
+    Following the Fader, Hardie, Lee (2005) convention (also used by
+    ``lifetimes``), the logp is the joint density of (recency, frequency)
+    up to the data-dependent factor :math:`t_x^{x-1}/\Gamma(x)`: ``exp(logp)``
+    is proportional to that joint density, not equal to it. Integrating
+    ``exp(logp)`` over recency does not recover :math:`P(X = x)`; the
+    integrand needs the :math:`t^{x-1}/\Gamma(x)` factor. Inference is
+    unaffected because the factor is constant with respect to the
+    parameters, as are within-family ``elpd_diff`` comparisons. Absolute
+    log-likelihood and ELPD values are shifted by a data-dependent constant.
+
+
     References
     ----------
     .. [1] Fader, Peter S., Bruce G.S. Hardie, and Jen Shang (2010),
@@ -612,6 +638,19 @@ class ModifiedBetaGeoNBD(PositiveContinuous):
     Support   :math:`t_j >= 0` for :math:`j = 1, \dots,x`
     Mean      :math:`\mathbb{E}[X(n) | r, \alpha, a, b] = \frac{a+b-1}{a-1} \left[ 1 - \left(\frac{\alpha}{\alpha + T}\right)^r {}_2F_1\left(r,b;a+b-1;\frac{t}{\alpha + t}\right) \right]`
     ========  ===============================================
+
+    Notes
+    -----
+    Following the Fader, Hardie, Lee (2005) convention (also used by
+    ``lifetimes``), the logp is the joint density of (recency, frequency)
+    up to the data-dependent factor :math:`t_x^{x-1}/\Gamma(x)`: ``exp(logp)``
+    is proportional to that joint density, not equal to it. Integrating
+    ``exp(logp)`` over recency does not recover :math:`P(X = x)`; the
+    integrand needs the :math:`t^{x-1}/\Gamma(x)` factor. Inference is
+    unaffected because the factor is constant with respect to the
+    parameters, as are within-family ``elpd_diff`` comparisons. Absolute
+    log-likelihood and ELPD values are shifted by a data-dependent constant.
+
 
     References
     ----------

@@ -19,6 +19,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 from pytensor.tensor import TensorVariable
+from scipy.stats import nbinom
 
 from pymc_marketing.clv import (
     plot_cohorts,
@@ -28,6 +29,7 @@ from pymc_marketing.clv import (
     plot_frequency_recency_matrix,
     plot_probability_alive_matrix,
     plot_transaction_cohorts,
+    simultaneous_band,
 )
 from pymc_marketing.clv.plotting import _compact_count, _plot_expected_purchases_ecdf
 
@@ -223,6 +225,38 @@ def test_plot_expected_purchases_ppc_exceptions(fitted_model):
         )
 
     plt.close("all")
+
+
+def test_simultaneous_band_coverage():
+    # ECDFs of fresh uniform samples should fall wholly inside the band at about the nominal rate
+    rng = np.random.default_rng(0)
+    n, z = 100, np.linspace(0.02, 0.98, 49)
+    lower, upper = simultaneous_band(z, n, prob=0.9, n_simulations=2000, rng=rng)
+    ecdfs = np.stack(
+        [
+            np.searchsorted(np.sort(rng.uniform(size=n)), z, side="right") / n
+            for _ in range(4000)
+        ]
+    )
+    coverage = ((ecdfs >= lower) & (ecdfs <= upper)).all(axis=1).mean()
+    assert 0.87 < coverage < 0.93
+
+
+def test_simultaneous_band_contains_its_own_simulations():
+    # Integer counts make the simulated levels tie, so the quantile can land on one exactly; the band
+    # must still hold at least `prob` of the ECDFs it was simulated from (same seed, same draws).
+    n, z = 20, nbinom.cdf(np.arange(15), 2, 0.4)
+    lower, upper = simultaneous_band(
+        z, n, prob=0.95, n_simulations=500, rng=np.random.default_rng(1)
+    )
+    rng = np.random.default_rng(1)
+    ecdfs = np.stack(
+        [
+            np.searchsorted(np.sort(rng.uniform(size=n)), z, side="right") / n
+            for _ in range(500)
+        ]
+    )
+    assert ((ecdfs >= lower) & (ecdfs <= upper)).all(axis=1).mean() >= 0.95
 
 
 def test_plot_expected_purchases_ecdf_warns_on_small_ppc():

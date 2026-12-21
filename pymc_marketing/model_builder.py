@@ -432,8 +432,15 @@ class ModelIO:
         rebuilt via the pymc-extras deserializer.  Plain lists are converted
         back to tuples (for ``dims``) or numpy arrays (everything else) to undo
         the JSON round-trip.
+
+        The deserialized result is merged so thin refs of one coupled parent
+        share a single parent object (issue #3057), matching
+        ``deserialize_model_config``.
         """
-        from pymc_marketing.serialization import serialization
+        from pymc_marketing.serialization import (
+            _merge_shared_decompositions,
+            serialization,
+        )
 
         def _looks_like_prior_spec(value: Any) -> bool:
             return isinstance(value, dict) and (
@@ -471,7 +478,7 @@ class ModelIO:
                         d[key] = np.array(value)
             return d
 
-        return _format(model_config.copy())
+        return _merge_shared_decompositions(_format(model_config.copy()))
 
     @classmethod
     def attrs_to_init_kwargs(cls, attrs) -> dict[str, Any]:
@@ -803,13 +810,14 @@ class ModelFitter:
         if not hasattr(self, "model"):
             self.build_model()  # type: ignore[attr-defined]
 
-    def create_fit_data_group(self) -> xr.Dataset | None:
+    def create_fit_data_group(self) -> xr.Dataset | xr.DataTree | None:
         """Build the ``fit_data`` group stored alongside the posterior.
 
         Returns
         -------
-        xr.Dataset or None
-            The training data as a Dataset, or ``None`` to omit the group entirely.
+        xr.Dataset, xr.DataTree or None
+            The training data as a Dataset or DataTree, or ``None`` to omit
+            the group entirely.
 
         """
         data = _to_pandas(getattr(self, "data", None))
@@ -1575,7 +1583,7 @@ class RegressionModelBuilder(ModelBuilder):
     def _prepare_fit(self, data: Any = None) -> None:
         """No-op: :meth:`fit` builds the model from the X/y pair before delegating."""
 
-    def create_fit_data_group(self) -> xr.Dataset | None:
+    def create_fit_data_group(self) -> xr.Dataset | xr.DataTree | None:
         """Return the ``fit_data`` group built by :meth:`fit` from the X/y pair."""
         return getattr(self, "_fit_data_group", None)
 
