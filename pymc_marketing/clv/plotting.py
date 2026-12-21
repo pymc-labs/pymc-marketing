@@ -76,6 +76,8 @@ _MAX_LABEL_SCALE = 1.4
 # Labels slanted 30 degrees clear each other when the gap between neighbours, times
 # sin(30), covers a line of text: 2.4 font sizes. 3 leaves room between them.
 _SLANT_SPACING = 3.0
+# A figure the cohort plots create grows to at most this multiple of its default width.
+_MAX_WIDEN = 3.0
 
 
 def plot_customer_exposure(
@@ -262,13 +264,16 @@ def _cohorts_from_summary(data: IntoFrame, cohort_col: str | None) -> pd.DataFra
     larger *T* means an earlier acquisition.
     """
     frame = nw.from_native(data).lazy()
-    columns = frame.collect_schema().names()
+    schema = frame.collect_schema()
+    columns = schema.names()
     missing = [col for col in (Col.RECENCY, Col.T) if col not in columns]
     if missing:
         raise ValueError(
             f"Summary data must contain 'recency' and 'T' columns; missing {missing}. "
             "For a raw transaction log, use plot_transaction_cohorts instead."
         )
+    # One missing T would otherwise make T.max() NaN and merge every derived cohort.
+    frame = frame.drop_nulls([Col.RECENCY, Col.T])
 
     if cohort_col is None and Col.COHORT in columns:
         cohort_col = Col.COHORT
@@ -276,9 +281,15 @@ def _cohorts_from_summary(data: IntoFrame, cohort_col: str | None) -> pd.DataFra
         raise ValueError(f"'{cohort_col}' is not a column of the provided data.")
 
     if cohort_col is not None:
-        customers = frame.select(
-            nw.col(cohort_col).alias(Col.COHORT), Col.RECENCY, Col.T
-        )
+        cohort = nw.col(cohort_col)
+        # Dates as local clock time, as _prepare_transactions reads transactions;
+        # collecting would turn zoned times into UTC and move them across periods.
+        dtype = schema[cohort_col]
+        if isinstance(dtype, nw.Date):
+            cohort = cohort.cast(nw.Datetime)
+        elif isinstance(dtype, nw.Datetime) and dtype.time_zone is not None:
+            cohort = cohort.dt.replace_time_zone(None)
+        customers = frame.select(cohort.alias(Col.COHORT), Col.RECENCY, Col.T)
         return _count_customers(customers, [Col.COHORT, Col.RECENCY, Col.T])
 
     counts = _count_customers(frame, [Col.RECENCY, Col.T])
@@ -347,25 +358,41 @@ def _plot_retention(
     show_pct: bool,
     annot: bool | None,
     title: str | None,
-    xlabel: str,
+    xlabel: str | None,
     ylabel: str,
     ax: plt.Axes | None,
-    calendar: bool,
+    x_axis: str,
     **kwargs,
 ) -> plt.Axes:
-    """Draw a retention table, one row per cohort and ``column``, as a heatmap.
+    """Draw a retention table, one row per cohort and cohort age, as a heatmap.
 
-    With *calendar*, the period labels along the x axis are slanted so they do not run
-    together.
+    With ``x_axis='calendar'`` the cohorts must be periods; columns then run over every
+    period from the first to the last, with labels slanted so they do not run together.
     """
-    pivot = table.pivot(index=Col.COHORT, columns="column", values="value")
-    pivot = pivot.sort_index()[sorted(pivot.columns)]
+    calendar = x_axis == "calendar"
+    if calendar:
+        column = table[Col.COHORT] + table["cohort_age"]
+        default_xlabel = "Time Period"
+    else:
+        column = table["cohort_age"]
+        default_xlabel = "Cohort Age"
+    pivot = table.assign(column=column).pivot(
+        index=Col.COHORT, columns="column", values="value"
+    )
+    pivot = pivot.sort_index().sort_index(axis=1)
+    if calendar:
+        # Periods no cohort reached still get a column, so the axis has no silent gaps.
+        pivot = pivot.reindex(
+            columns=pd.period_range(pivot.columns.min(), pivot.columns.max())
+        )
     # Text labels: seaborn reads Period rows through the deprecated PeriodIndex.values,
     # and prints datetimes to the nanosecond.
     pivot.index = pivot.index.astype(str)
+    pivot.columns = pivot.columns.astype(str)
 
+    small = pivot.size <= _MAX_ANNOT_CELLS
     if annot is None:
-        annot = pivot.size <= _MAX_ANNOT_CELLS
+        annot = small
 
     fmt = kwargs.pop("fmt", None)
     if show_pct:
@@ -394,10 +421,16 @@ def _plot_retention(
         _, ax = plt.subplots()
 
     kwargs.setdefault("cmap", "viridis_r")
-    kwargs.setdefault("square", True)
-    kwargs.setdefault("linewidths", 0.2)
-    kwargs.setdefault("linecolor", "black")
-    kwargs.setdefault("cbar_kws", {"format": cbar_format})
+    # Square, outlined cells suit small tables; on hundreds of daily columns they squash
+    # the chart into a strip and the grid lines cover the cells.
+    kwargs.setdefault("square", small)
+    if small:
+        kwargs.setdefault("linewidths", 0.2)
+        kwargs.setdefault("linecolor", "black")
+    # Whole-number ticks, so a narrow range does not print rounded repeats.
+    kwargs.setdefault(
+        "cbar_kws", {"format": cbar_format, "ticks": mtick.MaxNLocator(integer=True)}
+    )
 
     sns.heatmap(
         pivot,
@@ -423,6 +456,10 @@ def _plot_retention(
         return min(cell_width / cell_ems, 0.6 * cell_height)
 
     default_size = plt.rcParams["font.size"]
+    # Square cells stop growing once they fill the axes' height; widening past that only
+    # adds blank space, so it is capped there and at _MAX_WIDEN overall.
+    fig_height = ax.figure.get_size_inches()[1]
+    max_cell = ax.get_position(original=True).height * fig_height * 72 / pivot.shape[0]
     if owns_figure:
         # Widen a figure this function made until the cell labels reach the default
         # font size and, on a calendar, the slanted period labels clear each other.
@@ -432,6 +469,9 @@ def _plot_retention(
             scale = max(
                 scale, _SLANT_SPACING * ticks[0].get_fontsize() / cell_size()[0]
             )
+        scale = min(scale, _MAX_WIDEN)
+        if kwargs["square"]:
+            scale = min(scale, max_cell / cell_size()[0])
         if scale > 1:
             fig_width, fig_height = ax.figure.get_size_inches()
             ax.figure.set_size_inches(fig_width * scale, fig_height)
@@ -447,7 +487,7 @@ def _plot_retention(
         plt.setp(ax.get_xticklabels(), rotation=30, ha="right", rotation_mode="anchor")
     ax.set(
         title=default_title if title is None else title,
-        xlabel=xlabel,
+        xlabel=default_xlabel if xlabel is None else xlabel,
         ylabel=ylabel,
     )
 
@@ -460,6 +500,7 @@ def plot_cohorts(
     cohort_col: str | None = None,
     x_axis: Literal["cohort_age", "calendar"] = "cohort_age",
     time_unit: str = "day",
+    week_start: str | None = None,
     show_pct: bool = False,
     annot: bool | None = None,
     title: str | None = None,
@@ -504,6 +545,9 @@ def plot_cohorts(
     time_unit : {"day", "week", "month", "quarter", "year"}, optional
         Calendar period that *recency* and *T* count in, used by ``x_axis='calendar'``.
         Default: ``"day"``.
+    week_start : str, optional
+        First day of the week for weekly periods, e.g. ``"sunday"``. Default
+        ``"monday"``.
     show_pct : bool, optional
         Default: *False*. Show retention as a percentage of the cohort's starting size rather
         than as customer counts. Counts from 10,000 up are shortened, as in 118k or 2.0M.
@@ -545,7 +589,7 @@ def plot_cohorts(
     """
     if x_axis not in ("cohort_age", "calendar"):
         raise ValueError("'x_axis' must be one of 'cohort_age' or 'calendar'.")
-    freq = _period_freq(_resolve_time_spec(None, time_unit, None))
+    freq = _period_freq(_resolve_time_spec(None, time_unit, week_start))
 
     customers = _cohorts_from_summary(data, cohort_col)
     if x_axis == "calendar":
@@ -559,22 +603,15 @@ def plot_cohorts(
         customers[Col.COHORT] = customers[Col.COHORT].dt.to_period(freq)
     table = _cohort_retention_table(customers, show_pct)
 
-    if x_axis == "calendar":
-        column = (table[Col.COHORT] + table["cohort_age"]).astype(str)
-        default_xlabel = "Time Period"
-    else:
-        column = table["cohort_age"]
-        default_xlabel = "Cohort Age"
-
     return _plot_retention(
-        table.assign(column=column),
+        table,
         show_pct=show_pct,
         annot=annot,
         title=title,
-        xlabel=default_xlabel if xlabel is None else xlabel,
-        calendar=x_axis == "calendar",
+        xlabel=xlabel,
         ylabel=ylabel,
         ax=ax,
+        x_axis=x_axis,
         **kwargs,
     )
 
@@ -672,27 +709,20 @@ def plot_transaction_cohorts(
         transactions, customer_id_col, datetime_col, spec, show_pct
     )
 
-    if x_axis == "calendar":
-        column = table["period"].astype(str)
-        default_xlabel = "Time Period"
-    else:
-        column = table["cohort_age"]
-        default_xlabel = "Cohort Age"
-
     # Age 0 holds the whole cohort; scaling colours to later ages keeps them apart.
     vmax = table.loc[table["cohort_age"] > 0, "value"].max()
     if vmax > 0:
         kwargs.setdefault("vmax", vmax)
 
     return _plot_retention(
-        table.assign(column=column),
+        table,
         show_pct=show_pct,
         annot=annot,
         title=title,
-        xlabel=default_xlabel if xlabel is None else xlabel,
-        calendar=x_axis == "calendar",
+        xlabel=xlabel,
         ylabel=ylabel,
         ax=ax,
+        x_axis=x_axis,
         **kwargs,
     )
 

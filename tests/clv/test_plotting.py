@@ -697,10 +697,9 @@ def test_plot_transaction_cohorts_week_start() -> None:
     plt.close("all")
 
 
-def test_plot_cohorts_summary_data_polars(sbg_cohort_data) -> None:
-    pl = pytest.importorskip("polars")
+def test_plot_cohorts_summary_data_backends_agree(sbg_cohort_data, to_backend) -> None:
     expected = plot_cohorts(sbg_cohort_data, show_pct=True)
-    result = plot_cohorts(pl.from_pandas(sbg_cohort_data), show_pct=True)
+    result = plot_cohorts(to_backend(sbg_cohort_data), show_pct=True)
 
     np.testing.assert_array_equal(
         result.collections[0].get_array(), expected.collections[0].get_array()
@@ -741,12 +740,6 @@ def test_plot_cohorts_with_ax(sbg_cohort_data) -> None:
     assert ax.get_title() == "Custom"
     assert ax.get_ylabel() == "Segment"
 
-    plt.close("all")
-
-
-def test_plot_cohorts_square_cells_by_default(sbg_cohort_data) -> None:
-    assert plot_cohorts(sbg_cohort_data).get_aspect() == 1.0
-    assert plot_cohorts(sbg_cohort_data, square=False).get_aspect() == "auto"
     plt.close("all")
 
 
@@ -909,3 +902,86 @@ def test_plot_transaction_cohorts_invalid_arguments(cdnow_trans, kwargs, match) 
 def test_plot_cohorts_requires_summary_columns() -> None:
     with pytest.raises(ValueError, match=r"missing \['recency', 'T'\]"):
         plot_cohorts(pd.DataFrame({"customer_id": [1, 2]}))
+
+
+def _calendar_cohorts(cohort) -> pd.DataFrame:
+    return pd.DataFrame(
+        {"cohort": cohort, "recency": [2] * len(cohort), "T": [2] * len(cohort)}
+    )
+
+
+def test_plot_cohorts_calendar_keeps_local_dates(to_backend) -> None:
+    if to_backend.backend_name == "duckdb":
+        pytest.skip(
+            "DuckDB keeps the time zone in the connection, not the column: "
+            "wall-clock periods follow the session zone rather than Europe/Berlin"
+        )
+    # Midnight in Berlin is still January in UTC; the cohort is February.
+    zoned = pd.to_datetime(["2025-02-01 00:00"]).tz_localize("Europe/Berlin")
+    dated = pd.Series(zoned.date, dtype="date32[pyarrow]")
+    for cohort in (zoned, dated):
+        ax = plot_cohorts(
+            to_backend(_calendar_cohorts(cohort)), x_axis="calendar", time_unit="month"
+        )
+        assert [text.get_text() for text in ax.get_yticklabels()] == ["2025-02"]
+        plt.close("all")
+
+
+def test_plot_cohorts_calendar_fills_skipped_periods() -> None:
+    data = _calendar_cohorts(pd.to_datetime(["2025-01-01", "2025-04-01"]))
+
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="month")
+
+    assert [text.get_text() for text in ax.get_xticklabels()] == [
+        "2025-01",
+        "2025-02",
+        "2025-03",
+        "2025-04",
+        "2025-05",
+    ]
+    plt.close("all")
+
+
+def test_plot_cohorts_calendar_week_start() -> None:
+    data = _calendar_cohorts(pd.to_datetime(["2025-01-05"]))
+
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="week", week_start="sunday")
+
+    assert ax.get_yticklabels()[0].get_text() == "2025-01-05/2025-01-11"
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_large_tables_fill_the_axes(cdnow_trans) -> None:
+    ax = plot_transaction_cohorts(cdnow_trans, "id", "date")
+
+    # hundreds of daily columns: no square strip, no grid lines over the cells
+    assert ax.get_aspect() == "auto"
+    assert ax.collections[0].get_linewidths()[0] == 0
+    ticks = ax.collections[0].colorbar.get_ticks()
+    np.testing.assert_array_equal(ticks, np.round(ticks))
+    plt.close("all")
+
+
+def test_plot_cohorts_tall_table_is_not_widened() -> None:
+    data = pd.DataFrame(
+        {
+            "cohort": np.repeat([f"segment {i:02d}" for i in range(20)], 2),
+            "recency": [1, 5] * 20,
+            "T": [5] * 40,
+        }
+    )
+
+    ax = plot_cohorts(data)
+
+    # square cells are already as tall as the axes allow, so a wider figure adds nothing
+    assert ax.figure.get_size_inches()[0] == plt.rcParams["figure.figsize"][0]
+    plt.close("all")
+
+
+def test_plot_cohorts_ignores_missing_T() -> None:
+    data = pd.DataFrame({"recency": [1, 0, 1], "T": [3, 2, np.nan]})
+
+    ax = plot_cohorts(data)
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == ["0", "1"]
+    plt.close("all")

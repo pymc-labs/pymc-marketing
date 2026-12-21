@@ -69,7 +69,8 @@ def test_resolve_time_spec_week_start_offsets():
 @pytest.mark.parametrize(
     "granularity, time_unit, week_start, match",
     [
-        ("day", "day", "monday", "week_start only applies to weekly"),
+        ("day", "week", "monday", r"pass granularity='week'"),
+        (None, "day", "monday", r"pass time_unit='week'"),
         ("week", "week", "someday", "Unsupported week_start"),
         ("day", "D", None, "Unsupported time_unit"),
         ("day", "weeks", None, "Unsupported time_unit"),

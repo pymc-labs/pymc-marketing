@@ -212,9 +212,10 @@ def _resolve_time_spec(
     offset = 0
     if week_start is not None:
         if unit != "week":
+            fix = "time_unit='week'" if granularity is None else "granularity='week'"
             raise ValueError(
-                "week_start only applies to weekly periods; drop week_start or "
-                "count in weeks."
+                f"week_start only applies to weekly periods; pass {fix} or drop "
+                "week_start."
             )
         if not isinstance(week_start, str) or week_start.lower() not in WEEKDAYS:
             raise ValueError(
