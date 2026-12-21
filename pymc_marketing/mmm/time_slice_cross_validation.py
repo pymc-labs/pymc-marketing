@@ -900,6 +900,13 @@ class TimeSliceCrossValidator:
         predictive-draw array per fold to the memory noted in the class
         docstring.
 
+        Historical contribution factors depend on the training period, its
+        observed cells and, for shares, its total observed outcome.
+        Reusing full-period factors in an earlier fold can leak future outcomes,
+        and rebuilding the model for a fold drops the factor terms. To use
+        contribution factors in cross-validation, build a fresh MMM for each
+        fold and add beliefs for its training period before fitting.
+
         Examples
         --------
         Using a YAML configuration:
@@ -948,7 +955,9 @@ class TimeSliceCrossValidator:
         """
         if isinstance(mmm, MMM) and mmm._contribution_factors.specs:
             raise ValueError(
-                "Models carrying contribution factors do not support time-slice cross-validation."
+                "Models carrying contribution factors do not support time-slice cross-validation. "
+                "Reusing a full-period factor can leak future outcomes. "
+                "Build a fresh MMM per fold and add factors for its training period before fitting."
             )
         if lift_test_likelihood is not None and df_lift_test is None:
             raise ValueError("`lift_test_likelihood` requires `df_lift_test`.")

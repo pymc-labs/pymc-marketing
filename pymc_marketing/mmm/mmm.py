@@ -3324,7 +3324,9 @@ class MMM(RegressionModelBuilder):
                 "Add contribution factors before fitting; the existing posterior would be stale. "
                 "Use a fresh MMM to add factors after a fit."
             )
-        self._contribution_factors.add(self, name, channels, quantity, density)
+        self._contribution_factors.add_contribution_factor(
+            self, name, channels, quantity, density
+        )
         return self
 
     def sample_effective_prior(

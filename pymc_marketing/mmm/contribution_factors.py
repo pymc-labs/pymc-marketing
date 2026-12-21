@@ -172,10 +172,14 @@ class ContributionFactorState:
             "Fit on the original data or build a fresh MMM and add new factors."
         )
 
+    def _factor_potential_names(self) -> set[str]:
+        """Return the Potential names registered by these factors."""
+        return {contribution_factor_name(spec["name"]) for spec in self.specs}
+
     @contextmanager
     def predicting(self, mmm: MMM) -> Iterator[None]:
         """Hide only PyMC's redundant warning for classified contribution factors."""
-        expected = {contribution_factor_name(spec["name"]) for spec in self.specs}
+        expected = self._factor_potential_names()
         only_factors = (
             bool(expected) and {v.name for v in mmm.model.potentials} == expected
         )
@@ -246,7 +250,7 @@ class ContributionFactorState:
                     f"contribution node {name!r} was not found"
                 )
 
-    def add(
+    def add_contribution_factor(
         self,
         mmm: MMM,
         name: str,
@@ -411,25 +415,50 @@ class ContributionFactorState:
             density = serialization.deserialize_model_config({"density": density_spec})[
                 "density"
             ]
-            mmm._contribution_factors.add(
+            mmm._contribution_factors.add_contribution_factor(
                 mmm, spec["name"], spec["channels"], spec["quantity"], density
             )
 
     def sample(self, mmm: MMM, *, prior_predictive: bool, **kwargs: Any) -> xr.DataTree:
-        """Construct an isolated historical sampling model, without observations."""
-        config = {**mmm.sampler_config, **kwargs}
+        """Sample the historical effective prior and optionally simulate sales."""
+        config = self._sampling_config(mmm, kwargs)
+        self._validate_sampling_model(mmm.model)
+        frozen = self._frozen_historical_model(mmm)
+        predictive_parameters = (
+            self._predictive_parameters(frozen, mmm.output_var, config)
+            if prior_predictive
+            else None
+        )
+        with self._without_sales_likelihood(frozen, mmm.output_var):
+            result = pm.sample(**config)
+        if predictive_parameters is not None:
+            result["prior_predictive"] = self._sample_prior_predictive(
+                mmm, frozen, result, predictive_parameters, config
+            )
+        return self._package_prior_result(result)
+
+    @staticmethod
+    def _sampling_config(mmm: MMM, overrides: dict[str, Any]) -> dict[str, Any]:
+        """Merge sampler settings and check the model and output options."""
+        config = {**mmm.sampler_config, **overrides}
         if "model" in config or config.get("return_inferencedata") is False:
             raise ValueError(
                 "sample_effective_prior controls its model and requires inference-data output"
             )
-        expected = {contribution_factor_name(spec["name"]) for spec in self.specs}
-        if {v.name for v in mmm.model.potentials} != expected or len(
-            mmm.model.observed_RVs
+        return config
+
+    def _validate_sampling_model(self, model: pm.Model) -> None:
+        """Check that only the expected Potentials and likelihood are present."""
+        if {v.name for v in model.potentials} != self._factor_potential_names() or len(
+            model.observed_RVs
         ) != 1:
             raise ValueError(
                 "Effective-prior sampling requires only contribution factors "
                 "and the sales likelihood; additional likelihoods/Potentials are unsupported"
             )
+
+    def _frozen_historical_model(self, mmm: MMM) -> pm.Model:
+        """Clone the model and fix its mutable inputs at training values."""
         # Reset standard MMM inputs on a clone. User-added RVs, Data, and
         # Deterministics remain intact; fitted results and configuration are shared
         # read-only, with no rebuild or deep copy of the MMM needed.
@@ -443,49 +472,69 @@ class ContributionFactorState:
         if mmm.time_varying_intercept or mmm.time_varying_media:
             fixed_inputs[Var.TIME_INDEX] = mmm._time_index.to_numpy()
         pm.set_data({**fixed_inputs, **self.inputs}, model=sampling_copy)
-        frozen = freeze_dims_and_data(sampling_copy)
-        output = frozen[mmm.output_var]
-        if prior_predictive:
-            dependencies = set(ancestors([output]))
-            predictive_parameters = [
-                rv.name for rv in frozen.free_RVs if rv in dependencies
-            ]
-            if (var_names := config.get("var_names")) is not None:
-                missing = set(predictive_parameters).difference(var_names)
-                if missing:
-                    raise ValueError(
-                        "Effective prior predictive sampling requires draws for "
-                        f"{sorted(missing)}. Include them in var_names or set "
-                        "prior_predictive=False."
-                    )
+        return freeze_dims_and_data(sampling_copy)
+
+    @staticmethod
+    def _predictive_parameters(
+        model: pm.Model, output_var: str, config: dict[str, Any]
+    ) -> list[str]:
+        """Find the likelihood parameters and check that sampling will include them."""
+        dependencies = set(ancestors([model[output_var]]))
+        predictive_parameters = [rv.name for rv in model.free_RVs if rv in dependencies]
+        if (var_names := config.get("var_names")) is not None:
+            missing = set(predictive_parameters).difference(var_names)
+            if missing:
+                raise ValueError(
+                    "Effective prior predictive sampling requires draws for "
+                    f"{sorted(missing)}. Include them in var_names or set "
+                    "prior_predictive=False."
+                )
+        return predictive_parameters
+
+    @staticmethod
+    def _without_sales_likelihood(model: pm.Model, output_var: str) -> pm.Model:
+        """Replace the sales observation with a constant on the historical grid."""
+        output = model[output_var]
         fixed = output.type.constant_type(
             type=output.type,
             data=np.zeros(
-                tuple(len(frozen.coords[d]) for d in output.dims), dtype=output.dtype
+                tuple(len(model.coords[d]) for d in output.dims), dtype=output.dtype
             ),
         )
         sampling_model = pm.do(
-            frozen, {mmm.output_var: fixed}, make_interventions_shared=False
+            model, {output_var: fixed}, make_interventions_shared=False
         )
         if sampling_model.observed_RVs:
             raise ValueError(
                 "Effective-prior sampling must not retain observed likelihoods"
             )
-        with sampling_model:
-            result = pm.sample(**config)
-        if prior_predictive:
-            # All free RVs in the likelihood graph must come from the MCMC trace.
-            # Draw new observation noise from the frozen historical likelihood.
-            with self.predicting(mmm):
-                predictive = pm.sample_posterior_predictive(
-                    result,
-                    model=frozen,
-                    sample_vars=[mmm.output_var],
-                    freeze_vars=predictive_parameters,
-                    random_seed=get_random_generator(config.get("random_seed")),
-                    progressbar=config.get("progressbar", True),
-                ).posterior_predictive.dataset
-            result["prior_predictive"] = predictive * mmm.scalers[DatasetVar.TARGET]
+        return sampling_model
+
+    def _sample_prior_predictive(
+        self,
+        mmm: MMM,
+        model: pm.Model,
+        result: xr.DataTree,
+        predictive_parameters: list[str],
+        config: dict[str, Any],
+    ) -> xr.Dataset:
+        """Simulate sales from the frozen likelihood and return original units."""
+        # All free RVs in the likelihood graph must come from the MCMC trace.
+        # Draw new observation noise from the frozen historical likelihood.
+        with self.predicting(mmm):
+            predictive = pm.sample_posterior_predictive(
+                result,
+                model=model,
+                sample_vars=[mmm.output_var],
+                freeze_vars=predictive_parameters,
+                random_seed=get_random_generator(config.get("random_seed")),
+                progressbar=config.get("progressbar", True),
+            ).posterior_predictive.dataset
+        return predictive * mmm.scalers[DatasetVar.TARGET]
+
+    @staticmethod
+    def _package_prior_result(result: xr.DataTree) -> xr.DataTree:
+        """Label MCMC draws and diagnostics as effective-prior groups."""
         result["prior"] = result.posterior.dataset
         result = result.drop_nodes("posterior")
         if "sample_stats" in result:
