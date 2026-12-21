@@ -1257,6 +1257,21 @@ def test_idata_logged_after_a_complete_upload(small_idata, tmp_path, artifact) -
     assert not idata_logged(run_id, artifact=other)
 
 
+def test_idata_logged_unknown_run_raises() -> None:
+    with pytest.raises(mlflow.exceptions.MlflowException) as exc_info:
+        idata_logged("0" * 32)
+
+    assert exc_info.value.error_code == "RESOURCE_DOES_NOT_EXIST"
+
+
+def test_idata_logged_rejects_artifacts_that_are_not_plain_names() -> None:
+    with mlflow.start_run() as run:
+        pass
+
+    with pytest.raises(ValueError, match="plain name at the root of the run"):
+        idata_logged(run.info.run_id, artifact="artifacts/idata.zarr")
+
+
 @pytest.mark.parametrize("idata_format", ["netcdf", "zarr"], indirect=True)
 def test_an_autologged_fit_reports_idata_logged(idata_format, fitted_mmm_run) -> None:
     _, run_id = fitted_mmm_run

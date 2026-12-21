@@ -1412,14 +1412,22 @@ def idata_logged(run_id: str, artifact: str | None = None) -> bool:
         DataTree returned by the fit.
     artifact : str or Path, optional
         When given, also require the logged artifact name to match, as in
-        ``idata_logged(run_id, artifact="idata.zarr")``.
+        ``idata_logged(run_id, artifact="idata.zarr")``. Like
+        :func:`load_mmm_from_run`, this must be a plain name at the root of
+        the run, not a local path; a value with directory components or a
+        trailing slash raises ``ValueError``.
 
-    Returns
-    -------
-    bool
-        ``True`` when the upload finished. ``False`` when the run holds no
-        such tag: the upload failed, or no inference data was logged through
-        ``log_inference_data`` (older releases, or a run without ``autolog``).
+    Notes
+    -----
+    The tag is single-valued, so a second ``log_inference_data`` call in the
+    same run overwrites it and only the last upload is reported; the tag
+    value is ``save_file.name``. It is a completion signal, not an integrity
+    guarantee: a client with write access to the run can set tags.
+
+    Raises
+    ------
+    mlflow.exceptions.MlflowException
+        If the run does not exist or is inaccessible.
 
     Examples
     --------
@@ -1442,6 +1450,17 @@ def idata_logged(run_id: str, artifact: str | None = None) -> bool:
         if pymc_marketing.mlflow.idata_logged(run_id, artifact="idata.zarr"):
             mmm = pymc_marketing.mlflow.load_mmm_from_run(run_id)
     """
+    if artifact is not None and (
+        str(artifact) in ("", ".", "..") or Path(artifact).name != str(artifact)
+    ):
+        # Same check as load_mmm_from_run: the tag lookup assumes a plain name,
+        # and a path-looking value would silently never match the tag.
+        raise ValueError(
+            "artifact must be a plain name at the root of the run, "
+            f"such as 'idata.nc'; got {artifact!r}. For an artifact in a subdirectory, "
+            "download it with mlflow.artifacts.download_artifacts and inspect the "
+            "run's tags directly."
+        )
     tags = mlflow.tracking.MlflowClient().get_run(run_id).data.tags
     logged = tags.get(IDATA_LOGGED_TAG)
     if logged is None:
@@ -2001,6 +2020,8 @@ def autolog(
     during autologging". If the error happens before the fit, nothing from
     that fit is logged. The fit itself still runs and its return value is
     unchanged. ``silent=True`` suppresses that warning too.
+    See :func:`idata_logged` for how to tell whether the inference-data
+    upload of a fit finished.
 
     Calling ``autolog`` again replaces its earlier patches instead of stacking
     them, so the last call decides what is logged, and ``autolog(disable=True)``
