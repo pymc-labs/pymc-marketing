@@ -4915,8 +4915,10 @@ class MMM(RegressionModelBuilder):
                 * `delta_y`: change in y axis value of the lift test.
                 * `sigma`: standard deviation of the lift test.
 
-            ``x`` and ``delta_x`` are in original spend units, ``delta_y`` and
-            ``sigma`` in original target units.
+            ``x`` and ``delta_x`` are in the units of the channel data, which
+            are delivery units and not spend for a channel converted by
+            ``cost_per_unit``; ``delta_y`` and ``sigma`` are in original
+            target units.
 
             The optional ``date`` column is used for time-varying media.
             Other columns are ignored when saving calibration metadata.
@@ -4930,8 +4932,8 @@ class MMM(RegressionModelBuilder):
                 * exactly one of `delta_x` and `counterfactual_spend_factor`,
                   which give the counterfactual spend, the spend the test is
                   compared with. `delta_x` is the model's spend minus the
-                  counterfactual spend in each period of the window, in
-                  original spend units: what a scale-up test added per
+                  counterfactual spend in each period of the window, in the
+                  units of the channel data: what a scale-up test added per
                   period, or minus the planned spend per period for a go-dark
                   test, whose window has no spend in the model's data.
                   `counterfactual_spend_factor` multiplies the model's spend
@@ -5560,7 +5562,7 @@ class MMM(RegressionModelBuilder):
         Every node between the channel data and ``mu`` is recomputed, so a
         change in spend moves the direct path and every ``mu_effect`` that
         reads spend, with their carryover; nothing else is copied. *spend* is
-        in original spend units. Build it by indexing the channel data
+        in the units of the channel data. Build it by indexing the channel data
         (``channel_data.isel(...).set(...)``) and not from an array of its
         shape, so that the graph still evaluates when the data is replaced by
         other dates, as in a prediction.

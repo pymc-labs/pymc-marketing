@@ -583,14 +583,16 @@ class TimeSliceCrossValidator:
 
             train_end = pd.to_datetime(X_train[self.date_column]).max()
             lift_dates = pd.to_datetime(df_lift_test[lift_test_date_column])
-            if (
-                lift_test_date_column == Calibration.MEASUREMENT_END
-                and Calibration.END_DATE in df_lift_test.columns
+            if {Calibration.START_DATE, Calibration.END_DATE} <= set(
+                df_lift_test.columns
             ):
-                # A test without a measurement_end is measured to its end_date.
-                lift_dates = lift_dates.fillna(
-                    pd.to_datetime(df_lift_test[Calibration.END_DATE])
-                )
+                # A window test needs every date it is measured over in the fold:
+                # to its measurement_end, or its end_date when that is empty.
+                end_date = pd.to_datetime(df_lift_test[Calibration.END_DATE])
+                measured_end = pd.to_datetime(
+                    df_lift_test.get(Calibration.MEASUREMENT_END, end_date)
+                ).fillna(end_date)
+                lift_dates = pd.concat([lift_dates, measured_end], axis=1).max(axis=1)
             fold_lift_df = df_lift_test.loc[lift_dates <= train_end].copy()
 
             if fold_lift_df.empty:
@@ -897,11 +899,11 @@ class TimeSliceCrossValidator:
             ``x``/``delta_x`` table with a test on a channel whose spend a
             ``mu_effect`` reads; the first fold that falls back warns, and the
             later folds take the same path. Lift tests with different
-            ``paths`` raise. A table of test windows (``start_date``, ...) is
-            filtered by ``lift_test_date_column`` like any other; pass its
-            ``measurement_end`` (or ``end_date``) so a test enters a fold only
-            when its window lies in the fold's training dates. A row with an
-            empty ``measurement_end`` is filtered by its ``end_date``.
+            ``paths`` raise. A test in a table of test windows (``start_date``,
+            ...) also waits for the dates it is measured over: it enters a
+            fold only when its ``measurement_end``, or its ``end_date`` when
+            that is empty, is in the fold's training dates, whatever column
+            ``lift_test_date_column`` names.
         lift_test_central_tendency : {"median", "mean"}, optional
             ``central_tendency`` passed to ``MMM.add_lift_test_measurements``
             for every fold; it only matters for a table of test windows.

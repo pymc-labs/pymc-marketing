@@ -1070,8 +1070,12 @@ def test_run_rejects_log_link_lift_before_first_fold():
         cv.run(X, y, mmm=template, df_lift_test=pd.DataFrame({"date": dates}))
 
 
-def test_run_keeps_window_lift_tests_without_a_measurement_end():
-    """A test without a ``measurement_end`` is measured to its ``end_date``."""
+@pytest.mark.parametrize("date_column", ["measurement_end", "end_date", "start_date"])
+def test_run_filters_window_lift_tests_by_their_measured_dates(date_column):
+    """A window test enters a fold once its measured dates are in it.
+
+    Without a ``measurement_end`` it is measured to its ``end_date``.
+    """
     dates = pd.date_range("2025-01-01", periods=4, freq="D")
     X = pd.DataFrame({"date": dates, "geo": ["g1"] * len(dates)})
     y = pd.Series(np.arange(len(dates)))
@@ -1096,7 +1100,7 @@ def test_run_keeps_window_lift_tests_without_a_measurement_end():
         y,
         mmm=_RecordingFoldModel(),
         df_lift_test=df_lift_test,
-        lift_test_date_column="measurement_end",
+        lift_test_date_column=date_column,
     )
     rows_used = [
         int(
@@ -1107,7 +1111,8 @@ def test_run_keeps_window_lift_tests_without_a_measurement_end():
         )
         for result in cv._cv_results
     ]
-    # The second test enters with the fold that holds its end_date.
+    # The second test enters with the fold that holds its end_date, the third
+    # with the one that holds its measurement_end.
     assert rows_used == [1, 2, 3]
 
 
