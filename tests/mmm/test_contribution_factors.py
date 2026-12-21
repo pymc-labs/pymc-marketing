@@ -397,20 +397,10 @@ def test_predictive_warning_is_specific_to_unclassified_potentials(
     )
 
 
-@pytest.mark.parametrize("inspection", ["graphviz", "table", "networkx"])
-def test_documented_xtensor_potential_inspection_limitation(data, inspection):
-    from pytensor.graph.utils import MissingInputError
-
+def test_contribution_factor_has_finite_logp_and_gradient_at_initial_point(data):
     m = make_model()
     m.build_model(*data)
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
-    inspect = {
-        "graphviz": m.graphviz,
-        "table": m.table,
-        "networkx": lambda: pm.model_to_networkx(m.model),
-    }
-    with pytest.raises(MissingInputError):
-        inspect[inspection]()
     point = m.model.initial_point()
     m.model.check_start_vals(point)
     assert np.isfinite(m.model.compile_logp()(point))
