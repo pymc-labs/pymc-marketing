@@ -199,22 +199,14 @@ def test_effective_prior_rejects_additional_calibration_terms(data, extra_term):
     assert m.idata is None
 
 
-@pytest.mark.parametrize(
-    "prior",
-    [
-        Prior("Normal"),
-        Prior("LogNormal", mu=-1, sigma=0.5),
-        Prior("HalfNormal", sigma=0.5),
-    ],
-)
-def test_effective_prior_returns_prior_sampling_diagnostics(data, monkeypatch, prior):
+def test_effective_prior_returns_prior_sampling_diagnostics(data, monkeypatch):
     from pymc.sampling.mcmc import sample
 
     # Other tests use a module-scoped mock; this contract needs actual MCMC stats.
     monkeypatch.setattr(pm, "sample", sample)
     m = make_model()
     m.build_model(*data)
-    m.add_contribution_factor("belief", ["search"], "share", prior)
+    m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
     # A short real chain checks the sampling result contract, not convergence.
     result = m.sample_effective_prior(
         draws=8,

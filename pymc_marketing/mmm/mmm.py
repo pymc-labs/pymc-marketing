@@ -995,8 +995,6 @@ class MMM(RegressionModelBuilder):
             )
 
         """
-        if self._contribution_factors.specs:
-            raise ValueError("Configure MuEffects before adding contribution factors")
         self.mu_effects.append(mu_effect)
         return self
 
@@ -2311,9 +2309,6 @@ class MMM(RegressionModelBuilder):
             target_column=self.target_column,
         )
         self.xarray_dataset = self._reindex_custom_dims(self.xarray_dataset)
-        self.xarray_dataset = self._contribution_factors.align_reference_order(
-            self.xarray_dataset
-        )
         # Keep the original observed-cell mask before the likelihood's zero-fill.
         self._contribution_factors.mask = cast(
             xr.DataArray, np.isfinite(self.xarray_dataset[DatasetVar.TARGET])
@@ -2829,6 +2824,8 @@ class MMM(RegressionModelBuilder):
             If the model carries cost-per-target calibration and ``X`` has dates
             or dimension labels other than those the model was built with; the
             built model is reused, and its calibration spend covers only those.
+            If the model carries contribution factors and the supplied training
+            cells differ from those the model was built with.
 
         Notes
         -----
@@ -2942,6 +2939,8 @@ class MMM(RegressionModelBuilder):
 
         Notes
         -----
+        Explicitly rebuilding the model clears any contribution factors.
+
         Sets the following attributes on the instance:
 
         - ``model``: a :class:`pymc.Model` containing all defined stochastic
@@ -2982,20 +2981,11 @@ class MMM(RegressionModelBuilder):
             )
 
         """
-        with self._contribution_factors.rebuilding(self, X, y) as working:
-            working._build_graph(X, y)
-
-    def _build_graph(
-        self,
-        X: pd.DataFrame | xr.Dataset | xr.DataArray,
-        y: pd.Series | pd.DataFrame | xr.DataArray | np.ndarray | None,
-    ) -> None:
-        """Construct the standard MMM graph from its input data."""
-        # A rebuild replaces the graph every compiled incrementality evaluator uses.
+        # Rebuilding replaces the graph used by compiled incrementality evaluators.
         self._clear_incrementality_evaluator_cache()
-        # Calibration rows belong to a particular graph. A rebuild creates a
-        # fresh graph, so callers must re-add any lift tests they want to use.
+        # A fresh graph needs new calibration rows and contribution factors.
         self._lift_test_calibrations = []
+        self._contribution_factors = ContributionFactorState()
         self._cost_per_target_calibrations = []
         self._cost_per_target_spend = {}
         self._generate_and_preprocess_model_data(
@@ -3259,6 +3249,8 @@ class MMM(RegressionModelBuilder):
                 xdist=True,
             )
 
+        self._contribution_factors.capture_inputs(self)
+
     def add_contribution_factor(
         self,
         name: str,
@@ -3278,12 +3270,9 @@ class MMM(RegressionModelBuilder):
             Original-unit total over observed training cells, or that total
             divided by their fixed observed outcome sum. Extra dimensions pool.
         prior : Prior
-            Scalar, centered, untransformed continuous density with fixed finite
-            scalar parameters. Smooth real-line densities, LogNormal, and
-            HalfNormal are supported. These are the only nonnegative component
-            families currently supported.
-            Its density multiplies existing priors; it does not replace the
-            share marginal. Choose support appropriate to the contribution.
+            Scalar, centered, untransformed continuous density with support
+            over the full real line and fixed finite scalar parameters. Its
+            density multiplies the existing parameter priors.
 
         Returns
         -------
@@ -3292,32 +3281,16 @@ class MMM(RegressionModelBuilder):
 
         Notes
         -----
-        Call after building and before fitting. Configure MuEffects first;
-        spend-dependent effects and non-identity links are unsupported. Missing
-        original targets are excluded from both aggregates, independently of
-        the sales likelihood's existing zero-filling behavior. Shares require a
-        finite positive outcome sum. Finite-support densities and hard caps are
-        rejected. LogNormal/HalfNormal factors require a provably nonnegative
-        direct contribution: nonnegative historical inputs/scales, built-in
-        sign-preserving adstock/saturation functions, and nonnegative support
-        for their parameters. Binomial retention and baselined-tanh overspend
-        parameters must also stay within [0, 1]. Hierarchical positive families
-        and :class:`~pymc_marketing.special_priors.LogNormalPrior` are supported,
-        including Michaelis-Menten's alpha amplitude. Custom transformations or
-        uninspectable parameter supports require a real-line factor. A supplied
-        time-varying media factory must be SoftPlusHSGP. LogNormal also requires
-        nonzero historical channel inputs. Shares are not clipped and can exceed one.
-
-        Rebuilds preserve caller-owned configuration and MuEffect identities.
-        Custom effect hooks run with normal MMM semantics, including any changes
-        they make to external mutable state; the library does not deep-copy their
-        resources or promise to roll back those external side effects.
+        Call after building and before fitting. Configure MuEffects first.
+        Factors require an identity link and inspectable, spend-independent
+        effects. Missing original targets are excluded from both aggregates.
+        Shares require a finite positive observed outcome sum and can exceed one.
 
         Factors retain their historical period through prediction and budget
-        allocation. Rebuilding with different training data, including time-slice
-        cross-validation, requires a fresh MMM and new period-specific factors.
-        Registering a factor adds only a scalar aggregate and Potential, not a
-        full original-scale contribution array to the trace.
+        allocation. Fitting reuses the graph and requires the original training
+        cells. Explicitly rebuilding the model clears its factors. Time-slice
+        cross-validation does not support models carrying factors.
+        Each factor adds a scalar aggregate and Potential to the graph.
 
         Use :meth:`sample_effective_prior` to inspect the resulting prior.
         Ordinary forward prior-predictive sampling ignores the factors.
@@ -3332,6 +3305,11 @@ class MMM(RegressionModelBuilder):
         do not affect logp, gradient evaluation, or the effective-prior sampler.
         """
         self._validate_model_was_built()
+        if self.idata is not None and "posterior" in self.idata:
+            raise ValueError(
+                "Add contribution factors before fitting; the existing posterior would be stale. "
+                "Use a fresh MMM to add factors after a fit."
+            )
         self._contribution_factors.add(self, name, channels, quantity, prior)
         return self
 
@@ -3593,8 +3571,8 @@ class MMM(RegressionModelBuilder):
             The model with updated data.
         """
         # Get channel data and handle dtype conversion
-        channel_values = dataset_xarray[DatasetVar.CHANNEL].transpose(
-            *model[Var.CHANNEL_DATA].dims
+        channel_values = dataset_xarray._channel.transpose(
+            Dim.DATE, *self.dims, Dim.CHANNEL
         )
         if Var.CHANNEL_DATA in model.named_vars:
             original_dtype = model.named_vars[Var.CHANNEL_DATA].type.dtype
@@ -3624,9 +3602,7 @@ class MMM(RegressionModelBuilder):
             )
 
         if DatasetVar.TARGET in dataset_xarray:
-            target_values = dataset_xarray[DatasetVar.TARGET].transpose(
-                *model[Var.TARGET_DATA].dims
-            )
+            target_values = dataset_xarray._target.transpose(Dim.DATE, *self.dims)
             # Get the original dtype from the model's shared variable
             if Var.TARGET_DATA in model.named_vars:
                 original_dtype = model.named_vars[Var.TARGET_DATA].type.dtype
@@ -5985,6 +5961,9 @@ class MMM(RegressionModelBuilder):
             existed, or saved with ``groups=`` that drops the spend group, load
             without those likelihoods and emit a ``UserWarning``.
 
+        - Restores contribution factors using their recorded specifications
+            and the original observed-cell mask.
+
         Examples
         --------
         .. code-block:: python
@@ -5993,19 +5972,6 @@ class MMM(RegressionModelBuilder):
 
         """
         factor_state = ContributionFactorState.from_idata(idata)
-        working = (
-            factor_state.isolated_configuration(self)
-            if factor_state.specs or self._contribution_factors.specs
-            else self
-        )
-        working._build_from_idata(idata, factor_state)
-        if working is not self:
-            factor_state.commit_configuration(self, working)
-
-    def _build_from_idata(
-        self, idata: xr.DataTree, factor_state: ContributionFactorState
-    ) -> None:
-        """Restore graph inputs and persisted calibration on the chosen instance."""
         self.idata = idata
         if Attr.MU_EFFECTS in idata.attrs:
             mu_effects_data = json.loads(idata.attrs[Attr.MU_EFFECTS])
@@ -6042,7 +6008,7 @@ class MMM(RegressionModelBuilder):
         }
         if controls:
             data[DatasetVar.CONTROL] = fit_data[controls].to_dataarray(Dim.CONTROL)
-        X = xr.Dataset(data)
+        X = factor_state.restore_training_target(xr.Dataset(data))
 
         if "posterior" in idata.children:
             # Every dim the posterior shares with the data, including mu_effect
@@ -6052,11 +6018,11 @@ class MMM(RegressionModelBuilder):
                 for dim in X.sizes
                 if dim != Dim.DATE and dim in idata.posterior.indexes
             }
-        self._contribution_factors = factor_state
         try:
             self.build_model(X)  # type: ignore
         finally:
             self._custom_dim_order = {}
+        factor_state.replay(self)
 
         # build_model keeps the Dataset it was given as X. Expose the long frame
         # of fit_data instead, from the variables on the dims of the target.

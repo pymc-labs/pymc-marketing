@@ -24,7 +24,6 @@ import xarray as xr
 from pymc_extras.prior import Prior
 from scipy.stats import norm
 
-from pymc_marketing.mmm import MMM, GeometricAdstock
 from pymc_marketing.mmm.scaling import DataDerivedScaling, Scaling
 from tests.mmm.contribution_factors_helpers import data as data
 from tests.mmm.contribution_factors_helpers import (
@@ -119,12 +118,14 @@ def test_aggregation_logdensity_and_unchanged_likelihood(data, panel):
         ),
         ({"prior": Prior("Normal", dims="channel")}, "scalar Prior"),
         ({"prior": Prior("Normal", transform="exp")}, "scalar Prior"),
-        ({"prior": Prior("Uniform", lower=0, upper=0.05)}, "hard caps"),
-        ({"prior": Prior("Beta", alpha=2, beta=5)}, "including Beta"),
-        ({"prior": Prior("Poisson", mu=2)}, "LogNormal/HalfNormal"),
-        ({"prior": Prior("Gamma", alpha=0.5, beta=1)}, "LogNormal/HalfNormal"),
-        ({"prior": Prior("Gamma", alpha=2, beta=1)}, "LogNormal/HalfNormal"),
-        ({"prior": Prior("Weibull", alpha=0.5, beta=1)}, "LogNormal/HalfNormal"),
+        ({"prior": Prior("Uniform", lower=0, upper=0.05)}, "full real line"),
+        ({"prior": Prior("Beta", alpha=2, beta=5)}, "full real line"),
+        ({"prior": Prior("LogNormal", mu=-1, sigma=0.5)}, "full real line"),
+        ({"prior": Prior("HalfNormal", sigma=0.5)}, "full real line"),
+        ({"prior": Prior("Poisson", mu=2)}, "scalar continuous"),
+        ({"prior": Prior("Gamma", alpha=0.5, beta=1)}, "full real line"),
+        ({"prior": Prior("Gamma", alpha=2, beta=1)}, "full real line"),
+        ({"prior": Prior("Weibull", alpha=0.5, beta=1)}, "full real line"),
         ({"prior": Prior("Normal", mu=0.2, sigma=-1)}, "sigma"),
     ],
 )
@@ -154,13 +155,6 @@ def test_duplicates_and_unsupported_models(data):
     with pytest.raises(ValueError, match="already in use"):
         m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
     assert set(m.model.named_vars) == names
-    from pymc_marketing.mmm import LinearTrend
-    from pymc_marketing.mmm.additive_effect import LinearTrendEffect
-
-    with pytest.raises(ValueError, match="before adding"):
-        m.add_mu_effect(
-            LinearTrendEffect(trend=LinearTrend(n_changepoints=2), prefix="trend")
-        )
     log_model = make_model(link="log")
     log_model.build_model(data[0], data[1].fillna(1))
     with pytest.raises(ValueError, match="identity-link"):
@@ -226,8 +220,6 @@ def test_channel_collections(data, channels):
         Prior("Laplace", mu=0.3, b=0.1),
         Prior("SkewNormal", mu=0.3, sigma=0.1, alpha=2),
         Prior("AsymmetricLaplace", mu=0.3, b=10, kappa=1.5),
-        Prior("LogNormal", mu=-1, sigma=0.5),
-        Prior("HalfNormal", sigma=0.5),
     ],
 )
 def test_density_gradient_matches_finite_differences(data, prior):
@@ -274,33 +266,8 @@ def test_density_gradient_matches_finite_differences(data, prior):
         np.testing.assert_allclose(logp(current) - original(current), expected_logp)
 
 
-@pytest.mark.parametrize("existing_factor", [False, True])
-def test_nonnegative_factor_rejects_incompatible_zero_without_mutation(
-    data, existing_factor
-):
-    X, y = data
-    m = make_model()
-    m.build_model(X.assign(tiktok=0.0), y)
-    if existing_factor:
-        m.add_contribution_factor("search_belief", ["search"], "share", Prior("Normal"))
-    names = set(m.model.named_vars)
-    state = copy.deepcopy(m._contribution_factors.specs)
-    source = m._contribution_factors.frozen_graph
-    fingerprint = m._contribution_factors.fingerprint
-    with pytest.raises(ValueError, match="nonzero historical channel inputs"):
-        m.add_contribution_factor(
-            "zero_share", ["tiktok"], "share", Prior("LogNormal", mu=-1, sigma=0.5)
-        )
-    assert set(m.model.named_vars) == names
-    assert m._contribution_factors.specs == state
-    assert m._contribution_factors.frozen_graph is source
-    assert m._contribution_factors.fingerprint == fingerprint
-
-
 @pytest.mark.parametrize("quantity", ["share", "total"])
-def test_nonnegative_factor_uses_density_without_upper_clipping(data, quantity):
-    from scipy.stats import lognorm
-
+def test_factor_uses_density_without_upper_clipping(data, quantity):
     m = make_model()
     m.build_model(*data)
     original = m.model.compile_logp()
@@ -310,39 +277,13 @@ def test_nonnegative_factor_uses_density_without_upper_clipping(data, quantity):
         point["saturation_beta_log__"], np.log(10.0)
     )
     m.add_contribution_factor(
-        "belief", ["search", "tiktok"], quantity, Prior("LogNormal", mu=-1, sigma=0.5)
+        "belief", ["search", "tiktok"], quantity, Prior("Normal", mu=3, sigma=0.5)
     )
     aggregate = evaluate(m.model, [m.model["belief"]], point)[0]
     assert aggregate > 1
     np.testing.assert_allclose(
         m.model.compile_logp()(point) - original(point),
-        lognorm.logpdf(aggregate, s=0.5, scale=np.exp(-1)),
-    )
-
-
-def test_failed_factor_restoration_rolls_back(data, monkeypatch):
-    from pymc_marketing.mmm.contribution_factors import ContributionFactorState
-
-    m = make_model()
-    m.build_model(*data)
-    m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
-    original_model = m.model
-    before = evaluate(m.model, [m.model["belief"], m.model.logp()])
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            ContributionFactorState,
-            "_register_factor",
-            lambda *a: (_ for _ in ()).throw(RuntimeError("restore failed")),
-        )
-        with pytest.raises(RuntimeError, match="restore failed"):
-            m.build_model(*data)
-    assert m.model is original_model
-    np.testing.assert_allclose(
-        evaluate(m.model, [m.model["belief"], m.model.logp()]), before
-    )
-    m.build_model(*data)
-    np.testing.assert_allclose(
-        evaluate(m.model, [m.model["belief"], m.model.logp()]), before
+        norm.logpdf(aggregate, loc=3, scale=0.5),
     )
 
 
@@ -356,9 +297,7 @@ def test_trend_effect_supported_before_factors(data):
     )
     m.build_model(*data)
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
-    value = evaluate(m.model, [m.model["belief"]])[0]
-    m.build_model(*data)
-    np.testing.assert_allclose(evaluate(m.model, [m.model["belief"]])[0], value)
+    assert np.isfinite(evaluate(m.model, [m.model["belief"]])[0])
 
 
 @pytest.mark.parametrize(
@@ -395,15 +334,6 @@ def test_unregistered_custom_effect_rejected_without_mutation(data, prefix, matc
     np.testing.assert_allclose(evaluate(m.model, [m.model.logp()]), before)
 
 
-def test_incompatible_belief_warning(data):
-    m = make_model()
-    m.build_model(*data)
-    with pytest.warns(UserWarning, match="less than 0.1%"):
-        m.add_contribution_factor(
-            "belief", ["search"], "share", Prior("Normal", mu=-0.2, sigma=0.05)
-        )
-
-
 def test_spend_dependent_effect_rejected(funnel_identity_fitted_mmm):
     m = copy.deepcopy(funnel_identity_fitted_mmm)
     m.idata = None
@@ -411,28 +341,6 @@ def test_spend_dependent_effect_rejected(funnel_identity_fitted_mmm):
     with pytest.raises(ValueError, match="spend-dependent"):
         m.add_contribution_factor("belief", ["channel_1"], "share", Prior("Normal"))
     assert set(m.model.named_vars) == names
-
-
-@pytest.mark.parametrize("family", ["LogNormal", "HalfNormal"])
-@pytest.mark.parametrize("quantity", ["share", "total"])
-def test_positive_factors_reject_signed_effect_support_atomically(
-    data, family, quantity
-):
-    m = make_model(
-        model_config={
-            "saturation_beta": Prior("Normal", mu=0.3, sigma=0.5, dims="channel")
-        }
-    )
-    m.build_model(*data)
-    m.add_contribution_factor("existing", ["search"], "share", Prior("Normal"))
-    names = set(m.model.named_vars)
-    before = copy.deepcopy(m._contribution_factors.specs)
-    with pytest.raises(ValueError, match="nonnegative support"):
-        m.add_contribution_factor(
-            "positive", ["tiktok"], quantity, Prior(family, sigma=0.05)
-        )
-    assert set(m.model.named_vars) == names
-    assert m._contribution_factors.specs == before
 
 
 @pytest.mark.parametrize("name", ["chain", "draw", "sample"])
@@ -493,74 +401,6 @@ def test_predictive_warning_is_specific_to_unclassified_potentials(
     )
 
 
-@pytest.mark.parametrize("family", ["LogNormal", "HalfNormal"])
-@pytest.mark.parametrize("parameter", ["saturation_lam", "adstock_alpha"])
-def test_positive_factor_rejects_signed_shape_parameters(data, family, parameter):
-    m = make_model(
-        model_config={parameter: Prior("Normal", mu=0.5, sigma=1, dims="channel")}
-    )
-    m.build_model(*data)
-    names = set(m.model.named_vars)
-    with pytest.raises(ValueError, match=r"nonnegative|sign"):
-        m.add_contribution_factor(
-            "belief", ["search"], "share", Prior(family, sigma=0.1)
-        )
-    assert set(m.model.named_vars) == names
-    assert not m._contribution_factors.specs
-
-
-@pytest.mark.parametrize("family", ["Normal", "HalfNormal"])
-def test_hierarchical_positive_effect_prior_accepts_factor(data, family):
-    m = make_model(
-        model_config={
-            "saturation_beta": Prior(
-                "HalfNormal", sigma=Prior("HalfNormal", sigma=1), dims="channel"
-            )
-        }
-    )
-    m.build_model(*data)
-    m.add_contribution_factor("belief", ["search"], "share", Prior(family, sigma=0.1))
-    assert np.isfinite(m.model.compile_dlogp()(m.model.initial_point())).all()
-
-
-@pytest.mark.parametrize("effect_prior", ["special", "michaelis_menten"])
-def test_positive_factor_accepts_supported_positive_amplitudes(data, effect_prior):
-    from pymc_marketing.mmm import MichaelisMentenSaturation
-    from pymc_marketing.special_priors import LogNormalPrior
-
-    if effect_prior == "special":
-        m = make_model(
-            model_config={
-                "saturation_beta": LogNormalPrior(mean=0.5, std=0.2, dims="channel")
-            }
-        )
-    else:
-        m = MMM(
-            date_column="date",
-            channel_columns=["search", "tiktok"],
-            adstock=GeometricAdstock(l_max=2),
-            saturation=MichaelisMentenSaturation(),
-        )
-    m.build_model(*data)
-    m.add_contribution_factor(
-        "belief", ["search"], "share", Prior("HalfNormal", sigma=0.1)
-    )
-    assert np.isfinite(m.model.compile_dlogp()(m.model.initial_point())).all()
-
-
-def test_positive_factor_rejects_signed_media_multiplier(data):
-    from pymc_marketing.mmm.hsgp import HSGP
-
-    m = make_model(time_varying_media=HSGP(m=3, L=5, dims="date", eta=1, ls=2))
-    m.build_model(*data)
-    names = set(m.model.named_vars)
-    with pytest.raises(ValueError, match=r"nonnegative|multiplier|sign"):
-        m.add_contribution_factor(
-            "belief", ["search"], "share", Prior("HalfNormal", sigma=0.1)
-        )
-    assert set(m.model.named_vars) == names
-
-
 @pytest.mark.parametrize("inspection", ["graphviz", "table", "networkx"])
 def test_documented_xtensor_potential_inspection_limitation(data, inspection):
     from pytensor.graph.utils import MissingInputError
@@ -593,246 +433,3 @@ def test_debug_limitation_also_occurs_with_plain_pymc_potential(data, capsys):
     with pytest.raises(TypeError, match="does not support iteration"):
         m.model.debug()
     capsys.readouterr()
-
-
-def test_positive_factor_rejects_negative_historical_inputs(data):
-    X, y = data
-    m = make_model()
-    m.build_model(X.assign(search=-X.search), y)
-    names = set(m.model.named_vars)
-    with pytest.raises(ValueError, match="nonnegative"):
-        m.add_contribution_factor(
-            "belief", ["search"], "share", Prior("HalfNormal", sigma=0.1)
-        )
-    assert set(m.model.named_vars) == names
-
-
-@pytest.mark.parametrize(
-    "saturation_name",
-    [
-        "LogisticSaturation",
-        "InverseScaledLogisticSaturation",
-        "MichaelisMentenSaturation",
-        "TanhSaturation",
-        "TanhSaturationBaselined",
-        "HillSaturation",
-        "HillSaturationSigmoid",
-        "RootSaturation",
-        "LogSaturation",
-        "NoSaturation",
-    ],
-)
-def test_positive_factor_with_builtin_saturations(data, saturation_name):
-    from pymc_marketing.mmm import components
-
-    saturation = getattr(components.saturation, saturation_name)()
-    m = MMM(
-        date_column="date",
-        channel_columns=["search", "tiktok"],
-        adstock=GeometricAdstock(l_max=2),
-        saturation=saturation,
-    )
-    m.build_model(*data)
-    m.add_contribution_factor(
-        "belief", ["search"], "share", Prior("HalfNormal", sigma=0.5)
-    )
-    assert np.isfinite(m.model.compile_dlogp()(m.model.initial_point())).all()
-
-
-@pytest.mark.parametrize(
-    "adstock_name",
-    [
-        "BinomialAdstock",
-        "GeometricAdstock",
-        "DelayedAdstock",
-        "NoAdstock",
-        "WeibullPDFAdstock",
-        "WeibullCDFAdstock",
-    ],
-)
-def test_positive_factor_with_builtin_adstocks(data, adstock_name):
-    from pymc_marketing.mmm import LogisticSaturation, components
-
-    adstock = getattr(components.adstock, adstock_name)(l_max=2)
-    m = MMM(
-        date_column="date",
-        channel_columns=["search", "tiktok"],
-        adstock=adstock,
-        saturation=LogisticSaturation(),
-    )
-    m.build_model(*data)
-    m.add_contribution_factor(
-        "belief", ["search"], "share", Prior("HalfNormal", sigma=0.5)
-    )
-    assert np.isfinite(m.model.compile_dlogp()(m.model.initial_point())).all()
-
-
-def test_positive_factor_rejects_custom_saturation_override(data):
-    from pymc_marketing.mmm import LogisticSaturation
-
-    class SignedSaturation(LogisticSaturation):
-        def function(self, x, lam, beta, *, dim=None):
-            return -super().function(x, lam, beta, dim=dim)
-
-    m = MMM(
-        date_column="date",
-        channel_columns=["search", "tiktok"],
-        adstock=GeometricAdstock(l_max=2),
-        saturation=SignedSaturation(),
-    )
-    m.build_model(*data)
-    with pytest.raises(ValueError, match="SignedSaturation"):
-        m.add_contribution_factor(
-            "belief", ["search"], "share", Prior("HalfNormal", sigma=0.5)
-        )
-    m.add_contribution_factor("signed_belief", ["search"], "share", Prior("Normal"))
-    assert np.isfinite(m.model.compile_dlogp()(m.model.initial_point())).all()
-
-
-@pytest.mark.parametrize("signed_at_build", [False, True])
-@pytest.mark.parametrize("family", ["HalfNormal", "LogNormal"])
-def test_factor_support_follows_constructed_graph(data, signed_at_build, family):
-    m = make_model()
-    signed = Prior("Normal", mu=0, sigma=1, dims="channel")
-    positive = Prior("HalfNormal", sigma=1, dims="channel")
-    m.saturation.update_priors(
-        {"saturation_beta": signed if signed_at_build else positive}
-    )
-    m.build_model(*data)
-    # Neither configuration owner may retroactively change the built graph's support.
-    later = positive if signed_at_build else signed
-    m.saturation.update_priors({"saturation_beta": later})
-    m.model_config["saturation_beta"] = later
-    names = set(m.model.named_vars)
-    if signed_at_build:
-        with pytest.raises(ValueError, match="nonnegative support"):
-            m.add_contribution_factor(
-                "belief", ["search"], "share", Prior(family, sigma=0.1)
-            )
-        assert set(m.model.named_vars) == names
-        assert not m._contribution_factors.specs
-    else:
-        m.add_contribution_factor(
-            "belief", ["search"], "share", Prior(family, sigma=0.1)
-        )
-        assert np.isfinite(m.model.compile_logp()(m.model.initial_point()))
-
-
-@pytest.mark.parametrize("adstock_kind", ["none", "after", "before", "overlap"])
-@pytest.mark.parametrize("reachable", [False, True])
-def test_lognormal_requires_spend_reaching_observed_cells(
-    data, adstock_kind, reachable
-):
-    from pymc_marketing.mmm import LogisticSaturation, NoAdstock
-    from pymc_marketing.mmm.transformers import ConvMode
-
-    X, _ = data
-    modes = {
-        "after": ConvMode.After,
-        "before": ConvMode.Before,
-        "overlap": ConvMode.Overlap,
-    }
-    adstock = (
-        NoAdstock(l_max=4)
-        if adstock_kind == "none"
-        else GeometricAdstock(l_max=3, mode=modes[adstock_kind])
-    )
-    m = MMM(
-        date_column="date",
-        channel_columns=["search", "tiktok"],
-        adstock=adstock,
-        saturation=LogisticSaturation(),
-    )
-    spend = np.zeros(5)
-    y = np.full(5, np.nan)
-    if adstock_kind in ("after", "none"):
-        spend[-1 if not reachable else 0] = 1
-        y[1 if adstock_kind == "after" or not reachable else 0] = 10
-    elif adstock_kind == "before":
-        spend[0 if not reachable else 4] = 1
-        y[3] = 10
-    else:
-        spend[0] = 1
-        y[1 if reachable else 3] = 10
-    m.build_model(X.assign(search=spend), y)
-    names = set(m.model.named_vars)
-    if not reachable:
-        with pytest.raises(ValueError, match="nonzero historical channel inputs"):
-            m.add_contribution_factor(
-                "belief", ["search"], "total", Prior("LogNormal", sigma=0.1)
-            )
-        assert set(m.model.named_vars) == names
-        assert not m._contribution_factors.specs
-    else:
-        m.add_contribution_factor(
-            "belief", ["search"], "total", Prior("LogNormal", sigma=0.1)
-        )
-        assert evaluate(m.model, [m.model["belief"]])[0] > 0
-        assert np.isfinite(m.model.compile_logp()(m.model.initial_point()))
-
-
-@pytest.mark.parametrize("amplitude", [0.5, -0.5])
-def test_fixed_amplitude_support_is_captured_at_build(data, amplitude):
-    from pymc_marketing.mmm import LogisticSaturation
-
-    m = MMM(
-        date_column="date",
-        channel_columns=["search", "tiktok"],
-        adstock=GeometricAdstock(l_max=2),
-        saturation=LogisticSaturation(priors={"beta": amplitude}),
-    )
-    m.build_model(*data)
-    m.saturation.update_priors({"saturation_beta": -amplitude})
-    if amplitude < 0:
-        with pytest.raises(ValueError, match="nonnegative support"):
-            m.add_contribution_factor(
-                "belief", ["search"], "share", Prior("HalfNormal", sigma=0.1)
-            )
-    else:
-        m.add_contribution_factor(
-            "belief", ["search"], "share", Prior("HalfNormal", sigma=0.1)
-        )
-        assert np.isfinite(m.model.compile_logp()(m.model.initial_point()))
-
-
-@pytest.mark.parametrize("family", ["LogNormal", "HalfNormal"])
-@pytest.mark.parametrize("response", ["amplitude", "slope", "linear", "michaelis"])
-def test_fixed_zero_response_support_is_validated_before_mutation(
-    data, family, response
-):
-    from pymc_marketing.mmm import (
-        LogisticSaturation,
-        MichaelisMentenSaturation,
-        NoSaturation,
-    )
-
-    saturation = {
-        "amplitude": LogisticSaturation(priors={"beta": 0.0}),
-        "slope": LogisticSaturation(priors={"lam": 0.0}),
-        "linear": NoSaturation(priors={"beta": 0.0}),
-        "michaelis": MichaelisMentenSaturation(priors={"alpha": 0.0}),
-    }[response]
-    m = MMM(
-        date_column="date",
-        channel_columns=["search", "tiktok"],
-        adstock=GeometricAdstock(l_max=2),
-        saturation=saturation,
-    )
-    m.build_model(*data)
-    assert np.isfinite(m.model.compile_logp()(m.model.initial_point()))
-    names = set(m.model.named_vars)
-    specs = copy.deepcopy(m._contribution_factors.specs)
-    if family == "LogNormal":
-        with pytest.raises(ValueError, match="identically zero"):
-            m.add_contribution_factor(
-                "belief", ["search"], "share", Prior(family, sigma=0.1)
-            )
-        assert set(m.model.named_vars) == names
-        assert m._contribution_factors.specs == specs
-        assert m._contribution_factors.frozen_graph is None
-    else:
-        m.add_contribution_factor(
-            "belief", ["search"], "share", Prior(family, sigma=0.1)
-        )
-        assert evaluate(m.model, [m.model["belief"]])[0] == 0
-        assert np.isfinite(m.model.compile_logp()(m.model.initial_point()))
