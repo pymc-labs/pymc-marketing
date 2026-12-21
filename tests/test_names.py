@@ -82,6 +82,7 @@ EXPECTED = {
         "CONTROL_DATA": "control_data",
         "CHANNEL_SCALE": "channel_scale",
         "TARGET_SCALE": "target_scale",
+        "TARGET_SCALED": "target_scaled",
         "TIME_INDEX": "time_index",
         "DAYOFYEAR": "dayofyear",
         "MU": "mu",

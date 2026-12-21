@@ -71,6 +71,7 @@ class Var:
     CONTROL_DATA: Final = "control_data"
     CHANNEL_SCALE: Final = "channel_scale"
     TARGET_SCALE: Final = "target_scale"
+    TARGET_SCALED: Final = "target_scaled"
     CHANNEL_SPEND: Final = "channel_spend"
     TIME_INDEX: Final = "time_index"
     DAYOFYEAR: Final = "dayofyear"

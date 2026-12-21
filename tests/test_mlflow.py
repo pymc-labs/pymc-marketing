@@ -541,11 +541,8 @@ def test_multi_likelihood_type(multi_likelihood_model) -> None:
 
 
 def test_dims_censored_likelihood_type() -> None:
-    """`pymc.dims` builds a censored variable as a clip, not as a CensoredRV.
-
-    There is no distribution name on the op to read, so the name has to come
-    from the shape of the graph instead.
-    """
+    """`pymc.dims` builds a censored variable as a `DimCensoredRV`, which is
+    reported as "Censored", like `pm.Censored`."""
     coords = {"T": np.arange(3)}
     with pm.Model(coords=coords) as model:
         pmd.Censored(
