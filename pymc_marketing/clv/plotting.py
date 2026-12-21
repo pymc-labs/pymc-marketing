@@ -42,6 +42,7 @@ __all__ = [
     "plot_expected_purchases_ppc",
     "plot_frequency_recency_matrix",
     "plot_probability_alive_matrix",
+    "simultaneous_band",
 ]
 
 # Predictive samples per observation below which the ECDF confidence band is too narrow, because
@@ -820,7 +821,7 @@ def _plot_expected_purchases_ecdf(
     x = np.arange(observed.min(), observed.max() + 1)
     # reference cdf estimated from the (prior or posterior) predictive samples
     z = _ecdf(ppc, x)
-    lower, upper = _simultaneous_band(
+    lower, upper = simultaneous_band(
         z,
         n=len(observed),
         prob=confidence_level,
@@ -855,18 +856,95 @@ def _ecdf(sample: np.ndarray, x: np.ndarray) -> np.ndarray:
     return np.searchsorted(np.sort(sample), x, side="right") / len(sample)
 
 
-def _simultaneous_band(
+def simultaneous_band(
     z: np.ndarray,
     n: int,
     prob: float,
     n_simulations: int,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Simultaneous ``prob`` band for the ECDF of ``n`` draws, at points where the true CDF is ``z``.
+    r"""Compute a simultaneous confidence band for an empirical CDF.
 
-    Simulation method of Sailynoja et al. (2021): the band is the pointwise binomial band whose
-    level is the ``prob`` quantile, over ECDFs of uniform samples, of the smallest pointwise level
-    that contains the whole ECDF. arviz-stats provided this until 1.4.0 removed it.
+    Returns the band that contains the whole ECDF of ``n`` independent draws, at every evaluation
+    point at once, with probability about ``prob``. The evaluation points are given by the values
+    ``z`` of the reference CDF there, so the band applies to any distribution, discrete or
+    continuous. This is the simulation method of Säilynoja et al. [1]_, for a single sample.
+
+    Parameters
+    ----------
+    z : ndarray
+        Reference CDF at the evaluation points, each value in [0, 1] and sorted in increasing order.
+        For a predictive check, this is the ECDF of the predictive draws at the points where the
+        observed ECDF is evaluated.
+    n : int
+        Number of draws behind the ECDF that the band is for, such as the number of observations.
+    prob : float
+        Simultaneous coverage probability of the band, in (0, 1), for example 0.95.
+    n_simulations : int
+        Number of ECDFs of uniform samples to simulate when calibrating the band. More simulations
+        give a less noisy band at linear cost.
+    rng : numpy.random.Generator
+        Random number generator for the simulations.
+
+    Returns
+    -------
+    lower : ndarray
+        Lower bound of the band at each point of ``z``, as a proportion of ``n``.
+    upper : ndarray
+        Upper bound of the band at each point of ``z``, as a proportion of ``n``.
+
+    See Also
+    --------
+    plot_expected_purchases_ppc : Draws this band around the observed ECDF when ``plot_type`` is
+        'ecdf'.
+
+    Notes
+    -----
+    The ECDF count at a point where the reference CDF equals :math:`z_j` is
+    :math:`\mathrm{Binomial}(n, z_j)`. Each simulation draws ``n`` uniforms, takes their ECDF at
+    ``z``, and records :math:`\gamma`, the smallest pointwise level whose binomial band contains
+    that ECDF at every point. The band is the pointwise binomial band at the ``prob`` quantile of
+    :math:`\gamma`, so it contains the whole ECDF with probability ``prob``, up to Monte Carlo error.
+
+    With integer data the simulated levels tie, and the quantile often equals one of them exactly.
+    Such ties resolve towards the wider band, so the band keeps the ECDFs that set its level.
+
+    The band treats ``z`` as known. When ``z`` is estimated from predictive draws, use many more
+    draws than ``n``; otherwise the band comes out too narrow.
+
+    This function replaces ``simulate_confidence_bands`` and ``get_pointwise_confidence_band``,
+    which arviz-stats removed in version 1.4.0.
+
+    References
+    ----------
+    .. [1] Säilynoja, T., Bürkner, P.-C., and Vehtari, A. (2022). "Graphical test for discrete
+       uniformity and its applications in goodness-of-fit evaluation and multiple sample
+       comparison". *Statistics and Computing*, 32, 32. https://doi.org/10.1007/s11222-022-10090-6
+
+    Examples
+    --------
+    Check the observed purchase counts against a predictive distribution:
+
+    .. code-block:: python
+
+        import numpy as np
+
+        from pymc_marketing.clv.plotting import simultaneous_band
+
+        rng = np.random.default_rng(42)
+        observed = rng.poisson(2.0, size=500)
+        predictive = rng.poisson(2.0, size=50_000)
+
+        x = np.arange(observed.max() + 1)
+        z = np.searchsorted(np.sort(predictive), x, side="right") / predictive.size
+        lower, upper = simultaneous_band(
+            z, n=observed.size, prob=0.95, n_simulations=500, rng=rng
+        )
+
+        observed_ecdf = (
+            np.searchsorted(np.sort(observed), x, side="right") / observed.size
+        )
+        np.all((lower <= observed_ecdf) & (observed_ecdf <= upper))
     """
     gamma = np.empty(n_simulations)
     for i in range(n_simulations):

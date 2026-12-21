@@ -27,11 +27,9 @@ from pymc_marketing.clv import (
     plot_expected_purchases_ppc,
     plot_frequency_recency_matrix,
     plot_probability_alive_matrix,
+    simultaneous_band,
 )
-from pymc_marketing.clv.plotting import (
-    _plot_expected_purchases_ecdf,
-    _simultaneous_band,
-)
+from pymc_marketing.clv.plotting import _plot_expected_purchases_ecdf
 
 
 class MockModel:
@@ -231,7 +229,7 @@ def test_simultaneous_band_coverage():
     # ECDFs of fresh uniform samples should fall wholly inside the band at about the nominal rate
     rng = np.random.default_rng(0)
     n, z = 100, np.linspace(0.02, 0.98, 49)
-    lower, upper = _simultaneous_band(z, n, prob=0.9, n_simulations=2000, rng=rng)
+    lower, upper = simultaneous_band(z, n, prob=0.9, n_simulations=2000, rng=rng)
     ecdfs = np.stack(
         [
             np.searchsorted(np.sort(rng.uniform(size=n)), z, side="right") / n
@@ -246,7 +244,7 @@ def test_simultaneous_band_contains_its_own_simulations():
     # Integer counts make the simulated levels tie, so the quantile can land on one exactly; the band
     # must still hold at least `prob` of the ECDFs it was simulated from (same seed, same draws).
     n, z = 20, nbinom.cdf(np.arange(15), 2, 0.4)
-    lower, upper = _simultaneous_band(
+    lower, upper = simultaneous_band(
         z, n, prob=0.95, n_simulations=500, rng=np.random.default_rng(1)
     )
     rng = np.random.default_rng(1)
