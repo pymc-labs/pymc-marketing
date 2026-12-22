@@ -10,8 +10,9 @@ name: Dependency drift
 #
 # Scheduled, not release-gated: the breakage window is between
 # releases, not at them. Failure opens an issue so it surfaces where
-# maintainers look. No checkout: the tested artifact is the PyPI
-# release, not the repository.
+# maintainers look; every run writes a job summary with the resolved
+# environment. No checkout: the tested artifact is the PyPI release,
+# not the repository.
 
 on:
   schedule:
@@ -39,14 +40,39 @@ jobs:
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
           python3 -m venv venv
           ./venv/bin/pip install --quiet "pymc-marketing==$LATEST"
-          echo "## Resolved environment (fresh resolution against PyPI)"
-          ./venv/bin/pip freeze | grep -E '^(pymc|pytensor|arviz|numpy|scipy)'
+          ./venv/bin/pip freeze | grep -E '^(pymc|pytensor|arviz|numpy|scipy)' | sed 's/==/|/' > resolved.tsv
+
+      - name: Import the package
+        id: import
+        run: |
           ./venv/bin/python - <<'PY'
           import pymc_marketing
           import pymc_marketing.clv.plotting  # noqa: F401
           import pymc_marketing.mmm  # noqa: F401
           print("import ok:", pymc_marketing.__version__)
           PY
+
+      - name: Write the run summary
+        if: always()
+        env:
+          LATEST: ${{ steps.install.outputs.latest }}
+          IMPORT_OUTCOME: ${{ steps.import.outcome }}
+        run: |
+          {
+            echo "# Dependency drift check"
+            echo
+            echo "- Release tested: \`$LATEST\`"
+            echo "- Import (fresh resolution): $IMPORT_OUTCOME"
+            echo
+            echo "## Resolved environment"
+            echo
+            echo "| package | version |"
+            echo "| --- | --- |"
+            while IFS='|' read -r pkg ver; do
+              echo "| $pkg | $ver |"
+            done < resolved.tsv
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Open or update the drift issue
         if: failure()
         env:
@@ -54,14 +80,14 @@ jobs:
           LATEST: ${{ steps.install.outputs.latest }}
         run: |
           TITLE="[CI] Dependency drift: fresh install of released pymc-marketing fails"
-          BODY=$(cat <<'EOF'
+          BODY=$(cat <<EOF
           Fresh install of the latest released pymc-marketing failed to import with dependencies resolved against today's PyPI.
 
           - Latest release tested: $LATEST
           - Failing run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          - Resolved versions: see the \`Install the latest release\` step log
+          - Resolved versions: see the run summary or the \`Install the latest release\` step log
 
-          This means a dependency released something the released ranges admit but that breaks the import path. Fix on main (vendor, shim, or exclusion), then cut a release; a narrow \`!=\` exclusion of the broken dependency version is acceptable while upstream is unreachable.
+          This means a dependency released something the released ranges admit but that breaks the import path. Fix on main (vendor, shim, or exclusion), then cut a release; a narrow `!=` exclusion of the broken dependency version is acceptable while upstream is unreachable.
           EOF
           )
           EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "$TITLE in:title" --json number -q '.[0].number // ""')
