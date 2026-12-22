@@ -26,9 +26,10 @@ import pytest
 import xarray as xr
 from pymc.blocking import DictToArrayBijection, RaveledVars
 from pymc.testing import mock_sample_setup_and_teardown
-from pymc_extras.prior import Prior
+from pymc_extras.prior import Censored, Prior
 from scipy.stats import norm
 
+from pymc_marketing.data.idata import MMMIDataWrapper
 from pymc_marketing.mmm import (
     MMM,
     GeometricAdstock,
@@ -45,9 +46,9 @@ from pymc_marketing.mmm.scaling import DataDerivedScaling, Scaling
 from pymc_marketing.special_priors import LogNormalPrior
 
 
-def make_model(dims=(), **kwargs):
+def make_model(dims=(), *, date_column="date", **kwargs):
     return MMM(
-        date_column="date",
+        date_column=date_column,
         channel_columns=["search", "tiktok"],
         adstock=GeometricAdstock(l_max=2),
         saturation=LogisticSaturation(),
@@ -415,6 +416,23 @@ def test_log_link_rejected_central_tendencies_leave_graph_unchanged(data):
     assert evaluate(m.model, [m.model["search_belief"]])[0] > 0
 
 
+def test_wrapped_identity_likelihood_requires_median_contribution(data):
+    likelihood = Censored(Prior("Normal", sigma=1), upper=0.95)
+    m = make_model(model_config={"likelihood": likelihood})
+    m.build_model(*data)
+    names = set(m.model.named_vars)
+    factor = ("belief", ["search"], "total", Prior("Normal"))
+
+    with pytest.raises(ValueError, match="not supported for a wrapped likelihood"):
+        m.add_contribution_factor(*factor)
+
+    assert set(m.model.named_vars) == names
+    assert not m.model.potentials
+    assert not m._contribution_factors.specs
+    m.add_contribution_factor(*factor, central_tendency="median")
+    assert evaluate(m.model, [m.model["belief"]])[0] > 0
+
+
 @pytest.mark.parametrize("target", [np.zeros(5), -np.ones(5), np.full(5, np.nan)])
 def test_invalid_denominator(data, target):
     m = make_model()
@@ -657,7 +675,6 @@ def test_explicit_rebuild_clears_factors_and_refit_clears_saved_state(
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
     fitted = m.fit(X, y)
     assert "contribution_factors" in fitted.attrs
-    assert "contribution_factor_data" in fitted.children
 
     X = X.assign(search=X.search * 2)
     m.build_model(X, y.fillna(0))
@@ -666,7 +683,6 @@ def test_explicit_rebuild_clears_factors_and_refit_clears_saved_state(
     assert not m.model.potentials
     refitted = m.fit(X, y.fillna(0))
     assert "contribution_factors" not in refitted.attrs
-    assert "contribution_factor_data" not in refitted.children
 
 
 def test_post_fit_addition_rejected(data, mock_pymc_sample):
@@ -698,27 +714,23 @@ def test_factor_rebuild_invalidates_compiled_evaluator_cache(data, built_model):
 # Persistence
 
 
-def test_ordinary_save_omits_factor_state_and_load_accepts_legacy_empty_attrs(
-    data, tmp_path, mock_pymc_sample
-):
+def test_ordinary_save_omits_factor_state(data, tmp_path, mock_pymc_sample):
     m = make_model()
     m.fit(*data)
     path = tmp_path / "ordinary.nc"
     m.save(path)
     loaded = MMM.load(path)
     assert "contribution_factors" not in loaded.idata.attrs
-    assert "contribution_factor_data" not in loaded.idata.children
-
-    loaded.idata.attrs["contribution_factors"] = json.dumps({"version": 1, "specs": []})
-    legacy_path = tmp_path / "legacy-empty-factors.nc"
-    loaded.idata.to_netcdf(legacy_path)
-    legacy = MMM.load(legacy_path)
-    assert not legacy.model.potentials
-    assert "contribution_factors" not in legacy.fit(*data).attrs
+    assert not loaded.model.potentials
 
 
-def test_save_load_restore_original_missingness(data, tmp_path, mock_pymc_sample):
+@pytest.mark.parametrize("groups", [None, ["posterior", "fit_data"]])
+def test_save_load_restore_original_missingness(
+    data, tmp_path, mock_pymc_sample, groups
+):
     X, y = data
+    y = y.copy()
+    y.iloc[1] = 0.0
     m = make_model()
     m.build_model(X, y)
     point = m.model.initial_point()
@@ -742,10 +754,9 @@ def test_save_load_restore_original_missingness(data, tmp_path, mock_pymc_sample
         density=Prior("Normal", mu=0.25, sigma=0.15),
     )
     m.fit(X, y)
-    # The original mask must survive even when fit_data stores missing targets as zeros.
-    m.idata["fit_data"]["y"] = m.idata.fit_data["y"].fillna(0)
+    assert "contribution_factor_data" not in m.idata.children
     path = tmp_path / "belief.nc"
-    m.save(path)
+    m.save(path, groups=groups)
     loaded = MMM.load(path)
 
     def check_factors(model):
@@ -765,17 +776,13 @@ def test_save_load_restore_original_missingness(data, tmp_path, mock_pymc_sample
     loaded.build_from_idata(loaded.idata)
     check_factors(loaded.model)
     assert np.isfinite(loaded.model.compile_dlogp()(point)).all()
-    np.testing.assert_array_equal(
-        loaded.idata.contribution_factor_data.observed_mask, observed
-    )
+    np.testing.assert_array_equal(loaded.idata.fit_data.y, y)
     model = loaded.model
     with pytest.raises(ValueError, match="original training cells"):
         loaded.fit(X, y.fillna(0))
     loaded.fit(X, y)
     assert loaded.model is model
-    np.testing.assert_array_equal(
-        loaded.idata.contribution_factor_data.observed_mask, observed
-    )
+    np.testing.assert_array_equal(loaded.idata.fit_data.y, y)
 
 
 def test_log_link_panel_factors_freeze_training_inputs_and_round_trip(
@@ -863,15 +870,7 @@ def test_dataset_with_unused_data_round_trips_with_factor(
     )
 
     path = tmp_path / "selected-groups.nc"
-    groups = ["posterior", "fit_data"]
-    m.save(path, groups=groups)
-    with pytest.raises(
-        ValueError,
-        match=r"without the 'contribution_factor_data' group.*Re-save.*omit groups=",
-    ):
-        MMM.load(path)
-
-    m.save(path, groups=[*groups, "contribution_factor_data"])
+    m.save(path, groups=["posterior", "fit_data"])
     loaded = MMM.load(path)
     assert "notes" not in loaded.idata.fit_data.data_vars
     assert [potential.name for potential in loaded.model.potentials] == [
@@ -944,30 +943,19 @@ def test_equivalent_named_axes_fit_and_persist(
         loaded.fit(original.assign(_channel=original._channel + 1))
 
 
-@pytest.mark.parametrize(
-    ("corruption", "match"),
-    [
-        ("missing_group", r"without the 'contribution_factor_data' group"),
-        ("missing_mask", r"without the 'observed_mask' variable"),
-        ("unknown_version", "Unsupported contribution-factor serialization version"),
-    ],
-)
-def test_failed_load_restoration_preserves_existing_model(
-    data, built_model, corruption, match
-):
+def test_unknown_factor_version_preserves_existing_model(data, built_model):
     m = built_model
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
     model = m.model
     before = evaluate(model, [model["belief"], model.logp()])
     broken = xr.DataTree.from_dict({"fit_data": m.create_fit_data(*data)})
     broken.attrs.update(m.create_idata_attrs())
-    if corruption == "missing_mask":
-        broken["contribution_factor_data"] = xr.Dataset({"other": True})
-    elif corruption == "unknown_version":
-        metadata = json.loads(broken.attrs["contribution_factors"])
-        metadata["version"] = 2
-        broken.attrs["contribution_factors"] = json.dumps(metadata)
-    with pytest.raises(ValueError, match=match):
+    metadata = json.loads(broken.attrs["contribution_factors"])
+    metadata["version"] = 2
+    broken.attrs["contribution_factors"] = json.dumps(metadata)
+    with pytest.raises(
+        ValueError, match="Unsupported contribution-factor serialization version"
+    ):
         m.build_from_idata(broken)
     assert m.model is model
     assert m.idata is None
@@ -976,41 +964,22 @@ def test_failed_load_restoration_preserves_existing_model(
     )
 
 
-def test_replay_accepts_legacy_prior_spec(data, built_model):
-    m = built_model
-    m.add_contribution_factor(
-        "belief", ["search"], "share", density=Prior("Normal", mu=0.3)
-    )
-    saved = xr.DataTree.from_dict({"fit_data": m.create_fit_data(*data)})
-    saved.attrs.update(m.create_idata_attrs())
-    m._contribution_factors.attach_mask(saved)
-    metadata = json.loads(saved.attrs["contribution_factors"])
-    spec = metadata["specs"][0]
-    spec["prior"] = spec.pop("density")
-    spec.pop("central_tendency")
-    saved.attrs["contribution_factors"] = json.dumps(metadata)
-
-    loaded = make_model()
-    loaded.build_from_idata(saved)
-
-    assert loaded._contribution_factors.specs == m._contribution_factors.specs
-    assert [potential.name for potential in loaded.model.potentials] == [
-        "belief_factor"
-    ]
-
-
-def test_factor_mask_order_matches_denominator_on_load(
+def test_load_factors_from_unbalanced_panel_without_posterior(
     labeled_panel, tmp_path, mock_pymc_sample
 ):
     ds, X, y = labeled_panel
+    ds["_channel"] = ds["_channel"].where(ds["_target"].notnull())
     m = make_model(dims=("region", "product"))
     m.build_model(ds.sel(region=["B", "A"], product=["q", "p"]))
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
     expected = evaluate(m.model, [m.model["belief"]])[0]
-    m.fit(X, y)
+    m.fit(X.loc[y.notna()], y.dropna())
     path = tmp_path / "without-posterior.nc"
-    m.save(str(path), groups=["fit_data", "contribution_factor_data"])
+    m.save(str(path), groups=["fit_data"])
     loaded = MMM.load(str(path))
+    assert loaded.idata.fit_data.y.isnull().sum().item() == 1
+    np.testing.assert_array_equal(loaded.model_coords["region"], ["B", "A"])
+    np.testing.assert_array_equal(loaded.model_coords["product"], ["q", "p"])
     np.testing.assert_allclose(
         evaluate(loaded.model, [loaded.model["belief"]])[0], expected
     )
@@ -1053,16 +1022,18 @@ def test_factor_reference_with_supplementary_effect_data(
 
 
 @pytest.mark.parametrize("initial_reversed", [False, True])
-@pytest.mark.parametrize("use_frame", [False, True])
+@pytest.mark.parametrize("input_format", ["dataset", "frame", "string_dates_dataset"])
 def test_fit_and_load_preserve_original_temporal_sequence(
-    labeled_panel, initial_reversed, use_frame, tmp_path, mock_pymc_sample
+    labeled_panel, initial_reversed, input_format, tmp_path, mock_pymc_sample
 ):
     ds, X, y = labeled_panel
+    if input_format == "string_dates_dataset":
+        ds = ds.assign_coords(date=ds.indexes["date"].strftime("%Y-%m-%d"))
     if initial_reversed:
         ds = ds.isel(date=slice(None, None, -1)).sel(
             region=["B", "A"], product=["q", "p"]
         )
-    m = make_model(dims=("region", "product"))
+    m = make_model(dims=("region", "product"), date_column="week")
     m.build_model(ds)
     m.add_contribution_factor(
         "belief", ["search"], "share", Prior("Normal", mu=0.3, sigma=0.1)
@@ -1071,7 +1042,8 @@ def test_fit_and_load_preserve_original_temporal_sequence(
     expected = evaluate(
         m.model, [m.model["belief"], m.model.logp(vars=m.model.potentials)]
     )
-    if use_frame:
+    if input_format == "frame":
+        X = X.drop(columns="date").assign(week=X.date.dt.strftime("%Y-%m-%d"))
         m.fit(X.iloc[::-1], y.iloc[::-1])
     else:
         m.fit(ds.isel(date=slice(None, None, -1)))
@@ -1083,9 +1055,12 @@ def test_fit_and_load_preserve_original_temporal_sequence(
         expected,
     )
     path = tmp_path / "date-order.nc"
-    m.save(path, groups=["fit_data", "contribution_factor_data"])
+    np.testing.assert_array_equal(m.idata.fit_data.week, dates)
+    m.save(path, groups=["fit_data"])
     loaded = MMM.load(path)
-    np.testing.assert_array_equal(loaded.model_coords["date"], dates)
+    np.testing.assert_array_equal(
+        loaded.model_coords["date"], pd.to_datetime(dates).to_numpy()
+    )
     np.testing.assert_allclose(
         evaluate(
             loaded.model,
@@ -1096,6 +1071,34 @@ def test_fit_and_load_preserve_original_temporal_sequence(
 
 
 # Prediction and optimization
+
+
+def test_registering_factor_discards_stale_prior_before_fit_and_save(
+    data, built_model, mock_pymc_sample, tmp_path
+):
+    m = built_model
+    m.sample_prior_predictive(*data, samples=4, random_seed=123)
+    m.idata["custom_group"] = xr.Dataset({"value": 1})
+    previous = m.idata.copy(deep=True)
+    stale_groups = {"prior", "prior_predictive"}
+    assert stale_groups <= m.idata.children.keys()
+
+    with pytest.raises(ValueError, match="unknown channel"):
+        m.add_contribution_factor("belief", ["unknown"], "share", Prior("Normal"))
+    xr.testing.assert_identical(m.idata, previous)
+
+    with pytest.warns(UserWarning, match="Discarded stale prior"):
+        m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
+    xr.testing.assert_identical(m.idata, previous.drop_nodes(stale_groups))
+
+    m.fit(*data)
+    assert "belief" in m.idata.posterior
+    assert not stale_groups.intersection(m.idata.children)
+    path = tmp_path / "mmm.nc"
+    m.save(path)
+    with xr.open_datatree(path) as saved:
+        assert "belief" in saved.posterior
+        assert not stale_groups.intersection(saved.children)
 
 
 @pytest.mark.parametrize("extra_potential", [False, True])
@@ -1231,8 +1234,9 @@ def test_effective_prior_panel_target_and_predictive_parameter_preservation(
         # Forward draws here supply test values, not an effective-prior approximation.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            prior = pm.sample_prior_predictive(draws=4, random_seed=123).prior.dataset
-        return xr.DataTree.from_dict({"posterior": prior})
+            forward = pm.sample_prior_predictive(draws=4, random_seed=123)
+        forward["posterior"] = forward.prior.dataset
+        return forward.drop_nodes("prior")
 
     seed = [89, 123]
     with patch("pymc.sample", side_effect=check_sampling_target):
@@ -1243,11 +1247,14 @@ def test_effective_prior_panel_target_and_predictive_parameter_preservation(
     for dim in ("date", "region", "product"):
         xr.testing.assert_equal(outcomes[dim], ds[dim])
     scale = ds["_target"].max("date")
-    residuals = outcomes / scale - result.prior.mu
+    residuals = outcomes - result.prior.mu
     # The likelihood adds small noise around each sampled mean on the model scale.
     assert float(np.abs(residuals).max()) < 0.005
     assert float(np.abs(residuals).max()) > 0.0005
     xr.testing.assert_identical(outcomes, replay.prior_predictive[m.output_var])
+    wrapper = MMMIDataWrapper(result)
+    xr.testing.assert_allclose(wrapper.get_target_scale(), scale)
+    xr.testing.assert_allclose(wrapper.get_predictive_target("prior"), outcomes * scale)
 
 
 def test_effective_prior_rejects_target_override(built_model):
@@ -1269,20 +1276,25 @@ def test_effective_prior_predictive_rejects_partial_parameter_traces(built_model
 
 def test_effective_prior_preserves_user_parameters_and_deterministics(built_model):
     m = built_model
+    m.add_original_scale_contribution_variable(["y"])
     with m.model:
         extra = pmd.Normal("extra_parameter", mu=1, sigma=2)
         pmd.Deterministic("extra_squared", extra**2)
+        pmd.Deterministic("target_total", m.model["y_original_scale"].sum())
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
 
     def inspect(**kwargs):
         sampling = pm.modelcontext(None)
         assert "extra_parameter" in {v.name for v in sampling.free_RVs}
         assert "extra_squared" in sampling.named_vars
+        assert "y_original_scale" not in sampling.named_vars
+        assert "target_total" not in sampling.named_vars
         assert not sampling.observed_RVs
         return xr.DataTree.from_dict({"posterior": xr.Dataset()})
 
     with patch("pymc.sample", side_effect=inspect):
         m.sample_effective_prior(prior_predictive=False)
+    assert "target_total" in m.model.named_vars
 
 
 @pytest.mark.parametrize("extra_term", ["potential", "observation"])
@@ -1305,6 +1317,7 @@ def test_effective_prior_rejects_additional_calibration_terms(built_model, extra
 
 def test_effective_prior_returns_prior_sampling_diagnostics(built_model):
     m = built_model
+    m.add_original_scale_contribution_variable(["channel_contribution", "y"])
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
     # A short real chain checks the sampling result contract, not convergence.
     result = m.sample_effective_prior(
@@ -1323,6 +1336,11 @@ def test_effective_prior_returns_prior_sampling_diagnostics(built_model):
     assert "sample_stats" not in result
     assert result.prior.sizes["draw"] == 8
     assert result.prior_predictive[m.output_var].sizes["draw"] == 8
+    assert "channel_contribution_original_scale" in result.prior
+    assert "y_original_scale" not in result.prior
+    wrapper = MMMIDataWrapper(result)
+    expected = result.prior_predictive[m.output_var] * m.scalers["_target"]
+    xr.testing.assert_allclose(wrapper.get_predictive_target("prior"), expected)
     assert result.sample_stats_prior.sizes["draw"] == 8
     assert "diverging" in result.sample_stats_prior
     assert np.isfinite(result.prior.belief).all()

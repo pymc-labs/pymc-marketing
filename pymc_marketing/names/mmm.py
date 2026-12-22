@@ -61,9 +61,7 @@ class Var:
     Most are variables of the PyMC model. ``CHANNEL_SPEND`` exists only in
     ``idata.constant_data``, ``ALLOCATION`` and ``TOTAL_ALLOCATION`` are variables
     of the dataset that ``MMM.sample_response_distribution`` returns, and
-    ``METADATA`` is the variable of the ``cv_metadata`` group, and
-    ``OBSERVED_MASK`` records the finite training outcomes in the
-    ``contribution_factor_data`` group.
+    ``METADATA`` is the variable of the ``cv_metadata`` group.
     """
 
     CHANNEL_DATA: Final = "channel_data"
@@ -100,7 +98,6 @@ class Var:
     ALLOCATION: Final = "allocation"
     TOTAL_ALLOCATION: Final = "total_allocation"
     METADATA: Final = "metadata"
-    OBSERVED_MASK: Final = "observed_mask"
 
 
 class DatasetVar:
@@ -146,7 +143,6 @@ class Group(names.Group):
 
     SENSITIVITY_ANALYSIS: Final = "sensitivity_analysis"
     CV_METADATA: Final = "cv_metadata"
-    CONTRIBUTION_FACTOR_DATA: Final = "contribution_factor_data"
 
 
 class IncrementalityResult:
@@ -156,32 +152,16 @@ class IncrementalityResult:
     ``Incrementality.decompose_incremental_contribution`` returns, and the
     quantities their labels name.  ``COMPLETE`` is the boolean coordinate on
     ``date`` of a result that reads a mediator.  A declared mediator cannot take
-    any of them as its name. ``COUNTERFACTUAL_SPEND_FACTOR`` is a key in the
-    recorded assumptions of an incrementality result.
+    any of them as its name.
     """
 
     SPEND_CHANGE: Final = "spend_change"
     INDUCED_SPEND: Final = "induced_spend"
     COMPLETE: Final = "complete"
-    COUNTERFACTUAL_SPEND_FACTOR: Final = "counterfactual_spend_factor"
 
-
-# Suffixes for derived names
 
 ORIGINAL_SCALE_SUFFIX: Final = "_original_scale"
 """Suffix of the original-scale copy of a variable, see :func:`original_scale_name`."""
-
-EFFECT_CONTRIBUTION_SUFFIX: Final = "_effect_contribution"
-"""Suffix of the default contribution name of an additive effect, see :func:`effect_contribution_name`."""
-
-CONTRIBUTION_FACTOR_SUFFIX: Final = "_factor"
-"""Suffix of a contribution-factor Potential, see :func:`contribution_factor_name`."""
-
-LATENT_OBSERVATIONS_SUFFIX: Final = "_observations"
-"""Suffix, after a marginalized latent's name, of the joint likelihood of the equations observing it."""
-
-LATENT_EQUATION_SUFFIX: Final = "_equation"
-"""Suffix, after a marginalized latent's name, of the dim of the equations observing it."""
 
 
 def original_scale_name(name: str) -> str:
@@ -207,6 +187,10 @@ def original_scale_name(name: str) -> str:
         # 'channel_contribution_original_scale'
     """
     return f"{name}{ORIGINAL_SCALE_SUFFIX}"
+
+
+EFFECT_CONTRIBUTION_SUFFIX: Final = "_effect_contribution"
+"""Suffix of the default contribution name of an additive effect, see :func:`effect_contribution_name`."""
 
 
 def effect_contribution_name(prefix: str) -> str:
@@ -240,4 +224,11 @@ def effect_contribution_name(prefix: str) -> str:
 
 def contribution_factor_name(aggregate_name: str) -> str:
     """Return the Potential name for a historical contribution aggregate."""
-    return f"{aggregate_name}{CONTRIBUTION_FACTOR_SUFFIX}"
+    return f"{aggregate_name}_factor"
+
+
+LATENT_OBSERVATIONS_SUFFIX: Final = "_observations"
+"""Suffix, after a marginalized latent's name, of the joint likelihood of the equations observing it."""
+
+LATENT_EQUATION_SUFFIX: Final = "_equation"
+"""Suffix, after a marginalized latent's name, of the dim of the equations observing it."""

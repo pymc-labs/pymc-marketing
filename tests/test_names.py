@@ -35,7 +35,6 @@ MODULE_LEVEL = {
         "RESERVED_DIMS",
         "ORIGINAL_SCALE_SUFFIX",
         "EFFECT_CONTRIBUTION_SUFFIX",
-        "CONTRIBUTION_FACTOR_SUFFIX",
         "LATENT_OBSERVATIONS_SUFFIX",
         "LATENT_EQUATION_SUFFIX",
         "original_scale_name",
@@ -105,7 +104,6 @@ EXPECTED = {
         "ALLOCATION": "allocation",
         "TOTAL_ALLOCATION": "total_allocation",
         "METADATA": "metadata",
-        "OBSERVED_MASK": "observed_mask",
     },
     (mmm, "DatasetVar"): {
         "CHANNEL": "_channel",
@@ -132,13 +130,11 @@ EXPECTED = {
         **SHARED_GROUP,
         "SENSITIVITY_ANALYSIS": "sensitivity_analysis",
         "CV_METADATA": "cv_metadata",
-        "CONTRIBUTION_FACTOR_DATA": "contribution_factor_data",
     },
     (mmm, "IncrementalityResult"): {
         "SPEND_CHANGE": "spend_change",
         "INDUCED_SPEND": "induced_spend",
         "COMPLETE": "complete",
-        "COUNTERFACTUAL_SPEND_FACTOR": "counterfactual_spend_factor",
     },
     (clv, "Col"): {
         "CUSTOMER_ID": "customer_id",
@@ -298,7 +294,6 @@ def test_mmm_module_level_names() -> None:
     assert mmm.RESERVED_DIMS == {"date", "channel", "control", "fourier_mode"}
     assert mmm.ORIGINAL_SCALE_SUFFIX == "_original_scale"
     assert mmm.EFFECT_CONTRIBUTION_SUFFIX == "_effect_contribution"
-    assert mmm.CONTRIBUTION_FACTOR_SUFFIX == "_factor"
     assert mmm.LATENT_OBSERVATIONS_SUFFIX == "_observations"
     assert mmm.LATENT_EQUATION_SUFFIX == "_equation"
     assert mmm.original_scale_name("mu") == "mu_original_scale"

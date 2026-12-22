@@ -28,7 +28,7 @@ import pandas as pd
 import pymc as pm
 import pymc.dims as pmd
 import xarray as xr
-from pymc.model.fgraph import clone_model
+from pymc.model.fgraph import clone_model, fgraph_from_model, model_from_fgraph
 from pymc.model.transform.optimization import freeze_dims_and_data
 from pymc.util import get_random_generator
 from pymc_extras.prior import Prior
@@ -41,12 +41,10 @@ from pymc_marketing.mmm.data_conversion import to_mmm_dataset
 from pymc_marketing.mmm.link import LinkFunction
 from pymc_marketing.mmm.spend_reach import resolve_channel_dependent_effects
 from pymc_marketing.names.mmm import (
-    CONTRIBUTION_FACTOR_SUFFIX,
     ORIGINAL_SCALE_SUFFIX,
     Attr,
     DatasetVar,
     Dim,
-    Group,
     Var,
     contribution_factor_name,
 )
@@ -71,7 +69,8 @@ def _validate_factor_spec(
     """Normalize a scalar specification without changing a model graph."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name):
         raise ValueError("name must be an identifier starting with a letter")
-    if name.endswith((ORIGINAL_SCALE_SUFFIX, CONTRIBUTION_FACTOR_SUFFIX)) or {
+    factor_suffix = contribution_factor_name("")
+    if name.endswith((ORIGINAL_SCALE_SUFFIX, factor_suffix)) or {
         name,
         contribution_factor_name(name),
     }.intersection(reserved_names):
@@ -352,12 +351,12 @@ class ContributionFactorState:
             contribution = mmm._link_spec.channel_incremental_contribution(
                 mu, contribution.sum(dim=Dim.CHANNEL), target_scale
             )
-            if spec["central_tendency"] == "mean":
-                mean_ratio = mmm._link_spec.mean_ratio_tensor(
-                    mmm.model, mmm.model_config["likelihood"], mmm.output_var
-                )
-                if mean_ratio is not None:
-                    contribution = contribution * mean_ratio
+        if spec["central_tendency"] == "mean":
+            mean_ratio = mmm._link_spec.mean_ratio_tensor(
+                mmm.model, mmm.model_config["likelihood"], mmm.output_var
+            )
+            if mean_ratio is not None:
+                contribution = contribution * mean_ratio
         total = contribution.where(as_xtensor(mask), 0).sum()
         value = total / denominator if spec["quantity"] == "share" else total
         # TODO: When https://github.com/pymc-devs/pymc/issues/8506 is resolved,
@@ -393,77 +392,29 @@ class ContributionFactorState:
             )
         }
 
-    def attach_mask(self, idata: xr.DataTree) -> None:
-        """Store missingness independently of zero-filled targets."""
-        if self.specs:
-            idata[Group.CONTRIBUTION_FACTOR_DATA] = xr.Dataset(
-                {Var.OBSERVED_MASK: self.mask}
-            )
-        elif Group.CONTRIBUTION_FACTOR_DATA in idata.children:
-            del idata[Group.CONTRIBUTION_FACTOR_DATA]
-
-    @classmethod
-    def from_idata(cls, idata: xr.DataTree) -> ContributionFactorState:
-        """Read the definitions and training mask required to recreate factors."""
-        metadata = json.loads(idata.attrs.get(Attr.CONTRIBUTION_FACTORS, "{}"))
-        if metadata and metadata.get(Attr.VERSION) != 1:
+    @staticmethod
+    def specs_from_idata(idata: xr.DataTree) -> list[dict[str, Any]]:
+        """Read factor definitions from model metadata."""
+        if Attr.CONTRIBUTION_FACTORS not in idata.attrs:
+            return []
+        metadata = json.loads(idata.attrs[Attr.CONTRIBUTION_FACTORS])
+        if metadata.get(Attr.VERSION) != 1:
             raise ValueError("Unsupported contribution-factor serialization version")
-        specs = metadata.get("specs", [])
-        if not specs:
-            return cls()
+        return metadata["specs"]
 
-        group_name = Group.CONTRIBUTION_FACTOR_DATA
-        mask_name = Var.OBSERVED_MASK
-        if group_name not in idata.children:
-            missing = f"the {group_name!r} group"
-        elif mask_name not in idata[group_name].data_vars:
-            missing = f"the {mask_name!r} variable in the {group_name!r} group"
-        else:
-            return cls(specs=specs, mask=idata[group_name][mask_name])
-        raise ValueError(
-            f"Cannot restore contribution factors without {missing}. "
-            f"Re-save the model including the {group_name!r} group, or omit groups=."
-        )
-
-    def restore_training_target(self, dataset: xr.Dataset) -> xr.Dataset:
-        """Apply the original target missingness and label order before building."""
-        if self.mask is None:
-            return dataset
-        mask = self.mask
-        target = dataset[DatasetVar.TARGET]
-        if (
-            mask.dtype != bool
-            or set(mask.dims) != set(target.dims)
-            or any(
-                not mask.indexes[dim]
-                .sort_values()
-                .equals(target.indexes[dim].sort_values())
-                for dim in mask.dims
-            )
-        ):
-            raise ValueError(
-                "The contribution-factor mask must match the training target"
-            )
-        dataset = dataset.sel({dim: mask.indexes[dim] for dim in mask.dims})
-        return dataset.assign(
-            {DatasetVar.TARGET: dataset[DatasetVar.TARGET].where(mask)}
-        )
-
-    def replay(self, mmm: MMM) -> None:
+    def replay(self, mmm: MMM, specs: list[dict[str, Any]]) -> None:
         """Recreate each saved factor using the same validation as a new factor."""
-        for spec in self.specs:
-            # Earlier version-1 records stored the density under "prior".
-            density_spec = spec["density"] if "density" in spec else spec["prior"]
-            density = serialization.deserialize_model_config({"density": density_spec})[
-                "density"
-            ]
-            mmm._contribution_factors.add_contribution_factor(
+        for spec in specs:
+            density = serialization.deserialize_model_config(
+                {"density": spec["density"]}
+            )["density"]
+            self.add_contribution_factor(
                 mmm,
                 spec["name"],
                 spec["channels"],
                 spec["quantity"],
                 density,
-                central_tendency=spec.get("central_tendency", "mean"),
+                central_tendency=spec["central_tendency"],
             )
 
     def sample(self, mmm: MMM, *, prior_predictive: bool, **kwargs: Any) -> xr.DataTree:
@@ -537,17 +488,17 @@ class ContributionFactorState:
 
     @staticmethod
     def _without_sales_likelihood(model: pm.Model, output_var: str) -> pm.Model:
-        """Replace the sales observation with a constant on the historical grid."""
-        output = model[output_var]
-        fixed = output.type.constant_type(
-            type=output.type,
-            data=np.zeros(
-                tuple(len(model.coords[d]) for d in output.dims), dtype=output.dtype
-            ),
+        """Remove the sales observation and Deterministics that need its draws."""
+        fgraph, memo = fgraph_from_model(model)
+        sales = memo[model[output_var]]
+        sales_outputs = {sales}
+        sales_outputs.update(
+            memo[det] for det in model.deterministics if sales in ancestors([memo[det]])
         )
-        sampling_model = pm.do(
-            model, {output_var: fixed}, make_interventions_shared=False
-        )
+        for index in reversed(range(len(fgraph.outputs))):
+            if fgraph.outputs[index] in sales_outputs:
+                fgraph.remove_output(index)
+        sampling_model = model_from_fgraph(fgraph, mutate_fgraph=True)
         if sampling_model.observed_RVs:
             raise ValueError(
                 "Effective-prior sampling must not retain observed likelihoods"
@@ -562,11 +513,11 @@ class ContributionFactorState:
         predictive_parameters: list[str],
         config: dict[str, Any],
     ) -> xr.Dataset:
-        """Simulate sales from the frozen likelihood and return original units."""
+        """Simulate sales in the model's scaled units from the frozen likelihood."""
         # All free RVs in the likelihood graph must come from the MCMC trace.
         # Draw new observation noise from the frozen historical likelihood.
         with self.predicting(mmm):
-            predictive = pm.sample_posterior_predictive(
+            return pm.sample_posterior_predictive(
                 result,
                 model=model,
                 sample_vars=[mmm.output_var],
@@ -574,7 +525,6 @@ class ContributionFactorState:
                 random_seed=get_random_generator(config.get("random_seed")),
                 progressbar=config.get("progressbar", True),
             ).posterior_predictive.dataset
-        return predictive * mmm.scalers[DatasetVar.TARGET]
 
     @staticmethod
     def _package_prior_result(result: xr.DataTree) -> xr.DataTree:
