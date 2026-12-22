@@ -164,6 +164,10 @@ The skill is stored once in `.agents/skills/`, which Codex and Cursor discover d
 Update the canonical skill when changing this policy so all three agents use the same instructions.
 Existing unrelated skills keep their current locations.
 
+## Dependency drift
+
+A dependency can remove an API at any time, breaking every released version whose ranges admit it, with nothing in the repo's own CI to notice: the test suite runs in the locked environment. [`.github/workflows/dependency-drift.yml`](.github/workflows/dependency-drift.yml) reproduces the user scenario on a daily schedule: a fresh venv installs the latest PyPI release with dependencies resolved against today's index and imports it. A failure opens (or comments on) the drift issue; the fix lands on main, then ships in the next release. Keep dependency ranges loose and react with narrow exclusions (`!=`) only once a broken version is known.
+
 ## Releasing
 
 Release cuts are maintainer work. The PyPI publish is fully automated from the GitHub release; the manual parts are the version bump and making sure the generated release notes classify each merged pull request correctly.
