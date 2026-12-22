@@ -1600,11 +1600,8 @@ class EventAdditiveEffect(MuEffect):
 
     def _days_data_name(self, model: pm.Model) -> str:
         """Find the calendar registered by this effect on the model."""
-        name = f"{self.prefix}_days"
-        days = model.named_vars.get(name)
-        if days is not None and getattr(days.tag, "event_calendar", None) is not None:
-            return name
-        return "days"
+        start = model.named_vars.get(f"{self.prefix}_start_diff")
+        return getattr(getattr(start, "tag", None), "event_calendar_name", "days")
 
     def create_data(self, mmm: Model) -> None:
         """Create the required data in the model.
@@ -1627,17 +1624,21 @@ class EventAdditiveEffect(MuEffect):
         # same origin on the same date axis. Keep the ordinary `days` name.
         calendar = (pd.Timestamp(self.reference_date), self.date_dim_name)
         shared_days = model.named_vars.get("days")
+        name = "days"
         if (
             getattr(getattr(shared_days, "tag", None), "event_calendar", None)
             != calendar
         ):
-            name = (
-                "days"
-                if shared_days is None
-                and "days" not in model.coords
-                and "days" not in getattr(mmm, "xarray_dataset", {})
-                else f"{self.prefix}_days"
-            )
+            # Other effects may register these inputs and coordinates later.
+            reserved_names = set(model.named_vars) | model.coords.keys()
+            for effect in getattr(mmm, "mu_effects", ()):
+                reserved_names.update(getattr(effect, "data_vars", ()))
+                if isinstance(prefix := getattr(effect, "prefix", None), str):
+                    reserved_names.add(prefix)
+            if name in reserved_names:
+                name = f"{self.prefix}_days"
+                while name in reserved_names:
+                    name += "_"
             days = pmd.Data(
                 name,
                 days_from_reference(model_dates, self.reference_date),
@@ -1645,11 +1646,12 @@ class EventAdditiveEffect(MuEffect):
             )
             days.tag.event_calendar = calendar
 
-        pmd.Data(
+        start = pmd.Data(
             f"{self.prefix}_start_diff",
             days_from_reference(self.start_dates, self.reference_date),
             dims=self.prefix,
         )
+        start.tag.event_calendar_name = name
         pmd.Data(
             f"{self.prefix}_end_diff",
             days_from_reference(self.end_dates, self.reference_date),
