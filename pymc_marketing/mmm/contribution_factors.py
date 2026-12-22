@@ -43,7 +43,7 @@ from pytensor.xtensor.math import exp
 from pytensor.xtensor.vectorization import XRV
 
 from pymc_marketing.mmm.data_conversion import to_mmm_dataset
-from pymc_marketing.mmm.link import LinkFunction
+from pymc_marketing.mmm.link import WRAPPER_LIKELIHOODS, LinkFunction
 from pymc_marketing.mmm.spend_reach import resolve_channel_dependent_effects
 from pymc_marketing.names.mmm import (
     ORIGINAL_SCALE_SUFFIX,
@@ -223,9 +223,8 @@ class ContributionFactorState:
     def validate_prediction(
         self, mmm: MMM, dates: np.ndarray, kwargs: dict[str, Any]
     ) -> None:
-        """Keep resampled forecast sigma out of historical mean contributions."""
-        mean_ratio = self.mean_ratio
-        if mean_ratio is None or np.array_equal(dates, mmm.model_coords[Dim.DATE]):
+        """Keep forecast-specific draws out of requested historical factors."""
+        if not self.specs or np.array_equal(dates, mmm.model_coords[Dim.DATE]):
             return
 
         model = mmm.model
@@ -248,14 +247,13 @@ class ContributionFactorState:
                 for rv in model.free_RVs
                 if rv.name in mmm.idata.posterior and rv.name not in (sampled or ())
             )
-        scale_dependencies = set(ancestors([mean_ratio], blockers=blockers)) - blockers
-        resampled = [
-            rv.name
+        date_rvs = {
+            rv
             for rv in model.free_RVs
-            if rv in scale_dependencies
+            if rv not in blockers
             and Dim.DATE in model.named_vars_to_dims.get(rv.name, ())
-        ]
-        if not resampled:
+        }
+        if not date_rvs:
             return
 
         requested = names("var_names")
@@ -266,14 +264,19 @@ class ContributionFactorState:
         else:
             outputs = [model[name] for name in requested if name in model]
         dependencies = set(ancestors(outputs, blockers=blockers)) - blockers
-        if any(
-            spec["central_tendency"] == "mean" and model[spec["name"]] in dependencies
+        requested_factors = [
+            model[spec["name"]]
             for spec in self.specs
-        ):
+            if model[spec["name"]] in dependencies
+        ]
+        resampled = date_rvs.intersection(
+            ancestors(requested_factors, blockers=blockers)
+        )
+        if resampled:
+            resampled_names = ", ".join(sorted(repr(rv.name) for rv in resampled))
             raise ValueError(
-                f"Cannot recompute historical mean contribution factors with "
-                f"forecast draws of {', '.join(map(repr, resampled))} on dates different "
-                "from training. "
+                f"Cannot recompute historical contribution factors with forecast draws "
+                f"of {resampled_names} on dates different from training. "
                 "Request sales without the factor, read it from the fitted posterior, "
                 "or include the saved factor in freeze_vars."
             )
@@ -413,15 +416,60 @@ class ContributionFactorState:
     def _mean_ratio(self, mmm: MMM) -> XTensorVariable | None:
         """Get the correction from a standard declarative LogNormal scale."""
         likelihood_prior = mmm.model_config["likelihood"]
-        mean_ratio = mmm._link_spec.mean_ratio_tensor(
-            mmm.model, likelihood_prior, mmm.output_var
-        )
-        if mean_ratio is None:
-            return None
+        if mmm.link != LinkFunction.LOG or isinstance(
+            likelihood_prior, WRAPPER_LIKELIHOODS
+        ):
+            return mmm._link_spec.mean_ratio_tensor(
+                mmm.model, likelihood_prior, mmm.output_var
+            )
 
-        # A variable of the same name can also come from an unrelated effect.
+        unsupported = (
+            "LogNormal mean contribution factors require a standard LogNormal Prior "
+            "with a centered sigma Prior, fixed numeric parameters that do not vary "
+            "by date, and dimensions declared on the MMM. Use a standard sigma "
+            "Prior with no transform or the built-in transform='exp', or use "
+            "central_tendency='median' if the belief describes the median."
+        )
+        if (
+            type(likelihood_prior) is not Prior
+            or likelihood_prior.distribution != "LogNormal"
+            or not likelihood_prior.centered
+            or likelihood_prior.transform is not None
+            or set(likelihood_prior.parameters).difference({"sigma", "tau"})
+        ):
+            raise ValueError(unsupported)
+        prior = likelihood_prior.parameters.get("sigma")
+        if type(prior) is Prior:
+            dims = prior.dims or ()
+            if (
+                set(likelihood_prior.parameters) != {"sigma"}
+                or not prior.centered
+                or prior.transform not in (None, "exp")
+                or not set(dims).issubset((Dim.DATE, *mmm.dims))
+                or any(
+                    not _is_static_numeric_parameter(value, dims)
+                    for value in prior.parameters.values()
+                )
+            ):
+                raise ValueError(unsupported)
+        elif any(
+            hasattr(value, "create_variable")
+            or not isinstance(value, (int, float, np.number, np.ndarray, xr.DataArray))
+            for value in likelihood_prior.parameters.values()
+        ):
+            raise ValueError(unsupported)
+
+        # Keep the fixed-scale diagnostic and make sure a variable of the same
+        # name did not come from an unrelated effect.
+        sigma_name = f"{mmm.output_var}_sigma"
+        if sigma_name not in mmm.model:
+            raise ValueError(
+                "LogNormal mean contribution factors require a modeled likelihood "
+                "scale. Give sigma a prior or use central_tendency='median' if the "
+                "belief describes the median."
+            )
         likelihood = mmm.model[mmm.output_var].owner
-        sigma = mmm.model[f"{mmm.output_var}_sigma"]
+        sigma = mmm.model[sigma_name]
         if (
             likelihood is None
             or not isinstance(likelihood.op, XRV)
@@ -432,31 +480,11 @@ class ContributionFactorState:
                 "likelihood for mean contributions. Give sigma a prior "
                 "or use central_tendency='median'."
             )
-
-        unsupported = (
-            "LogNormal mean contribution factors require a standard LogNormal Prior "
-            "with a centered sigma Prior, fixed numeric parameters that do not vary "
-            "by date, and dimensions declared on the MMM. Use a standard sigma "
-            "Prior with no transform or the built-in transform='exp', or use "
-            "central_tendency='median'."
+        if type(prior) is not Prior:
+            raise ValueError(unsupported)
+        mean_ratio = mmm._link_spec.mean_ratio_tensor(
+            mmm.model, likelihood_prior, mmm.output_var
         )
-        if (
-            type(likelihood_prior) is not Prior
-            or likelihood_prior.distribution != "LogNormal"
-            or not likelihood_prior.centered
-            or likelihood_prior.transform is not None
-            or set(likelihood_prior.parameters) != {"sigma"}
-        ):
-            raise ValueError(unsupported)
-        prior = likelihood_prior.parameters["sigma"]
-        if type(prior) is not Prior or not prior.centered:
-            raise ValueError(unsupported)
-        dims = prior.dims or ()
-        if not set(dims).issubset((Dim.DATE, *mmm.dims)) or any(
-            not _is_static_numeric_parameter(value, dims)
-            for value in prior.parameters.values()
-        ):
-            raise ValueError(unsupported)
         if prior.transform is None and sigma in mmm.model.free_RVs:
             return mean_ratio
         if prior.transform == "exp" and f"{sigma.name}_raw" in mmm.model:

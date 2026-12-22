@@ -449,6 +449,7 @@ def test_unrelated_sigma_data_is_not_the_log_likelihood_scale(data):
     [
         "conditional_scalar",
         "conditional_data",
+        "alternate_scale_name",
         "aliased_date",
         "sigma_subclass",
         "likelihood_subclass",
@@ -474,6 +475,10 @@ def test_log_mean_rejects_custom_noise_atomically(data, kind, monkeypatch):
     class DataScale(ConditionalScale):
         def create_variable(self, name, *, xdist=False):
             return pmd.HalfNormal(name, sigma=pmd.Data("scale_input", 0.2))
+
+    class DelegatedScale(ConditionalScale):
+        def create_variable(self, name, *, xdist=False):
+            return pmd.HalfNormal(f"{name}_latent", sigma=0.2)
 
     class AliasedScale(ConditionalScale):
         def create_variable(self, name, *, xdist=False):
@@ -502,6 +507,7 @@ def test_log_mean_rejects_custom_noise_atomically(data, kind, monkeypatch):
         factories = {
             "conditional_scalar": ConditionalScale,
             "conditional_data": DataScale,
+            "alternate_scale_name": DelegatedScale,
             "aliased_date": AliasedScale,
             "sigma_subclass": lambda: CustomPrior("HalfNormal"),
             "likelihood_subclass": lambda: Prior("HalfNormal"),
@@ -607,7 +613,7 @@ def test_date_sigma_resampling_preserves_historical_factor(
         (future, {"var_names": "reported_belief", "sample_vars": [scale_rv]}),
     ):
         with pytest.raises(
-            ValueError, match=f"historical mean contribution factors.*{scale_rv}"
+            ValueError, match=f"historical contribution factors.*{scale_rv}"
         ):
             m.sample_posterior_predictive(prediction_data, **opts, **request)
         np.testing.assert_array_equal(m.model.coords["date"], active_dates)
@@ -653,6 +659,65 @@ def test_date_sigma_resampling_preserves_historical_factor(
     np.testing.assert_array_equal(forecast["date"], future["date"].iloc[:-1])
     np.testing.assert_allclose(forecast["mean_belief"], posterior["mean_belief"])
     xr.testing.assert_equal(m.idata.posterior.to_dataset(), posterior)
+
+
+@pytest.mark.parametrize("link", ["identity", "log"])
+def test_date_intercept_resampling_respects_factor_dependencies(
+    data, mock_pymc_sample, link
+):
+    X, y = data
+    y = y.fillna(25.0)
+    intercept = "intercept_contribution"
+    beliefs = ["mean_belief", "median_belief"]
+    m = make_model(
+        link=link,
+        model_config={"intercept": Prior("Normal", mu=-0.5, sigma=0.3, dims="date")},
+    )
+    m.build_model(X, y)
+    for central_tendency, name in zip(("mean", "median"), beliefs, strict=True):
+        m.add_contribution_factor(
+            name,
+            ["search"],
+            "share",
+            Prior("Normal"),
+            central_tendency=central_tendency,
+        )
+
+    m.fit(X, y, draws=3, chains=1, random_seed=33)
+    posterior = m.idata.posterior.to_dataset()
+    future = X.assign(date=X["date"] + pd.Timedelta(days=31))
+    opts = dict(
+        sample_vars=[intercept],
+        clone_model=False,
+        combined=False,
+        extend_idata=False,
+        progressbar=False,
+        random_seed=61,
+    )
+
+    if link == "log":
+        for name, grid in zip(beliefs, (future, future.iloc[:-1]), strict=True):
+            with pytest.raises(
+                ValueError, match=rf"historical contribution factors.*{intercept}"
+            ):
+                m.sample_posterior_predictive(grid, var_names=["y", name], **opts)
+            np.testing.assert_array_equal(m.model.coords["date"], X["date"])
+
+        same_dates = m.sample_posterior_predictive(X, var_names=beliefs, **opts)
+        for name in beliefs:
+            assert not np.allclose(same_dates[name], posterior[name])
+
+    # Identity-link contributions are independent of the intercept. Log-link
+    # contributions may be returned on the shorter grid using their fitted draws.
+    shorter = m.sample_posterior_predictive(
+        future.iloc[:-1],
+        var_names=["y", *beliefs],
+        freeze_vars=beliefs if link == "log" else None,
+        **opts,
+    )
+    np.testing.assert_array_equal(shorter["date"], future["date"].iloc[:-1])
+    for name in beliefs:
+        xr.testing.assert_allclose(shorter[name], posterior[name])
 
 
 @pytest.mark.parametrize("dims", [(), ("market",)], ids=["scalar", "market"])

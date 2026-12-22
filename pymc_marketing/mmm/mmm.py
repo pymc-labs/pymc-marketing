@@ -3350,16 +3350,15 @@ class MMM(RegressionModelBuilder):
         ``central_tendency="median"`` when the belief is about the conditional
         median, including with a custom noise model.
 
-        To draw new date-specific LogNormal scales, request sales with
-        ``var_names=["y"]`` and list the scale's date-indexed random variables
-        in ``sample_vars``. For a directly modeled ``y_sigma`` this is
-        ``sample_vars=["y_sigma"]``. For a prior with ``transform="exp"``, use
-        ``sample_vars=["y_sigma_raw"]`` to draw before applying the transform.
-        New draws on a different date grid cannot be used to recompute a
-        historical mean-scale aggregate, even when the number of dates
-        matches. To return both, include the
-        aggregate name in ``var_names`` and ``freeze_vars`` to reuse its fitted
-        posterior values.
+        New draws of date-indexed parameters on a different date grid cannot
+        be used to recompute historical aggregates that depend on them, even
+        when the number of dates matches. To draw fresh parameters for sales,
+        use ``var_names=["y"]`` and list the random variables in ``sample_vars``.
+        For a directly modeled LogNormal scale, use ``sample_vars=["y_sigma"]``.
+        For a scale prior with ``transform="exp"``, use
+        ``sample_vars=["y_sigma_raw"]``. To return a historical aggregate with
+        sales, include the aggregate name in ``var_names`` and ``freeze_vars``
+        to reuse its fitted posterior values.
 
         Fitting reuses the graph and requires the original training cells.
         Explicitly rebuilding the model clears its factors. Time-slice
@@ -4448,9 +4447,8 @@ class MMM(RegressionModelBuilder):
         ------
         ValueError
             If ``X`` is ``None``, has custom-dim labels the model was not fit on,
-            or requests recomputation of a historical mean contribution factor
-            while drawing LogNormal scale random variables with date or
-            unnamed axes on new dates.
+            or requests recomputation of a historical contribution factor
+            using new draws of a date-indexed parameter on a different date grid.
         NotImplementedError
             If ``X`` is not on the dates the MMM was fitted on and a mu effect takes
             only those dates (``supports_new_dates=False``). With
