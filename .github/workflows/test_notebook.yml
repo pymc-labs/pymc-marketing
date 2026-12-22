@@ -137,11 +137,27 @@ jobs:
       # template expansion: matrix values come from the `changes` job, so
       # expanding ${{ matrix.split }} directly would be a template-injection
       # vector (zizmor). Notebook paths in this repo contain no whitespace.
+      # --jobs 4 matches the 4 vCPUs of ubuntu-latest runners; each job
+      # runs up to 4 notebook kernels concurrently instead of sequentially.
+      # Thread caps keep 4 kernels from oversubscribing BLAS threads.
       env:
         NOTEBOOK_SPLIT: ${{ matrix.split }}
+        OMP_NUM_THREADS: "1"
+        OPENBLAS_NUM_THREADS: "1"
+        MKL_NUM_THREADS: "1"
       run: |
         read -r -a split_args <<< "$NOTEBOOK_SPLIT"
-        uv run scripts/run_notebooks/runner.py "${split_args[@]}"
+        uv run scripts/run_notebooks/runner.py "${split_args[@]}" --jobs 4 --durations-file notebook-durations.json
+
+    - name: Upload notebook durations
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: notebook-durations-${{ strategy.job-index }}
+        path: notebook-durations.json
+        if-no-files-found: ignore
+        overwrite: true
+        retention-days: 14
 
   # The matrix splits notebooks by directory and index ranges, so nothing in
   # the matrix itself guarantees every website notebook is run somewhere.

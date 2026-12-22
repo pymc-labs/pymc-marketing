@@ -34,10 +34,12 @@ from runner import (
     DOC_SOURCE,
     INJECTED_CODE,
     NOTEBOOKS_PATH,
+    cell_durations,
     clear_cell_outputs,
     discover_notebooks,
     filter_blacklist,
     filter_dev_notebooks,
+    mock_run,
     parse_args,
     run_parameters,
     select_notebooks,
@@ -313,6 +315,71 @@ class TestRunParameters:
         """Test run_parameters with an empty list."""
         result = run_parameters([])
         assert result == []
+
+
+class TestCellDurations:
+    """Tests for harvesting nbclient per-cell timing metadata."""
+
+    @staticmethod
+    def _cells(cells_metadata):
+        from types import SimpleNamespace
+
+        return [SimpleNamespace(metadata=m) for m in cells_metadata]
+
+    def test_busy_to_idle_span(self):
+        cells = self._cells(
+            [
+                {
+                    "execution": {
+                        "iopub.status.busy": "2026-01-01T00:00:00.000000Z",
+                        "iopub.status.idle": "2026-01-01T00:00:02.500000Z",
+                    }
+                }
+            ]
+        )
+        assert cell_durations(cells) == [{"cell": 0, "seconds": 2.5}]
+
+    def test_skips_cells_without_timestamps(self):
+        cells = self._cells(
+            [
+                {},
+                {"execution": {"iopub.status.busy": "2026-01-01T00:00:00.000000Z"}},
+                {
+                    "execution": {
+                        "iopub.status.busy": "2026-01-01T00:00:01.000000Z",
+                        "iopub.status.idle": "2026-01-01T00:00:01.250000Z",
+                    }
+                },
+            ]
+        )
+        assert cell_durations(cells) == [{"cell": 2, "seconds": 0.25}]
+
+
+class TestMockRun:
+    """Tests that execute a real tiny notebook through mock_run."""
+
+    def test_cell_indexes_match_the_file(self, tmp_path):
+        """Reported cell indexes are positions in the notebook file.
+
+        The injected mock cell (and its import time) must not shift the
+        numbering: for a [markdown, code] file only the code cell runs and
+        it must be reported as cell#1, not cell#2 or cell#0.
+        """
+        import nbformat
+
+        nb = nbformat.v4.new_notebook()
+        nb.cells = [
+            nbformat.v4.new_markdown_cell("# Title"),
+            nbformat.v4.new_code_cell("x = 1"),
+        ]
+        path = tmp_path / "tiny.ipynb"
+        nbformat.write(nb, path)
+
+        durations = mock_run(path)
+
+        assert len(durations) == 1
+        assert durations[0]["cell"] == 1
+        assert durations[0]["seconds"] > 0
 
 
 class TestInjectedCode:
