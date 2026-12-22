@@ -3337,21 +3337,14 @@ class MMM(RegressionModelBuilder):
 
         Factors retain their historical period through prediction and budget
         allocation. Set any custom mutable inputs outside the stored MMM training
-        data to their training values before adding the first factor. With the
-        log link, a custom effect that directly uses a mutable dimension length
-        (for example, ``model.dim_lengths["date"]``) can cause the historical
-        aggregate, log density and gradient to raise shape errors after an
-        in-place forecast changes the length. Use a dated data variable for the
-        effect, or keep the default ``clone_model=True`` when predicting sales so
-        the fitted model retains its historical dimensions. See
-        `issue #3624 <https://github.com/pymc-labs/pymc-marketing/issues/3624>`_.
+        data to their training values before adding the first factor.
 
-        If a log-link model uses a date-specific ``y_sigma``, forecasts with a
-        different number of dates require new sigma draws even without factors.
-        For sales prediction, use ``var_names=["y"], sample_vars=["y_sigma"]``.
-        Resampling ``y_sigma`` and a historical mean-scale aggregate together
-        on a different-length forecast grid raises a shape error. Read the
-        historical aggregate from the fitted posterior.
+        If a log-link model uses a date-specific ``y_sigma``, forecast sales on
+        new dates with ``var_names=["y"], sample_vars=["y_sigma"]``. New sigma
+        draws cannot be used to recompute a historical mean-scale aggregate on
+        a different date grid, even when the number of dates matches. To
+        return both, include the aggregate name in ``var_names`` and
+        ``freeze_vars`` to reuse its fitted posterior values.
 
         Fitting reuses the graph and requires the original training cells.
         Explicitly rebuilding the model clears its factors. Time-slice
@@ -4439,7 +4432,9 @@ class MMM(RegressionModelBuilder):
         Raises
         ------
         ValueError
-            If ``X`` is ``None``, or has custom-dim labels the model was not fit on.
+            If ``X`` is ``None``, has custom-dim labels the model was not fit on,
+            or requests recomputation of a historical mean contribution factor
+            while drawing date-specific LogNormal sigma on new dates.
         NotImplementedError
             If ``X`` is not on the dates the MMM was fitted on and a mu effect takes
             only those dates (``supports_new_dates=False``). With
@@ -4453,6 +4448,11 @@ class MMM(RegressionModelBuilder):
             include_last_observations=include_last_observations,
         )
         self._validate_mu_effects_support_dates(dataset_xarray)
+        self._contribution_factors.validate_prediction(
+            self,
+            dataset_xarray.coords[Dim.DATE].values,
+            sample_posterior_predictive_kwargs,
+        )
         if names := self.frozen_deterministics:
             # This always clone
             model = deterministics_to_flat(self.model, names=names)

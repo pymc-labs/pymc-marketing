@@ -30,6 +30,7 @@ import pymc.dims as pmd
 import xarray as xr
 from pymc.model.fgraph import clone_model, fgraph_from_model, model_from_fgraph
 from pymc.model.transform.optimization import freeze_dims_and_data
+from pymc.sampling.forward import observed_dependent_deterministics
 from pymc.util import get_random_generator
 from pymc_extras.prior import Prior
 from pytensor.compile.sharedvalue import SharedVariable
@@ -38,6 +39,7 @@ from pytensor.graph.rewriting import rewrite_graph
 from pytensor.graph.traversal import ancestors
 from pytensor.tensor import constant
 from pytensor.xtensor import as_xtensor
+from pytensor.xtensor.vectorization import XRV
 
 from pymc_marketing.mmm.data_conversion import to_mmm_dataset
 from pymc_marketing.mmm.link import LinkFunction
@@ -193,6 +195,59 @@ class ContributionFactorState:
         """Return the Potential names registered by these factors."""
         return {contribution_factor_name(spec["name"]) for spec in self.specs}
 
+    def validate_prediction(
+        self, mmm: MMM, dates: np.ndarray, kwargs: dict[str, Any]
+    ) -> None:
+        """Keep resampled forecast sigma out of historical mean contributions."""
+        if (
+            not self.specs
+            or mmm.link != LinkFunction.LOG
+            or np.array_equal(dates, mmm.model_coords[Dim.DATE])
+        ):
+            return
+        mean_names = [
+            spec["name"] for spec in self.specs if spec["central_tendency"] == "mean"
+        ]
+        if not mean_names:
+            return
+
+        model = mmm.model
+        sigma = model[f"{mmm.output_var}_sigma"]
+        if Dim.DATE not in sigma.dims:
+            return
+
+        def names(key: str) -> Collection[str] | None:
+            value = kwargs.get(key)
+            return (value,) if isinstance(value, str) else value
+
+        sampled = names("sample_vars")
+        frozen = names("freeze_vars") or ()
+        if sigma.name in frozen or (
+            sigma in model.free_RVs
+            and mmm.idata is not None
+            and "posterior" in mmm.idata
+            and sigma.name in mmm.idata.posterior
+            and sigma.name not in (sampled or ())
+        ):
+            return
+
+        requested = names("var_names")
+        if requested is None:
+            requested = sampled
+        if requested is None:
+            outputs = model.observed_RVs + observed_dependent_deterministics(model)
+        else:
+            outputs = [model[name] for name in requested if name in model]
+        frozen_vars = {model[name] for name in frozen if name in model}
+        dependencies = set(ancestors(outputs, blockers=frozen_vars)) - frozen_vars
+        if any(model[name] in dependencies for name in mean_names):
+            raise ValueError(
+                f"Cannot recompute historical mean contribution factors with "
+                f"forecast draws of '{sigma.name}' on dates different from training. "
+                "Request sales without the factor, read it from the fitted posterior, "
+                "or include the saved factor in freeze_vars."
+            )
+
     @contextmanager
     def predicting(self, mmm: MMM) -> Iterator[None]:
         """Hide only PyMC's redundant warning for classified contribution factors."""
@@ -342,6 +397,20 @@ class ContributionFactorState:
                 mmm.model, mmm.model_config["likelihood"], mmm.output_var
             )
             if mean_ratio is not None:
+                # The named sigma can also come from an unrelated effect. Use
+                # the actual LogNormal scale argument to establish provenance.
+                likelihood = mmm.model[mmm.output_var].owner
+                sigma = mmm.model[f"{mmm.output_var}_sigma"]
+                if (
+                    likelihood is None
+                    or not isinstance(likelihood.op, XRV)
+                    or sigma is not likelihood.op.dist_params(likelihood)[-1]
+                ):
+                    raise ValueError(
+                        f"'{sigma.name}' must be the modeled scale of the sales "
+                        "likelihood for mean contributions. Give sigma a prior "
+                        "or use central_tendency='median'."
+                    )
                 contribution = contribution * mean_ratio
         total = contribution.where(as_xtensor(mask), 0).sum()
         value = total / denominator if spec["quantity"] == "share" else total

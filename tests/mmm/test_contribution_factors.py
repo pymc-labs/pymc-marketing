@@ -418,6 +418,119 @@ def test_log_link_rejected_central_tendencies_leave_graph_unchanged(data):
     assert evaluate(m.model, [m.model["search_belief"]])[0] > 0
 
 
+def test_unrelated_sigma_data_is_not_the_log_likelihood_scale(data):
+    X, y = data
+    X = X.assign(y_sigma=0.1)
+    m = make_model(
+        link="log", model_config={"likelihood": Prior("LogNormal", sigma=0.4)}
+    )
+    m.add_mu_effect(ControlMuEffect(prefix="external", data_vars=["y_sigma"]))
+    m.build_model(X, y.fillna(25.0))
+    names = set(m.model.named_vars)
+    factor = ("belief", ["search"], "share", Prior("Normal"))
+
+    with pytest.raises(ValueError, match="modeled scale of the sales likelihood"):
+        m.add_contribution_factor(*factor)
+
+    assert set(m.model.named_vars) == names
+    assert not m.model.potentials
+    assert not m._contribution_factors.specs
+    m.add_contribution_factor(*factor, central_tendency="median")
+    aggregate = m.model["belief"]
+    before = evaluate(m.model, [aggregate])[0]
+    pm.set_data({"y_sigma": np.full(len(X), 0.8)}, model=m.model)
+    np.testing.assert_allclose(evaluate(m.model, [aggregate])[0], before)
+
+
+@pytest.mark.parametrize("clone_model", [True, False])
+def test_date_sigma_resampling_preserves_historical_factor(
+    data, mock_pymc_sample, clone_model
+):
+    X, y = data
+    y = y.fillna(25.0)
+    m = make_model(
+        link="log",
+        model_config={
+            "likelihood": Prior("LogNormal", sigma=Prior("HalfNormal", dims="date"))
+        },
+    )
+    m.build_model(X, y)
+    m.add_contribution_factor("mean_belief", ["search"], "share", Prior("Normal"))
+    m.add_contribution_factor(
+        "median_belief", ["search"], "share", Prior("Normal"), central_tendency="median"
+    )
+    with m.model:
+        pmd.Deterministic("reported_belief", 100 * m.model["mean_belief"])
+    m.fit(X, y, draws=3, chains=1, random_seed=33)
+    posterior = m.idata.posterior.to_dataset().copy(deep=True)
+    original_channels = m.model["channel_data"].get_value()
+    future = X.assign(date=X["date"] + pd.Timedelta(days=31), search=X["search"] * 2)
+    opts = dict(
+        clone_model=clone_model,
+        combined=False,
+        extend_idata=False,
+        progressbar=False,
+        random_seed=61,
+    )
+    for prediction_data, request in (
+        (future, {"var_names": ["y", "mean_belief"], "sample_vars": "y_sigma"}),
+        (future.iloc[:-1], {"sample_vars": ["y_sigma", "mean_belief"]}),
+        (future, {"var_names": "reported_belief", "sample_vars": ["y_sigma"]}),
+    ):
+        with pytest.raises(ValueError, match="historical mean contribution factors"):
+            m.sample_posterior_predictive(prediction_data, **opts, **request)
+        np.testing.assert_array_equal(m.model.coords["date"], X["date"])
+        np.testing.assert_array_equal(
+            m.model["channel_data"].get_value(), original_channels
+        )
+
+    # On the training grid a fresh sigma draw can be paired with each training cell.
+    same_grid = m.sample_posterior_predictive(
+        X, var_names=["y", "mean_belief"], sample_vars=["y_sigma"], **opts
+    )
+    np.testing.assert_array_equal(same_grid["date"], X["date"])
+    assert not np.allclose(same_grid["mean_belief"], posterior["mean_belief"])
+
+    # A shifted forecast can return only sales, a median factor, or a saved
+    # mean factor alongside forecast sales.
+    forecast = m.sample_posterior_predictive(
+        future, var_names=["y", "median_belief"], sample_vars=["y_sigma"], **opts
+    )
+    np.testing.assert_array_equal(forecast["date"], future["date"])
+    np.testing.assert_allclose(forecast["median_belief"], posterior["median_belief"])
+    forecast = m.sample_posterior_predictive(
+        future,
+        var_names=["y", "mean_belief"],
+        sample_vars=["y_sigma"],
+        freeze_vars="mean_belief",
+        **opts,
+    )
+    np.testing.assert_array_equal(forecast["date"], future["date"])
+    np.testing.assert_allclose(forecast["mean_belief"], posterior["mean_belief"])
+    xr.testing.assert_equal(m.idata.posterior.to_dataset(), posterior)
+
+
+def test_undated_sigma_can_be_resampled_with_mean_factor(data, mock_pymc_sample):
+    X, y = data
+    y = y.fillna(25.0)
+    m = make_model(link="log")
+    m.build_model(X, y)
+    m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
+    m.fit(X, y, draws=3, chains=1, random_seed=33)
+    future = X.iloc[:-1].assign(date=X["date"] + pd.Timedelta(days=31))
+    forecast = m.sample_posterior_predictive(
+        future,
+        var_names=["y", "belief"],
+        sample_vars=["y_sigma"],
+        combined=False,
+        extend_idata=False,
+        progressbar=False,
+        random_seed=61,
+    )
+    np.testing.assert_array_equal(forecast["date"], future["date"])
+    assert np.isfinite(forecast["belief"]).all()
+
+
 def test_wrapped_identity_likelihood_requires_median_contribution(data):
     likelihood = Censored(Prior("Normal", sigma=1), upper=0.95)
     m = make_model(model_config={"likelihood": likelihood})
