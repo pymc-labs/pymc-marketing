@@ -218,6 +218,8 @@ gh release create 1.6.0 \
 
 Diff the created release body against the dry run (`gh release view 1.6.0 --json body`) to confirm they match. Publishing the release triggers [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml): it builds the source distribution and wheel, checks that both install and import with the tag's version number, uploads to test PyPI, verifies the install from there, and then publishes to PyPI from the `release` environment. Watch that workflow run to completion and confirm the new version on [PyPI](https://pypi.org/project/pymc-marketing/).
 
+The final `upload release to PyPI` job always pauses in `waiting` until a manual approval: the `release` environment lists a set of required reviewers (currently williambdean, ricardoV94, twiecki, maresb and juanitorduz; self-review allowed), and any one of them approving the deployment lets the upload proceed. In the run page the approval appears under the job as a review-deployments prompt; from the CLI it is a `POST /repos/pymc-labs/pymc-marketing/actions/runs/<run-id>/pending_deployments` call with the environment id and `state=approved`. The run is not stuck when you see `waiting` there; it is the documented gate.
+
 ### Conda-forge packages
 
 Conda users do not get packages from this repository. Two conda-forge feedstocks track the PyPI releases instead:
