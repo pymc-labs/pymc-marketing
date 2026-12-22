@@ -38,6 +38,7 @@ from pytensor.graph.replace import graph_replace
 from pytensor.graph.rewriting import rewrite_graph
 from pytensor.graph.traversal import ancestors
 from pytensor.tensor import constant
+from pytensor.tensor.random.type import RandomType
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.vectorization import XRV
 
@@ -55,6 +56,7 @@ from pymc_marketing.names.mmm import (
 from pymc_marketing.serialization import serialization
 
 if TYPE_CHECKING:
+    from pytensor.graph.basic import Variable
     from pytensor.xtensor.type import XTensorVariable
 
     from pymc_marketing.mmm.mmm import MMM
@@ -225,12 +227,13 @@ class ContributionFactorState:
                 if rv.name in mmm.idata.posterior and rv.name not in (sampled or ())
             )
         scale_dependencies = set(ancestors([mean_ratio], blockers=blockers)) - blockers
-        resampled = [
-            rv.name
-            for rv in model.free_RVs
-            if rv in scale_dependencies
-            and Dim.DATE in model.named_vars_to_dims.get(rv.name, ())
-        ]
+        resampled = []
+        for rv in model.free_RVs:
+            if rv in scale_dependencies:
+                dims = model.named_vars_to_dims.get(rv.name, ())
+                # A factory can assign dates downstream of an unnamed RV axis.
+                if Dim.DATE in dims or None in dims or rv.ndim > len(dims):
+                    resampled.append(rv.name)
         if not resampled:
             return
 
@@ -249,7 +252,7 @@ class ContributionFactorState:
             raise ValueError(
                 f"Cannot recompute historical mean contribution factors with "
                 f"forecast draws of {', '.join(map(repr, resampled))} on dates different "
-                "from training. "
+                "from training. Unnamed scale axes may represent dates. "
                 "Request sales without the factor, read it from the fitted posterior, "
                 "or include the saved factor in freeze_vars."
             )
@@ -274,16 +277,18 @@ class ContributionFactorState:
             yield
 
     def _capture_training_inputs(
-        self, mmm: MMM, sources: list[XTensorVariable]
+        self, mmm: MMM, dependencies: Collection[Variable]
     ) -> dict[str, np.ndarray]:
-        """Copy only mutable ancestors of the contribution graph."""
-        dependencies = set(ancestors(sources))
-        reference = _clone_at_training_data(mmm)
-        return {
-            v.name: reference[v.name].get_value()
+        """Restore training values for new Data dependencies."""
+        names = [
+            v.name
             for v in mmm.model.data_vars
-            if v in dependencies
-        }
+            if v in dependencies and v.name not in self.inputs
+        ]
+        if not names:
+            return self.inputs
+        reference = _clone_at_training_data(mmm)
+        return self.inputs | {name: reference[name].get_value() for name in names}
 
     def _validate_model(self, mmm: MMM) -> None:
         """Check the built attribution graph, allowing spend-independent effects."""
@@ -349,40 +354,57 @@ class ContributionFactorState:
             )
         self._register_factor(mmm, spec, density, self.mask, denominator)
 
-    def _freeze_training_contribution_graph(
-        self, mmm: MMM, mean_ratio: XTensorVariable | None = None
-    ) -> tuple[list[XTensorVariable], dict[str, np.ndarray]]:
-        """Share the model's RVs and fix Data and dimension lengths at training values."""
+    @staticmethod
+    def _contribution_sources(mmm: MMM) -> list[XTensorVariable]:
+        """Select the attribution expressions used on the training grid."""
         channel = mmm.model[Var.CHANNEL_CONTRIBUTION]
         target_scale = mmm.model[Var.TARGET_SCALE]
         if mmm.link == LinkFunction.LOG:
-            sources = [channel, mmm.model[Var.MU], target_scale]
-        else:
-            sources = [mmm._link_spec.original_scale_transform(channel, target_scale)]
-        if mean_ratio is not None:
-            sources.append(mean_ratio)
-        inputs = self._capture_training_inputs(mmm, sources)
-        replacements = {
-            mmm.model[k]: mmm.model[k].type.constant_type(
-                type=mmm.model[k].type, data=v
-            )
-            for k, v in inputs.items()
-        }
+            return [channel, mmm.model[Var.MU], target_scale]
+        return [mmm._link_spec.original_scale_transform(channel, target_scale)]
+
+    def _freeze_training_graph(
+        self,
+        mmm: MMM,
+        sources: list[XTensorVariable],
+        mean_ratio: XTensorVariable | None,
+    ) -> tuple[list[XTensorVariable], dict[str, np.ndarray]]:
+        """Share the model's RVs and fix Data and dimension lengths at training values."""
         # Effects can read PyMC's dimension lengths directly, outside the Data
         # graph. Use the original coordinates even if a forecast resized the model.
+        replacements = {
+            length: constant(len(mmm.model_coords[dim]), dtype=length.dtype)
+            for dim, length in mmm.model.dim_lengths.items()
+            if dim in mmm.model_coords and isinstance(length, SharedVariable)
+        }
+        free_rvs = set(mmm.model.free_RVs)
+        dependencies = set(ancestors(sources))
+        mean_dependencies = set()
+        if mean_ratio is not None:
+            mean_dependencies = set(ancestors([mean_ratio], blockers=free_rvs))
+            managed_inputs = replacements.keys() | set(mmm.model.data_vars)
+            if any(
+                isinstance(var, SharedVariable) and not isinstance(var.type, RandomType)
+                for var in mean_dependencies - managed_inputs
+            ):
+                raise ValueError(
+                    "Use pm.Data for mutable LogNormal scale inputs in historical "
+                    "mean contribution factors, or use central_tendency='median'."
+                )
+            dependencies.update(mean_dependencies)
+            sources = [*sources, mean_ratio]
+        inputs = self._capture_training_inputs(mmm, dependencies)
         replacements.update(
             {
-                length: constant(len(mmm.model_coords[dim]), dtype=length.dtype)
-                for dim, length in mmm.model.dim_lengths.items()
-                if dim in mmm.model_coords and isinstance(length, SharedVariable)
+                mmm.model[name]: mmm.model[name].type.constant_type(
+                    type=mmm.model[name].type, data=value
+                )
+                for name, value in inputs.items()
             }
         )
-        free_rvs = set(mmm.model.free_RVs)
         # Preserve posterior conditioning on named scale deterministics when
         # none of their inputs outside the RVs needs to be frozen.
-        if mean_ratio is not None and not replacements.keys() & set(
-            ancestors([mean_ratio], blockers=free_rvs)
-        ):
+        if mean_ratio is not None and replacements.keys().isdisjoint(mean_dependencies):
             replacements[mean_ratio] = mean_ratio
         replacements.update({v: v for v in free_rvs})
         frozen = graph_replace(sources, replace=replacements, strict=False)
@@ -420,15 +442,20 @@ class ContributionFactorState:
         """Register one scalar aggregate and differentiable log-density factor."""
         sources, inputs = self.frozen_graph, self.inputs
         mean_ratio = self.frozen_mean_ratio
-        if spec["central_tendency"] == "mean" and mean_ratio is None:
-            live_mean_ratio = self._mean_ratio(mmm)
+        live_mean_ratio = (
+            self._mean_ratio(mmm)
+            if spec["central_tendency"] == "mean" and mean_ratio is None
+            else None
+        )
+        if sources is None or live_mean_ratio is not None:
+            new_sources = self._contribution_sources(mmm) if sources is None else []
+            frozen, inputs = self._freeze_training_graph(
+                mmm, new_sources, live_mean_ratio
+            )
             if live_mean_ratio is not None:
-                frozen, inputs = self._freeze_training_contribution_graph(
-                    mmm, live_mean_ratio
-                )
-                *sources, mean_ratio = frozen
-        if sources is None:
-            sources, inputs = self._freeze_training_contribution_graph(mmm)
+                mean_ratio = frozen.pop()
+            if sources is None:
+                sources = frozen
         indices = pd.Index(mmm.model_coords[Dim.CHANNEL]).get_indexer(spec["channels"])
         contribution = sources[0].isel(channel=indices)
         if mmm.link == LinkFunction.LOG:

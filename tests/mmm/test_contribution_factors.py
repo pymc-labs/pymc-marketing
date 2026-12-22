@@ -27,6 +27,8 @@ import xarray as xr
 from pymc.blocking import DictToArrayBijection, RaveledVars
 from pymc.testing import mock_sample, mock_sample_setup_and_teardown
 from pymc_extras.prior import Censored, Prior
+from pytensor import shared
+from pytensor.xtensor import as_xtensor
 from scipy.stats import norm
 
 from pymc_marketing.data.idata import MMMIDataWrapper
@@ -527,19 +529,89 @@ def test_mean_contribution_uses_historical_scale_inputs(
     np.testing.assert_allclose(check_factor(point), expected)
 
 
+@pytest.mark.parametrize("registered", [False, True], ids=["shared", "data"])
+def test_mutable_scale_inputs_require_model_data(data, registered):
+    X, y = data
+    covariate = np.linspace(0.2, 1.0, len(X))
+
+    class SharedScale:
+        dims = ("date",)
+
+        def create_variable(self, name, *, xdist=False):
+            scale_input = (
+                pm.Data("scale_covariate", covariate, dims="date")
+                if registered
+                else shared(covariate)
+            )
+            base = pmd.HalfNormal(f"{name}_base", sigma=0.3)
+            return pmd.Deterministic(
+                name, base * as_xtensor(scale_input, dims=self.dims)
+            )
+
+    m = make_model(
+        link="log", model_config={"likelihood": Prior("LogNormal", sigma=SharedScale())}
+    )
+    m.build_model(X, y.fillna(25.0))
+    m.add_contribution_factor(
+        "median_belief", ["search"], "total", Prior("Normal"), central_tendency="median"
+    )
+    names = set(m.model.named_vars)
+    factors = m._contribution_factors
+    inputs, graph = factors.inputs, factors.frozen_graph
+
+    if registered:
+        m.add_contribution_factor("mean_belief", ["search"], "total", Prior("Normal"))
+        assert factors.frozen_graph is graph
+        np.testing.assert_array_equal(factors.inputs["scale_covariate"], covariate)
+        aggregate = m.model["mean_belief"]
+        before = evaluate(m.model, [aggregate])
+        pm.set_data({"scale_covariate": 2 * covariate}, model=m.model)
+        np.testing.assert_allclose(evaluate(m.model, [aggregate]), before)
+        return
+
+    with pytest.raises(ValueError, match=r"Use pm\.Data for mutable LogNormal scale"):
+        m.add_contribution_factor("mean_belief", ["search"], "total", Prior("Normal"))
+
+    assert set(m.model.named_vars) == names
+    assert factors.inputs is inputs
+    assert factors.frozen_graph is graph
+    assert [spec["name"] for spec in factors.specs] == ["median_belief"]
+
+
 @pytest.mark.parametrize("clone_model", [True, False])
-@pytest.mark.parametrize("transformed", [False, True])
+@pytest.mark.parametrize("scale_kind", ["direct", "transformed", "unnamed"])
 def test_date_sigma_resampling_preserves_historical_factor(
-    data, mock_pymc_sample, clone_model, transformed
+    data, mock_pymc_sample, clone_model, scale_kind
 ):
     X, y = data
     y = y.fillna(25.0)
-    sigma_prior = (
-        Prior("Normal", mu=-1, sigma=0.2, dims="date", transform="exp")
-        if transformed
-        else Prior("HalfNormal", dims="date")
-    )
-    scale_rv = "y_sigma_raw" if transformed else "y_sigma"
+    if scale_kind == "unnamed":
+
+        class UnnamedScale:
+            dims = ("date",)
+
+            def create_variable(self, name, *, xdist=False):
+                raw = pm.Normal(
+                    f"{name}_base",
+                    mu=-1,
+                    sigma=0.2,
+                    shape=pm.modelcontext(None).dim_lengths["date"],
+                )
+                return pmd.Deterministic(
+                    name, as_xtensor(pm.math.exp(raw), dims=self.dims)
+                )
+
+            def to_dict(self):
+                return {"class": "UnnamedScale"}
+
+        sigma_prior = UnnamedScale()
+        scale_rv = "y_sigma_base"
+    elif scale_kind == "transformed":
+        sigma_prior = Prior("Normal", mu=-1, sigma=0.2, dims="date", transform="exp")
+        scale_rv = "y_sigma_raw"
+    else:
+        sigma_prior = Prior("HalfNormal", dims="date")
+        scale_rv = "y_sigma"
     m = make_model(
         link="log",
         model_config={"likelihood": Prior("LogNormal", sigma=sigma_prior)},
@@ -585,7 +657,7 @@ def test_date_sigma_resampling_preserves_historical_factor(
             m.model["channel_data"].get_value(), active_channels
         )
 
-    if transformed:
+    if scale_kind != "direct":
         # Recomputing the transform keeps the fitted raw draws. Freezing the
         # transform also protects the aggregate if the raw RV is resampled.
         for request in (
@@ -625,14 +697,26 @@ def test_date_sigma_resampling_preserves_historical_factor(
     xr.testing.assert_equal(m.idata.posterior.to_dataset(), posterior)
 
 
-def test_undated_sigma_can_be_resampled_with_mean_factor(data, mock_pymc_sample):
+@pytest.mark.parametrize("dims", [(), ("market",)], ids=["scalar", "market"])
+def test_undated_sigma_can_be_resampled_with_mean_factor(data, mock_pymc_sample, dims):
     X, y = data
     y = y.fillna(25.0)
-    m = make_model(link="log")
+    if dims:
+        X = pd.concat([X.assign(market="A"), X.assign(market="B")], ignore_index=True)
+        y = pd.concat([y, y], ignore_index=True)
+    m = make_model(
+        dims=dims,
+        link="log",
+        model_config={
+            "likelihood": Prior("LogNormal", sigma=Prior("HalfNormal", dims=dims))
+        },
+    )
     m.build_model(X, y)
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
     m.fit(X, y, draws=3, chains=1, random_seed=33)
-    future = X.iloc[:-1].assign(date=X["date"] + pd.Timedelta(days=31))
+    future = X.loc[X["date"] < X["date"].max()].assign(
+        date=lambda frame: frame["date"] + pd.Timedelta(days=31)
+    )
     forecast = m.sample_posterior_predictive(
         future,
         var_names=["y", "belief"],
@@ -642,8 +726,29 @@ def test_undated_sigma_can_be_resampled_with_mean_factor(data, mock_pymc_sample)
         progressbar=False,
         random_seed=61,
     )
-    np.testing.assert_array_equal(forecast["date"], future["date"])
-    assert np.isfinite(forecast["belief"]).all()
+    np.testing.assert_array_equal(forecast["date"], future["date"].unique())
+    assert not np.allclose(forecast["belief"], m.idata.posterior["belief"])
+
+
+def test_scalar_factor_prediction_with_adstock_history(data, mock_pymc_sample):
+    X, y = data
+    m = make_model()
+    m.build_model(X, y)
+    m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
+    fitted = m.fit(X, y, draws=3, chains=1, random_seed=33)
+    future = X.assign(date=X["date"] + pd.Timedelta(days=len(X)))
+    opts = dict(
+        include_last_observations=True,
+        combined=False,
+        extend_idata=False,
+        progressbar=False,
+        random_seed=61,
+    )
+    scalar = m.sample_posterior_predictive(future, var_names=["belief"], **opts)
+    xr.testing.assert_allclose(scalar["belief"], fitted.posterior["belief"])
+    mixed = m.sample_posterior_predictive(future, var_names=["y", "belief"], **opts)
+    xr.testing.assert_allclose(mixed["belief"], scalar["belief"])
+    np.testing.assert_array_equal(mixed["date"], future["date"])
 
 
 def test_wrapped_identity_likelihood_requires_median_contribution(data):

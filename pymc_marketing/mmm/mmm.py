@@ -3336,9 +3336,10 @@ class MMM(RegressionModelBuilder):
         domain knowledge. It adds an observed likelihood term on the ratio.
 
         Factors retain their historical inputs through prediction and budget
-        allocation, including inputs to the LogNormal mean correction. Set
-        any custom mutable inputs outside the stored MMM training data to
-        their training values before adding a factor that uses them.
+        allocation, including inputs to the LogNormal mean correction.
+        Register mutable covariates for the scale with ``pm.Data``. Set any
+        custom mutable inputs outside the stored MMM training data to their
+        training values before adding a factor that uses them.
 
         To draw new date-specific LogNormal scales, request sales with
         ``var_names=["y"]`` and list the scale's date-indexed random variables
@@ -3347,8 +3348,10 @@ class MMM(RegressionModelBuilder):
         ``sample_vars=["y_sigma_raw"]`` to draw before applying the transform.
         New draws on a different date grid cannot be used to recompute a
         historical mean-scale aggregate, even when the number of dates
-        matches. To return both, include the aggregate name in
-        ``var_names`` and ``freeze_vars`` to reuse its fitted posterior values.
+        matches. This also applies when a scale random variable has unnamed
+        axes, because they may represent dates. To return both, include the
+        aggregate name in ``var_names`` and ``freeze_vars`` to reuse its fitted
+        posterior values.
 
         Fitting reuses the graph and requires the original training cells.
         Explicitly rebuilding the model clears its factors. Time-slice
@@ -4438,8 +4441,8 @@ class MMM(RegressionModelBuilder):
         ValueError
             If ``X`` is ``None``, has custom-dim labels the model was not fit on,
             or requests recomputation of a historical mean contribution factor
-            while drawing date-specific random variables for the LogNormal
-            scale on new dates.
+            while drawing LogNormal scale random variables with date or
+            unnamed axes on new dates.
         NotImplementedError
             If ``X`` is not on the dates the MMM was fitted on and a mu effect takes
             only those dates (``supports_new_dates=False``). With
@@ -4494,7 +4497,7 @@ class MMM(RegressionModelBuilder):
             post_pred, group, combined=combined, keep_dataset=True
         )
 
-        if include_last_observations:
+        if include_last_observations and Dim.DATE in posterior_predictive_samples.dims:
             # Remove extra observations used for adstock continuity
             posterior_predictive_samples = posterior_predictive_samples.isel(
                 date=slice(self.adstock.l_max, None)
