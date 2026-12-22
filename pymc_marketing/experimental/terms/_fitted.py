@@ -39,12 +39,16 @@ from pymc_marketing.terms import Ref
 
 def _forward[**P, R](
     method: Callable[Concatenate[SCM, P], R],
+    *,
+    inspect_spec: bool = False,
 ) -> Callable[Concatenate[FittedSCM, P], R]:
     """Share a read-only operation and its signature without exposing a bound mutable SCM."""
 
     @wraps(method)
     def call(self: FittedSCM, /, *args: P.args, **kwargs: P.kwargs) -> R:
-        return method(self._state, *args, **kwargs)
+        return method(
+            self._specification() if inspect_spec else self._state, *args, **kwargs
+        )
 
     return call
 
@@ -77,8 +81,9 @@ class FittedSCM:
     def __init__(self, source: SCM, data: xr.Dataset, **kwargs: Any) -> None:
         if not isinstance(data, xr.Dataset):
             raise TypeError("Data must be an xarray.Dataset with labeled variables.")
-        roots, aliases = snapshot(source.equations)
+        roots, aliases, bindings = snapshot(source.equations)
         state = SCM(*roots)
+        state._builder_bindings = bindings
         # Materialize any borrowed lazy inputs before the training build takes
         # its owned copy. Do not change the caller's dataset or its file state.
         state.fit(data.copy(deep=False).load(), **kwargs)
@@ -95,15 +100,24 @@ class FittedSCM:
         """Return a detached snapshot of the observations, predictors and labels used for this fit."""
         return cast(xr.Dataset, self._state._training_data).copy(deep=True)
 
+    def _specification(self) -> SCM:
+        """Guard inspection paths that do not otherwise require a fit."""
+        bindings = self._state._builder_bindings
+        if bindings is not None:
+            bindings.check()
+        return self._state
+
     @property
     def terms(self) -> Mapping[str, Ref]:
         """Return fresh, composable references rather than mutable nodes of the private graph."""
-        return MappingProxyType({name: Ref(name) for name in self._state.terms})
+        return MappingProxyType(
+            {name: Ref(name) for name in self._specification().terms}
+        )
 
     @property
     def inputs(self) -> tuple[str, ...]:
         """Return the declared predictor names."""
-        return self._state.inputs
+        return self._specification().inputs
 
     @property
     def outputs(self) -> tuple[str, ...]:
@@ -123,19 +137,19 @@ class FittedSCM:
     @property
     def required_history(self) -> int:
         """Return the largest declared lookback, zero for a graph without memory."""
-        return self._state.required_history
+        return self._specification().required_history
 
     @property
     def diagnostics(self) -> Diagnostics:
         """Inspect the sampler and predictive errors for this fit alone."""
         return self._state.diagnostics
 
-    describe = _forward(SCM.describe)
-    graph = _forward(SCM.graph)
+    describe = _forward(SCM.describe, inspect_spec=True)
+    graph = _forward(SCM.graph, inspect_spec=True)
     prediction_template = _forward(SCM.prediction_template)
     validate_prediction = _forward(SCM.validate_prediction)
     sample_posterior_predictive = _forward(SCM.sample_posterior_predictive)
-    check_serializable = _forward(SCM.check_serializable)
+    check_serializable = _forward(SCM.check_serializable, inspect_spec=True)
     save = _forward(SCM.save)
 
     def _evaluation_source(

@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     from graphviz import Digraph
     from zarr.storage import ZipStore
 
+    from pymc_marketing.experimental.terms._builder_state import BuilderBindings
     from pymc_marketing.experimental.terms._fitted import FittedSCM
 
 
@@ -232,6 +233,7 @@ class SCM:
         self._training_data: xr.Dataset | None = None
         self._bindings: dict[int, Binding] = {}
         self._fitted_key: Any = None
+        self._builder_bindings: BuilderBindings | None = None
         self._metadata: dict[str, Any] = {}
         self._source: ExitStack | None = None
 
@@ -346,8 +348,12 @@ class SCM:
             raise ValueError("Equation names must be distinct.")
 
     def _key(self) -> Any:
+        bindings = self._builder_bindings
         return (
-            specification_key(self._roots),
+            specification_key(
+                self._roots,
+                derived_fields=bindings.derived_fields if bindings else None,
+            ),
             tuple(id(node) for node in walk(self._roots)),
         )
 
@@ -565,6 +571,13 @@ class SCM:
         A ``Transform`` must be a pure symbolic expression of its argument and constants.
         Its graph is captured while building the snapshot, including values read from Python closures.
         External shared tensors and callbacks that cannot be isolated are unsupported.
+        Custom builders must store settings on the instance and use supported operations.
+        Construct helpers before fitting, not during a build. Initialization hooks are not checked for replay.
+        Use ``fit`` for callbacks such as a function that builds a state-space covariance prior.
+        The snapshot raises ``ValueError`` for detected external state.
+        Indirect access to external settings, including through evaluated strings, is unsupported and may go undetected.
+        Rebinding an imported operation or constant class declaration invalidates replay with ``RuntimeError``.
+        Use :meth:`fit` for live settings or custom transformations with class-level prior dictionaries.
         Saving still requires a registered, reproducible recipe.
         """
         from pymc_marketing.experimental.terms._fitted import FittedSCM
@@ -794,6 +807,8 @@ class SCM:
     def _check_fitted(self, operation: str) -> None:
         if self.idata is None or self._context is None or self._training_data is None:
             raise RuntimeError(f"Call fit before {operation}.")
+        if self._builder_bindings is not None:
+            self._builder_bindings.check()
         if self.model is not self._context.model or self._fitted_key != self._key():
             raise RuntimeError(
                 f"The fitted model specification changed; call fit again before {operation}."

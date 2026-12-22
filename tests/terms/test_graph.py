@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pymc as pm
 import pymc.dims as pmd
 import pytensor
@@ -354,6 +355,80 @@ def test_equation_dims_follow_observations_then_likelihood_then_scalar():
     assert_allclose(
         model.compile_logp()({"scalar": 0.2, "regional": [0.1, -0.1]}), expected
     )
+
+
+@pytest.mark.parametrize(
+    "index",
+    [pd.date_range("2026-01-01", periods=3), pd.timedelta_range("1 day", periods=3)],
+)
+def test_specification_key_distinguishes_declared_frequency_from_equal_labels(index):
+    without_frequency = index.copy(deep=True)
+    without_frequency.freq = None
+    assert index.equals(without_frequency)
+    assert specification_key(index) != specification_key(without_frequency)
+
+
+def test_specification_key_tracks_categorical_coordinates_beyond_array_values():
+    labels = pd.CategoricalIndex(["b", "a"], categories=["a", "b"], ordered=True)
+    table = xr.DataArray([1, 2], coords={"cell": labels})
+    before = specification_key(table)
+    table.sel(cell="b")
+    assert specification_key(table) == before
+    other = table.assign_coords(cell=labels.reorder_categories(["b", "a"]))
+    np.testing.assert_array_equal(table.cell.values, other.cell.values)
+    assert specification_key(other) != before
+
+    # An indexed coordinate need not have the same name as its dimension.
+    def auxiliary(data: xr.DataArray) -> xr.Dataset:
+        return data.to_dataset(name="rate").rename_dims({"cell": "row"})
+
+    assert specification_key(auxiliary(table)) != specification_key(auxiliary(other))
+
+
+def test_specification_key_distinguishes_index_slicing_and_nullable_integer_settings():
+    keys = [("a", 1), ("b", 2)]
+    index = pd.MultiIndex.from_tuples(keys)
+    unsorted = pd.MultiIndex.from_tuples(keys, sortorder=0)
+    assert index.equals(unsorted)
+    assert index.slice_locs("a", "b") == (0, 2)
+    with pytest.raises(pd.errors.UnsortedIndexError):
+        unsorted.slice_locs("a", "b")
+    assert specification_key(index) != specification_key(unsorted)
+
+    rates = pd.Series([2**53, pd.NA], dtype="Int64", index=index)
+    before = specification_key(rates)
+    rates.iloc[0] += 1
+    assert specification_key(rates) != before
+
+
+def test_specification_key_preserves_a_nullable_float_mask():
+    rates = pd.Series(pd.arrays.FloatingArray(np.array([np.nan]), np.array([False])))
+    missing = rates.copy()
+    missing.iloc[0] = pd.NA
+    assert not rates.isna().item() and missing.isna().item()
+    assert specification_key(rates) != specification_key(missing)
+    assert specification_key(rates.to_frame()) != specification_key(missing.to_frame())
+
+
+def test_specification_key_ignores_pandas_lookup_caches_but_tracks_labels_and_data():
+    key = ("a", pd.Timestamp("2026-01-01"))
+    table = pd.DataFrame(
+        {"value": [1.0], "group": pd.Categorical(["x"], categories=["x", "y"])},
+        index=pd.MultiIndex.from_tuples([key]),
+    )
+    before = specification_key(table)
+    assert table.loc[key, "value"] == 1
+    assert specification_key(table) == before
+
+    table.loc[key, "value"] = 2.0
+    assert specification_key(table) != before
+    table.loc[key, "value"] = 1.0
+    assert specification_key(table) == before
+    table["group"] = table["group"].cat.add_categories("z")
+    assert specification_key(table) != before
+    current = specification_key(table)
+    table.index = pd.MultiIndex.from_tuples([("b", key[1])])
+    assert specification_key(table) != current
 
 
 def test_specification_key_detects_topology_callables_and_transformation_mutations():
