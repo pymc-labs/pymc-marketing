@@ -135,9 +135,7 @@ def _ordered_training_cells(dataset: xr.Dataset) -> xr.Dataset:
 def _clone_at_training_data(mmm: MMM) -> pm.Model:
     """Restore MMM and effect inputs on a model clone."""
     model = clone_model(mmm.model)
-    mmm._set_xarray_data(mmm.xarray_dataset, model=model)
-    for effect in mmm.mu_effects:
-        effect.set_data(mmm, model, mmm.xarray_dataset)
+    mmm._set_training_data(model)
     return model
 
 
@@ -217,32 +215,9 @@ class ContributionFactorState:
     ) -> dict[str, np.ndarray]:
         """Copy only mutable ancestors of the contribution graph."""
         dependencies = set(ancestors(sources))
-        dataset = mmm.xarray_dataset
-        historical = {
-            Var.CHANNEL_DATA: dataset[DatasetVar.CHANNEL],
-            Var.TARGET_DATA: dataset[DatasetVar.TARGET],
-            **mmm.get_scales_as_xarray(),
-        }
-        if mmm.control_columns:
-            historical[Var.CONTROL_DATA] = dataset[DatasetVar.CONTROL]
-        if (
-            mmm.yearly_seasonality is not None
-            and mmm.model[Var.DAYOFYEAR] in dependencies
-        ):
-            historical[Var.DAYOFYEAR] = dataset[Dim.DATE].dt.dayofyear
-        if mmm.time_varying_intercept or mmm.time_varying_media:
-            historical[Var.TIME_INDEX] = mmm._time_index
-        reference = mmm.model
-        if mmm.link == LinkFunction.LOG and mmm.mu_effects:
-            reference = _clone_at_training_data(mmm)
+        reference = _clone_at_training_data(mmm)
         return {
-            v.name: np.array(
-                historical[v.name]
-                if v.name in historical
-                else reference[v.name].get_value(borrow=True),
-                dtype=v.dtype,
-                copy=True,
-            )
+            v.name: reference[v.name].get_value()
             for v in mmm.model.data_vars
             if v in dependencies
         }
@@ -421,7 +396,7 @@ class ContributionFactorState:
         """Sample the historical effective prior and optionally simulate sales."""
         config = self._sampling_config(mmm, kwargs)
         self._validate_sampling_model(mmm.model)
-        frozen = self._frozen_historical_model(mmm)
+        frozen = freeze_dims_and_data(_clone_at_training_data(mmm))
         predictive_parameters = (
             self._predictive_parameters(frozen, mmm.output_var, config)
             if prior_predictive
@@ -454,20 +429,6 @@ class ContributionFactorState:
                 "Effective-prior sampling requires only contribution factors "
                 "and the sales likelihood; additional likelihoods/Potentials are unsupported"
             )
-
-    def _frozen_historical_model(self, mmm: MMM) -> pm.Model:
-        """Clone the model and fix its mutable inputs at training values."""
-        # Reset standard MMM inputs on a clone. User-added RVs, Data, and
-        # Deterministics remain intact; fitted results and configuration are shared
-        # read-only, with no rebuild or deep copy of the MMM needed.
-        sampling_copy = _clone_at_training_data(mmm)
-        fixed_inputs = {
-            name: scale.to_numpy() for name, scale in mmm.get_scales_as_xarray().items()
-        }
-        if mmm.time_varying_intercept or mmm.time_varying_media:
-            fixed_inputs[Var.TIME_INDEX] = mmm._time_index.to_numpy()
-        pm.set_data({**fixed_inputs, **self.inputs}, model=sampling_copy)
-        return freeze_dims_and_data(sampling_copy)
 
     @staticmethod
     def _predictive_parameters(

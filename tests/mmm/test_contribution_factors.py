@@ -25,7 +25,7 @@ import pymc.dims as pmd
 import pytest
 import xarray as xr
 from pymc.blocking import DictToArrayBijection, RaveledVars
-from pymc.testing import mock_sample_setup_and_teardown
+from pymc.testing import mock_sample, mock_sample_setup_and_teardown
 from pymc_extras.prior import Censored, Prior
 from scipy.stats import norm
 
@@ -834,8 +834,10 @@ def test_log_link_panel_factors_freeze_training_inputs_and_round_trip(
     for name, values in live.items():
         np.testing.assert_array_equal(model[name].get_value(), values)
 
-    pm.set_data(training, coords={"date": dates}, model=model)
     m.fit(X, y, random_seed=123)
+    np.testing.assert_array_equal(model.coords["date"], dates)
+    for name, values in training.items():
+        np.testing.assert_array_equal(model[name].get_value(), values)
     path = tmp_path / "log-link-factors.nc"
     m.save(path)
     loaded = MMM.load(path)
@@ -1004,21 +1006,36 @@ def test_factor_reference_with_supplementary_effect_data(
     np.testing.assert_allclose(
         evaluate(loaded.model, [loaded.model["belief"]])[0], expected
     )
-    future = X.assign(date=pd.date_range("2026-01-01", periods=len(X)), external=100.0)
+    names = ("channel_data", "target_scaled", "external")
+    training = {name: loaded.model[name].get_value() for name in names}
+    future = pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-01", periods=len(X) + 1),
+            "search": 100.0,
+            "tiktok": 200.0,
+            "external": 300.0,
+        }
+    )
     loaded.sample_posterior_predictive(
         future, clone_model=False, extend_idata=False, random_seed=123
     )
+    np.testing.assert_array_equal(loaded.model.coords["date"], future.date)
+    assert not loaded.model["target_scaled"].get_value().any()
 
     def sample(**kwargs):
         model = pm.modelcontext(None)
-        np.testing.assert_allclose(
-            evaluate(model, [model["external"]])[0], X.external.to_numpy()
-        )
+        np.testing.assert_array_equal(model.coords["date"], X.date)
+        for name, values in training.items():
+            np.testing.assert_array_equal(model[name].eval(), values)
         np.testing.assert_allclose(evaluate(model, [model["belief"]])[0], expected)
-        return xr.DataTree.from_dict({"posterior": xr.Dataset()})
+        return mock_sample(**kwargs)
 
     with patch("pymc.sample", side_effect=sample):
         loaded.sample_effective_prior(prior_predictive=False)
+        np.testing.assert_array_equal(loaded.model.coords["date"], future.date)
+        refit = loaded.fit(X, y)
+    np.testing.assert_array_equal(refit.fit_data.y, y)
+    np.testing.assert_array_equal(refit.fit_data.date, X.date)
 
 
 @pytest.mark.parametrize("initial_reversed", [False, True])
@@ -1495,7 +1512,7 @@ def test_effective_prior_without_factors_uses_training_inputs_after_prediction(
 def test_effective_prior_with_permuted_control_axes(labeled_panel):
     ds, _, _ = labeled_panel
     ds["_control"] = xr.DataArray(
-        np.ones((2, 2, 5, 1)),
+        np.arange(20, dtype=float).reshape(2, 2, 5, 1),
         dims=("product", "region", "date", "control"),
         coords={
             **{d: ds.coords[d] for d in ("product", "region", "date")},
@@ -1504,11 +1521,13 @@ def test_effective_prior_with_permuted_control_axes(labeled_panel):
     )
     m = make_model(dims=("region", "product"), control_columns=["promo"])
     m.build_model(ds)
+    training = m.model["control_data"].get_value()
     m.add_contribution_factor("belief", ["search"], "share", Prior("Normal"))
     expected = evaluate(m.model, [m.model["belief"]])[0]
 
     def sample(**kwargs):
         model = pm.modelcontext(None)
+        np.testing.assert_array_equal(model["control_data"].eval(), training)
         np.testing.assert_allclose(evaluate(model, [model["belief"]])[0], expected)
         return xr.DataTree.from_dict({"posterior": xr.Dataset()})
 

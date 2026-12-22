@@ -2857,6 +2857,9 @@ class MMM(RegressionModelBuilder):
         Each mu effect's supplementary groups, from its ``idata_groups``, are stored
         too, replacing those of an earlier fit, so the idata holds the data the
         effects were fitted with.
+
+        With contribution factors, fitting restores the built training data if
+        earlier predictions updated the model in place.
         """
         self._contribution_factors.validate_reference(self, X, y)
         # A refit can move posterior labels, so cached evaluators cannot be reused.
@@ -3298,8 +3301,12 @@ class MMM(RegressionModelBuilder):
             Response scale for contributions. Mean-scale contributions require
             an unwrapped likelihood and, for the log link, a LogNormal
             likelihood with a modeled sigma. With the identity link, both
-            choices use additive contributions, and ``"median"`` targets the
-            latent additive contribution when the likelihood is wrapped.
+            choices use latent additive contributions. Truncation can shift
+            changes in the observed mean relative to these contributions.
+            The latent change is defined even when the likelihood has no mean
+            (for example, a StudentT with degrees of freedom at or below one).
+            Use ``"median"`` to target the latent contribution with a wrapped
+            likelihood.
 
         Returns
         -------
@@ -3690,6 +3697,39 @@ class MMM(RegressionModelBuilder):
         pm.set_data(data, coords=coords, model=model)
 
         return model
+
+    def _set_training_data(self, model: pm.Model) -> None:
+        """Restore the built MMM inputs on the given model."""
+        dataset = self.xarray_dataset
+        target = dataset[DatasetVar.TARGET]
+        inputs = {
+            Var.CHANNEL_DATA: dataset[DatasetVar.CHANNEL],
+            Var.TARGET_DATA: target,
+            Var.TARGET_SCALED: _scale_target(target, self.scalers[DatasetVar.TARGET]),
+            **self.get_scales_as_xarray(),
+        }
+        if self.control_columns:
+            inputs[Var.CONTROL_DATA] = dataset[DatasetVar.CONTROL]
+        if self.yearly_seasonality is not None:
+            inputs[Var.DAYOFYEAR] = dataset[Dim.DATE].dt.dayofyear
+        if self.time_varying_intercept or self.time_varying_media:
+            inputs[Var.TIME_INDEX] = self._time_index
+
+        # Data nodes retain their build-time dimension order, including when
+        # a Dataset supplies a different layout from the prediction path.
+        data = {
+            name: np.asarray(
+                value.transpose(*model.named_vars_to_dims.get(name, ())),
+                dtype=model[name].dtype,
+            )
+            for name, value in inputs.items()
+        }
+        pm.set_data(data, coords=self.model_coords, model=model)
+        for effect in self.mu_effects:
+            effect.set_data(self, model, dataset)
+        pm.set_data(
+            self._contribution_factors.inputs, coords=self.model_coords, model=model
+        )
 
     def effective_carryover_lags(self) -> int:
         """Periods over which a change in spend can still move the response.
@@ -5773,6 +5813,7 @@ class MMM(RegressionModelBuilder):
                 }
             )
             self._fit_data_group = fit_data
+            self._set_training_data(self.model)
         if not self._cost_per_target_calibrations:
             return
         for dim, coord in ((Dim.DATE, self.date_column), *((d, d) for d in self.dims)):
