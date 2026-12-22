@@ -11748,12 +11748,10 @@ def test_masked_likelihood_prior_predictive_without_extending_idata():
     assert fresh.idata is None
 
 
-def test_masked_likelihood_refuses_other_dates_in_posterior_predictive():
-    """The mask is built into the graph with the fitted grid's shape.
+def test_masked_likelihood_predicts_other_dates():
+    """The mask is model data, so prediction on other dates sets it with the data.
 
-    A smaller date axis fails inside pytensor, and a larger one applies the
-    training mask by position, silently marking future cells observed or
-    ignored, so any other set of dates is refused outright.
+    Dates the mask does not cover are predicted, so every future cell is active.
     """
     from tests.mmm.conftest import mock_fit, seed
 
@@ -11769,9 +11767,13 @@ def test_masked_likelihood_refuses_other_dates_in_posterior_predictive():
             for geo in MASKED_GEOS
         ]
     )
-    with pytest.raises(NotImplementedError, match="fixes its mask to the 4 dates"):
-        mmm.sample_posterior_predictive(future)
-    with pytest.raises(
-        NotImplementedError, match="including include_last_observations=True"
-    ):
-        mmm.sample_posterior_predictive(future, include_last_observations=True)
+    for include_last_observations in (False, True):
+        y = mmm.sample_posterior_predictive(
+            future,
+            include_last_observations=include_last_observations,
+            extend_idata=False,
+            random_seed=seed,
+        )["y"]
+        assert y.sizes["date"] == len(future_dates)
+        assert np.isfinite(y).all()
+        assert (y != 0).all()
