@@ -1,0 +1,44 @@
+# Run the pre-commit hooks in GitHub Actions instead of pre-commit.ci.
+# pre-commit.ci's cached clones have repeatedly failed infra-side
+# (shallow.lock / TLS clone errors, statuses stuck at ERROR across
+# pushes and re-runs) while every repo-side check stayed green, and
+# its auto-fix PRs are disabled here anyway.
+#
+# PR-only on purpose: this replaces the `pre-commit.ci - pr` required
+# check, which also only reported on pull requests. A skipped workflow
+# would leave a required check pending, so there is no paths filter.
+
+name: pre-commit
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pre-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+      # Several local hooks pin language_version: python3.12, so the
+      # interpreter must be on PATH for pre-commit's hook envs.
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Restore pre-commit environments
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+      - name: Run pre-commit
+        run: uvx pre-commit run --all-files --show-diff-on-failure
