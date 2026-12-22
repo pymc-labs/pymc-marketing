@@ -274,6 +274,10 @@ def _cohorts_from_summary(data: IntoFrame, cohort_col: str | None) -> pd.DataFra
         )
     # One missing T would otherwise make T.max() NaN and merge every derived cohort.
     frame = frame.drop_nulls([Col.RECENCY, Col.T])
+    for col in (Col.RECENCY, Col.T):
+        # Polars keeps NaN apart from null.
+        if schema[col].is_float():
+            frame = frame.filter(~nw.col(col).is_nan())
 
     if cohort_col is None and Col.COHORT in columns:
         cohort_col = Col.COHORT
@@ -406,7 +410,10 @@ def _plot_retention(
     def label(value: float) -> str:
         if np.isnan(value):
             return ""
-        return _compact_count(value) if fmt is None else format(value, fmt)
+        if fmt is None:
+            return _compact_count(value)
+        # Empty cells make the table float, which integer formats such as "d" refuse.
+        return format(int(value) if float(value).is_integer() else value, fmt)
 
     labels = pivot.map(label) if annot else None
     widest = labels.map(len).to_numpy().max() if labels is not None else 0
@@ -432,6 +439,7 @@ def _plot_retention(
         "cbar_kws", {"format": cbar_format, "ticks": mtick.MaxNLocator(integer=True)}
     )
 
+    n_texts = len(ax.texts)
     sns.heatmap(
         pivot,
         annot=labels.to_numpy() if labels is not None else False,
@@ -439,15 +447,20 @@ def _plot_retention(
         ax=ax,
         **kwargs,
     )
+    # Styles such as arviz-darkgrid draw their grid through the empty cells.
+    ax.grid(False)
+    # Only the cell labels; text the caller drew on ``ax`` keeps its size.
+    cell_texts = ax.texts[n_texts:]
 
     def cell_size() -> tuple[float, float]:
         """Width and height of one cell, in points."""
         ax.apply_aspect()
-        box = ax.get_position()
-        fig_width, fig_height = ax.figure.get_size_inches()
+        # Display extent rather than the figure size, which a SubFigure does not have.
+        box = ax.get_window_extent()
+        points = 72 / ax.figure.dpi
         return (
-            box.width * fig_width * 72 / pivot.shape[1],
-            box.height * fig_height * 72 / pivot.shape[0],
+            box.width * points / pivot.shape[1],
+            box.height * points / pivot.shape[0],
         )
 
     def fitting_fontsize() -> float:
@@ -456,14 +469,17 @@ def _plot_retention(
         return min(cell_width / cell_ems, 0.6 * cell_height)
 
     default_size = plt.rcParams["font.size"]
-    # Square cells stop growing once they fill the axes' height; widening past that only
-    # adds blank space, so it is capped there and at _MAX_WIDEN overall.
-    fig_height = ax.figure.get_size_inches()[1]
-    max_cell = ax.get_position(original=True).height * fig_height * 72 / pivot.shape[0]
     if owns_figure:
-        # Widen a figure this function made until the cell labels reach the default
-        # font size and, on a calendar, the slanted period labels clear each other.
-        scale = default_size / fitting_fontsize() if ax.texts else 1.0
+        # Square cells stop growing once they fill the axes' height; widening past that
+        # only adds blank space, so it is capped there and at _MAX_WIDEN overall.
+        fig_height = ax.figure.get_size_inches()[1]
+        max_cell = (
+            ax.get_position(original=True).height * fig_height * 72 / pivot.shape[0]
+        )
+        # Widen a figure this function made until the cell labels are wide enough for
+        # the default font size and, on a calendar, the slanted period labels clear each
+        # other. Only the width: a wider figure cannot make cells taller.
+        scale = default_size * cell_ems / cell_size()[0] if cell_texts else 1.0
         ticks = ax.get_xticklabels()
         if calendar and len(ticks) == pivot.shape[1]:
             scale = max(
@@ -477,9 +493,9 @@ def _plot_retention(
             ax.figure.set_size_inches(fig_width * scale, fig_height)
 
     annot_kws = kwargs.get("annot_kws") or {}
-    if ax.texts and not {"size", "fontsize"} & annot_kws.keys():
+    if cell_texts and not {"size", "fontsize"} & annot_kws.keys():
         fontsize = min(fitting_fontsize(), _MAX_LABEL_SCALE * default_size)
-        for text in ax.texts:
+        for text in cell_texts:
             text.set_fontsize(fontsize)
 
     ax.set_yticklabels(ax.get_yticklabels(), rotation=0)
@@ -499,7 +515,7 @@ def plot_cohorts(
     *,
     cohort_col: str | None = None,
     x_axis: Literal["cohort_age", "calendar"] = "cohort_age",
-    time_unit: str = "day",
+    time_unit: str | None = None,
     week_start: str | None = None,
     show_pct: bool = False,
     annot: bool | None = None,
@@ -539,12 +555,13 @@ def plot_cohorts(
     x_axis : {"cohort_age", "calendar"}, optional
         ``'cohort_age'`` indexes columns by periods since the cohort started, giving a
         rectangular chart. ``'calendar'`` places cohorts on a shared timeline, giving an
-        upper-triangular chart; it needs a cohort column of date or datetime dtype, holding
-        any date inside each cohort's first period, and *time_unit*. Default:
+        upper-triangular chart; it needs a cohort column of date, datetime or period
+        dtype, holding any date inside each cohort's first period, and *time_unit*. Default:
         ``'cohort_age'``.
     time_unit : {"day", "week", "month", "quarter", "year"}, optional
-        Calendar period that *recency* and *T* count in, used by ``x_axis='calendar'``.
-        Default: ``"day"``.
+        Calendar period that *recency* and *T* count in. Required by
+        ``x_axis='calendar'``; with dated cohorts on either axis, dates within one period
+        form one cohort.
     week_start : str, optional
         First day of the week for weekly periods, e.g. ``"sunday"``. Default
         ``"monday"``.
@@ -576,7 +593,7 @@ def plot_cohorts(
     ValueError
         If *data* lacks *recency* or *T*, if *cohort_col* is not a column of *data*, if
         *x_axis* or *time_unit* is not a recognized option, if ``x_axis='calendar'`` and
-        the cohorts are not dates, or if no cohort has a full period of follow-up.
+        *time_unit* is missing or the cohorts are not dates, or if no cohort has a full period of follow-up.
 
     Examples
     --------
@@ -589,18 +606,26 @@ def plot_cohorts(
     """
     if x_axis not in ("cohort_age", "calendar"):
         raise ValueError("'x_axis' must be one of 'cohort_age' or 'calendar'.")
-    freq = _period_freq(_resolve_time_spec(None, time_unit, week_start))
+    if x_axis == "calendar" and time_unit is None:
+        raise ValueError(
+            "x_axis='calendar' needs time_unit, the period that recency and T count in."
+        )
+    if time_unit is not None:
+        freq = _period_freq(_resolve_time_spec(None, time_unit, week_start))
 
     customers = _cohorts_from_summary(data, cohort_col)
-    if x_axis == "calendar":
+    cohorts = customers[Col.COHORT]
+    if isinstance(cohorts.dtype, pd.PeriodDtype):
+        cohorts = customers[Col.COHORT] = cohorts.dt.start_time
+    if x_axis == "calendar" and not pd.api.types.is_datetime64_any_dtype(cohorts):
         # Only real dates place cohorts on a calendar; text labels are never parsed.
-        if not pd.api.types.is_datetime64_any_dtype(customers[Col.COHORT]):
-            raise ValueError(
-                "x_axis='calendar' needs a cohort column of date or datetime dtype, "
-                f"not {customers[Col.COHORT].dtype}."
-            )
-        # Before grouping, so dates within one period form one cohort.
-        customers[Col.COHORT] = customers[Col.COHORT].dt.to_period(freq)
+        raise ValueError(
+            "x_axis='calendar' needs a cohort column of date or datetime dtype, "
+            f"not {cohorts.dtype}."
+        )
+    if time_unit is not None and pd.api.types.is_datetime64_any_dtype(cohorts):
+        # Before grouping, so dates within one period form one cohort on either axis.
+        customers[Col.COHORT] = cohorts.dt.to_period(freq)
     table = _cohort_retention_table(customers, show_pct)
 
     return _plot_retention(

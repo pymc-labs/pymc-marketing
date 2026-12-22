@@ -849,7 +849,11 @@ def test_plot_cohorts_calendar_axis(dated_cohort_data) -> None:
 @pytest.mark.parametrize(
     "kwargs, match",
     [
-        ({"x_axis": "calendar"}, r"needs a cohort column of date or datetime dtype"),
+        (
+            {"x_axis": "calendar", "time_unit": "month"},
+            r"needs a cohort column of date or datetime dtype",
+        ),
+        ({"x_axis": "calendar"}, r"needs time_unit"),
         ({"x_axis": "quarterly"}, r"'x_axis' must be one of"),
         ({"x_axis": "calendar", "time_unit": "M"}, r"Unsupported time_unit"),
     ],
@@ -984,4 +988,84 @@ def test_plot_cohorts_ignores_missing_T() -> None:
     ax = plot_cohorts(data)
 
     assert [text.get_text() for text in ax.get_yticklabels()] == ["0", "1"]
+    plt.close("all")
+
+
+def test_plot_cohorts_time_unit_groups_dates_on_age_axis() -> None:
+    data = pd.DataFrame(
+        {
+            "cohort": pd.to_datetime(["2025-01-03", "2025-01-20", "2025-02-07"]),
+            "recency": [2, 1, 1],
+            "T": [3, 3, 2],
+        }
+    )
+
+    ax = plot_cohorts(data, time_unit="month")
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == [
+        "2025-01",
+        "2025-02",
+    ]
+    plt.close("all")
+
+
+def test_plot_cohorts_calendar_accepts_period_cohorts() -> None:
+    data = _calendar_cohorts(pd.PeriodIndex(["2025-01", "2025-03"], freq="M"))
+
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="month")
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == [
+        "2025-01",
+        "2025-03",
+    ]
+    plt.close("all")
+
+
+def test_plot_cohorts_integer_fmt_with_empty_cells() -> None:
+    data = pd.DataFrame(
+        {"cohort": ["A", "A", "B"], "recency": [1, 2, 1], "T": [3, 3, 2]}
+    )
+
+    ax = plot_cohorts(data, fmt="d")
+
+    assert [text.get_text() for text in ax.texts] == ["2", "1", "0", "1", "0"]
+    plt.close("all")
+
+
+def test_plot_cohorts_on_subfigure_keeps_caller_text(sbg_cohort_data) -> None:
+    fig = plt.figure()
+    ax = fig.subfigures(1, 2)[0].subplots()
+    note = ax.text(0, 0, "note", fontsize=20)
+
+    plot_cohorts(sbg_cohort_data, ax=ax)
+
+    assert note.get_fontsize() == 20
+    # arviz-darkgrid and similar styles would draw a grid through the empty cells
+    assert not any(line.get_visible() for line in ax.get_xgridlines())
+    plt.close("all")
+
+
+def test_plot_cohorts_skips_nan_T_in_polars() -> None:
+    pl = pytest.importorskip("polars")
+    data = pl.DataFrame({"recency": [1.0, 0.0, 1.0], "T": [3.0, 2.0, float("nan")]})
+
+    ax = plot_cohorts(data)
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == ["0", "1"]
+    plt.close("all")
+
+
+def test_plot_cohorts_tall_table_not_widened_without_square_cells() -> None:
+    data = pd.DataFrame(
+        {
+            "cohort": np.repeat([f"segment {i:02d}" for i in range(40)], 2),
+            "recency": [1, 5] * 40,
+            "T": [5] * 80,
+        }
+    )
+
+    ax = plot_cohorts(data, square=False, annot=True)
+
+    # the cells are short, not narrow; a wider figure would not enlarge the labels
+    assert ax.figure.get_size_inches()[0] == plt.rcParams["figure.figsize"][0]
     plt.close("all")
