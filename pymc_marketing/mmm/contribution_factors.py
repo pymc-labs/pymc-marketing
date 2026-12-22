@@ -32,9 +32,11 @@ from pymc.model.fgraph import clone_model, fgraph_from_model, model_from_fgraph
 from pymc.model.transform.optimization import freeze_dims_and_data
 from pymc.util import get_random_generator
 from pymc_extras.prior import Prior
+from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.graph.replace import graph_replace
 from pytensor.graph.rewriting import rewrite_graph
 from pytensor.graph.traversal import ancestors
+from pytensor.tensor import constant
 from pytensor.xtensor import as_xtensor
 
 from pymc_marketing.mmm.data_conversion import to_mmm_dataset
@@ -289,7 +291,7 @@ class ContributionFactorState:
     def _freeze_training_contribution_graph(
         self, mmm: MMM
     ) -> tuple[list[XTensorVariable], dict[str, np.ndarray]]:
-        """Share the model's RVs and fix Data at training values."""
+        """Share the model's RVs and fix Data and dimension lengths at training values."""
         channel = mmm.model[Var.CHANNEL_CONTRIBUTION]
         target_scale = mmm.model[Var.TARGET_SCALE]
         if mmm.link == LinkFunction.LOG:
@@ -303,6 +305,15 @@ class ContributionFactorState:
             )
             for k, v in inputs.items()
         }
+        # Effects can read PyMC's dimension lengths directly, outside the Data
+        # graph. Use the original coordinates even if a forecast resized the model.
+        replacements.update(
+            {
+                length: constant(len(mmm.model_coords[dim]), dtype=length.dtype)
+                for dim, length in mmm.model.dim_lengths.items()
+                if dim in mmm.model_coords and isinstance(length, SharedVariable)
+            }
+        )
         replacements.update({v: v for v in mmm.model.free_RVs})
         frozen = graph_replace(sources, replace=replacements, strict=False)
         return frozen, inputs

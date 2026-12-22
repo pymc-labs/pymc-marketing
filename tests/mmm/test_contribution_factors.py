@@ -1757,3 +1757,125 @@ def test_effective_prior_with_permuted_control_axes(labeled_panel):
 
     with patch("pymc.sample", side_effect=sample):
         m.sample_effective_prior(prior_predictive=False)
+
+
+class LengthDependentEffect(MuEffect):
+    prefix: str = "calendar"
+    vector: bool
+
+    def create_data(self, mmm):
+        pass
+
+    def create_effect(self, mmm):
+        from pytensor.tensor import arange
+        from pytensor.xtensor import as_xtensor
+
+        length = mmm.model.dim_lengths["date"]
+        effect = (
+            as_xtensor(0.1 * arange(length), dims=("date",))
+            if self.vector
+            else as_xtensor(0.25 * length)
+        )
+        return pmd.Deterministic(self.contribution_var_name, effect)
+
+    def set_data(self, mmm, model, X):
+        pass
+
+
+@pytest.mark.parametrize("vector", [False, True], ids=["scalar", "vector"])
+def test_factor_keeps_training_dim_lengths_during_forecast(
+    data, mock_pymc_sample, vector
+):
+    from pytensor.tensor import grad
+
+    X, y = data
+    y = y.fillna(25.0)
+    effect = LengthDependentEffect(vector=vector)
+    m = make_model(link="log")
+    m.add_mu_effect(effect)
+    m.build_model(X, y)
+    m.add_contribution_factor(
+        "belief",
+        ["search"],
+        "share",
+        Prior("Normal", mu=0.3, sigma=10.0),
+        central_tendency="median",
+    )
+    fitted = m.fit(X, y, draws=3, chains=1, random_seed=61)
+    model = m.model
+    point = model.initial_point()
+    logp = model.logp(vars=model.potentials)
+    intercept = model.rvs_to_values[model["intercept_contribution"]]
+    # d(log-density)/d(intercept) checks that the factor still uses the fitted RV.
+    gradient = grad(logp, intercept).values
+    check_factor = model.compile_fn(
+        [logp, gradient], inputs=model.value_vars, on_unused_input="ignore"
+    )
+    share = evaluate(model, [model["belief"]], point)[0]
+    expected = [norm.logpdf(share, 0.3, 10.0), -(share - 0.3) * share / 100.0]
+    np.testing.assert_allclose(check_factor(point), expected)
+
+    effect_name = effect.contribution_var_name
+    for clone_model in (True, False):
+        for length in (len(X), len(X) - 2, len(X) + 2):
+            dates = pd.date_range("2026-01-01", periods=length)
+            future = pd.DataFrame(
+                {"date": dates, "search": np.arange(length) + 1.0, "tiktok": 3.0}
+            )
+            prediction = m.sample_posterior_predictive(
+                future,
+                var_names=["y", "belief", effect_name],
+                sample_vars=["belief", effect_name],
+                clone_model=clone_model,
+                extend_idata=False,
+                combined=False,
+                random_seed=61,
+            )
+            np.testing.assert_array_equal(prediction.date, dates)
+            np.testing.assert_allclose(
+                prediction[effect_name],
+                np.broadcast_to(
+                    0.1 * np.arange(length) if vector else 0.25 * length,
+                    prediction[effect_name].shape,
+                ),
+            )
+            xr.testing.assert_allclose(prediction.belief, fitted.posterior.belief)
+            np.testing.assert_allclose(check_factor(point), expected)
+
+    if not vector:
+        plan = m.create_optimization_model("2025-01-08", "2025-01-11")
+        assert plan.dim_lengths["date"].eval() != len(X)
+        np.testing.assert_allclose(evaluate(plan, [plan["belief"]], point)[0], share)
+
+    refit = m.fit(X, y, draws=3, chains=1, random_seed=61)
+    np.testing.assert_array_equal(model.coords["date"], X.date)
+    xr.testing.assert_allclose(refit.posterior.belief, fitted.posterior.belief)
+    np.testing.assert_allclose(check_factor(point), expected)
+
+
+@pytest.mark.parametrize("vector", [False, True], ids=["scalar", "vector"])
+def test_first_factor_recovers_dim_lengths_after_prefit_resize(data, vector):
+    X, y = data
+    y = y.fillna(25.0)
+    m = make_model(link="log")
+    m.add_mu_effect(LengthDependentEffect(vector=vector))
+    m.build_model(X, y)
+    model = m.model
+    point = model.initial_point()
+    mu, media, scale = evaluate(
+        model, [model[n] for n in ("mu", "channel_contribution", "target_scale")], point
+    )
+    expected = (scale * (np.exp(mu) - np.exp(mu - media[:, 0]))).sum()
+
+    dates = pd.date_range("2026-01-01", periods=len(X) + 2)
+    future = pd.DataFrame({"date": dates, "search": 6.0, "tiktok": 3.0})
+    forecast_data = m._posterior_predictive_data_transformation(
+        future, include_last_observations=False
+    )
+    m._set_xarray_data(dataset_xarray=forecast_data, model=model)
+    m.add_contribution_factor(
+        "belief", ["search"], "total", Prior("Normal"), central_tendency="median"
+    )
+
+    np.testing.assert_array_equal(model.coords["date"], dates)
+    np.testing.assert_allclose(evaluate(model, [model["belief"]], point)[0], expected)
