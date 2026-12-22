@@ -3337,10 +3337,25 @@ class MMM(RegressionModelBuilder):
 
         Factors retain their historical period through prediction and budget
         allocation. Set any custom mutable inputs outside the stored MMM training
-        data to their training values before adding the first factor. Fitting
-        reuses the graph and requires the original training cells. Explicitly
-        rebuilding the model clears its factors. Time-slice cross-validation
-        does not support models carrying factors.
+        data to their training values before adding the first factor. With the
+        log link, a custom effect that directly uses a mutable dimension length
+        (for example, ``model.dim_lengths["date"]``) can cause the historical
+        aggregate, log density and gradient to raise shape errors after an
+        in-place forecast changes the length. Use a dated data variable for the
+        effect, or keep the default ``clone_model=True`` when predicting sales so
+        the fitted model retains its historical dimensions. See
+        `issue #3624 <https://github.com/pymc-labs/pymc-marketing/issues/3624>`_.
+
+        If a log-link model uses a date-specific ``y_sigma``, forecasts with a
+        different number of dates require new sigma draws even without factors.
+        For sales prediction, use ``var_names=["y"], sample_vars=["y_sigma"]``.
+        Resampling ``y_sigma`` and a historical mean-scale aggregate together
+        on a different-length forecast grid raises a shape error. Read the
+        historical aggregate from the fitted posterior.
+
+        Fitting reuses the graph and requires the original training cells.
+        Explicitly rebuilding the model clears its factors. Time-slice
+        cross-validation does not support models carrying factors.
         Each factor adds a scalar aggregate and Potential to the graph.
 
         Use :meth:`sample_effective_prior` to inspect the resulting prior.
