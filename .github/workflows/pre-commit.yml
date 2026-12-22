@@ -5,14 +5,14 @@
 # its auto-fix PRs are disabled here anyway.
 #
 # PR-only on purpose: this replaces the `pre-commit.ci - pr` required
-# check, which also only reported on pull requests. A skipped workflow
-# would leave a required check pending, so there is no paths filter.
+# check, which also only reported on pull requests, on PRs targeting
+# any branch. A skipped workflow would leave a required check
+# pending, so there is no paths filter.
 
 name: pre-commit
 
 on:
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
