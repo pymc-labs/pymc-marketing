@@ -442,17 +442,107 @@ def test_unrelated_sigma_data_is_not_the_log_likelihood_scale(data):
     np.testing.assert_allclose(evaluate(m.model, [aggregate])[0], before)
 
 
-@pytest.mark.parametrize("clone_model", [True, False])
-def test_date_sigma_resampling_preserves_historical_factor(
-    data, mock_pymc_sample, clone_model
+@pytest.mark.parametrize("prefit_resize", [False, True])
+def test_mean_contribution_uses_historical_scale_inputs(
+    data, mock_pymc_sample, prefit_resize
 ):
+    from pytensor.tensor import grad
+
+    class CovariateScale:
+        dims = ("date",)
+
+        def create_variable(self, name, *, xdist=False):
+            model = pm.modelcontext(None)
+            base = pmd.HalfNormal(f"{name}_base", sigma=0.3)
+            scale_data = model["scale_covariate"] * model.dim_lengths["date"]
+            return pmd.Deterministic(name, base * scale_data)
+
+        def to_dict(self):
+            return {"class": "CovariateScale"}
+
     X, y = data
+    X = X.assign(scale_covariate=np.linspace(0.05, 0.15, len(X)))
     y = y.fillna(25.0)
     m = make_model(
         link="log",
-        model_config={
-            "likelihood": Prior("LogNormal", sigma=Prior("HalfNormal", dims="date"))
-        },
+        model_config={"likelihood": Prior("LogNormal", sigma=CovariateScale())},
+    )
+    effect = ControlMuEffect(prefix="external", data_vars=["scale_covariate"])
+    m.add_mu_effect(effect)
+    m.build_model(X, y)
+    model = m.model
+    point = model.initial_point()
+    mu, media, scale, sigma = evaluate(
+        model,
+        [model[n] for n in ("mu", "channel_contribution", "target_scale", "y_sigma")],
+    )
+    median = scale * (np.exp(mu) - np.exp(mu - media[:, 0]))
+    mean = median * np.exp(sigma**2 / 2)
+    density = Prior("Normal", sigma=100)
+
+    if prefit_resize:
+        future = X.iloc[:-1].assign(date=X["date"] + pd.Timedelta(days=31))
+        forecast_data = m._posterior_predictive_data_transformation(
+            future, include_last_observations=False
+        )
+        m._set_xarray_data(dataset_xarray=forecast_data, model=model)
+        effect.set_data(m, model, forecast_data)
+        m.add_contribution_factor("mean_belief", ["search"], "total", density)
+        np.testing.assert_array_equal(model.coords["date"], future["date"])
+    m.add_contribution_factor(
+        "median_belief", ["search"], "total", density, central_tendency="median"
+    )
+    if not prefit_resize:
+        m.add_contribution_factor("mean_belief", ["search"], "total", density)
+
+    mean_factor = model["mean_belief"]
+    potential_logp = model.logp(vars=[model["mean_belief_factor"]])
+    log_base = model.rvs_to_values[model["y_sigma_base"]]
+    gradient = grad(potential_logp, log_base).values
+    check_factor = model.compile_fn(
+        [model.replace_rvs_by_values([mean_factor])[0].values, gradient],
+        inputs=model.value_vars,
+        on_unused_input="ignore",
+    )
+    # The derivative of the cell's mean increment w.r.t. log(base) is
+    # mean * sigma**2. The factor's Normal log density multiplies that by
+    # its derivative at the aggregate.
+    expected = [mean.sum(), -mean.sum() * (mean * sigma**2).sum() / 100**2]
+    np.testing.assert_allclose(check_factor(point), expected)
+
+    fitted = m.fit(X, y, draws=3, chains=1, random_seed=33)
+    prediction = m.sample_posterior_predictive(
+        X.assign(scale_covariate=2 * X["scale_covariate"]),
+        var_names=["y", "y_sigma", "median_belief", "mean_belief"],
+        sample_vars=["y_sigma", "median_belief", "mean_belief"],
+        clone_model=False,
+        combined=False,
+        extend_idata=False,
+        progressbar=False,
+        random_seed=61,
+    )
+    np.testing.assert_allclose(prediction["y_sigma"], 2 * fitted.posterior["y_sigma"])
+    for name in ("median_belief", "mean_belief"):
+        xr.testing.assert_allclose(prediction[name], fitted.posterior[name])
+    np.testing.assert_allclose(check_factor(point), expected)
+
+
+@pytest.mark.parametrize("clone_model", [True, False])
+@pytest.mark.parametrize("transformed", [False, True])
+def test_date_sigma_resampling_preserves_historical_factor(
+    data, mock_pymc_sample, clone_model, transformed
+):
+    X, y = data
+    y = y.fillna(25.0)
+    sigma_prior = (
+        Prior("Normal", mu=-1, sigma=0.2, dims="date", transform="exp")
+        if transformed
+        else Prior("HalfNormal", dims="date")
+    )
+    scale_rv = "y_sigma_raw" if transformed else "y_sigma"
+    m = make_model(
+        link="log",
+        model_config={"likelihood": Prior("LogNormal", sigma=sigma_prior)},
     )
     m.build_model(X, y)
     m.add_contribution_factor("mean_belief", ["search"], "share", Prior("Normal"))
@@ -463,7 +553,6 @@ def test_date_sigma_resampling_preserves_historical_factor(
         pmd.Deterministic("reported_belief", 100 * m.model["mean_belief"])
     m.fit(X, y, draws=3, chains=1, random_seed=33)
     posterior = m.idata.posterior.to_dataset().copy(deep=True)
-    original_channels = m.model["channel_data"].get_value()
     future = X.assign(date=X["date"] + pd.Timedelta(days=31), search=X["search"] * 2)
     opts = dict(
         clone_model=clone_model,
@@ -472,21 +561,47 @@ def test_date_sigma_resampling_preserves_historical_factor(
         progressbar=False,
         random_seed=61,
     )
+    reuse = m.sample_posterior_predictive(
+        future, var_names=["y", "mean_belief"], **opts
+    )
+    np.testing.assert_array_equal(reuse["date"], future["date"])
+    xr.testing.assert_allclose(reuse["mean_belief"], posterior["mean_belief"])
+
+    # In-place prediction can leave the live model on the forecast dates.
+    # The resampling check still refers to the original training dates.
+    active_dates = m.model.coords["date"]
+    active_channels = m.model["channel_data"].get_value()
     for prediction_data, request in (
-        (future, {"var_names": ["y", "mean_belief"], "sample_vars": "y_sigma"}),
-        (future.iloc[:-1], {"sample_vars": ["y_sigma", "mean_belief"]}),
-        (future, {"var_names": "reported_belief", "sample_vars": ["y_sigma"]}),
+        (future, {"var_names": ["y", "mean_belief"], "sample_vars": scale_rv}),
+        (future.iloc[:-1], {"sample_vars": [scale_rv, "mean_belief"]}),
+        (future, {"var_names": "reported_belief", "sample_vars": [scale_rv]}),
     ):
-        with pytest.raises(ValueError, match="historical mean contribution factors"):
+        with pytest.raises(
+            ValueError, match=f"historical mean contribution factors.*{scale_rv}"
+        ):
             m.sample_posterior_predictive(prediction_data, **opts, **request)
-        np.testing.assert_array_equal(m.model.coords["date"], X["date"])
+        np.testing.assert_array_equal(m.model.coords["date"], active_dates)
         np.testing.assert_array_equal(
-            m.model["channel_data"].get_value(), original_channels
+            m.model["channel_data"].get_value(), active_channels
         )
+
+    if transformed:
+        # Recomputing the transform keeps the fitted raw draws. Freezing the
+        # transform also protects the aggregate if the raw RV is resampled.
+        for request in (
+            {"sample_vars": ["y_sigma", "mean_belief"]},
+            {"sample_vars": [scale_rv, "mean_belief"], "freeze_vars": ["y_sigma"]},
+        ):
+            reused_scale = m.sample_posterior_predictive(
+                future, var_names=["y", "mean_belief"], **opts, **request
+            )
+            xr.testing.assert_allclose(
+                reused_scale["mean_belief"], posterior["mean_belief"]
+            )
 
     # On the training grid a fresh sigma draw can be paired with each training cell.
     same_grid = m.sample_posterior_predictive(
-        X, var_names=["y", "mean_belief"], sample_vars=["y_sigma"], **opts
+        X, var_names=["y", "mean_belief"], sample_vars=[scale_rv], **opts
     )
     np.testing.assert_array_equal(same_grid["date"], X["date"])
     assert not np.allclose(same_grid["mean_belief"], posterior["mean_belief"])
@@ -494,18 +609,18 @@ def test_date_sigma_resampling_preserves_historical_factor(
     # A shifted forecast can return only sales, a median factor, or a saved
     # mean factor alongside forecast sales.
     forecast = m.sample_posterior_predictive(
-        future, var_names=["y", "median_belief"], sample_vars=["y_sigma"], **opts
+        future, var_names=["y", "median_belief"], sample_vars=[scale_rv], **opts
     )
     np.testing.assert_array_equal(forecast["date"], future["date"])
     np.testing.assert_allclose(forecast["median_belief"], posterior["median_belief"])
     forecast = m.sample_posterior_predictive(
-        future,
+        future.iloc[:-1],
         var_names=["y", "mean_belief"],
-        sample_vars=["y_sigma"],
+        sample_vars=[scale_rv],
         freeze_vars="mean_belief",
         **opts,
     )
-    np.testing.assert_array_equal(forecast["date"], future["date"])
+    np.testing.assert_array_equal(forecast["date"], future["date"].iloc[:-1])
     np.testing.assert_allclose(forecast["mean_belief"], posterior["mean_belief"])
     xr.testing.assert_equal(m.idata.posterior.to_dataset(), posterior)
 

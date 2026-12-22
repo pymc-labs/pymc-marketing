@@ -3335,16 +3335,20 @@ class MMM(RegressionModelBuilder):
         estimates with uncertainty, whether they come from an experiment or
         domain knowledge. It adds an observed likelihood term on the ratio.
 
-        Factors retain their historical period through prediction and budget
-        allocation. Set any custom mutable inputs outside the stored MMM training
-        data to their training values before adding the first factor.
+        Factors retain their historical inputs through prediction and budget
+        allocation, including inputs to the LogNormal mean correction. Set
+        any custom mutable inputs outside the stored MMM training data to
+        their training values before adding a factor that uses them.
 
-        If a log-link model uses a date-specific ``y_sigma``, forecast sales on
-        new dates with ``var_names=["y"], sample_vars=["y_sigma"]``. New sigma
-        draws cannot be used to recompute a historical mean-scale aggregate on
-        a different date grid, even when the number of dates matches. To
-        return both, include the aggregate name in ``var_names`` and
-        ``freeze_vars`` to reuse its fitted posterior values.
+        To draw new date-specific LogNormal scales, request sales with
+        ``var_names=["y"]`` and list the scale's date-indexed random variables
+        in ``sample_vars``. For a directly modeled ``y_sigma`` this is
+        ``sample_vars=["y_sigma"]``. For a prior with ``transform="exp"``, use
+        ``sample_vars=["y_sigma_raw"]`` to draw before applying the transform.
+        New draws on a different date grid cannot be used to recompute a
+        historical mean-scale aggregate, even when the number of dates
+        matches. To return both, include the aggregate name in
+        ``var_names`` and ``freeze_vars`` to reuse its fitted posterior values.
 
         Fitting reuses the graph and requires the original training cells.
         Explicitly rebuilding the model clears its factors. Time-slice
@@ -4434,7 +4438,8 @@ class MMM(RegressionModelBuilder):
         ValueError
             If ``X`` is ``None``, has custom-dim labels the model was not fit on,
             or requests recomputation of a historical mean contribution factor
-            while drawing date-specific LogNormal sigma on new dates.
+            while drawing date-specific random variables for the LogNormal
+            scale on new dates.
         NotImplementedError
             If ``X`` is not on the dates the MMM was fitted on and a mu effect takes
             only those dates (``supports_new_dates=False``). With
