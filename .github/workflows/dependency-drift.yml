@@ -1,0 +1,72 @@
+name: Dependency drift
+
+# Fresh-install drift check for the latest released pymc-marketing.
+#
+# A dependency can remove an API at any time, breaking every released
+# version that admits it in its ranges (arviz-stats 1.4 breaking 1.6.0
+# is the motivating case). In-repo tests cannot catch this: they run in
+# the locked environment. This job reproduces the user scenario: fresh
+# venv, dependencies resolved against today's PyPI, then import.
+#
+# Scheduled, not release-gated: the breakage window is between
+# releases, not at them. Failure opens an issue so it surfaces where
+# maintainers look. No checkout: the tested artifact is the PyPI
+# release, not the repository.
+
+on:
+  schedule:
+    # 07:23 UTC daily
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  install-latest-release:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Install the latest release in a fresh venv
+        id: install
+        run: |
+          LATEST=$(curl -fsSL https://pypi.org/pypi/pymc-marketing/json | python3 -c "import json, sys; print(json.load(sys.stdin)['info']['version'])")
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          python3 -m venv venv
+          ./venv/bin/pip install --quiet "pymc-marketing==$LATEST"
+          echo "## Resolved environment (fresh resolution against PyPI)"
+          ./venv/bin/pip freeze | grep -E '^(pymc|pytensor|arviz|numpy|scipy)'
+          ./venv/bin/python - <<'PY'
+          import pymc_marketing
+          import pymc_marketing.clv.plotting  # noqa: F401
+          import pymc_marketing.mmm  # noqa: F401
+          print("import ok:", pymc_marketing.__version__)
+          PY
+      - name: Open or update the drift issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ steps.install.outputs.latest }}
+        run: |
+          TITLE="[CI] Dependency drift: fresh install of released pymc-marketing fails"
+          BODY=$(cat <<'EOF'
+          Fresh install of the latest released pymc-marketing failed to import with dependencies resolved against today's PyPI.
+
+          - Latest release tested: $LATEST
+          - Failing run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          - Resolved versions: see the \`Install the latest release\` step log
+
+          This means a dependency released something the released ranges admit but that breaks the import path. Fix on main (vendor, shim, or exclusion), then cut a release; a narrow \`!=\` exclusion of the broken dependency version is acceptable while upstream is unreachable.
+          EOF
+          )
+          EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "$TITLE in:title" --json number -q '.[0].number // ""')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body "$BODY"
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body "$BODY"
+          fi
