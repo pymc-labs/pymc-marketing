@@ -2503,6 +2503,10 @@ class MMM(RegressionModelBuilder):
             target,
             self.scaling.target,
         )
+        if mask is not None:
+            # A scaling group with no observed cell has no scale. Zero is what
+            # an unmasked all-zero group gets, and build_model handles it.
+            self.scalers[DatasetVar.TARGET] = self.scalers[DatasetVar.TARGET].fillna(0)
 
         # Scale-sensitive saturations (e.g. LogSaturation) must see raw spend
         # so their coefficients keep their intended interpretation. Forcing the
@@ -3620,6 +3624,19 @@ class MMM(RegressionModelBuilder):
                     target_values, self.scalers._target
                 ).astype(scaled_dtype)
 
+        likelihood = self.model_config["likelihood"]
+        mask_name = f"{self.output_var}_mask"
+        if isinstance(likelihood, MaskedPrior) and mask_name in model.named_vars:
+            # A date the mask does not cover is predicted, so it counts as active.
+            mask = likelihood.mask.reindex(
+                {dim: dataset_xarray[dim].values for dim in likelihood.mask.dims},
+                fill_value=True,
+            )
+            data[mask_name] = mask.values
+            n_active = int(mask.values.sum())
+            model.set_dim(
+                likelihood.active_dim, n_active, coord_values=np.arange(n_active)
+            )
         pm.set_data(data, coords=coords, model=model)
 
         return model
@@ -4306,45 +4323,6 @@ class MMM(RegressionModelBuilder):
             "is not supported."
         )
 
-    def _validate_masked_likelihood_support_dates(self, dataset: xr.Dataset) -> None:
-        """Refuse dates other than the fitted ones when the likelihood is masked.
-
-        A masked likelihood's mask is built into the graph with the shape of
-        the fitted grid, and the observed variable subsets its inputs
-        positionally (see ``MaskedPrior.create_likelihood_variable``), so the
-        graph cannot be evaluated on other dates: a smaller date axis fails
-        inside pytensor, and a larger one applies the training mask by
-        position, silently marking future cells observed or ignored. This
-        limit applies to every masked model, not only to a mu effect with
-        ``supports_new_dates=False``.
-
-        Parameters
-        ----------
-        dataset : xr.Dataset
-            The data to predict on, as the model will receive it.
-
-        Raises
-        ------
-        NotImplementedError
-            If the dates of ``dataset`` are not the dates the MMM was fitted on.
-        """
-        if not isinstance(self.model_config.get("likelihood"), MaskedPrior):
-            return
-
-        fitted_dates = safe_to_datetime(self.model_coords[Dim.DATE], Dim.DATE)
-        dates = safe_to_datetime(dataset.coords[Dim.DATE].values, Dim.DATE)
-        if dates.equals(fitted_dates):
-            return
-
-        raise NotImplementedError(
-            f"A masked likelihood fixes its mask to the {len(fitted_dates)} dates the "
-            f"MMM was fitted on, {fitted_dates[0]:%Y-%m-%d} to "
-            f"{fitted_dates[-1]:%Y-%m-%d}, so prediction on other dates (including "
-            "include_last_observations=True) is not supported: the mask is applied "
-            "positionally, which would leave future cells mis-masked. Predict on "
-            "the fitted dates only."
-        )
-
     def sample_posterior_predictive(
         self,
         X: pd.DataFrame | xr.Dataset | None = None,  # type: ignore
@@ -4401,7 +4379,6 @@ class MMM(RegressionModelBuilder):
             include_last_observations=include_last_observations,
         )
         self._validate_mu_effects_support_dates(dataset_xarray)
-        self._validate_masked_likelihood_support_dates(dataset_xarray)
         if names := self.frozen_deterministics:
             # This always clone
             model = deterministics_to_flat(self.model, names=names)

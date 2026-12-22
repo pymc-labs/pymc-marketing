@@ -282,6 +282,26 @@ class MMMIDataWrapper:
 
     # ==================== Scale Accessor Methods ====================
 
+    def _mask_inactive(self, data: xr.DataArray) -> xr.DataArray:
+        """Set the cells a masked likelihood does not observe to NaN.
+
+        Those cells did not exist (e.g. a geo before its launch), so summaries
+        must skip them; xarray sums and means skip NaN. The mask is model data
+        named ``f"{Var.Y}_mask"`` in ``constant_data``. Dates it does not cover,
+        such as forecast dates, are kept, and so are variables without every
+        mask dim, such as a time-invariant intercept.
+        """
+        name = f"{Var.Y}_mask"
+        if not (
+            hasattr(self.idata, "constant_data") and name in self.idata.constant_data
+        ):
+            return data
+        mask = self.idata.constant_data[name].astype(bool)
+        if not set(mask.dims) <= set(data.dims):
+            return data
+        mask = mask.reindex({dim: data[dim] for dim in mask.dims}, fill_value=True)
+        return data.where(mask).transpose(*data.dims)
+
     def get_channel_scale(self) -> xr.DataArray:
         """Get channel scaling factor used during model fitting.
 
@@ -377,7 +397,7 @@ class MMMIDataWrapper:
                 "Expected 'target_data' variable in idata.constant_data."
             )
 
-        data = self.idata.constant_data[Var.TARGET_DATA]
+        data = self._mask_inactive(self.idata.constant_data[Var.TARGET_DATA])
         if original_scale:
             return data
         else:
@@ -444,7 +464,9 @@ class MMMIDataWrapper:
             and stored_group in self.idata.children
             and Var.Y_ORIGINAL_SCALE in self.idata[stored_group].dataset
         ):
-            return self.idata[stored_group].dataset[Var.Y_ORIGINAL_SCALE]
+            return self._mask_inactive(
+                self.idata[stored_group].dataset[Var.Y_ORIGINAL_SCALE]
+            )
 
         get_predictive = (
             get_posterior_predictive if group == "posterior" else get_prior_predictive
@@ -457,7 +479,7 @@ class MMMIDataWrapper:
                 f"Available: {list(predictive.data_vars)}"
             )
 
-        draws = predictive[Var.Y]
+        draws = self._mask_inactive(predictive[Var.Y])
 
         if not original_scale:
             return draws
@@ -765,6 +787,9 @@ class MMMIDataWrapper:
                 include_controls=include_controls,
                 include_seasonality=include_seasonality,
             )
+        # Cells the likelihood does not observe did not exist: mask them before
+        # summing over time, so period totals skip them.
+        contributions = contributions.map(self._mask_inactive)
         # Per variable, so each keeps its (chain, draw, date, ...) dim order
         return contributions.map(_aggregate_over_time, period=period)
 
