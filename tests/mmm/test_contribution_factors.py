@@ -26,7 +26,7 @@ import pytest
 import xarray as xr
 from pymc.blocking import DictToArrayBijection, RaveledVars
 from pymc.testing import mock_sample, mock_sample_setup_and_teardown
-from pymc_extras.prior import Censored, Prior
+from pymc_extras.prior import CUSTOM_TRANSFORMS, Censored, Prior
 from pytensor import shared
 from pytensor.xtensor import as_xtensor
 from scipy.stats import norm
@@ -444,169 +444,127 @@ def test_unrelated_sigma_data_is_not_the_log_likelihood_scale(data):
     np.testing.assert_allclose(evaluate(m.model, [aggregate])[0], before)
 
 
-@pytest.mark.parametrize("prefit_resize", [False, True])
-def test_mean_contribution_uses_historical_scale_inputs(
-    data, mock_pymc_sample, prefit_resize
-):
-    from pytensor.tensor import grad
-
-    class CovariateScale:
-        dims = ("date",)
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "conditional_scalar",
+        "conditional_data",
+        "aliased_date",
+        "sigma_subclass",
+        "likelihood_subclass",
+        "symbolic_parameter",
+        "hierarchical",
+        "nested_factory",
+        "custom_transform",
+        "shadowed_exp",
+        "fixed_date_parameters",
+    ],
+)
+def test_log_mean_rejects_custom_noise_atomically(data, kind, monkeypatch):
+    class ConditionalScale:
+        dims = ()
 
         def create_variable(self, name, *, xdist=False):
             model = pm.modelcontext(None)
-            base = pmd.HalfNormal(f"{name}_base", sigma=0.3)
-            scale_data = model["scale_covariate"] * model.dim_lengths["date"]
-            return pmd.Deterministic(name, base * scale_data)
+            return pmd.HalfNormal(name, sigma=model["scale_covariate"].mean())
 
         def to_dict(self):
-            return {"class": "CovariateScale"}
+            return {"class": "ConditionalScale"}
+
+    class DataScale(ConditionalScale):
+        def create_variable(self, name, *, xdist=False):
+            return pmd.HalfNormal(name, sigma=pmd.Data("scale_input", 0.2))
+
+    class AliasedScale(ConditionalScale):
+        def create_variable(self, name, *, xdist=False):
+            model = pm.modelcontext(None)
+            model.add_coord("scale_slot", length=model.dim_lengths["date"])
+            raw = pmd.Normal(f"{name}_raw", mu=-1, sigma=0.3, dims="scale_slot")
+            return pmd.Deterministic(
+                name, as_xtensor(pm.math.exp(raw.values), dims=("date",))
+            )
+
+    class CustomPrior(Prior):
+        pass
 
     X, y = data
     X = X.assign(scale_covariate=np.linspace(0.05, 0.15, len(X)))
     y = y.fillna(25.0)
-    m = make_model(
-        link="log",
-        model_config={"likelihood": Prior("LogNormal", sigma=CovariateScale())},
-    )
-    effect = ControlMuEffect(prefix="external", data_vars=["scale_covariate"])
-    m.add_mu_effect(effect)
-    m.build_model(X, y)
-    model = m.model
-    point = model.initial_point()
-    mu, media, scale, sigma = evaluate(
-        model,
-        [model[n] for n in ("mu", "channel_contribution", "target_scale", "y_sigma")],
-    )
-    median = scale * (np.exp(mu) - np.exp(mu - media[:, 0]))
-    mean = median * np.exp(sigma**2 / 2)
-    density = Prior("Normal", sigma=100)
+    transform_name = "exp" if kind == "shadowed_exp" else "scale_from_data"
+    with monkeypatch.context() as patch_transform:
+        if kind in ("custom_transform", "shadowed_exp"):
 
-    if prefit_resize:
-        future = X.iloc[:-1].assign(date=X["date"] + pd.Timedelta(days=31))
-        forecast_data = m._posterior_predictive_data_transformation(
-            future, include_last_observations=False
+            def scale_from_data(raw):
+                covariate = pm.modelcontext(None)["scale_covariate"]
+                return pmd.math.exp(raw) * covariate.mean()
+
+            patch_transform.setitem(CUSTOM_TRANSFORMS, transform_name, scale_from_data)
+        factories = {
+            "conditional_scalar": ConditionalScale,
+            "conditional_data": DataScale,
+            "aliased_date": AliasedScale,
+            "sigma_subclass": lambda: CustomPrior("HalfNormal"),
+            "likelihood_subclass": lambda: Prior("HalfNormal"),
+            "symbolic_parameter": lambda: Prior(
+                "HalfNormal", sigma=as_xtensor(shared(0.2))
+            ),
+            "hierarchical": lambda: Prior("HalfNormal", sigma=Prior("HalfNormal")),
+            "nested_factory": lambda: Prior("HalfNormal", sigma=DataScale()),
+            "custom_transform": lambda: Prior("Normal", transform=transform_name),
+            "shadowed_exp": lambda: Prior("Normal", transform=transform_name),
+            "fixed_date_parameters": lambda: Prior(
+                "HalfNormal",
+                sigma=xr.DataArray(np.full(len(X), 0.2), dims="date"),
+                dims="date",
+            ),
+        }
+        likelihood_cls = CustomPrior if kind == "likelihood_subclass" else Prior
+        m = make_model(
+            link="log",
+            model_config={
+                "likelihood": likelihood_cls("LogNormal", sigma=factories[kind]())
+            },
         )
-        m._set_xarray_data(dataset_xarray=forecast_data, model=model)
-        effect.set_data(m, model, forecast_data)
-        m.add_contribution_factor("mean_belief", ["search"], "total", density)
-        np.testing.assert_array_equal(model.coords["date"], future["date"])
-    m.add_contribution_factor(
-        "median_belief", ["search"], "total", density, central_tendency="median"
-    )
-    if not prefit_resize:
-        m.add_contribution_factor("mean_belief", ["search"], "total", density)
+        m.add_mu_effect(
+            ControlMuEffect(prefix="external", data_vars=["scale_covariate"])
+        )
+        m.build_model(X, y)
 
-    mean_factor = model["mean_belief"]
-    potential_logp = model.logp(vars=[model["mean_belief_factor"]])
-    log_base = model.rvs_to_values[model["y_sigma_base"]]
-    gradient = grad(potential_logp, log_base).values
-    check_factor = model.compile_fn(
-        [model.replace_rvs_by_values([mean_factor])[0].values, gradient],
-        inputs=model.value_vars,
-        on_unused_input="ignore",
-    )
-    # The derivative of the cell's mean increment w.r.t. log(base) is
-    # mean * sigma**2. The factor's Normal log density multiplies that by
-    # its derivative at the aggregate.
-    expected = [mean.sum(), -mean.sum() * (mean * sigma**2).sum() / 100**2]
-    np.testing.assert_allclose(check_factor(point), expected)
-
-    fitted = m.fit(X, y, draws=3, chains=1, random_seed=33)
-    prediction = m.sample_posterior_predictive(
-        X.assign(scale_covariate=2 * X["scale_covariate"]),
-        var_names=["y", "y_sigma", "median_belief", "mean_belief"],
-        sample_vars=["y_sigma", "median_belief", "mean_belief"],
-        clone_model=False,
-        combined=False,
-        extend_idata=False,
-        progressbar=False,
-        random_seed=61,
-    )
-    np.testing.assert_allclose(prediction["y_sigma"], 2 * fitted.posterior["y_sigma"])
-    for name in ("median_belief", "mean_belief"):
-        xr.testing.assert_allclose(prediction[name], fitted.posterior[name])
-    np.testing.assert_allclose(check_factor(point), expected)
-
-
-@pytest.mark.parametrize("registered", [False, True], ids=["shared", "data"])
-def test_mutable_scale_inputs_require_model_data(data, registered):
-    X, y = data
-    covariate = np.linspace(0.2, 1.0, len(X))
-
-    class SharedScale:
-        dims = ("date",)
-
-        def create_variable(self, name, *, xdist=False):
-            scale_input = (
-                pm.Data("scale_covariate", covariate, dims="date")
-                if registered
-                else shared(covariate)
-            )
-            base = pmd.HalfNormal(f"{name}_base", sigma=0.3)
-            return pmd.Deterministic(
-                name, base * as_xtensor(scale_input, dims=self.dims)
-            )
-
-    m = make_model(
-        link="log", model_config={"likelihood": Prior("LogNormal", sigma=SharedScale())}
-    )
-    m.build_model(X, y.fillna(25.0))
-    m.add_contribution_factor(
-        "median_belief", ["search"], "total", Prior("Normal"), central_tendency="median"
-    )
+    # Ordinary forward sampling is available before adding any factor.
+    with m.model:
+        m.idata = pm.sample_prior_predictive(draws=2, random_seed=42)
     names = set(m.model.named_vars)
-    factors = m._contribution_factors
-    inputs, graph = factors.inputs, factors.frozen_graph
+    idata = m.idata
+    previous = idata.copy(deep=True)
+    state = m._contribution_factors
+    inputs = state.inputs
+    factor = ("belief", ["search"], "total", Prior("Normal", sigma=100))
 
-    if registered:
-        m.add_contribution_factor("mean_belief", ["search"], "total", Prior("Normal"))
-        assert factors.frozen_graph is graph
-        np.testing.assert_array_equal(factors.inputs["scale_covariate"], covariate)
-        aggregate = m.model["mean_belief"]
-        before = evaluate(m.model, [aggregate])
-        pm.set_data({"scale_covariate": 2 * covariate}, model=m.model)
-        np.testing.assert_allclose(evaluate(m.model, [aggregate]), before)
-        return
-
-    with pytest.raises(ValueError, match=r"Use pm\.Data for mutable LogNormal scale"):
-        m.add_contribution_factor("mean_belief", ["search"], "total", Prior("Normal"))
+    with pytest.raises(ValueError, match=r"standard LogNormal Prior.*median"):
+        m.add_contribution_factor(*factor)
 
     assert set(m.model.named_vars) == names
-    assert factors.inputs is inputs
-    assert factors.frozen_graph is graph
-    assert [spec["name"] for spec in factors.specs] == ["median_belief"]
+    assert not m.model.potentials
+    assert not state.specs
+    assert state.inputs is inputs
+    assert state.frozen_graph is None
+    assert state.mean_ratio is None
+    assert m.idata is idata
+    xr.testing.assert_identical(idata, previous)
+
+    with pytest.warns(UserWarning, match="Discarded stale prior"):
+        m.add_contribution_factor(*factor, central_tendency="median")
+    assert evaluate(m.model, [m.model["belief"]])[0] > 0
 
 
 @pytest.mark.parametrize("clone_model", [True, False])
-@pytest.mark.parametrize("scale_kind", ["direct", "transformed", "unnamed"])
+@pytest.mark.parametrize("scale_kind", ["direct", "transformed"])
 def test_date_sigma_resampling_preserves_historical_factor(
     data, mock_pymc_sample, clone_model, scale_kind
 ):
     X, y = data
     y = y.fillna(25.0)
-    if scale_kind == "unnamed":
-
-        class UnnamedScale:
-            dims = ("date",)
-
-            def create_variable(self, name, *, xdist=False):
-                raw = pm.Normal(
-                    f"{name}_base",
-                    mu=-1,
-                    sigma=0.2,
-                    shape=pm.modelcontext(None).dim_lengths["date"],
-                )
-                return pmd.Deterministic(
-                    name, as_xtensor(pm.math.exp(raw), dims=self.dims)
-                )
-
-            def to_dict(self):
-                return {"class": "UnnamedScale"}
-
-        sigma_prior = UnnamedScale()
-        scale_rv = "y_sigma_base"
-    elif scale_kind == "transformed":
+    if scale_kind == "transformed":
         sigma_prior = Prior("Normal", mu=-1, sigma=0.2, dims="date", transform="exp")
         scale_rv = "y_sigma_raw"
     else:
@@ -701,14 +659,18 @@ def test_date_sigma_resampling_preserves_historical_factor(
 def test_undated_sigma_can_be_resampled_with_mean_factor(data, mock_pymc_sample, dims):
     X, y = data
     y = y.fillna(25.0)
+    sigma = 0.4
     if dims:
         X = pd.concat([X.assign(market="A"), X.assign(market="B")], ignore_index=True)
         y = pd.concat([y, y], ignore_index=True)
+        sigma = xr.DataArray([0.4, 0.5], dims=dims)
     m = make_model(
         dims=dims,
         link="log",
         model_config={
-            "likelihood": Prior("LogNormal", sigma=Prior("HalfNormal", dims=dims))
+            "likelihood": Prior(
+                "LogNormal", sigma=Prior("HalfNormal", sigma=sigma, dims=dims)
+            )
         },
     )
     m.build_model(X, y)

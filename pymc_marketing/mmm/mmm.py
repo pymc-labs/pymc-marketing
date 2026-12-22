@@ -3299,8 +3299,11 @@ class MMM(RegressionModelBuilder):
             parameter priors and any other contribution factors.
         central_tendency : {"mean", "median"}, default "mean"
             Response scale for contributions. Mean-scale contributions require
-            an unwrapped likelihood and, for the log link, a LogNormal
-            likelihood with a modeled sigma. With the identity link, both
+            an unwrapped likelihood. With the log link, use
+            ``Prior("LogNormal", sigma=Prior("HalfNormal", sigma=0.5))`` or
+            another standard LogNormal prior with a standard, centered sigma
+            prior. The sigma prior controls observation noise. The ``density``
+            argument expresses the contribution belief. With the identity link, both
             choices use latent additive contributions. Truncation can shift
             changes in the observed mean relative to these contributions.
             The latent change is defined even when the likelihood has no mean
@@ -3335,11 +3338,17 @@ class MMM(RegressionModelBuilder):
         estimates with uncertainty, whether they come from an experiment or
         domain knowledge. It adds an observed likelihood term on the ratio.
 
-        Factors retain their historical inputs through prediction and budget
-        allocation, including inputs to the LogNormal mean correction.
-        Register mutable covariates for the scale with ``pm.Data``. Set any
-        custom mutable inputs outside the stored MMM training data to their
-        training values before adding a factor that uses them.
+        Factors retain their historical contribution inputs through prediction
+        and budget allocation. Set custom MuEffect inputs outside the stored
+        MMM data to their training values before adding a factor. For a log-link
+        mean factor, the sigma prior can be scalar or use declared MMM dimensions,
+        including ``date``. Its
+        parameters must be fixed numeric values that do not vary by date, and
+        it may use the built-in ``transform="exp"``. Fixed likelihood sigma,
+        hierarchical priors, symbolic parameters, and custom variable factories
+        or transforms are unsupported for the mean factor. Use
+        ``central_tendency="median"`` when the belief is about the conditional
+        median, including with a custom noise model.
 
         To draw new date-specific LogNormal scales, request sales with
         ``var_names=["y"]`` and list the scale's date-indexed random variables
@@ -3348,8 +3357,7 @@ class MMM(RegressionModelBuilder):
         ``sample_vars=["y_sigma_raw"]`` to draw before applying the transform.
         New draws on a different date grid cannot be used to recompute a
         historical mean-scale aggregate, even when the number of dates
-        matches. This also applies when a scale random variable has unnamed
-        axes, because they may represent dates. To return both, include the
+        matches. To return both, include the
         aggregate name in ``var_names`` and ``freeze_vars`` to reuse its fitted
         posterior values.
 

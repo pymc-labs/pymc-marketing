@@ -38,8 +38,8 @@ from pytensor.graph.replace import graph_replace
 from pytensor.graph.rewriting import rewrite_graph
 from pytensor.graph.traversal import ancestors
 from pytensor.tensor import constant
-from pytensor.tensor.random.type import RandomType
 from pytensor.xtensor import as_xtensor
+from pytensor.xtensor.math import exp
 from pytensor.xtensor.vectorization import XRV
 
 from pymc_marketing.mmm.data_conversion import to_mmm_dataset
@@ -145,6 +145,28 @@ def _clone_at_training_data(mmm: MMM) -> pm.Model:
     return model
 
 
+def _is_static_numeric_parameter(value: Any, dims: tuple[str, ...]) -> bool:
+    """Check that a parameter is fixed and can be reused on new date grids."""
+    if hasattr(value, "create_variable"):
+        return False
+    if type(value) is xr.DataArray:
+        parameter_dims = value.dims
+        value = value.data
+    else:
+        # Prior assigns positional array parameters to the trailing dimensions.
+        parameter_dims = dims[::-1][: value.ndim] if type(value) is np.ndarray else ()
+    if type(value) not in (int, float, np.ndarray) and not isinstance(value, np.number):
+        return False
+    values = np.asarray(value)
+    return (
+        values.dtype.kind in "iuf"
+        and values.ndim == len(parameter_dims)
+        and set(parameter_dims).issubset(dims)
+        and Dim.DATE not in parameter_dims
+        and bool(np.isfinite(values).all())
+    )
+
+
 @dataclass
 class ContributionFactorState:
     """Store factor definitions and the inputs of the training contribution graph."""
@@ -153,7 +175,7 @@ class ContributionFactorState:
     mask: xr.DataArray | None = None
     inputs: dict[str, np.ndarray] = field(default_factory=dict)
     frozen_graph: list[XTensorVariable] | None = None
-    frozen_mean_ratio: XTensorVariable | None = None
+    mean_ratio: XTensorVariable | None = None
 
     def validate_reference(self, mmm: MMM, X: Any, y: Any) -> None:
         """Compare labeled cells before reusing the built model in fit."""
@@ -202,7 +224,7 @@ class ContributionFactorState:
         self, mmm: MMM, dates: np.ndarray, kwargs: dict[str, Any]
     ) -> None:
         """Keep resampled forecast sigma out of historical mean contributions."""
-        mean_ratio = self.frozen_mean_ratio
+        mean_ratio = self.mean_ratio
         if mean_ratio is None or np.array_equal(dates, mmm.model_coords[Dim.DATE]):
             return
 
@@ -227,13 +249,12 @@ class ContributionFactorState:
                 if rv.name in mmm.idata.posterior and rv.name not in (sampled or ())
             )
         scale_dependencies = set(ancestors([mean_ratio], blockers=blockers)) - blockers
-        resampled = []
-        for rv in model.free_RVs:
-            if rv in scale_dependencies:
-                dims = model.named_vars_to_dims.get(rv.name, ())
-                # A factory can assign dates downstream of an unnamed RV axis.
-                if Dim.DATE in dims or None in dims or rv.ndim > len(dims):
-                    resampled.append(rv.name)
+        resampled = [
+            rv.name
+            for rv in model.free_RVs
+            if rv in scale_dependencies
+            and Dim.DATE in model.named_vars_to_dims.get(rv.name, ())
+        ]
         if not resampled:
             return
 
@@ -252,7 +273,7 @@ class ContributionFactorState:
             raise ValueError(
                 f"Cannot recompute historical mean contribution factors with "
                 f"forecast draws of {', '.join(map(repr, resampled))} on dates different "
-                "from training. Unnamed scale axes may represent dates. "
+                "from training. "
                 "Request sales without the factor, read it from the fitted posterior, "
                 "or include the saved factor in freeze_vars."
             )
@@ -367,7 +388,6 @@ class ContributionFactorState:
         self,
         mmm: MMM,
         sources: list[XTensorVariable],
-        mean_ratio: XTensorVariable | None,
     ) -> tuple[list[XTensorVariable], dict[str, np.ndarray]]:
         """Share the model's RVs and fix Data and dimension lengths at training values."""
         # Effects can read PyMC's dimension lengths directly, outside the Data
@@ -377,23 +397,7 @@ class ContributionFactorState:
             for dim, length in mmm.model.dim_lengths.items()
             if dim in mmm.model_coords and isinstance(length, SharedVariable)
         }
-        free_rvs = set(mmm.model.free_RVs)
-        dependencies = set(ancestors(sources))
-        mean_dependencies = set()
-        if mean_ratio is not None:
-            mean_dependencies = set(ancestors([mean_ratio], blockers=free_rvs))
-            managed_inputs = replacements.keys() | set(mmm.model.data_vars)
-            if any(
-                isinstance(var, SharedVariable) and not isinstance(var.type, RandomType)
-                for var in mean_dependencies - managed_inputs
-            ):
-                raise ValueError(
-                    "Use pm.Data for mutable LogNormal scale inputs in historical "
-                    "mean contribution factors, or use central_tendency='median'."
-                )
-            dependencies.update(mean_dependencies)
-            sources = [*sources, mean_ratio]
-        inputs = self._capture_training_inputs(mmm, dependencies)
+        inputs = self._capture_training_inputs(mmm, set(ancestors(sources)))
         replacements.update(
             {
                 mmm.model[name]: mmm.model[name].type.constant_type(
@@ -402,34 +406,71 @@ class ContributionFactorState:
                 for name, value in inputs.items()
             }
         )
-        # Preserve posterior conditioning on named scale deterministics when
-        # none of their inputs outside the RVs needs to be frozen.
-        if mean_ratio is not None and replacements.keys().isdisjoint(mean_dependencies):
-            replacements[mean_ratio] = mean_ratio
-        replacements.update({v: v for v in free_rvs})
+        replacements.update({v: v for v in mmm.model.free_RVs})
         frozen = graph_replace(sources, replace=replacements, strict=False)
         return frozen, inputs
 
     def _mean_ratio(self, mmm: MMM) -> XTensorVariable | None:
-        """Get the correction from the actual modeled sales likelihood scale."""
+        """Get the correction from a standard declarative LogNormal scale."""
+        likelihood_prior = mmm.model_config["likelihood"]
         mean_ratio = mmm._link_spec.mean_ratio_tensor(
-            mmm.model, mmm.model_config["likelihood"], mmm.output_var
+            mmm.model, likelihood_prior, mmm.output_var
         )
-        if mean_ratio is not None:
-            # A variable of the same name can also come from an unrelated effect.
-            likelihood = mmm.model[mmm.output_var].owner
-            sigma = mmm.model[f"{mmm.output_var}_sigma"]
+        if mean_ratio is None:
+            return None
+
+        # A variable of the same name can also come from an unrelated effect.
+        likelihood = mmm.model[mmm.output_var].owner
+        sigma = mmm.model[f"{mmm.output_var}_sigma"]
+        if (
+            likelihood is None
+            or not isinstance(likelihood.op, XRV)
+            or sigma is not likelihood.op.dist_params(likelihood)[-1]
+        ):
+            raise ValueError(
+                f"'{sigma.name}' must be the modeled scale of the sales "
+                "likelihood for mean contributions. Give sigma a prior "
+                "or use central_tendency='median'."
+            )
+
+        unsupported = (
+            "LogNormal mean contribution factors require a standard LogNormal Prior "
+            "with a centered sigma Prior, fixed numeric parameters that do not vary "
+            "by date, and dimensions declared on the MMM. Use a standard sigma "
+            "Prior with no transform or the built-in transform='exp', or use "
+            "central_tendency='median'."
+        )
+        if (
+            type(likelihood_prior) is not Prior
+            or likelihood_prior.distribution != "LogNormal"
+            or not likelihood_prior.centered
+            or likelihood_prior.transform is not None
+            or set(likelihood_prior.parameters) != {"sigma"}
+        ):
+            raise ValueError(unsupported)
+        prior = likelihood_prior.parameters["sigma"]
+        if type(prior) is not Prior or not prior.centered:
+            raise ValueError(unsupported)
+        dims = prior.dims or ()
+        if not set(dims).issubset((Dim.DATE, *mmm.dims)) or any(
+            not _is_static_numeric_parameter(value, dims)
+            for value in prior.parameters.values()
+        ):
+            raise ValueError(unsupported)
+        if prior.transform is None and sigma in mmm.model.free_RVs:
+            return mean_ratio
+        if prior.transform == "exp" and f"{sigma.name}_raw" in mmm.model:
+            raw = mmm.model[f"{sigma.name}_raw"]
+            transformed = sigma.owner.inputs[0].owner
+            # User-registered transforms can override even the built-in name.
             if (
-                likelihood is None
-                or not isinstance(likelihood.op, XRV)
-                or sigma is not likelihood.op.dist_params(likelihood)[-1]
+                raw in mmm.model.free_RVs
+                and transformed is not None
+                and transformed.op == exp(raw).owner.op
+                and transformed.inputs == [raw]
             ):
-                raise ValueError(
-                    f"'{sigma.name}' must be the modeled scale of the sales "
-                    "likelihood for mean contributions. Give sigma a prior "
-                    "or use central_tendency='median'."
-                )
-        return mean_ratio
+                return mean_ratio
+        raise ValueError(unsupported)
 
     def _register_factor(
         self,
@@ -441,21 +482,13 @@ class ContributionFactorState:
     ) -> None:
         """Register one scalar aggregate and differentiable log-density factor."""
         sources, inputs = self.frozen_graph, self.inputs
-        mean_ratio = self.frozen_mean_ratio
-        live_mean_ratio = (
-            self._mean_ratio(mmm)
-            if spec["central_tendency"] == "mean" and mean_ratio is None
-            else None
-        )
-        if sources is None or live_mean_ratio is not None:
-            new_sources = self._contribution_sources(mmm) if sources is None else []
-            frozen, inputs = self._freeze_training_graph(
-                mmm, new_sources, live_mean_ratio
+        mean_ratio = self.mean_ratio
+        if spec["central_tendency"] == "mean" and mean_ratio is None:
+            mean_ratio = self._mean_ratio(mmm)
+        if sources is None:
+            sources, inputs = self._freeze_training_graph(
+                mmm, self._contribution_sources(mmm)
             )
-            if live_mean_ratio is not None:
-                mean_ratio = frozen.pop()
-            if sources is None:
-                sources = frozen
         indices = pd.Index(mmm.model_coords[Dim.CHANNEL]).get_indexer(spec["channels"])
         contribution = sources[0].isel(channel=indices)
         if mmm.link == LinkFunction.LOG:
@@ -488,7 +521,7 @@ class ContributionFactorState:
             pm.Potential(contribution_factor_name(spec["name"]), logp)
         self.inputs = inputs
         self.frozen_graph = sources
-        self.frozen_mean_ratio = mean_ratio
+        self.mean_ratio = mean_ratio
         self.specs.append(spec)
 
     def to_attrs(self) -> dict[str, str]:
