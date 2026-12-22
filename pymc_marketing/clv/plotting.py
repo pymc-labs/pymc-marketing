@@ -23,7 +23,8 @@ import pandas as pd
 import pymc as pm
 from matplotlib.lines import Line2D
 from narwhals.stable.v2.typing import IntoFrame
-from scipy.special import bdtr, bdtrik
+from scipy.special import bdtr
+from scipy.stats import binom
 
 from pymc_marketing.clv import BetaGeoModel, ParetoNBDModel
 from pymc_marketing.clv._narwhals_utils import (
@@ -41,6 +42,7 @@ __all__ = [
     "plot_expected_purchases_ppc",
     "plot_frequency_recency_matrix",
     "plot_probability_alive_matrix",
+    "simultaneous_band",
 ]
 
 # Predictive samples per observation below which the ECDF confidence band is too narrow, because
@@ -55,41 +57,6 @@ _MIN_PPC_RATIO = 20
 # linear in the draws while the coverage above saturates well before this: at 20k customers a ratio
 # of 1000 costs 646 MB and 171 s, against 38 MB and 9 s at 50, for no measurable gain.
 _REFERENCE_DRAWS = 100
-
-
-def _compute_ecdf(sample: np.ndarray, eval_points: np.ndarray) -> np.ndarray:
-    """Evaluate an empirical CDF at the requested points."""
-    sample = np.sort(sample)
-    return np.searchsorted(sample, eval_points, side="right") / len(sample)
-
-
-def _simulate_ecdf_confidence_level(
-    n_draws: int,
-    eval_points: np.ndarray,
-    confidence_level: float,
-    num_trials: int,
-    rng: np.random.Generator,
-) -> float:
-    """Simulate the confidence level of a simultaneous ECDF band."""
-    gamma = np.empty(num_trials)
-    for i in range(num_trials):
-        sample = rng.uniform(0, 1, size=n_draws)
-        counts = (_compute_ecdf(sample, eval_points) * n_draws).astype(int)
-        lower_tail = np.min(bdtr(counts, n_draws, eval_points))
-        upper_tail = np.min(1 - bdtr(counts - 1, n_draws, eval_points))
-        gamma[i] = 1 - 2 * min(lower_tail, upper_tail)
-    return float(np.quantile(gamma, confidence_level))
-
-
-def _pointwise_ecdf_confidence_band(
-    confidence_level: float, n_draws: int, eval_points: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Convert a simultaneous confidence level to binomial count bounds."""
-    lower_ci = (1 - confidence_level) / 2
-    upper_ci = 1 - lower_ci
-    lower = np.ceil(bdtrik(lower_ci, n_draws, eval_points)) / n_draws
-    upper = np.ceil(bdtrik(upper_ci, n_draws, eval_points)) / n_draws
-    return lower, upper
 
 
 def plot_customer_exposure(
@@ -850,24 +817,20 @@ def _plot_expected_purchases_ecdf(
     else:
         ax_ecdf, ax_diff = ax
 
-    rng = np.random.default_rng(random_seed)
     # purchase counts are integers, so evaluate on the attainable counts
     x = np.arange(observed.min(), observed.max() + 1)
     # reference cdf estimated from the (prior or posterior) predictive samples
-    z = _compute_ecdf(ppc, x)
-    n = len(observed)
-    # simulation-based simultaneous confidence band of Sailynoja et al. (2021)
-    gamma = _simulate_ecdf_confidence_level(
-        n_draws=n,
-        eval_points=z,
-        confidence_level=confidence_level,
-        num_trials=num_trials,
-        rng=rng,
+    z = _ecdf(ppc, x)
+    lower, upper = simultaneous_band(
+        z,
+        n=len(observed),
+        prob=confidence_level,
+        n_simulations=num_trials,
+        rng=np.random.default_rng(random_seed),
     )
-    lower, upper = _pointwise_ecdf_confidence_band(gamma, n, z)
 
     band_label = f"{confidence_level * 100:.4g}% simultaneous band"
-    observed_ecdf = _compute_ecdf(observed, x)
+    observed_ecdf = _ecdf(observed, x)
 
     ax_ecdf.step(x, observed_ecdf, where="post", label="Observed")
     ax_ecdf.fill_between(x, lower, upper, step="post", alpha=0.2, label=band_label)
@@ -886,6 +849,113 @@ def _plot_expected_purchases_ecdf(
     ax_diff.legend()
 
     return ax_ecdf, ax_diff
+
+
+def _ecdf(sample: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Empirical CDF of ``sample`` evaluated at ``x``."""
+    return np.searchsorted(np.sort(sample), x, side="right") / len(sample)
+
+
+def simultaneous_band(
+    z: np.ndarray,
+    n: int,
+    prob: float,
+    n_simulations: int,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    r"""Compute a simultaneous confidence band for an empirical CDF.
+
+    Returns the band that contains the whole ECDF of ``n`` independent draws, at every evaluation
+    point at once, with probability about ``prob``. The evaluation points are given by the values
+    ``z`` of the reference CDF there, so the band applies to any distribution, discrete or
+    continuous. This is the simulation method of Säilynoja et al. [1]_, for a single sample.
+
+    Parameters
+    ----------
+    z : ndarray
+        Reference CDF at the evaluation points, each value in [0, 1] and sorted in increasing order.
+        For a predictive check, this is the ECDF of the predictive draws at the points where the
+        observed ECDF is evaluated.
+    n : int
+        Number of draws behind the ECDF that the band is for, such as the number of observations.
+    prob : float
+        Simultaneous coverage probability of the band, in (0, 1), for example 0.95.
+    n_simulations : int
+        Number of ECDFs of uniform samples to simulate when calibrating the band. More simulations
+        give a less noisy band at linear cost.
+    rng : numpy.random.Generator
+        Random number generator for the simulations.
+
+    Returns
+    -------
+    lower : ndarray
+        Lower bound of the band at each point of ``z``, as a proportion of ``n``.
+    upper : ndarray
+        Upper bound of the band at each point of ``z``, as a proportion of ``n``.
+
+    See Also
+    --------
+    plot_expected_purchases_ppc : Draws this band around the observed ECDF when ``plot_type`` is
+        'ecdf'.
+
+    Notes
+    -----
+    The ECDF count at a point where the reference CDF equals :math:`z_j` is
+    :math:`\mathrm{Binomial}(n, z_j)`. Each simulation draws ``n`` uniforms, takes their ECDF at
+    ``z``, and records :math:`\gamma`, the smallest pointwise level whose binomial band contains
+    that ECDF at every point. The band is the pointwise binomial band at the ``prob`` quantile of
+    :math:`\gamma`, so it contains the whole ECDF with probability ``prob``, up to Monte Carlo error.
+
+    With integer data the simulated levels tie, and the quantile often equals one of them exactly.
+    Such ties resolve towards the wider band, so the band keeps the ECDFs that set its level.
+
+    The band treats ``z`` as known. When ``z`` is estimated from predictive draws, use many more
+    draws than ``n``; otherwise the band comes out too narrow.
+
+    This function replaces ``simulate_confidence_bands`` and ``get_pointwise_confidence_band``,
+    which arviz-stats removed in version 1.4.0.
+
+    References
+    ----------
+    .. [1] Säilynoja, T., Bürkner, P.-C., and Vehtari, A. (2022). "Graphical test for discrete
+       uniformity and its applications in goodness-of-fit evaluation and multiple sample
+       comparison". *Statistics and Computing*, 32, 32. https://doi.org/10.1007/s11222-022-10090-6
+
+    Examples
+    --------
+    Check the observed purchase counts against a predictive distribution:
+
+    .. code-block:: python
+
+        import numpy as np
+
+        from pymc_marketing.clv.plotting import simultaneous_band
+
+        rng = np.random.default_rng(42)
+        observed = rng.poisson(2.0, size=500)
+        predictive = rng.poisson(2.0, size=50_000)
+
+        x = np.arange(observed.max() + 1)
+        z = np.searchsorted(np.sort(predictive), x, side="right") / predictive.size
+        lower, upper = simultaneous_band(
+            z, n=observed.size, prob=0.95, n_simulations=500, rng=rng
+        )
+
+        observed_ecdf = (
+            np.searchsorted(np.sort(observed), x, side="right") / observed.size
+        )
+        np.all((lower <= observed_ecdf) & (observed_ecdf <= upper))
+    """
+    gamma = np.empty(n_simulations)
+    for i in range(n_simulations):
+        counts = np.searchsorted(np.sort(rng.uniform(size=n)), z, side="right")
+        lower_tail = np.min(bdtr(counts, n, z))
+        upper_tail = np.min(1 - bdtr(counts - 1, n, z))
+        gamma[i] = 1 - 2 * min(lower_tail, upper_tail)
+    # Integer counts make gamma tie, so the quantile can equal a simulated level exactly; widen by
+    # far more than rounding error so the band keeps the ECDF that set it, as the simulation did.
+    tail = (1 - np.quantile(gamma, prob)) / 2 - 1e-12
+    return binom.ppf(tail, n, z) / n, binom.ppf(1 - tail, n, z) / n
 
 
 def _force_aspect(ax: plt.Axes, aspect=1):
