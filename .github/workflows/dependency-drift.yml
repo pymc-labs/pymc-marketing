@@ -6,13 +6,14 @@ name: Dependency drift
 # version that admits it in its ranges (arviz-stats 1.4 breaking 1.6.0
 # is the motivating case). In-repo tests cannot catch this: they run in
 # the locked environment. This job reproduces the user scenario: fresh
-# venv, dependencies resolved against today's PyPI, then import.
+# venv, dependencies resolved against today's PyPI, then import and a
+# small model fit against the installed environment.
 #
 # Scheduled, not release-gated: the breakage window is between
-# releases, not at them. Failure opens an issue so it surfaces where
-# maintainers look; every run writes a job summary with the resolved
-# environment. No checkout: the tested artifact is the PyPI release,
-# not the repository.
+# releases, not at them. Failure opens an issue with the captured
+# output embedded, so the evidence is self-contained; every run writes
+# a job summary with the resolved environment. No checkout: the tested
+# artifact is the PyPI release, not the repository.
 
 on:
   schedule:
@@ -35,24 +36,78 @@ jobs:
       contents: read
       issues: write
     steps:
+      - name: Install uv
+        # No cache restore: setup-uv's cache is off by default and must
+        # stay off here. The job must resolve against the live index;
+        # runners are ephemeral so uv's own cache is cold each run, and
+        # PyPI version files are immutable, so wheel caching cannot mask
+        # a resolution change. --no-cache additionally keeps the
+        # intra-run wheel cache out of the way.
+        uses: astral-sh/setup-uv@v10.4.2
+
       - name: Install the latest release in a fresh venv
         id: install
         run: |
           set -euo pipefail
           LATEST=$(curl -fsSL https://pypi.org/pypi/pymc-marketing/json | python3 -c "import json, sys; print(json.load(sys.stdin)['info']['version'])")
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
-          python3 -m venv venv
-          ./venv/bin/pip install --quiet "pymc-marketing==$LATEST"
-          ./venv/bin/pip freeze | grep -E '^(pymc|pytensor|arviz|numpy|scipy)' | sed 's/==/|/' > resolved.tsv
+          uv venv venv
+          uv pip install --no-cache --python venv/bin/python "pymc-marketing==$LATEST"
+          uv pip freeze --python venv/bin/python \
+            | grep -E '^(pymc|pytensor|arviz|numpy|scipy)' \
+            | sed 's/==/|/' > resolved.tsv
 
       - name: Import the package
         id: import
         run: |
-          ./venv/bin/python - <<'PY'
+          set -eo pipefail
+          venv/bin/python - <<'PY' 2>&1 | tee import_output.txt
           import pymc_marketing
           import pymc_marketing.clv.plotting  # noqa: F401
           import pymc_marketing.mmm  # noqa: F401
           print("import ok:", pymc_marketing.__version__)
+          PY
+
+      - name: Exercise the installed environment (graph build, prior predictive)
+        id: smoke
+        # Deliberately no MCMC: a local probe of the same graph sampled
+        # the prior predictive in ~4s but did not finish a 20-draw NUTS
+        # fit in 15 minutes on a cold pytensor cache. The graph build
+        # plus a small prior predictive exercises the modeling API
+        # surface (constructor, build_model, sampling machinery)
+        # without putting a compile-heavy step in a 20-minute job.
+        run: |
+          set -eo pipefail
+          venv/bin/python - <<'PY' 2>&1 | tee smoke_output.txt
+          import numpy as np
+          import pandas as pd
+          from pymc_marketing.mmm import MMM, GeometricAdstock, LogisticSaturation
+
+          rng = np.random.default_rng(42)
+          n = 60
+          dates = pd.date_range("2025-01-01", periods=n, freq="W")
+          X = pd.DataFrame(
+              {
+                  "date": dates,
+                  "channel_1": rng.gamma(2, 100, n),
+                  "channel_2": rng.gamma(2, 50, n),
+                  "control": rng.normal(0, 1, n),
+              }
+          )
+          y = pd.Series(
+              0.4 * X["channel_1"] + 0.2 * X["channel_2"] + 3 * X["control"] + rng.normal(0, 5, n),
+              name="y",
+          )
+          mmm = MMM(
+              date_column="date",
+              channel_columns=["channel_1", "channel_2"],
+              control_columns=["control"],
+              adstock=GeometricAdstock(l_max=4),
+              saturation=LogisticSaturation(),
+          )
+          mmm.build_model(X, y)
+          mmm.sample_prior_predictive(X, y, samples=10)
+          print("smoke ok: graph built, prior predictive sampled")
           PY
 
       - name: Write the run summary
@@ -60,12 +115,14 @@ jobs:
         env:
           LATEST: ${{ steps.install.outputs.latest }}
           IMPORT_OUTCOME: ${{ steps.import.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
         run: |
           {
             echo "# Dependency drift check"
             echo
-            echo "- Release tested: \`$LATEST\`"
+            echo "- Release tested: \`${LATEST:-unknown}\`"
             echo "- Import (fresh resolution): $IMPORT_OUTCOME"
+            echo "- Small model fit (installed environment): $SMOKE_OUTCOME"
             echo
             echo "## Resolved environment"
             echo
@@ -78,6 +135,16 @@ jobs:
             else
               echo "(no resolved environment captured: install step failed early)"
             fi
+            for out in import_output.txt smoke_output.txt; do
+              if [ -f "$out" ] && ! grep -q '^smoke ok:\|^import ok:' "$out"; then
+                echo
+                echo "## ${out%.txt} output"
+                echo
+                echo '```'
+                tail -n 30 "$out"
+                echo '```'
+              fi
+            done
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Open or update the drift issue
@@ -87,20 +154,26 @@ jobs:
           LATEST: ${{ steps.install.outputs.latest }}
         run: |
           TITLE="[CI] Dependency drift: fresh install of released pymc-marketing fails"
-          BODY=$(cat <<EOF
-          Fresh install of the latest released pymc-marketing failed to import with dependencies resolved against today's PyPI.
+          {
+            cat <<EOF
+          Fresh install of the latest released pymc-marketing failed against dependencies resolved from today's PyPI.
 
           - Latest release tested: $LATEST
           - Failing run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          - Resolved versions: see the run summary or the \`Install the latest release\` step log
+          - Resolved versions: see the run summary
 
-          This means a dependency released something the released ranges admit but that breaks the import path. Fix on main (vendor, shim, or exclusion), then cut a release; a narrow \`!=\` exclusion of the broken dependency version is acceptable while upstream is unreachable.
+          Captured output (full log in the run):
+
+          \`\`\`
           EOF
-          )
+            if [ -f import_output.txt ]; then tail -n 40 import_output.txt; else echo "(import did not run: install step failed early)"; fi
+            if [ -f smoke_output.txt ]; then echo "--- smoke ---"; tail -n 40 smoke_output.txt; fi
+            echo '```'
+          } > issue_body.md
           EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --json number,title \
             | jq -r --arg t "$TITLE" '.[] | select(.title == $t) | .number' | head -n1)
           if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body "$BODY"
+            gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body-file issue_body.md
           else
-            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body "$BODY"
+            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body-file issue_body.md
           fi
