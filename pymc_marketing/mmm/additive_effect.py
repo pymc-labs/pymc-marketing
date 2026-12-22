@@ -974,6 +974,11 @@ class DataVarMuEffect(MuEffect, ABC):
                     f"Cannot register dataset column {var_name!r} as pm.Data: "
                     "that name is registered by MMM itself; rename the dataset column."
                 )
+            if getattr(existing.tag, "event_calendar", None) is not None:
+                raise ValueError(
+                    f"Cannot register dataset column {var_name!r} as pm.Data: "
+                    "that name belongs to an event calendar; rename the dataset column."
+                )
             if existing not in model.data_vars:
                 raise ValueError(
                     f"Cannot register dataset column {var_name!r} as pm.Data: "
@@ -1593,6 +1598,14 @@ class EventAdditiveEffect(MuEffect):
         """The end dates of the events."""
         return pd.to_datetime(self.df_events["end_date"])
 
+    def _days_data_name(self, model: pm.Model) -> str:
+        """Find the calendar registered by this effect on the model."""
+        name = f"{self.prefix}_days"
+        days = model.named_vars.get(name)
+        if days is not None and getattr(days.tag, "event_calendar", None) is not None:
+            return name
+        return "days"
+
     def create_data(self, mmm: Model) -> None:
         """Create the required data in the model.
 
@@ -1610,12 +1623,27 @@ class EventAdditiveEffect(MuEffect):
 
         model.add_coord(self.prefix, self.df_events["name"].to_numpy())
 
-        if "days" not in model:
-            pmd.Data(
-                "days",
+        # Calendars can share a node only if they measure offsets from the
+        # same origin on the same date axis. Keep the ordinary `days` name.
+        calendar = (pd.Timestamp(self.reference_date), self.date_dim_name)
+        shared_days = model.named_vars.get("days")
+        if (
+            getattr(getattr(shared_days, "tag", None), "event_calendar", None)
+            != calendar
+        ):
+            name = (
+                "days"
+                if shared_days is None
+                and "days" not in model.coords
+                and "days" not in getattr(mmm, "xarray_dataset", {})
+                else f"{self.prefix}_days"
+            )
+            days = pmd.Data(
+                name,
                 days_from_reference(model_dates, self.reference_date),
                 dims=self.date_dim_name,
             )
+            days.tag.event_calendar = calendar
 
         pmd.Data(
             f"{self.prefix}_start_diff",
@@ -1644,7 +1672,7 @@ class EventAdditiveEffect(MuEffect):
         """
         model: pm.Model = mmm.model
 
-        days = model["days"]
+        days = model[self._days_data_name(model)]
         start_ref = days - model[f"{self.prefix}_start_diff"]
         end_ref = days - model[f"{self.prefix}_end_diff"]
 
@@ -1677,7 +1705,9 @@ class EventAdditiveEffect(MuEffect):
         )
 
         new_data = {
-            "days": days_from_reference(new_dates, self.reference_date),
+            self._days_data_name(model): days_from_reference(
+                new_dates, self.reference_date
+            ),
         }
         pm.set_data(new_data=new_data, model=model)
 

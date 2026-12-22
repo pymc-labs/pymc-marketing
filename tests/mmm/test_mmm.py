@@ -4841,6 +4841,36 @@ def test_mmm_with_events(
     assert less_effect_for_out_of_sample.to_pandas().all()
 
 
+def test_loading_an_old_mixed_reference_event_posterior_warns_to_refit(
+    df_events, create_event_effect, mmm, df, target_column, mock_pymc_sample, tmp_path
+):
+    mmm.add_events(df_events, prefix="holiday", effect=create_event_effect("holiday"))
+    mmm.add_mu_effect(
+        EventAdditiveEffect(
+            df_events=df_events,
+            prefix="promotion",
+            reference_date="2025-01-03",
+            effect=create_event_effect("promotion"),
+        )
+    )
+    mmm.fit(df.drop(columns=target_column), df[target_column], draws=3, chains=1)
+    # Older files stored only one calendar even when the origins differed.
+    del mmm.idata.constant_data["promotion_days"]
+    path = tmp_path / "old-event-posterior.nc"
+    mmm.save(str(path))
+
+    with pytest.warns(UserWarning, match="Refit on the original training data"):
+        loaded = MMM.load(str(path))
+
+    xr.testing.assert_identical(loaded.posterior, mmm.posterior)
+    assert loaded.mu_effects[1].reference_date == "2025-01-03"
+    dates = pd.DatetimeIndex(loaded.model.coords["date"])
+    np.testing.assert_array_equal(
+        loaded.model["promotion_days"].get_value(),
+        (dates - pd.Timestamp("2025-01-03")).days,
+    )
+
+
 @pytest.mark.parametrize(
     "basis_factory, expected_zero",
     [

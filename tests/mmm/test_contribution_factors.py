@@ -39,9 +39,11 @@ from pymc_marketing.mmm import (
 )
 from pymc_marketing.mmm.additive_effect import (
     ControlMuEffect,
+    EventAdditiveEffect,
     LinearTrendEffect,
     MuEffect,
 )
+from pymc_marketing.mmm.events import EventEffect, GaussianBasis
 from pymc_marketing.mmm.scaling import DataDerivedScaling, Scaling
 from pymc_marketing.special_priors import LogNormalPrior
 
@@ -1036,6 +1038,228 @@ def test_factor_reference_with_supplementary_effect_data(
         refit = loaded.fit(X, y)
     np.testing.assert_array_equal(refit.fit_data.y, y)
     np.testing.assert_array_equal(refit.fit_data.date, X.date)
+
+
+@pytest.mark.parametrize(
+    ("link", "add_after_data_change"),
+    [("log", False), ("log", True), ("identity", False)],
+)
+def test_event_calendars_keep_sales_and_contribution_factors_aligned(
+    data, tmp_path, link, add_after_data_change
+):
+    X, y = data
+    if link == "log":
+        y = y.fillna(25.0)
+    dates = pd.DatetimeIndex(X.date)
+    future = pd.DataFrame(
+        {"date": pd.date_range(dates[1], periods=7), "search": 8.0, "tiktok": 10.0}
+    )
+    event_date = dates[2]
+    references = {"holidays": dates[0], "promotions": dates[2]}
+
+    def build(second_reference):
+        m = make_model(link=link)
+        for prefix, reference in zip(
+            references, [dates[0], second_reference], strict=True
+        ):
+            m.add_mu_effect(
+                EventAdditiveEffect(
+                    df_events=pd.DataFrame(
+                        {
+                            "name": [prefix],
+                            "start_date": [event_date],
+                            "end_date": [event_date],
+                        }
+                    ),
+                    prefix=prefix,
+                    reference_date=reference.date().isoformat(),
+                    effect=EventEffect(
+                        basis=GaussianBasis(
+                            priors={"sigma": Prior("Gamma", mu=1, sigma=0.2)}
+                        ),
+                        effect_size=Prior("Normal", mu=0.5, sigma=0.3),
+                        dims=prefix,
+                    ),
+                )
+            )
+        m.build_model(X, y)
+        return m
+
+    control = build(dates[0])
+    m = build(references["promotions"])
+    point = control.model.initial_point()
+    changed_point = {
+        **point,
+        "saturation_beta_log__": point["saturation_beta_log__"] + 0.15,
+    }
+    effect_names = [f"{prefix}_total_effect" for prefix in references]
+    observed = y.notna().to_numpy()
+    control_likelihood = control.model.compile_logp(vars=control.model.observed_RVs)
+    expected = []
+    for sample_point in [point, changed_point]:
+        intercept, media, scale, *events = evaluate(
+            control.model,
+            [
+                control.model[name]
+                for name in [
+                    "intercept_contribution",
+                    "channel_contribution",
+                    "target_scale",
+                    *effect_names,
+                ]
+            ],
+            sample_point,
+        )
+        distance = (dates - event_date).days
+        for prefix, contribution in zip(references, events, strict=True):
+            sigma = np.exp(sample_point[f"{prefix}_sigma_log__"])
+            size = sample_point[f"{prefix}_effect_size"]
+            np.testing.assert_allclose(
+                contribution, size * norm.pdf(distance, scale=sigma)
+            )
+        baseline = intercept + sum(events)
+        mu = baseline + media.sum(axis=-1)
+        difference = (
+            np.exp(mu) - np.exp(baseline) if link == "log" else media.sum(axis=-1)
+        )
+        expected.append(
+            (sample_point, events, mu, (scale * difference[observed]).sum())
+        )
+    assert expected[0][-1] != pytest.approx(expected[1][-1])
+
+    def assert_historical(model, *, sales):
+        np.testing.assert_array_equal(model.coords["date"], dates)
+        np.testing.assert_array_equal(model["target_data"].eval(), y.fillna(0.0))
+        np.testing.assert_array_equal(model["days"].eval(), (dates - dates[0]).days)
+        np.testing.assert_array_equal(
+            model["promotions_days"].eval(), (dates - dates[2]).days
+        )
+        assert [factor.name for factor in model.potentials] == ["belief_factor"]
+        factor_logp = model.compile_logp(vars=model.potentials)
+        if sales:
+            sales_logp = model.compile_logp(vars=model.observed_RVs)
+        else:
+            assert not model.observed_RVs
+        for sample_point, events, mu, total in expected:
+            *effects, actual_mu, actual_total = evaluate(
+                model,
+                [model[name] for name in [*effect_names, "mu", "belief"]],
+                sample_point,
+            )
+            np.testing.assert_allclose(effects, events)
+            np.testing.assert_allclose(actual_mu, mu)
+            np.testing.assert_allclose(actual_total, total)
+            np.testing.assert_allclose(
+                factor_logp(sample_point), norm.logpdf(total, loc=100, scale=150)
+            )
+            if sales:
+                np.testing.assert_allclose(
+                    sales_logp(sample_point), control_likelihood(sample_point)
+                )
+
+    if add_after_data_change:
+        # Follow the prediction setters before a posterior exists.
+        future_data = m._posterior_predictive_data_transformation(
+            X=future, include_last_observations=False
+        )
+        m._set_xarray_data(dataset_xarray=future_data, model=m.model)
+        for effect in m.mu_effects:
+            effect.set_data(m, m.model, future_data)
+    m.add_contribution_factor(
+        "belief",
+        m.channel_columns,
+        "total",
+        Prior("Normal", mu=100, sigma=150),
+        central_tendency="median",
+    )
+    np.testing.assert_array_equal(m._contribution_factors.mask, observed)
+
+    def check_effective_prior():
+        live_model = m.model
+        fitted_idata = m.idata
+        live_dates = live_model.coords["date"]
+        live_inputs = {
+            variable.name: variable.get_value().copy()
+            for variable in live_model.data_vars
+        }
+
+        def sample_prior(**kwargs):
+            prior_model = pm.modelcontext(None)
+            assert_historical(prior_model, sales=False)
+            return xr.DataTree.from_dict(
+                {
+                    "posterior": xr.Dataset(
+                        {"belief": (("chain", "draw"), [[expected[0][-1]]])}
+                    )
+                }
+            )
+
+        with patch("pymc.sample", side_effect=sample_prior) as sample:
+            result = m.sample_effective_prior(prior_predictive=False)
+        sample.assert_called_once()
+        assert result.prior.belief.item() == expected[0][-1]
+        assert m.model is live_model and m.idata is fitted_idata
+        assert m.model.coords["date"] == live_dates
+        for name, values in live_inputs.items():
+            np.testing.assert_array_equal(m.model[name].get_value(), values)
+
+    def sample(**kwargs):
+        assert_historical(pm.modelcontext(None), sales=True)
+        return mock_sample(**kwargs)
+
+    def forecast(clone_model):
+        prediction = m.sample_posterior_predictive(
+            future,
+            var_names=effect_names,
+            clone_model=clone_model,
+            extend_idata=False,
+            combined=False,
+            random_seed=123,
+        )
+        np.testing.assert_array_equal(prediction.date, future.date)
+        for prefix in references:
+            sigma = m.posterior[f"{prefix}_sigma"]
+            size = m.posterior[f"{prefix}_effect_size"]
+            offsets = xr.DataArray(
+                (future.date - event_date).dt.days.to_numpy(), dims="date"
+            )
+            expected_event = (
+                size
+                * np.exp(-0.5 * (offsets / sigma) ** 2)
+                / (np.sqrt(2 * np.pi) * sigma)
+            )
+            xr.testing.assert_allclose(
+                prediction[f"{prefix}_total_effect"],
+                expected_event.transpose("chain", "draw", "date").assign_coords(
+                    date=prediction.date
+                ),
+            )
+
+    check_effective_prior()
+    with patch("pymc.sample", side_effect=sample) as sampler:
+        m.fit(X, y, draws=3, tune=2, chains=1, random_seed=123)
+        forecast(clone_model=True)
+        np.testing.assert_array_equal(m.model.coords["date"], dates)
+        forecast(clone_model=False)
+        np.testing.assert_array_equal(m.model.coords["date"], future.date)
+        np.testing.assert_allclose(
+            evaluate(m.model, [m.model["belief"]], point)[0], expected[0][-1]
+        )
+        check_effective_prior()
+        refit = m.fit(X, y, draws=3, tune=2, chains=1, random_seed=123)
+    assert sampler.call_count == 2
+    np.testing.assert_array_equal(refit.fit_data.date, dates)
+    np.testing.assert_array_equal(refit.fit_data.y, y)
+    path = tmp_path / "event-factor.nc"
+    m.save(str(path))
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error", message="The saved posterior may have used a shared event calendar"
+        )
+        loaded = MMM.load(str(path))
+    np.testing.assert_array_equal(loaded.idata.fit_data.y, y)
+    np.testing.assert_array_equal(loaded._contribution_factors.mask, observed)
+    assert_historical(loaded.model, sales=True)
 
 
 @pytest.mark.parametrize("initial_reversed", [False, True])

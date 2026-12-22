@@ -11,6 +11,7 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+from types import SimpleNamespace
 from typing import cast
 
 import matplotlib.pyplot as plt
@@ -26,6 +27,7 @@ from pytensor.xtensor import as_xtensor
 from xarray import DataArray
 
 from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
+from pymc_marketing.mmm.additive_effect import EventAdditiveEffect
 from pymc_marketing.mmm.events import (
     AsymmetricGaussianBasis,
     EventEffect,
@@ -459,6 +461,106 @@ def test_basis_matrix_date_agnostic(reference_date) -> None:
         result,
         np.array([[0, -19], [0, -18], [1, -17], [2, -16]]),
     )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("second_reference", ["2025-01-01", "2025-01-03"])
+@pytest.mark.parametrize("second_event_day", [3, 4])
+def test_event_effect_calendars_agree_with_event_dates(
+    reverse, second_reference, second_event_day
+):
+    dates = pd.date_range("2025-01-01", periods=5)
+    event_dates = {"holiday": dates[2], "promotion": dates[second_event_day - 1]}
+    references = {"holiday": "2025-01-01", "promotion": second_reference}
+    prefixes = list(event_dates)
+    if reverse:
+        prefixes.reverse()
+    effects = []
+    for prefix in prefixes:
+        day = event_dates[prefix]
+        effects.append(
+            EventAdditiveEffect(
+                df_events=pd.DataFrame(
+                    {"name": [prefix], "start_date": [day], "end_date": [day]}
+                ),
+                prefix=prefix,
+                reference_date=references[prefix],
+                effect=EventEffect(
+                    basis=GaussianBasis(),
+                    effect_size=Prior("Normal", mu=1 if prefix == "holiday" else 2),
+                    dims=prefix,
+                ),
+            )
+        )
+
+    with pm.Model(coords={"date": dates}) as model:
+        mmm = SimpleNamespace(model=model)
+        for effect in effects:
+            effect.create_data(mmm)
+        terms = [effect.create_effect(mmm) for effect in effects]
+    fn = model.compile_fn(
+        model.replace_rvs_by_values([term.values for term in terms]),
+        inputs=model.value_vars,
+    )
+    point = model.initial_point()
+    for prefix in prefixes:
+        point[f"{prefix}_sigma_log__"] = np.array(0.0)
+
+    def check_calendar(current_dates):
+        for prefix, actual in zip(prefixes, fn(point), strict=True):
+            distance = (current_dates - event_dates[prefix]).days
+            height = point[f"{prefix}_effect_size"] / np.sqrt(2 * np.pi)
+            np.testing.assert_allclose(actual, height * np.exp(-0.5 * distance**2))
+
+    check_calendar(dates)
+    np.testing.assert_array_equal(
+        model["days"].get_value(), (dates - pd.Timestamp(references[prefixes[0]])).days
+    )
+    new_dates = pd.date_range("2025-01-02", periods=6)
+    model.set_dim("date", len(new_dates), coord_values=new_dates)
+    for effect in effects:
+        effect.set_data(mmm, model, xr.Dataset())
+    check_calendar(new_dates)
+
+
+@pytest.mark.parametrize("unrelated_days", [False, True])
+def test_event_calendars_keep_distinct_date_axes_and_ignore_unrelated_days(
+    unrelated_days,
+):
+    dates = pd.date_range("2025-01-01", periods=5)
+    other_dates = pd.date_range("2025-02-01", periods=3)
+    events = pd.DataFrame(
+        {"name": ["event"], "start_date": [dates[0]], "end_date": [dates[0]]}
+    )
+    coords = {"date": dates, "other_date": other_dates}
+    with pm.Model(coords=coords) as model:
+        mmm = SimpleNamespace(model=model)
+        if unrelated_days:
+            pm.Data("days", np.full(len(dates), -10), dims="date")
+        for prefix, date_dim in [("holiday", "date"), ("promotion", "other_date")]:
+            event = EventAdditiveEffect(
+                df_events=events,
+                prefix=prefix,
+                date_dim_name=date_dim,
+                effect=EventEffect(
+                    basis=GaussianBasis(), effect_size=Prior("Normal"), dims=prefix
+                ),
+            )
+            event.create_data(mmm)
+            assert event.create_effect(mmm).dims == (date_dim,)
+            event.set_data(mmm, model, xr.Dataset())
+            name = (
+                "days"
+                if prefix == "holiday" and not unrelated_days
+                else f"{prefix}_days"
+            )
+            np.testing.assert_array_equal(
+                model[name].get_value(), (coords[date_dim] - dates[0]).days
+            )
+        if unrelated_days:
+            np.testing.assert_array_equal(
+                model["days"].get_value(), np.full(len(dates), -10)
+            )
 
 
 @pytest.mark.parametrize(

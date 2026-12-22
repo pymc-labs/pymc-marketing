@@ -6177,6 +6177,21 @@ class MMM(RegressionModelBuilder):
             self.build_model(X)  # type: ignore
         finally:
             self._custom_dim_order = {}
+        if "posterior" in idata.children:
+            saved_inputs = idata.children.get("constant_data")
+            if any(
+                (name := effect._days_data_name(self.model)) != "days"
+                and (saved_inputs is None or name not in saved_inputs.data_vars)
+                for effect in self.mu_effects
+                if isinstance(effect, EventAdditiveEffect)
+            ):
+                warnings.warn(
+                    "The saved posterior may have used a shared event calendar for "
+                    "effects that need different calendars. Refit on the original "
+                    "training data before using the corrected event timing.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         self._contribution_factors.replay(self, factor_specs)
 
         # build_model keeps the Dataset it was given as X. Expose the long frame
