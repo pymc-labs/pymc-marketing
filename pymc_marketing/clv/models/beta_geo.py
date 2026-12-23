@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import copy
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -40,7 +41,9 @@ from pymc_marketing.terms import (
     ModelTerm,
     Named,
     Parameter,
+    Product,
     Ref,
+    Sum,
     Transform,
     _as_plain_tensor,
     _deserialize_child,
@@ -140,7 +143,9 @@ def create_purchase_covariates(
     """
     cols = list(purchase_covariate_cols)
     scale = scale_prior or Prior("Weibull", alpha=2, beta=10)
-    coefficient = (coefficient_prior or Prior("Normal", mu=0, sigma=1)).deepcopy()
+    # copy.deepcopy works for any VariableFactory (LaplacePrior, Scaled),
+    # not just pymc_extras.Prior
+    coefficient = copy.deepcopy(coefficient_prior or Prior("Normal", mu=0, sigma=1))
     if hasattr(coefficient, "dims"):
         coefficient.dims = Dim.PURCHASE_COVARIATE
     expr = Parameter(Var.ALPHA_SCALE, prior=scale) * Transform(
@@ -209,7 +214,7 @@ def create_dropout_covariates(
         # nested form: independent a_scale / b_scale
         a_scale = a_prior or Prior("Beta", alpha=2, beta=3)
         b_scale = b_prior or Prior("Beta", alpha=3, beta=2)
-        coefficient = (coefficient_prior or Prior("Normal", mu=0, sigma=1)).deepcopy()
+        coefficient = copy.deepcopy(coefficient_prior or Prior("Normal", mu=0, sigma=1))
         if hasattr(coefficient, "dims"):
             coefficient.dims = Dim.DROPOUT_COVARIATE
         a_expr = Parameter(Var.A_SCALE, prior=a_scale) * Transform(
@@ -234,7 +239,7 @@ def create_dropout_covariates(
         )
 
     # pooled form (default): matches the deprecated dropout_covariate_cols path
-    coefficient = (coefficient_prior or Prior("Normal", mu=0, sigma=1)).deepcopy()
+    coefficient = copy.deepcopy(coefficient_prior or Prior("Normal", mu=0, sigma=1))
     if hasattr(coefficient, "dims"):
         coefficient.dims = Dim.DROPOUT_COVARIATE
     phi = Parameter(
@@ -270,6 +275,24 @@ def create_dropout_covariates(
         Named("a", phi * kappa),
         Named("b", (1 - Ref("phi_dropout")) * Ref("kappa_dropout")),
     )
+
+
+def _is_recipe(value: Any) -> bool:
+    """Return whether a config value composes terms, so counts as a recipe."""
+    return isinstance(value, (ModelTerm, Sum, Product))
+
+
+def _named_recipe(key: str, value: Any) -> ModelTerm:
+    """Name a recipe so the built variable carries the parameter name.
+
+    ``Parameter`` / ``Named`` values already called ``key`` pass through;
+    everything else is wrapped in ``Named(key, value)`` so predictions find
+    the parameter under its config key (fit_result["alpha"], not
+    fit_result["alpha_scale"]).
+    """
+    if isinstance(value, (Parameter, Named)) and value.name == key:
+        return value
+    return Named(key, value)
 
 
 def _default_purchase_recipe(config: ModelConfig) -> ModelTerm:
@@ -603,15 +626,41 @@ class BetaGeoModel(CLVModel):
         config = self.model_config
 
         alpha = config["alpha"]
-        self._alpha_recipe: ModelTerm = (
-            alpha if isinstance(alpha, ModelTerm) else _default_purchase_recipe(config)
-        )
+        if _is_recipe(alpha):
+            if "purchase_covariate_cols" in config:
+                raise ValueError(
+                    "Pass either an 'alpha' term recipe or "
+                    "'purchase_covariate_cols', not both: the recipe carries "
+                    "its own columns, and the legacy key would be ignored."
+                )
+            self._alpha_recipe: ModelTerm = _named_recipe("alpha", alpha)
+        else:
+            self._alpha_recipe = _default_purchase_recipe(config)
 
         a, b = config.get("a"), config.get("b")
-        if isinstance(a, ModelTerm) != isinstance(b, ModelTerm):
+        a_is_recipe, b_is_recipe = _is_recipe(a), _is_recipe(b)
+        if a_is_recipe != b_is_recipe:
             raise ValueError("Provide both 'a' and 'b' term recipes or neither.")
-        if isinstance(a, ModelTerm) and isinstance(b, ModelTerm):
-            self._dropout_recipes = {"a": a, "b": b}
+        if a_is_recipe:
+            if "dropout_covariate_cols" in config:
+                raise ValueError(
+                    "Pass either 'a'/'b' term recipes or "
+                    "'dropout_covariate_cols', not both: the recipes carry "
+                    "their own columns, and the legacy key would be ignored."
+                )
+            self._dropout_recipes = {
+                "a": _named_recipe("a", a),
+                "b": _named_recipe("b", b),
+            }
+            a_cols = getattr(self._dropout_recipes["a"], "cols", ())
+            b_cols = getattr(self._dropout_recipes["b"], "cols", ())
+            if a_cols and b_cols and list(a_cols) != list(b_cols):
+                raise ValueError(
+                    "'a' and 'b' recipes consume different covariate columns "
+                    f"({list(a_cols)} != {list(b_cols)}): the model reads one "
+                    "shared dropout_data variable, so both recipes must use "
+                    "the same columns."
+                )
         elif "a" in config and "b" in config:
             self._dropout_recipes = _default_nested_dropout_recipes(config)
         else:
@@ -639,7 +688,8 @@ class BetaGeoModel(CLVModel):
             "alpha": self._alpha_recipe,
             **self._dropout_recipes,
         }
-        spec["r"] = Parameter("r", prior=self.model_config["r"])
+        r = self.model_config["r"]
+        spec["r"] = _named_recipe("r", r) if _is_recipe(r) else Parameter("r", prior=r)
         return spec
 
     @property
