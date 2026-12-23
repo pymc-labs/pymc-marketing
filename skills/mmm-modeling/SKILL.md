@@ -236,11 +236,13 @@ mmm.add_lift_test_measurements(df_lift_test)
 mmm.fit(X=X, y=y, nuts_sampler="nutpie", ...)
 ```
 
-The lift test DataFrame requires columns: `channel`, `x`, `delta_x`, `delta_y`, `sigma` (plus `geo` for geo-level).
+The steady-state lift test DataFrame requires columns: `channel`, `x`, `delta_x`, `delta_y`, `sigma` (plus `geo` for geo-level), with `x` and `delta_x` in the units of the channel data.
 When `time_varying_media=True`, include `date` so each lift measurement maps to the correct `media_temporal_latent_multiplier` time coordinate.
 The term is a signed `Normal` on `delta_y` by default; `likelihood=Prior("StudentT", nu=...)` or `Prior("Gamma")` are opt-in.
 
-When all you have is a ROAS or cost-per-acquisition estimate per channel, `mmm.add_cost_per_target_calibration(data=X, calibration_data=df, target_column="roas", target_per_cost=True)` calibrates the whole-period ratio instead. For a ROAS read off a lift test keep the default `Normal`: it is the experiment's sampling model. A CPA from a lift test has the same error on the ROAS scale, so invert it first (`roas = 1 / cpa`, `sigma = sigma_cpa / cpa**2`) and calibrate it the same way. Use `likelihood=Prior("LogNormal")` for a value, CPA or ROAS, reported with a relative or log-scale interval: a CPA table under the `Normal` is capped where an overstated channel goes.
+In a funnel model, where a `mu_effect` reads a channel's spend, an experiment on that channel measures the direct and the mediated path together, and calibrating the saturation curve to it counts the mediated part twice. Both calibration methods take `paths="total"` (the default) or `paths="direct"`. For the total effect, describe each lift test by its window instead of `x`/`delta_x`: `start_date`, `end_date`, an optional `measurement_end`, exactly one of `delta_x` or `counterfactual_spend_factor` (`0` for a holdout), `delta_y` summed over the window and `sigma`. The model then recomputes `mu` under the counterfactual spend. An `x`/`delta_x` table on such a channel with `paths` unset warns and stays direct, so pass `paths` explicitly in funnel models.
+
+When all you have is a ROAS or cost-per-acquisition estimate per channel, `mmm.add_cost_per_target_calibration(data=X, calibration_data=df, target_column="roas", target_per_cost=True)` calibrates the whole-period ratio instead. For a ROAS read off a lift test keep the default `Normal`: it is the experiment's sampling model. A CPA from a lift test has the same error on the ROAS scale, so invert it first (`roas = 1 / cpa`, `sigma = sigma_cpa / cpa**2`) and calibrate it the same way. Use `likelihood=Prior("LogNormal")` for a value, CPA or ROAS, reported with a relative or log-scale interval: a CPA table under the `Normal` is capped where an overstated channel goes. Each call registers `<name_prefix>_model_estimated_ratio` to compare with the calibration values after the fit.
 
 See [references/liftest_calibration.md](references/liftest_calibration.md) for data format, calibrated vs uncalibrated comparison, geo-level patterns, sigma estimation, the likelihood families, and cost-per-target calibration.
 
