@@ -2659,3 +2659,13 @@ def test_log_mmm_configuration_cost_per_target_artifact(mmm, mocker, records):
         log_text.assert_not_called()
     else:
         log_text.assert_called_once_with(records, "cost_per_target_calibrations.json")
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:Any type hint is inferred as AnyType:UserWarning"
+    ),
+]

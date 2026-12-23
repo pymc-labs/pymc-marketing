@@ -3324,3 +3324,16 @@ def test_conditioned_model_names_a_missing_variable_the_same_at_extraction_and_r
 
     assert at_extraction.value.args == (message,)
     assert at_rebind.value.args == (message,)
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:BudgetOptimizerWrapper is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:_set_predictors_for_optimization is deprecated:DeprecationWarning"
+    ),
+]

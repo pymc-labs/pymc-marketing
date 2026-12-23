@@ -392,7 +392,6 @@ def transaction_data() -> pd.DataFrame:
 @pytest.fixture(scope="module")
 def cdnow_datetime(cdnow_trans) -> pd.DataFrame:
     df = cdnow_trans.copy()
-    df["date"] = pd.to_datetime(df["date"].astype(str), format="%Y%m%d")
     return df
 
 

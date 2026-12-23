@@ -256,6 +256,9 @@ class TestDeprecationWarnings:
                 channels=CHANNELS,
             )
 
+    @pytest.mark.filterwarnings(
+        "ignore:CustomModelWrapper is deprecated:DeprecationWarning"
+    )
     def test_custom_model_wrapper_adstock_arg_warns(self):
         adstock = type("Adstock", (), {"l_max": 3})()
         with pytest.warns(DeprecationWarning, match="'adstock' argument is deprecated"):

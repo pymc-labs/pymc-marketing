@@ -609,7 +609,9 @@ class HSGP(HSGPBase):
         non_demeaned = sample_curve(hsgp).rename("False")
         demeaned = sample_curve(hsgp_demeaned).rename("True")
 
-        combined = xr.merge([non_demeaned, demeaned]).to_array("demeaned")
+        combined = xr.merge(
+            [non_demeaned, demeaned], compat="no_conflicts"
+        ).to_dataarray("demeaned")
         _, axes = combined.pipe(plot_curve, "time", same_axes=True)
         axes[0].set(title="Demeaned the intercepty first basis")
         plt.show()
@@ -1210,7 +1212,9 @@ class HSGPPeriodic(HSGPBase):
         non_demeaned = sample_curve(hsgp).rename("False")
         demeaned = sample_curve(hsgp_demeaned).rename("True")
 
-        combined = xr.merge([non_demeaned, demeaned]).to_array("demeaned")
+        combined = xr.merge(
+            [non_demeaned, demeaned], compat="no_conflicts"
+        ).to_dataarray("demeaned")
         _, axes = combined.pipe(plot_curve, "time", same_axes=True)
         axes[0].set(title="Demeaned the intercepty first basis")
         plt.show()

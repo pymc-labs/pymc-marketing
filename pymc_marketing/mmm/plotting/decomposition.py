@@ -237,7 +237,9 @@ class DecompositionPlots:
             )
 
         # Turn Dataset to array.
-        entries = entries_ds.to_array(dim="component").to_dataset(name="contribution")
+        entries = entries_ds.to_dataarray(dim="component").to_dataset(
+            name="contribution"
+        )
 
         pc = _plot_timeseries_channel(
             entries,

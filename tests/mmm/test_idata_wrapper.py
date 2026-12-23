@@ -3161,3 +3161,13 @@ class TestSumContributionsOverTime:
         contributions = self._contributions()
 
         assert sum_contributions_over_time(contributions, "original") is contributions
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:For log-link models with original_scale=True, controls and seasonality:UserWarning"
+    ),
+]
