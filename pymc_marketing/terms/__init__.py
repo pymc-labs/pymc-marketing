@@ -1219,6 +1219,10 @@ class Ref(ModelTerm):
                 f"{available}."
             ) from None
 
+        return self._validate_variable(variable)
+
+    def _validate_variable(self, variable: Any) -> XTensorVariable:
+        """Check an expression operand, including effective values resolved by a graph."""
         if not isinstance(variable, pmd.XTensorVariable):
             raise ValueError(
                 f"Ref({self.name!r}) resolved to {variable!r}, which is not "

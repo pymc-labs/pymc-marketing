@@ -357,6 +357,19 @@ def _attributes(value: Any) -> dict[str, Any]:
     if is_dataclass(value) and not isinstance(value, type):
         for field in fields(value):
             result.setdefault(field.name, getattr(value, field.name))
+    # A custom builder can declare symbolic operands directly on its
+    # class. Traverse and bind those same operands on the lifecycle clone.
+    if isinstance(value, ModelTerm) and not isinstance(value, GraphTerm):
+        for cls in type(value).__mro__:
+            if cls is ModelTerm:
+                break
+            for name, child in vars(cls).items():
+                if (
+                    isinstance(child, (ModelTerm, Sum, Product))
+                    and name not in result
+                    and getattr(type(value), name, None) is child
+                ):
+                    result[name] = child
     return result
 
 
@@ -747,6 +760,7 @@ class BuildContext:
                 raise _data_name_conflict(var_name)
         else:
             variable = pmd.Data(var_name, array)
+            self._registered_inputs[variable] = var_name
         self.data_variables.add(var_name)
         return variable
 
@@ -927,6 +941,11 @@ class BuildContext:
         if isinstance(term, GraphTerm) or id(term) in self.variables:
             return
         if self._start_phase("register", term):
+            # Prediction can replay a registration outside build(), before
+            # any expression uses it. Its graph children still belong here.
+            token = (
+                _ACTIVE_CONTEXT.set(self) if _ACTIVE_CONTEXT.get() is not self else None
+            )
             try:
                 if isinstance(term, Dot):
                     if term.var_name not in self.ds:
@@ -953,14 +972,16 @@ class BuildContext:
                     )
                 if isinstance(term, ModelTerm):
                     declared = set(term.data_vars)
-                    known = set(self._registered_inputs) | {
-                        self.model[name] for name in self.data_variables
-                    }
-                    added = set(self.model.data_vars).difference(before, known)
+                    added = set(self.model.data_vars).difference(
+                        before, self._registered_inputs
+                    )
                     unbound = []
                     bound: set[str] = set()
+                    # One declared column can back several containers. Its
+                    # provenance alone does not prove a raw, unmodified alias.
+                    sole = next(iter(declared)) if len(declared) == 1 else None
                     for variable in added:
-                        raw = variable.name
+                        raw = sole or variable.name
                         if raw is not None and raw in declared:
                             self._registered_inputs[variable] = raw
                             bound.add(raw)
@@ -974,6 +995,8 @@ class BuildContext:
                 if isinstance(term, Dot):
                     self._shared_data_aliases.add(term.var_name)
             finally:
+                if token is not None:
+                    _ACTIVE_CONTEXT.reset(token)
                 self._phase_active.remove(("register", id(term)))
             self._phase_done.add(("register", id(term)))
 

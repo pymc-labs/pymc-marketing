@@ -32,6 +32,7 @@ import pymc as pm
 import pymc.dims as pmd
 import pytensor
 import xarray as xr
+from pytensor.graph.basic import Variable
 from pytensor.graph.traversal import ancestors
 
 from pymc_marketing.data.idata.io import require_zarr
@@ -58,7 +59,11 @@ from pymc_marketing.experimental.terms._interventions import (
 from pymc_marketing.experimental.terms._latent import Marginalization
 from pymc_marketing.experimental.terms._replay import frozen_names, replay_gp
 from pymc_marketing.experimental.terms._scenario import Scenario
-from pymc_marketing.experimental.terms._selection import Selection, check_replayable
+from pymc_marketing.experimental.terms._selection import (
+    Selection,
+    bind_producers,
+    check_replayable,
+)
 from pymc_marketing.experimental.terms._serialize import checked_spec, spec_from_dict
 from pymc_marketing.experimental.terms._storage import (
     check_destination,
@@ -66,7 +71,7 @@ from pymc_marketing.experimental.terms._storage import (
     store_path,
     write_store,
 )
-from pymc_marketing.experimental.terms._temporal import fitted_cadence, requires_cadence
+from pymc_marketing.experimental.terms._temporal import fitted_cadence
 from pymc_marketing.names import Group
 from pymc_marketing.names.mmm import Dim, SCMKey
 from pymc_marketing.serialization import SerializationError
@@ -146,6 +151,12 @@ class SCM:
     Different likelihoods and expressions for any distribution parameter, not only ``mu``, are supported.
     ``Ref(name)`` can refer to a declared equation, named expression or parameter in any root order.
     It has the same upstream dependencies as using that term directly, including held values and measured history.
+    Declare custom inputs with ``data_vars`` or ``Data`` and dependencies on other builders with ``Ref``.
+    Do not infer dependencies from the presence of unrelated variables in the model.
+    Give independent temporal operations separate terms with their own ``required_history``.
+    Keep temporal operations symbolic in ``create_variable``.
+    A declared lookback sets the prefix length, but does not establish that a transformation preserves date order.
+    If order cannot be established, the model refuses to trim history from that result.
 
     Parameters
     ----------
@@ -307,8 +318,14 @@ class SCM:
 
     @property
     def required_history(self) -> int:
-        """Maximum lookback over all paths, zero for models without historical dependencies."""
-        return self._dependencies().lookback(self._roots)
+        """Maximum lookback over all paths, zero for models without historical dependencies.
+
+        References to names published by custom builders contribute their upstream history after building.
+        """
+        dependencies = self._dependencies()
+        if self._context is not None:
+            bind_producers(self._context, dependencies)
+        return dependencies.lookback(self._roots)
 
     def describe(self) -> str:
         """Summarize equations, inputs, parameters, history and known dimensions without building the model."""
@@ -392,7 +409,6 @@ class SCM:
             if selection is not None:
                 context.history_equations = history_equations
                 fitted = cast(SCMContext, self._context)
-                context.bind_posterior(fitted, selection.frozen, selection.owners)
                 for key, assignment in selection.assigned.items():
                     value = assignment.align(data, history_length)
                     binding = context.register_equation(fitted.equations[key])
@@ -402,8 +418,8 @@ class SCM:
                 for node in selection.nodes:
                     if isinstance(node, GPDataTerm) and not selection.stopped(node):
                         replay_gp(fitted, context, node)
-                for target in selection.roots:
-                    context.build(target)
+                context.bind_prediction(fitted, selection)
+                context.build_outputs(selection.roots, selection.nodes)
             else:
                 latents = Marginalization(self._roots)
                 if not simulate_latents:
@@ -435,8 +451,7 @@ class SCM:
             data, dependencies, simulate_latents=simulate_latents
         )
         if data.sizes.get(Dim.DATE, 0) >= 3 and any(
-            requires_cadence(node, context.variables.get(id(node)))
-            for node in dependencies.walk(self._roots)
+            context.temporal_sources(node) for node in dependencies.walk(self._roots)
         ):
             fitted_cadence(data)
         return data, model, context
@@ -614,6 +629,12 @@ class SCM:
         vary : sequence of str, optional
             Raw inputs supplied to each evaluation. The default varies all selected raw inputs.
             Other inputs stay fixed at their supplied values. Pass ``()`` for a fixed scenario.
+            Each custom ``register_data`` callback may depend on one varying input, registered unchanged.
+            If a callback declares several inputs, register the varying one under its own name.
+            Use a separate single-input callback for a renamed alias so its source is unambiguous.
+            The callback author must guarantee this for every plan, not just for the fitted and supplied values.
+            For example, squaring a binary input looks unchanged at those values but changes other plans.
+            Apply transformations symbolically or keep the inputs fixed to replay preprocessing on the supplied data.
 
         Returns
         -------
@@ -1023,6 +1044,10 @@ class SCM:
             observations=tuple(cast(str, b.observed) for b in selection.observations),
         )
         self._validate_observations(data, selection.observations)
+        if Dim.DATE not in data.dims and selection._uses_dates(
+            cast(SCMContext, self._context)
+        ):
+            raise ValueError("Provide dates for the selected prediction variables.")
         return data
 
     @staticmethod
@@ -1173,7 +1198,6 @@ class SCM:
         include_last_observations: bool | None,
     ) -> _Prediction:
         """Bind inputs after selectors have been resolved to model identities."""
-        history_equations = None
         fitted = cast(SCMContext, self._context)
         if isinstance(data, Scenario):
             base = self._prediction_inputs(data._data, selection)
@@ -1182,7 +1206,7 @@ class SCM:
             )
         else:
             data = self._prediction_inputs(data, selection)
-            data, history_length = prediction_window(
+            data, history_length, history_equations = prediction_window(
                 fitted,
                 selection,
                 data,
@@ -1191,7 +1215,7 @@ class SCM:
                 else include_last_observations,
             )
         # Validate what the mechanism will actually see, including any tail.
-        selection.validate_latents(data, fitted.ds)
+        selection.validate_latents(data, fitted)
         model, context = self._new_model(
             data,
             selection.dependencies,
@@ -1199,22 +1223,41 @@ class SCM:
             history_length=history_length,
             history_equations=history_equations,
         )
-        if history_length:
-            check_report_window(context, selection)
         resample = selection.innovations()
-        keep = [str(rv.name) for rv in model.free_RVs if rv.name not in resample]
-        keep.extend(context.posterior_inputs)
-        if selection.normalizers:
-            frozen = {
-                model[name]: name
-                for name in selection.normalizers
-                if name in model.named_vars and name not in context.posterior_inputs
-            }
-            if frozen:
-                active = ancestors(
-                    [model[name] for name in selection.outputs], blockers=set(frozen)
+        # One builder may also register parameters used only by sibling
+        # outputs. Stop at the actual trace inputs, not redrawn innovations.
+        frozen = {rv: str(rv.name) for rv in model.free_RVs if rv.name not in resample}
+        frozen.update((value, name) for name, value in context.posterior_inputs.items())
+        frozen.update(
+            (model[name], name)
+            for name in selection.normalizers
+            if name in model.named_vars
+        )
+        keep = []
+        if frozen or history_length:
+            outputs = [model[name] for name in selection.outputs]
+            if history_length:
+                candidates = set(model.data_vars)
+                candidates.update(
+                    value
+                    for value in context.variables.values()
+                    if isinstance(value, Variable)
                 )
-                keep.extend(frozen[value] for value in active if value in frozen)
+                selected: set[Variable] = set()
+            for value in ancestors(outputs, blockers=frozen):
+                if value in frozen:
+                    keep.append(frozen[value])
+                elif history_length and value in candidates:
+                    selected.add(value)
+            if history_length:
+                check_report_window(context, selection, selected)
+            # PyMC collects ownerless function inputs even behind a frozen
+            # deterministic. Only compiled outputs need those extra inputs;
+            # siblings and outputs copied directly from the trace do not.
+            if remaining := set(context.posterior_inputs).difference(keep):
+                leaves = {context.posterior_inputs[name]: name for name in remaining}
+                compiled = [value for value in outputs if value not in frozen]
+                keep.extend(leaves[v] for v in ancestors(compiled) if v in leaves)
         if self.idata is None:
             raise RuntimeError("Call fit before posterior prediction.")
         posterior = self.idata["posterior"].to_dataset()
