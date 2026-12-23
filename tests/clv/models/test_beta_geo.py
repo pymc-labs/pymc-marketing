@@ -30,7 +30,6 @@ from pymc_marketing.clv.models.beta_geo import (
     create_dropout_covariates,
     create_purchase_covariates,
 )
-from pymc_marketing.names import Attr
 from pymc_marketing.serialization import serialization
 from pymc_marketing.terms import (
     Dot,
@@ -1223,41 +1222,37 @@ class TestParameterRecipes:
         ):
             assert name in names
 
-    def test_load_old_saved_model_does_not_warn(self, covariate_data):
-        """Old saved models carry the merged config; loading must stay silent.
+    def test_load_old_saved_model_does_not_warn(self, covariate_data, tmp_path):
+        """Loading a saved old-format file is silent under -W error.
 
-        Saved attrs include the full merged config, so keys the user never
-        passed (old defaults, empty covariate column lists, coefficient
-        priors) come back in as user keys on load. Those must not raise or
-        warn --- strict setups run with ``-W error::DeprecationWarning``.
+        ``ModelBuilder.load`` reconstructs via ``cls(**init_kwargs)``
+        outside the suppression in ``build_from_idata``; the merged config
+        in the saved attrs always carries the legacy keys, so that call
+        must suppress them too.
         """
-        model = BetaGeoModel(model_config=_recipe_config())
+        old_config = {
+            "alpha": Prior("Weibull", alpha=2, beta=10),
+            "r": Prior("Weibull", alpha=2, beta=1),
+            "phi_dropout": Prior("Uniform", lower=0, upper=1),
+            "kappa_dropout": Prior("Pareto", alpha=1, m=1),
+            "purchase_covariate_cols": [],
+            "dropout_covariate_cols": [],
+            "purchase_coefficient": Prior("Normal"),
+            "dropout_coefficient": Prior("Normal"),
+        }
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            model = BetaGeoModel(model_config=old_config)
         model.build_model(data=covariate_data)
         _mock_recipe_fit(model)
 
-        idata = model.idata.copy()
-        config = json.loads(idata.attrs[Attr.MODEL_CONFIG])
-        config["purchase_covariate_cols"] = []
-        config["dropout_covariate_cols"] = []
-        config["purchase_coefficient"] = Prior("Normal").to_dict()
-        config["dropout_coefficient"] = Prior("Normal").to_dict()
-        idata.attrs[Attr.MODEL_CONFIG] = json.dumps(config)
-
-        # keep the DataTree self-consistent: the id must match the tampered
-        # config, the way a genuinely old save file would
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            probe = BetaGeoModel(
-                model_config=BetaGeoModel._model_config_formatting(
-                    json.loads(idata.attrs[Attr.MODEL_CONFIG])
-                )
-            )
-        idata.attrs[Attr.ID] = probe.id
+        path = tmp_path / "old_model"
+        model.save(path)
 
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
-            loaded = BetaGeoModel.build_from_idata(idata)
-        assert loaded.purchase_covariate_cols == PURCHASE_COLS
+            loaded = BetaGeoModel.load(path)
+        assert loaded.purchase_covariate_cols == []
 
     def test_deprecated_config_keys_warn(self, covariate_data):
         with pytest.warns(DeprecationWarning) as record:
@@ -1283,8 +1278,8 @@ class TestParameterRecipes:
 
         Regression test: the deprecation check used to test key presence in the
         *merged* config, so any subclass keeping a deprecated key in its own
-        defaults warned on every instantiation (see
-        ``TestModifiedBetaGeoTermsBoundary``).
+        defaults warned on every instantiation (see the MBG/NBD guard tests
+        in ``tests/clv/models/test_modified_beta_geo.py``).
         """
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
@@ -1304,6 +1299,65 @@ class TestParameterRecipes:
         a, _ = create_dropout_covariates(DROPOUT_COLS)
         with pytest.raises(ValueError, match="both 'a' and 'b'"):
             BetaGeoModel(model_config={"a": a})
+
+    def test_bare_product_and_renamed_parameter_recipes(self, covariate_data):
+        """Bare Products and renamed Parameters count as recipes and build named.
+
+        A ``Parameter * Transform`` composition is a ``Product``, not a
+        ``ModelTerm``; a ``Parameter("alpha_scale")`` builds the free
+        variable under its own name. Both are wrapped so the built variable
+        carries the config key, or the predictive methods miss it.
+        """
+        config = {
+            "alpha": Parameter("alpha_scale", prior=Prior("Weibull", alpha=2, beta=10)),
+            "r": Parameter("r_scale", prior=Prior("Weibull", alpha=2, beta=1)),
+            "a": Parameter("phi_a", prior=Prior("Uniform", lower=0, upper=1))
+            * Parameter("kappa_a", prior=Prior("Pareto", alpha=1, m=1)),
+            "b": (1 - Parameter("phi_b", prior=Prior("Uniform", lower=0, upper=1)))
+            * Parameter("kappa_b", prior=Prior("Pareto", alpha=1, m=1)),
+        }
+        model = BetaGeoModel(model_config=config)
+        model.build_model(data=covariate_data)
+
+        named = set(model.model.named_vars)
+        assert {"alpha", "a", "b", "r"} <= named
+        free = {rv.name for rv in model.model.free_RVs}
+        assert {
+            "alpha_scale",
+            "r_scale",
+            "phi_a",
+            "kappa_a",
+            "phi_b",
+            "kappa_b",
+        } <= free
+
+    def test_recipe_with_legacy_key_raises(self, covariate_data):
+        """A recipe and the legacy column key for the same parameter conflict."""
+        alpha = create_purchase_covariates(PURCHASE_COLS)
+        a, b = create_dropout_covariates(DROPOUT_COLS)
+
+        with pytest.raises(ValueError, match="purchase_covariate_cols"):
+            BetaGeoModel(
+                model_config={
+                    "alpha": alpha,
+                    "purchase_covariate_cols": PURCHASE_COLS,
+                }
+            )
+        with pytest.raises(ValueError, match="dropout_covariate_cols"):
+            BetaGeoModel(
+                model_config={
+                    "a": a,
+                    "b": b,
+                    "dropout_covariate_cols": DROPOUT_COLS,
+                }
+            )
+
+    def test_ab_recipes_with_different_cols_raise(self, covariate_data):
+        """The model reads one dropout_data variable: columns must agree."""
+        _, b = create_dropout_covariates(["x", "y"])
+        a = create_dropout_covariates(["x"])[0]
+        with pytest.raises(ValueError, match="different covariate columns"):
+            BetaGeoModel(model_config={"a": a, "b": b})
 
     def test_shared_coefficient_prior(self, covariate_data):
         """One Prior object passed to both helpers must not cross-contaminate."""

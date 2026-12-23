@@ -27,9 +27,9 @@ from pymc_marketing.clv.distributions import ModifiedBetaGeoNBD
 from pymc_marketing.clv.models import BetaGeoModel
 from pymc_marketing.model_config import ModelConfig
 from pymc_marketing.names.clv import NEW_CUSTOMER_VARS, Col, Dim, NewCustomerVar, Var
-from pymc_marketing.terms import ModelTerm
+from pymc_marketing.terms import ModelTerm, Product, Sum
 
-_TERMS_RECIPE_KEYS = ("alpha", "a", "b")
+_TERMS_RECIPE_KEYS = ("alpha", "a", "b", "r")
 
 
 class ModifiedBetaGeoModel(BetaGeoModel):
@@ -176,7 +176,7 @@ class ModifiedBetaGeoModel(BetaGeoModel):
         recipe_keys = [
             key
             for key in _TERMS_RECIPE_KEYS
-            if isinstance(supplied.get(key), ModelTerm)
+            if isinstance(supplied.get(key), (ModelTerm, Sum, Product))
         ]
         if recipe_keys:
             raise NotImplementedError(
