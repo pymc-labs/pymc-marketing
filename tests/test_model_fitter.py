@@ -24,6 +24,13 @@ from pymc_marketing.version import __version__
 
 ALL_METHODS = ["mcmc", "map", "demz", "advi", "fullrank_advi"]
 
+# Several fits here pass MCMC-only kwargs to the approximate methods on
+# purpose; the resulting ignore-list warning is asserted explicitly in
+# test_advi_warns_on_multiple_chains.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:The following keyword arguments are not accepted by .*:UserWarning"
+)
+
 
 class FitterModel(ModelBuilder):
     """Minimal `ModelBuilder` exercising the shared fitting pipeline.
@@ -229,7 +236,7 @@ def test_map_reads_cross_method_sampler_config(toy_data, mocker) -> None:
 
     model.fit(method="map")
 
-    assert spy.call_args.kwargs["seed"] == 42
+    assert spy.call_args.kwargs["random_seed"] == 42
     assert spy.call_args.kwargs["progressbar"] is False
 
 
@@ -242,7 +249,7 @@ def test_map_explicit_arguments_beat_sampler_config(toy_data, mocker) -> None:
 
     model.fit(method="map", random_seed=7, progressbar=False)
 
-    assert spy.call_args.kwargs["seed"] == 7
+    assert spy.call_args.kwargs["random_seed"] == 7
     assert spy.call_args.kwargs["progressbar"] is False
 
 

@@ -32,6 +32,17 @@ from pymc_marketing.customer_choice import (
 # hit once in this codebase).
 plt.rcParams["figure.constrained_layout.use"] = True
 
+# The shared panel fixture uses near-zero shares, which trips the min_share
+# floor warning in almost every test here. Nothing in this file asserts it.
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:Floored [0-9]+ share value.*:UserWarning"),
+    # Plotting tests open many figures across the module; matplotlib warns
+    # past 20 open pyplot figures regardless of correct cleanup.
+    pytest.mark.filterwarnings(
+        "ignore:More than 20 figures have been opened:RuntimeWarning"
+    ),
+]
+
 
 # --------------------------------------------------------------------------- #
 # Validation

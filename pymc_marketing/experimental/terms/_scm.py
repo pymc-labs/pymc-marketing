@@ -504,7 +504,7 @@ class SCM:
                 "At least two training dates are needed to infer a prediction cadence."
             )
         frequency = (
-            pd.infer_freq(old_dates)
+            pd.DatetimeIndex(old_dates, freq="infer").freqstr
             if len(old_dates) >= 3
             else old_dates[1] - old_dates[0]
         )

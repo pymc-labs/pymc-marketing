@@ -228,10 +228,29 @@ filterwarnings = [
     "ignore:Consolidated metadata is currently not part in .*:zarr.errors.ZarrUserWarning",
     # pymc: Potentials ignored during preliminary sampling
     "ignore:The effect of Potentials on other parameters is ignored during .*:UserWarning",
+    # pymc_extras Prior: array-like parameters are converted to DataArrays
+    "ignore:Implicit conversion of array-like parameter .*:UserWarning",
+    # pymc: deprecation of the dict return of find_MAP; the wrapper keeps the
+    # dict behavior for now (tracked: migrate to return_inferencedata=True)
+    "ignore:`find_MAP` will return an `InferenceData` instead of a dict in a future release.*:FutureWarning",
+    # pymc: deprecation of idata_kwargs log_likelihood; migrate the
+    # customer_choice fit recipes to pm.compute_log_likelihood separately
+    "ignore:`passing log_likelihood` is deprecated*:FutureWarning",
+    # scipy optimizer option surfaced through the pymc find_MAP call chain
+    "ignore:`maxeval` is deprecated, use `maxiter` instead:FutureWarning",
+    # pymc find_MAP: scipy stops at the iteration cap on toy test fits
+    "ignore:The optimizer did not converge:UserWarning",
+    # pymc: find_MAP will jitter its initial point by default in the future
+    "ignore:`find_MAP` will jitter its initial point by default*:FutureWarning",
+    # numpy: 0/0 inside the model math; NaNs are asserted downstream
+    "ignore:invalid value encountered in divide:RuntimeWarning",
+    # pandas: the sqlframe DBAPI2 connection in the warehouse-pushdown tests
+    "ignore:pandas only supports SQLAlchemy connectable*:UserWarning",
     # dowhy: invalid escape sequences raise SyntaxWarning at import time;
     # compile-time warnings carry the bare filename as module, so a
-    # dowhy-scoped module filter does not match
-    "ignore:invalid escape sequence .*:SyntaxWarning",
+    # dowhy-scoped module filter does not match, and the message starts
+    # with the offending string literal in quotes
+    "ignore:.* is an invalid escape sequence.*:SyntaxWarning",
     "ignore::DeprecationWarning:bokeh.core.property.primitive:37",
     "ignore::SyntaxWarning:dowhy.*",
 ]

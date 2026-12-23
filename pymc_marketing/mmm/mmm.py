@@ -3191,7 +3191,7 @@ class MMM(RegressionModelBuilder):
             if self.yearly_seasonality is not None:
                 dayofyear = pmd.Data(
                     Var.DAYOFYEAR,
-                    pd.to_datetime(self.model_coords[Dim.DATE]).dayofyear.to_numpy(),
+                    pd.to_datetime(self.model_coords[Dim.DATE]).day_of_year.to_numpy(),
                     dims=Dim.DATE,
                 )
 
@@ -3495,7 +3495,7 @@ class MMM(RegressionModelBuilder):
             data[Var.CONTROL_DATA] = control_values
             coords[Dim.CONTROL] = dataset_xarray[Dim.CONTROL].to_numpy()
         if self.yearly_seasonality is not None:
-            data[Var.DAYOFYEAR] = dataset_xarray[Dim.DATE].dt.dayofyear.to_numpy()
+            data[Var.DAYOFYEAR] = dataset_xarray[Dim.DATE].dt.day_of_year.to_numpy()
 
         if self.time_varying_intercept or self.time_varying_media:
             data[Var.TIME_INDEX] = infer_time_index(

@@ -10004,7 +10004,8 @@ class TestChannelOrderingIntegration:
     CONTROLS = ["Z_ctrl", "A_ctrl"]
 
     @pytest.fixture(scope="class")
-    def integration_model(self, mock_pymc_sample):
+    @classmethod
+    def integration_model(cls, mock_pymc_sample):
         """Build and fit an MMM with non-alphabetical channels/controls
         and distinct per-channel spend levels."""
         n = 14
@@ -10031,8 +10032,8 @@ class TestChannelOrderingIntegration:
 
         mmm = MMM(
             date_column="date",
-            channel_columns=list(self.CHANNELS),
-            control_columns=list(self.CONTROLS),
+            channel_columns=list(cls.CHANNELS),
+            control_columns=list(cls.CONTROLS),
             dims=("geo",),
             target_column="target",
             adstock=GeometricAdstock(l_max=4),
@@ -10104,6 +10105,9 @@ class TestChannelOrderingIntegration:
             "values are likely swapped due to alphabetical sorting"
         )
 
+    @pytest.mark.filterwarnings(
+        "ignore:BudgetOptimizerWrapper is deprecated:DeprecationWarning"
+    )
     def test_optimizer_asymmetric_bounds_respected(self, integration_model):
         """Regression for #2323: asymmetric bounds must apply to the correct
         channels. Z_tv (first in user order) gets the tightest upper bound;

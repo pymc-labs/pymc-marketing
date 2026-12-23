@@ -117,7 +117,8 @@ class TestParetoNBDModel:
         cls.pred_data_N = len(cls.pred_data)
 
     @pytest.fixture(scope="class")
-    def model_config(self):
+    @classmethod
+    def model_config(cls):
         return {
             "r": Prior("HalfNormal"),
             "alpha": Prior("HalfStudentT", nu=4),
@@ -126,7 +127,8 @@ class TestParetoNBDModel:
         }
 
     @pytest.fixture(scope="class")
-    def default_model_config(self):
+    @classmethod
+    def default_model_config(cls):
         return {
             "r": Prior("Weibull", alpha=2, beta=1),
             "alpha": Prior("Weibull", alpha=2, beta=10),

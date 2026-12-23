@@ -33,6 +33,12 @@ with warnings.catch_warnings():
 from pymc_marketing.data.idata.mmm_wrapper import MMMIDataWrapper
 from pymc_marketing.mmm.plot import MMMPlotSuite, _tight_layout
 
+# Plotting tests open many figures across the module; matplotlib warns past
+# 20 open pyplot figures regardless of correct cleanup.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:More than 20 figures have been opened:RuntimeWarning"
+)
+
 
 @pytest.fixture
 def mmm():
@@ -115,9 +121,15 @@ def mmm_with_prior_predictive(df, mmm):
 
 
 def test_saturation_curves_scatter_original_scale(fit_mmm_with_channel_original_scale):
-    fig, ax = fit_mmm_with_channel_original_scale.plot.saturation_curves_scatter(
-        original_scale=True
-    )
+    with pytest.warns(FutureWarning, match="legacy MMMPlotSuite"):
+        with pytest.warns(
+            DeprecationWarning, match="saturation_curves_scatter is deprecated"
+        ):
+            fig, ax = (
+                fit_mmm_with_channel_original_scale.plot.saturation_curves_scatter(
+                    original_scale=True
+                )
+            )
     assert isinstance(fig, Figure)
     assert isinstance(ax, np.ndarray)
     assert all(isinstance(a, Axes) for a in ax.flat)
@@ -126,17 +138,24 @@ def test_saturation_curves_scatter_original_scale(fit_mmm_with_channel_original_
 def test_saturation_curves_scatter_original_scale_fails_if_no_deterministic(
     fit_mmm_without_channel_original_scale,
 ):
-    with pytest.raises(ValueError):
-        fit_mmm_without_channel_original_scale.plot.saturation_curves_scatter(
-            original_scale=True
-        )
+    with (
+        pytest.raises(ValueError),
+        pytest.warns(FutureWarning, match="legacy MMMPlotSuite"),
+    ):
+        with pytest.warns(
+            DeprecationWarning, match="saturation_curves_scatter is deprecated"
+        ):
+            fit_mmm_without_channel_original_scale.plot.saturation_curves_scatter(
+                original_scale=True
+            )
 
 
 def test_contributions_over_time(fit_mmm_with_channel_original_scale):
-    fig, ax = fit_mmm_with_channel_original_scale.plot.contributions_over_time(
-        var=["channel_contribution"],
-        hdi_prob=0.95,
-    )
+    with pytest.warns(FutureWarning, match="legacy MMMPlotSuite"):
+        fig, ax = fit_mmm_with_channel_original_scale.plot.contributions_over_time(
+            var=["channel_contribution"],
+            hdi_prob=0.95,
+        )
     assert isinstance(fig, Figure)
     assert isinstance(ax, np.ndarray)
     assert all(isinstance(a, Axes) for a in ax.flat)
@@ -249,9 +268,10 @@ def test_posterior_predictive(fit_mmm_with_channel_original_scale, df):
     fit_mmm_with_channel_original_scale.sample_posterior_predictive(
         df.drop(columns=["y"])
     )
-    fig, ax = fit_mmm_with_channel_original_scale.plot.posterior_predictive(
-        hdi_prob=0.95,
-    )
+    with pytest.warns(FutureWarning, match="legacy MMMPlotSuite"):
+        fig, ax = fit_mmm_with_channel_original_scale.plot.posterior_predictive(
+            hdi_prob=0.95,
+        )
     assert isinstance(fig, Figure)
     assert isinstance(ax, np.ndarray)
     assert all(isinstance(a, Axes) for a in ax.flat)
@@ -264,7 +284,8 @@ def test_prior_predictive(mmm_with_prior_predictive, hdi_prob):
     Mirrors :func:`test_posterior_predictive` and locks coverage of the
     prior-predictive plot path (PR #2487 review item 6).
     """
-    fig, ax = mmm_with_prior_predictive.plot.prior_predictive(hdi_prob=hdi_prob)
+    with pytest.warns(FutureWarning, match="legacy MMMPlotSuite"):
+        fig, ax = mmm_with_prior_predictive.plot.prior_predictive(hdi_prob=hdi_prob)
     assert isinstance(fig, Figure)
     assert isinstance(ax, np.ndarray)
     assert all(isinstance(a, Axes) for a in ax.flat)
@@ -1428,7 +1449,7 @@ class TestAlignYAxes:
     ):
         """Test _align_y_axes with various axis limit scenarios."""
         ax, ax2 = mock_axes
-        suite = MMMPlotSuite(az.InferenceData())
+        suite = MMMPlotSuite(xr.DataTree())
 
         # Set initial limits
         ax.set_ylim(ax1_limits)
@@ -1455,7 +1476,7 @@ class TestPlotBudgetAllocationBars:
     @pytest.fixture
     def mock_plot_suite(self):
         """Create a mock MMMPlotSuite for testing."""
-        return MMMPlotSuite(az.InferenceData())
+        return MMMPlotSuite(xr.DataTree())
 
     @pytest.fixture
     def sample_data(self):
@@ -1799,7 +1820,8 @@ class TestWaterfallPlot:
     """Test cases for waterfall_components_decomposition plot."""
 
     @pytest.fixture(scope="class")
-    def mock_idata_for_waterfall(self):
+    @classmethod
+    def mock_idata_for_waterfall(cls):
         """Create mock InferenceData for waterfall plot testing."""
         dates = pd.date_range("2025-01-01", periods=20, freq="W-MON")
         channels = ["C1", "C2"]
@@ -1845,7 +1867,8 @@ class TestWaterfallPlot:
         return idata
 
     @pytest.fixture(scope="class")
-    def mock_suite_for_waterfall(self, mock_idata_for_waterfall):
+    @classmethod
+    def mock_suite_for_waterfall(cls, mock_idata_for_waterfall):
         """Create MMMPlotSuite for waterfall tests."""
         return MMMPlotSuite(idata=mock_idata_for_waterfall)
 
@@ -2003,7 +2026,8 @@ class TestWaterfallPlot:
         assert isinstance(ax, Axes)
 
     @pytest.fixture(scope="class")
-    def mock_idata_with_geo(self):
+    @classmethod
+    def mock_idata_with_geo(cls):
         """Create mock InferenceData with geo dimension for testing split_by."""
         dates = pd.date_range("2025-01-01", periods=10, freq="W-MON")
         channels = ["C1", "C2"]
@@ -2041,7 +2065,8 @@ class TestWaterfallPlot:
         return idata
 
     @pytest.fixture(scope="class")
-    def mock_suite_with_geo(self, mock_idata_with_geo):
+    @classmethod
+    def mock_suite_with_geo(cls, mock_idata_with_geo):
         """Create MMMPlotSuite with geo dimension for split_by tests."""
         return MMMPlotSuite(idata=mock_idata_with_geo)
 
@@ -2472,7 +2497,8 @@ class TestWaterfallPlot:
         plt.close(fig)
 
     @pytest.fixture(scope="class")
-    def mock_idata_with_two_dims(self):
+    @classmethod
+    def mock_idata_with_two_dims(cls):
         """Create mock InferenceData with two extra dimensions for testing."""
         dates = pd.date_range("2025-01-01", periods=5, freq="W-MON")
         channels = ["C1", "C2"]
@@ -2535,7 +2561,8 @@ class TestPosteriorDistribution:
     """Tests for the posterior_distribution plotting method."""
 
     @pytest.fixture(scope="class")
-    def mock_idata_for_posterior_dist(self) -> xr.DataTree:
+    @classmethod
+    def mock_idata_for_posterior_dist(cls) -> xr.DataTree:
         """Mock InferenceData with parameter variables for testing."""
         seed = sum(map(ord, "Posterior distribution tests"))
         rng = np.random.default_rng(seed)
@@ -2571,7 +2598,8 @@ class TestPosteriorDistribution:
         return xr.DataTree.from_dict({"/posterior": posterior})
 
     @pytest.fixture(scope="class")
-    def mock_suite_for_posterior_dist(self, mock_idata_for_posterior_dist):
+    @classmethod
+    def mock_suite_for_posterior_dist(cls, mock_idata_for_posterior_dist):
         return MMMPlotSuite(idata=mock_idata_for_posterior_dist)
 
     def test_posterior_distribution_basic(self, mock_suite_for_posterior_dist):
@@ -2697,7 +2725,8 @@ class TestChannelParameter:
     """Tests for the channel_parameter method."""
 
     @pytest.fixture(scope="class")
-    def mock_idata_with_channel_params(self):
+    @classmethod
+    def mock_idata_with_channel_params(cls):
         """Create mock InferenceData with channel parameters."""
         seed = sum(map(ord, "channel_params"))
         rng = np.random.default_rng(seed)
@@ -2744,7 +2773,8 @@ class TestChannelParameter:
         return xr.DataTree.from_dict({"/posterior": posterior})
 
     @pytest.fixture(scope="class")
-    def mock_suite_with_channel_params(self, mock_idata_with_channel_params):
+    @classmethod
+    def mock_suite_with_channel_params(cls, mock_idata_with_channel_params):
         return MMMPlotSuite(idata=mock_idata_with_channel_params)
 
     def test_channel_parameter_basic(self, mock_suite_with_channel_params):
@@ -2859,7 +2889,8 @@ class TestPriorVsPosterior:
     """Tests for the prior_vs_posterior plotting method."""
 
     @pytest.fixture(scope="class")
-    def mock_idata_for_prior_vs_posterior(self) -> xr.DataTree:
+    @classmethod
+    def mock_idata_for_prior_vs_posterior(cls) -> xr.DataTree:
         """Mock InferenceData with prior and posterior for testing."""
         seed = sum(map(ord, "Prior vs Posterior tests"))
         rng = np.random.default_rng(seed)
@@ -2920,7 +2951,8 @@ class TestPriorVsPosterior:
         return xr.DataTree.from_dict({"/prior": prior, "/posterior": posterior})
 
     @pytest.fixture(scope="class")
-    def mock_suite_for_prior_vs_posterior(self, mock_idata_for_prior_vs_posterior):
+    @classmethod
+    def mock_suite_for_prior_vs_posterior(cls, mock_idata_for_prior_vs_posterior):
         return MMMPlotSuite(idata=mock_idata_for_prior_vs_posterior)
 
     def test_prior_vs_posterior_basic(self, mock_suite_for_prior_vs_posterior):
@@ -4326,9 +4358,14 @@ def test_pred_matrix_date_coord_detection_exception_warns():
     from unittest.mock import patch
 
     # Should complete successfully despite coord inspection failure
-    # because 'date' column is found in DataFrame metadata
+    # because 'date' column is found in DataFrame metadata; the transpose
+    # fallback inside still logs its own warning
     with patch("pandas.api.types.is_datetime64_any_dtype", selective_failing_check):
-        fig, _axes = suite.cv_predictions(results, dims=None)
+        # The transpose fallback warns on its own; the skipped train-range HDI
+        # warns separately, so assert on the collected warnings.
+        with pytest.warns(UserWarning) as record:
+            fig, _axes = suite.cv_predictions(results, dims=None)
+    assert any("Could not transpose" in str(w.message) for w in record)
 
     # Verify it completed successfully
     assert fig is not None
@@ -4934,7 +4971,8 @@ class TestAllocatedContributionByChannelOverTime:
     """Test cases for allocated_contribution_by_channel_over_time plot."""
 
     @pytest.fixture(scope="class")
-    def mock_samples_basic(self):
+    @classmethod
+    def mock_samples_basic(cls):
         """Create mock samples dataset for basic testing (no extra dims)."""
         rng = np.random.default_rng(42)
         dates = pd.date_range("2025-01-01", periods=12, freq="W-MON")
@@ -4961,7 +4999,8 @@ class TestAllocatedContributionByChannelOverTime:
         return samples
 
     @pytest.fixture(scope="class")
-    def mock_samples_with_geo(self):
+    @classmethod
+    def mock_samples_with_geo(cls):
         """Create mock samples dataset with geo dimension."""
         rng = np.random.default_rng(42)
         dates = pd.date_range("2025-01-01", periods=10, freq="W-MON")
@@ -5000,7 +5039,8 @@ class TestAllocatedContributionByChannelOverTime:
         return samples
 
     @pytest.fixture(scope="class")
-    def mock_suite_basic(self):
+    @classmethod
+    def mock_suite_basic(cls):
         """Create minimal MMMPlotSuite for testing."""
         # We just need an idata to instantiate; actual plotting uses samples
         idata = xr.DataTree.from_dict({})
