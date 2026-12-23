@@ -36,7 +36,7 @@ from pytensor.xtensor.type import XTensorVariable
 from scipy.special import erfcx
 from scipy.stats import truncnorm
 
-from pymc_marketing.names.mmm import Var
+from pymc_marketing.names.mmm import Dim, Var
 
 if TYPE_CHECKING:
     import pymc as pm
@@ -89,6 +89,21 @@ RESPONSE_SCALE_LIKELIHOODS = (
 #: Likelihoods whose ``mu`` parameter is on some other scale, mapped to the name
 #: of that scale.  Rejected under the identity link.
 NON_RESPONSE_SCALE_LIKELIHOODS = {"LogNormal": "log"}
+
+# TODO(pymc-devs/pymc#8676): drop a row once the pinned pymc refuses it;
+# test_mu_overriding_parameters_match_pymc fails when that happens.
+#: Parameters that, when all given, make pymc ignore the ``mu`` the model
+#: passes in, by distribution name.  pymc reads them before ``mu``, so the
+#: linear predictor would have no path to the observed variable.
+#: ``InverseGamma`` defaults ``beta`` to 1 when only ``alpha`` is given.
+#: The second item is the parameter that keeps ``mu`` in use.  ``Beta`` takes
+#: ``nu`` rather than ``sigma``, since its ``sigma`` must stay below
+#: ``sqrt(mu * (1 - mu))``.
+MU_OVERRIDING_PARAMETERS = {
+    "Gamma": (frozenset({"alpha", "beta"}), "sigma"),
+    "InverseGamma": (frozenset({"alpha"}), "sigma"),
+    "Beta": (frozenset({"alpha", "beta"}), "nu"),
+}
 
 #: Likelihoods allowed for the non-identity links, which each need one specific
 #: distributional form for their counterfactual decomposition to be correct.
@@ -200,6 +215,32 @@ def _distribution_name(likelihood: Prior) -> str:
     while dist is not None and not isinstance(dist, str):
         dist = getattr(dist, "distribution", None)
     return dist if dist is not None else type(likelihood).__name__
+
+
+def _reject_mu_overriding_parameters(likelihood: Prior) -> None:
+    """Raise if *likelihood* has parameters that make pymc ignore ``mu``.
+
+    ``Censored`` holds the parameters on the prior it wraps, which is always
+    a plain ``Prior``, so one level of unwrapping is enough.
+    """
+    inner = likelihood.distribution if isinstance(likelihood, Censored) else likelihood
+    entry = MU_OVERRIDING_PARAMETERS.get(getattr(inner, "distribution", ""))
+    if entry is None:
+        return
+    overriding, keeps_mu = entry
+    given = set(inner.parameters)
+    if overriding <= given:
+        dist_name = inner.distribution
+        # Everything but keeps_mu goes: Beta ignores nu when sigma is given.
+        drop = ", ".join(sorted(given - {keeps_mu}))
+        raise ValueError(
+            f"Likelihood '{dist_name}' given {drop} ignores 'mu': pymc builds "
+            "it without the linear predictor, so no channel, control or "
+            f"intercept term would reach the target. Drop {drop}; with 'mu' "
+            f"from the model, '{dist_name}' needs only a '{keeps_mu}'. "
+            "A model already fitted with this likelihood must be refit: its "
+            "posterior never saw the target through 'mu'."
+        )
 
 
 def _reject_wrapped_likelihood(likelihood: Prior, *, calibration: bool = False) -> None:
@@ -859,7 +900,10 @@ class LinkSpec(ABC):
         ------
         ValueError
             If the combination is known to produce incorrect downstream
-            decomposition or optimisation results.
+            decomposition or optimisation results, or if the likelihood is
+            given parameters that make pymc ignore ``mu`` (see
+            :data:`MU_OVERRIDING_PARAMETERS`), which would leave the linear
+            predictor with no path to the target.
 
         Warns
         -----
@@ -886,6 +930,7 @@ class LinkSpec(ABC):
                     "kwargs['model_config']['likelihood']\n"
                     "    mmm = MMM(**kwargs)"
                 )
+            _reject_mu_overriding_parameters(likelihood)
             if dist_name not in RESPONSE_SCALE_LIKELIHOODS:
                 warnings.warn(
                     f"Likelihood '{dist_name}' is "
@@ -908,6 +953,7 @@ class LinkSpec(ABC):
                 f"Using an incompatible likelihood will produce incorrect "
                 f"decomposition and optimisation results."
             )
+        _reject_mu_overriding_parameters(likelihood)
 
     @staticmethod
     def validate_likelihood_support(
@@ -1014,7 +1060,7 @@ class IdentityLinkSpec(LinkSpec):
         return Prior(
             "Normal",
             sigma=Prior("HalfNormal", sigma=2, dims=dims),
-            dims=("date", *dims),
+            dims=(Dim.DATE, *dims),
         )
 
     def default_intercept(self, dims: tuple[str, ...]) -> Prior:
@@ -1041,7 +1087,7 @@ class IdentityLinkSpec(LinkSpec):
         """Register additive ``total_media_contribution_original_scale``."""
         pmd.Deterministic(
             Var.TOTAL_MEDIA_CONTRIBUTION_ORIGINAL_SCALE,
-            (channel_contribution.sum(dim="date") * target_scale).sum(),
+            (channel_contribution.sum(dim=Dim.DATE) * target_scale).sum(),
         )
 
     def channel_incremental_contribution(
@@ -1346,7 +1392,7 @@ class LogLinkSpec(LinkSpec):
         return Prior(
             "LogNormal",
             sigma=Prior("HalfNormal", sigma=0.5, dims=dims),
-            dims=("date", *dims),
+            dims=(Dim.DATE, *dims),
         )
 
     def default_intercept(self, dims: tuple[str, ...]) -> Prior:
@@ -1403,16 +1449,16 @@ class LogLinkSpec(LinkSpec):
         It is not the output variable: ``y_original_scale`` stays
         ``y * target_scale``, the predictive draws with observation noise.
         """
-        mu_media = channel_contribution.sum(dim="channel")
+        mu_media = channel_contribution.sum(dim=Dim.CHANNEL)
         y_hat = ptxm.exp(mu_var) * target_scale
         y_hat_no_media = ptxm.exp(mu_var - mu_media) * target_scale
 
         pmd.Deterministic(
             Var.TOTAL_MEDIA_CONTRIBUTION_ORIGINAL_SCALE,
-            (y_hat - y_hat_no_media).sum(dim="date").sum(),
+            (y_hat - y_hat_no_media).sum(dim=Dim.DATE).sum(),
         )
 
-        pmd.Deterministic(Var.MU_ORIGINAL_SCALE, y_hat.transpose("date", ...))
+        pmd.Deterministic(Var.MU_ORIGINAL_SCALE, y_hat.transpose(Dim.DATE, ...))
 
     def channel_incremental_contribution(
         self,

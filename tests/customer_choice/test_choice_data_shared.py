@@ -11,10 +11,10 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Shared choice-data behaviour for ``MNLogit`` and ``NestedLogit``.
+"""Shared choice-data behaviour for the logit models.
 
-These tests exercise only the surface the two classes inherit from
-``ChoiceDataMixin``: supplying choice data to ``fit`` and
+These tests exercise only the shared surface of ``MNLogit``, ``NestedLogit``
+and ``MixedLogit``: supplying choice data to ``fit`` and
 ``sample_prior_predictive``, missing constructor settings, the first-slot type
 check, the constructor deprecation warning, the refit guard against mismatched
 or in-place edited data, and the save/load round trip. Model-specific
@@ -34,6 +34,7 @@ import pytest
 import xarray as xr
 from pymc_extras.prior import Prior
 
+from pymc_marketing.customer_choice.mixed_logit import MixedLogit
 from pymc_marketing.customer_choice.mnl_logit import MNLogit
 from pymc_marketing.customer_choice.nested_logit import NestedLogit
 
@@ -83,16 +84,19 @@ class _ModelCase:
         return self.cls(**{**self.required, **self.extras, **overrides})
 
 
-@pytest.fixture(
-    params=[
-        pytest.param("mnl", id="mnl"),
-        pytest.param("nested", id="nested"),
-        pytest.param("nested_alphas_nests", id="nested-alphas-nests"),
-    ]
-)
-def model_case(request, utility_eqs):
-    """Per-class constructor settings, so both classes share one test surface."""
-    if request.param == "mnl":
+def _case(name, utility_eqs, sample_df):
+    if name == "mixed":
+        return _ModelCase(
+            MixedLogit,
+            {
+                "choice_df": sample_df,
+                "utility_equations": utility_eqs,
+                "depvar": "choice",
+                "covariates": ["X1", "X2"],
+            },
+        )
+
+    if name == "mnl":
         return _ModelCase(
             MNLogit,
             {
@@ -102,7 +106,7 @@ def model_case(request, utility_eqs):
             },
         )
 
-    extras = {"alphas_nests": True} if request.param == "nested_alphas_nests" else {}
+    extras = {"alphas_nests": True} if name == "nested_alphas_nests" else {}
     return _ModelCase(
         NestedLogit,
         {
@@ -118,16 +122,49 @@ def model_case(request, utility_eqs):
     )
 
 
-def test_fit_accepts_choice_data(model_case, sample_df, mock_pymc_sample):
-    model = model_case.build()
+@pytest.fixture(
+    params=[
+        pytest.param("mnl", id="mnl"),
+        pytest.param("nested", id="nested"),
+        pytest.param("nested_alphas_nests", id="nested-alphas-nests"),
+    ]
+)
+def model_case(request, utility_eqs, sample_df):
+    """Per-class constructor settings, so both classes share one test surface."""
+    return _case(request.param, utility_eqs, sample_df)
+
+
+@pytest.fixture(
+    params=[
+        pytest.param("mnl", id="mnl"),
+        pytest.param("nested", id="nested"),
+        pytest.param("nested_alphas_nests", id="nested-alphas-nests"),
+        pytest.param("mixed", id="mixed"),
+    ]
+)
+def fit_case(request, utility_eqs, sample_df):
+    """Per-class constructor settings for tests that fit, including MixedLogit."""
+    return _case(request.param, utility_eqs, sample_df)
+
+
+def test_fit_accepts_choice_data(fit_case, sample_df, mock_pymc_sample):
+    model = fit_case.build()
 
     model.fit(sample_df)
 
     pd.testing.assert_frame_equal(model.choice_df, sample_df)
 
 
-def test_sample_accepts_choice_data(model_case, sample_df, mock_pymc_sample):
-    model = model_case.build()
+def test_choice_data_column_named_obs_raises(fit_case, sample_df, mock_pymc_sample):
+    model = fit_case.build()
+    df_with_obs = sample_df.assign(obs=range(len(sample_df)))
+
+    with pytest.raises(ValueError, match="reserved"):
+        model.fit(df_with_obs)
+
+
+def test_sample_accepts_choice_data(fit_case, sample_df, mock_pymc_sample):
+    model = fit_case.build()
 
     model.sample(sample_prior_predictive_kwargs={"choice_df": sample_df})
 
@@ -209,8 +246,8 @@ def test_data_dependent_methods_require_choice_data(model_case, method, kwargs):
         getattr(model, method)(**kwargs)
 
 
-def test_refit_with_different_data_raises(model_case, sample_df, mock_pymc_sample):
-    model = model_case.build()
+def test_refit_with_different_data_raises(fit_case, sample_df, mock_pymc_sample):
+    model = fit_case.build()
     model.fit(sample_df)
 
     changed_df = sample_df.copy()
@@ -223,28 +260,27 @@ def test_refit_with_different_data_raises(model_case, sample_df, mock_pymc_sampl
 
 
 def test_refit_with_different_utility_equations_raises(
-    model_case, sample_df, other_utility_eqs, mock_pymc_sample
+    fit_case, sample_df, other_utility_eqs, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
 
     with pytest.raises(ValueError, match="different utility equations"):
         model.fit(utility_equations=other_utility_eqs)
 
 
-def test_refit_with_fresh_copy_of_same_data(model_case, sample_df, mock_pymc_sample):
-    model = model_case.build()
-    fresh_df = sample_df.copy()
+def test_refit_with_fresh_copy_of_same_data(fit_case, sample_df, mock_pymc_sample):
+    model = fit_case.build()
     model.fit(sample_df)
 
-    assert list(sample_df.columns) == list(fresh_df.columns)
-    model.fit(fresh_df)
+    # Column order is not data: an older .zarr file loads with its columns reordered.
+    model.fit(sample_df[sample_df.columns[::-1]].copy())
 
 
-def test_in_place_edit_then_refit_raises(model_case, sample_df, mock_pymc_sample):
+def test_in_place_edit_then_refit_raises(fit_case, sample_df, mock_pymc_sample):
     # The model stores a copy, so mutating the caller's frame after fitting must
     # make the refit reject the now-mismatched data.
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
 
     sample_df.loc[0, "alt_X1"] = sample_df.loc[0, "alt_X1"] + 1
@@ -253,10 +289,8 @@ def test_in_place_edit_then_refit_raises(model_case, sample_df, mock_pymc_sample
         model.fit(sample_df)
 
 
-def test_prior_predictive_different_data_raises(
-    model_case, sample_df, mock_pymc_sample
-):
-    model = model_case.build()
+def test_prior_predictive_different_data_raises(fit_case, sample_df, mock_pymc_sample):
+    model = fit_case.build()
     model.sample_prior_predictive(choice_df=sample_df)
 
     changed_df = sample_df.copy()
@@ -267,9 +301,9 @@ def test_prior_predictive_different_data_raises(
 
 
 def test_prior_predictive_different_equations_raises(
-    model_case, sample_df, other_utility_eqs, mock_pymc_sample
+    fit_case, sample_df, other_utility_eqs, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.sample_prior_predictive(choice_df=sample_df)
 
     with pytest.raises(ValueError, match="different utility equations"):
@@ -277,9 +311,9 @@ def test_prior_predictive_different_equations_raises(
 
 
 def test_fit_prior_predictive_then_fit_keeps_stored_data(
-    model_case, sample_df, mock_pymc_sample
+    fit_case, sample_df, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
 
     model.fit(sample_df)
     model.sample_prior_predictive()
@@ -289,16 +323,16 @@ def test_fit_prior_predictive_then_fit_keeps_stored_data(
 
 
 def test_loaded_model_refit_guards_on_data(
-    model_case, sample_df, tmp_path, mock_pymc_sample
+    fit_case, sample_df, tmp_path, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df, random_seed=42)
 
     path = tmp_path / "model.nc"
     model.save(str(path))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
-        loaded = model_case.cls.load(str(path))
+        loaded = fit_case.cls.load(str(path))
 
     # The raises checks run against the frame restored from NetCDF. Exact
     # comparison means an edit below the default relative tolerance is still
@@ -324,9 +358,9 @@ def test_loaded_model_refit_guards_on_data(
 
 
 def test_refit_with_in_place_edited_utility_equations_raises(
-    model_case, sample_df, utility_eqs, mock_pymc_sample
+    fit_case, sample_df, utility_eqs, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     eqs = list(utility_eqs)
     model.fit(sample_df, utility_equations=eqs)
 
@@ -336,19 +370,20 @@ def test_refit_with_in_place_edited_utility_equations_raises(
         model.fit(utility_equations=eqs)
 
 
-def test_save_load_roundtrip(model_case, sample_df, tmp_path, mock_pymc_sample):
-    model = model_case.build()
+def test_save_load_roundtrip(fit_case, sample_df, tmp_path, mock_pymc_sample):
+    model = fit_case.build()
     model.fit(sample_df, random_seed=42)
 
     path = tmp_path / "model.nc"
     model.save(str(path))
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
-        loaded = model_case.cls.load(str(path))
+        loaded = fit_case.cls.load(str(path))
 
     # Constructor settings are rebuilt from the serialised attrs.
-    for name, value in {**model_case.required, **model_case.extras}.items():
-        assert getattr(loaded, name) == value
+    for name, value in {**fit_case.required, **fit_case.extras}.items():
+        if name != "choice_df":
+            assert getattr(loaded, name) == value
     assert loaded.model_config == model.model_config
 
     # Choice data is restored from the fit_data group with its index and dtypes.
@@ -368,7 +403,7 @@ def test_save_load_roundtrip(model_case, sample_df, tmp_path, mock_pymc_sample):
     assert "posterior_predictive" in post_pred
 
     if isinstance(loaded, NestedLogit):
-        expected_alphas_nests = model_case.extras.get("alphas_nests", False)
+        expected_alphas_nests = fit_case.extras.get("alphas_nests", False)
         assert loaded.alphas_nests == expected_alphas_nests
         assert ("alphas_nests" in loaded.model.named_vars) == expected_alphas_nests
 
@@ -396,14 +431,14 @@ def ordered_int_df(sample_df):
 
 
 def test_save_load_categorical_depvar(
-    model_case, categorical_df, tmp_path, mock_pymc_sample
+    fit_case, categorical_df, tmp_path, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(categorical_df, random_seed=42)
 
     path = tmp_path / "model.nc"
     model.save(str(path))
-    loaded = model_case.cls.load(str(path))
+    loaded = fit_case.cls.load(str(path))
 
     # The model build inside load() is the real guard.
     # The `alts` coords alone are weak: they come from the utility equations, not the data.
@@ -420,14 +455,14 @@ def test_save_load_categorical_depvar(
 
 
 def test_save_load_ordered_non_string_categorical(
-    model_case, ordered_int_df, tmp_path, mock_pymc_sample
+    fit_case, ordered_int_df, tmp_path, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(ordered_int_df, random_seed=42)
 
     path = tmp_path / "model.nc"
     model.save(str(path))
-    loaded = model_case.cls.load(str(path))
+    loaded = fit_case.cls.load(str(path))
 
     restored = loaded.choice_df["rating"]
     assert isinstance(restored.dtype, pd.CategoricalDtype)
@@ -440,15 +475,15 @@ def test_save_load_ordered_non_string_categorical(
 
 
 def test_custom_betas_fixed_prior_survives_save_load(
-    model_case, sample_df, tmp_path, mock_pymc_sample
+    fit_case, sample_df, tmp_path, mock_pymc_sample
 ):
     custom_prior = Prior("Normal", mu=1.0, sigma=2.0, dims=("alts", "fixed_covariates"))
-    model = model_case.build(model_config={"betas_fixed_": custom_prior})
+    model = fit_case.build(model_config={"betas_fixed_": custom_prior})
     model.fit(sample_df, random_seed=42)
 
     path = tmp_path / "model.nc"
     model.save(str(path))
-    loaded = model_case.cls.load(str(path))
+    loaded = fit_case.cls.load(str(path))
 
     # Invariant: the custom `betas_fixed_` prior survives save/load and the id check passes.
     # The prior comparison is the real guard; id equality is a sanity check.
@@ -477,7 +512,7 @@ def _assert_model_data(model, X, F, y):
 
 def _instance_snapshot(model):
     """Copy the instance state a restore must put back."""
-    X, F, y = model._training_arrays()
+    X, F, y = getattr(model, model._X_data_name), model.F, model.y
     snapshot = {
         "X": X.copy(),
         "F": None if F is None else F.copy(),
@@ -496,7 +531,8 @@ def _instance_snapshot(model):
 
 def _assert_instance_state(model, snapshot):
     """Assert the instance state still matches a snapshot taken earlier."""
-    X, F, y = model._training_arrays()
+    # Not `_training_arrays()`: on MixedLogit it re-preprocesses and resets these attributes.
+    X, F, y = getattr(model, model._X_data_name), model.F, model.y
     np.testing.assert_array_equal(X, snapshot["X"])
     if snapshot["F"] is None:
         assert F is None
@@ -642,11 +678,11 @@ def test_make_model_uses_coords_override(model_case, sample_df):
 
 
 def test_refit_after_intervention_uses_training_data(
-    model_case, sample_df, mock_pymc_sample
+    fit_case, sample_df, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
-    expected_X, expected_F, expected_y = _expected_preprocessed(model_case, sample_df)
+    expected_X, expected_F, expected_y = _expected_preprocessed(fit_case, sample_df)
 
     intervened = sample_df.copy()
     intervened["alt_X1"] = intervened["alt_X1"] + 100.0
@@ -658,11 +694,11 @@ def test_refit_after_intervention_uses_training_data(
 
 
 def test_refit_after_posterior_predictive_uses_training_data(
-    model_case, sample_df, mock_pymc_sample
+    fit_case, sample_df, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
-    expected_X, expected_F, expected_y = _expected_preprocessed(model_case, sample_df)
+    expected_X, expected_F, expected_y = _expected_preprocessed(fit_case, sample_df)
 
     intervened = sample_df.copy()
     intervened["alt_X1"] = intervened["alt_X1"] + 100.0
@@ -681,11 +717,11 @@ def test_refit_after_posterior_predictive_uses_training_data(
     ],
 )
 def test_refit_after_different_row_count_uses_training_data(
-    model_case, sample_df, mock_pymc_sample, method
+    fit_case, sample_df, mock_pymc_sample, method
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
-    expected_X, expected_F, expected_y = _expected_preprocessed(model_case, sample_df)
+    expected_X, expected_F, expected_y = _expected_preprocessed(fit_case, sample_df)
 
     intervened = pd.concat([sample_df, sample_df], ignore_index=True)
     if method == "apply_intervention":
@@ -701,11 +737,11 @@ def test_refit_after_different_row_count_uses_training_data(
 
 
 def test_sample_posterior_predictive_after_intervention_uses_stored_data(
-    model_case, sample_df, mock_pymc_sample
+    fit_case, sample_df, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
-    expected_X, expected_F, expected_y = _expected_preprocessed(model_case, sample_df)
+    expected_X, expected_F, expected_y = _expected_preprocessed(fit_case, sample_df)
     snapshot = _instance_snapshot(model)
 
     intervened = pd.concat([sample_df, sample_df], ignore_index=True)
@@ -720,11 +756,11 @@ def test_sample_posterior_predictive_after_intervention_uses_stored_data(
 
 
 def test_intervention_with_different_row_count_restores_model(
-    model_case, sample_df, mock_pymc_sample
+    fit_case, sample_df, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
-    expected_X, expected_F, expected_y = _expected_preprocessed(model_case, sample_df)
+    expected_X, expected_F, expected_y = _expected_preprocessed(fit_case, sample_df)
 
     intervened = pd.concat([sample_df, sample_df], ignore_index=True)
     model.apply_intervention(intervened)
@@ -735,11 +771,11 @@ def test_intervention_with_different_row_count_restores_model(
 
 
 def test_posterior_predictive_with_different_row_count_restores_model(
-    model_case, sample_df, mock_pymc_sample
+    fit_case, sample_df, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
-    expected_X, expected_F, expected_y = _expected_preprocessed(model_case, sample_df)
+    expected_X, expected_F, expected_y = _expected_preprocessed(fit_case, sample_df)
 
     intervened = pd.concat([sample_df, sample_df], ignore_index=True)
     model.sample_posterior_predictive(choice_df=intervened)
@@ -749,11 +785,11 @@ def test_posterior_predictive_with_different_row_count_restores_model(
 
 
 def test_failed_posterior_predictive_restores_model(
-    model_case, sample_df, monkeypatch, mock_pymc_sample
+    fit_case, sample_df, monkeypatch, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
-    expected_X, expected_F, expected_y = _expected_preprocessed(model_case, sample_df)
+    expected_X, expected_F, expected_y = _expected_preprocessed(fit_case, sample_df)
     snapshot = _instance_snapshot(model)
 
     intervened = pd.concat([sample_df, sample_df], ignore_index=True)
@@ -772,9 +808,9 @@ def test_failed_posterior_predictive_restores_model(
 
 
 def test_failed_reset_adds_note_to_original_error(
-    model_case, sample_df, monkeypatch, mock_pymc_sample
+    fit_case, sample_df, monkeypatch, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
 
     intervened = pd.concat([sample_df, sample_df], ignore_index=True)
@@ -838,11 +874,11 @@ def test_intervention_without_new_data_uses_training_data(
 
 
 def test_failed_data_swap_restores_training_data(
-    model_case, sample_df, monkeypatch, mock_pymc_sample
+    fit_case, sample_df, monkeypatch, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
-    expected_X, expected_F, expected_y = _expected_preprocessed(model_case, sample_df)
+    expected_X, expected_F, expected_y = _expected_preprocessed(fit_case, sample_df)
     snapshot = _instance_snapshot(model)
     intervened = pd.concat([sample_df, sample_df], ignore_index=True)
 
@@ -875,13 +911,13 @@ def test_failed_data_swap_restores_training_data(
     ],
 )
 def test_no_fixed_covariates_different_row_count(
-    model_case, sample_df, utility_eqs, mock_pymc_sample, method
+    fit_case, sample_df, utility_eqs, mock_pymc_sample, method
 ):
     no_fixed = [equation.split(" | ")[0] for equation in utility_eqs]
-    model = model_case.build(utility_equations=no_fixed)
+    model = fit_case.build(utility_equations=no_fixed)
     model.fit(sample_df)
     expected_X, expected_F, expected_y = _expected_preprocessed(
-        model_case, sample_df, no_fixed
+        fit_case, sample_df, no_fixed
     )
     assert "F" not in model.model.named_vars
     assert "W" not in model.model.named_vars
@@ -898,9 +934,9 @@ def test_no_fixed_covariates_different_row_count(
 
 
 def test_new_equations_intervention_keeps_fitted_model(
-    model_case, sample_df, utility_eqs, mock_pymc_sample
+    fit_case, sample_df, utility_eqs, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
     fitted_model = model.model
     snapshot = _instance_snapshot(model)
@@ -919,9 +955,9 @@ def test_new_equations_intervention_keeps_fitted_model(
 
 
 def test_predictive_methods_return_types_unchanged(
-    model_case, sample_df, mock_pymc_sample
+    fit_case, sample_df, mock_pymc_sample
 ):
-    model = model_case.build()
+    model = fit_case.build()
     model.fit(sample_df)
 
     post_pred = model.sample_posterior_predictive(

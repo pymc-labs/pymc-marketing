@@ -38,3 +38,10 @@ clv/clv_intro
 customer_choice/incrementality_intro
 customer_choice/mv_its_intro
 :::
+
+:::{toctree}
+:caption: Model persistence
+:maxdepth: 1
+
+bundle
+:::

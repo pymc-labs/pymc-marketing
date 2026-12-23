@@ -35,6 +35,8 @@ MODULE_LEVEL = {
         "RESERVED_DIMS",
         "ORIGINAL_SCALE_SUFFIX",
         "EFFECT_CONTRIBUTION_SUFFIX",
+        "LATENT_OBSERVATIONS_SUFFIX",
+        "LATENT_EQUATION_SUFFIX",
         "original_scale_name",
         "effect_contribution_name",
     },
@@ -70,6 +72,7 @@ EXPECTED = {
         "TIME_SINCE_EXPOSURE": "time since exposure",
         "CV": "cv",
         "SWEEP": "sweep",
+        "BRACKET": "bracket",
     },
     (mmm, "Var"): {
         "CHANNEL_DATA": "channel_data",
@@ -77,6 +80,7 @@ EXPECTED = {
         "CONTROL_DATA": "control_data",
         "CHANNEL_SCALE": "channel_scale",
         "TARGET_SCALE": "target_scale",
+        "TARGET_SCALED": "target_scaled",
         "TIME_INDEX": "time_index",
         "DAYOFYEAR": "dayofyear",
         "MU": "mu",
@@ -124,6 +128,11 @@ EXPECTED = {
         "SENSITIVITY_ANALYSIS": "sensitivity_analysis",
         "CV_METADATA": "cv_metadata",
     },
+    (mmm, "IncrementalityResult"): {
+        "SPEND_CHANGE": "spend_change",
+        "INDUCED_SPEND": "induced_spend",
+        "COMPLETE": "complete",
+    },
     (clv, "Col"): {
         "CUSTOMER_ID": "customer_id",
         "FREQUENCY": "frequency",
@@ -143,6 +152,10 @@ EXPECTED = {
         "M_QUARTILE": "m_quartile",
         "RFM_SCORE": "rfm_score",
         "SEGMENT": "segment",
+        "TEST_FREQUENCY": "test_frequency",
+        "TEST_MONETARY_VALUE": "test_monetary_value",
+        "TEST_T": "test_T",
+        "LITT": "litt",
     },
     (clv, "Dim"): {
         "CUSTOMER_ID": "customer_id",
@@ -157,6 +170,7 @@ EXPECTED = {
         "RECENCY_FREQUENCY": "recency_frequency",
         "DROPOUT": "dropout",
         "PURCHASE_RATE": "purchase_rate",
+        "REGULARITY": "regularity",
         "MEAN_SPEND": "mean_spend",
         "ALPHA_SCALE": "alpha_scale",
         "BETA_SCALE": "beta_scale",
@@ -178,6 +192,8 @@ EXPECTED = {
         "FIXED_COVARIATES": "fixed_covariates",
         "COVARIATES": "covariates",
         "INDIVIDUALS": "individuals",
+        "INSTRUMENT_COLUMNS": "instrument_columns",
+        "Z_INSTRUMENTS": "z_instruments",
     },
     (customer_choice, "Var"): {
         "P": "p",
@@ -190,12 +206,21 @@ EXPECTED = {
         "ALPHAS": "alphas",
         "BETAS_FIXED": "betas_fixed",
         "GRP_IDX": "grp_idx",
+        "X_INSTRUMENTS": "X_instruments",
+        "Y_PRICE": "y_price",
+        "Z_TILDE": "Z_tilde",
+    },
+    (customer_choice, "Group"): {
+        **SHARED_GROUP,
+        "INSTRUMENTS": "_instruments",
+        "CONSIDERATION": "_consideration",
     },
     (customer_choice, "Attr"): {
         **SHARED_ATTR,
         "UTILITY_EQUATIONS": "utility_equations",
         "DEPVAR": "depvar",
         "COVARIATES": "covariates",
+        "CHOICE_DATA_COLUMNS": "choice_data_columns",
     },
     (bass, "Dim"): {"T": "T"},
     (bass, "Col"): {"OBSERVED": "observed", "T": "T"},
@@ -266,6 +291,8 @@ def test_mmm_module_level_names() -> None:
     assert mmm.RESERVED_DIMS == {"date", "channel", "control", "fourier_mode"}
     assert mmm.ORIGINAL_SCALE_SUFFIX == "_original_scale"
     assert mmm.EFFECT_CONTRIBUTION_SUFFIX == "_effect_contribution"
+    assert mmm.LATENT_OBSERVATIONS_SUFFIX == "_observations"
+    assert mmm.LATENT_EQUATION_SUFFIX == "_equation"
     assert mmm.original_scale_name("mu") == "mu_original_scale"
     assert mmm.effect_contribution_name("trend") == "trend_effect_contribution"
 

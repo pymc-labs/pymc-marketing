@@ -19,6 +19,7 @@ import weakref
 
 import numpy as np
 import pandas as pd
+import pymc as pm
 import pytest
 from pytensor.graph.traversal import ancestors
 
@@ -28,12 +29,14 @@ from pymc_marketing.mmm.counterfactual import CounterfactualEvaluator
 from pymc_marketing.mmm.incrementality import kernel_trailing_lags
 from pymc_marketing.mmm.spend_reach import (
     CHANNEL_CONTRIBUTION,
+    COMPLETENESS_ACCUMULATION_SAFETY_FACTOR,
     LINEAR_PREDICTOR,
     ChannelDependentEffect,
     ProbeStatistics,
     SpendProbe,
     SpendReach,
     TemporalReach,
+    completeness_tolerance,
     linear_predictor,
     refuse_blocked_spend_paths,
     resolve_channel_dependent_effects,
@@ -41,6 +44,7 @@ from pymc_marketing.mmm.spend_reach import (
 from tests.mmm.conftest import (
     FrozenLevelEffect,
     ObservedDemandEffect,
+    PotentialTiedDemandEffect,
     RandomContributionEffect,
     SpendScaledPriorEffect,
 )
@@ -502,6 +506,18 @@ class TestRefuseBlockedSpendPaths:
         with pytest.raises(NotImplementedError, match=held):
             refuse_blocked_spend_paths(mmm, resolve_channel_dependent_effects(mmm))
 
+    def test_the_refusal_warns_that_a_potential_does_not_fix_the_path(
+        self, funnel_mmm_data
+    ):
+        """Moving the tie into a Potential silences the refusal, not the gap."""
+        mmm = build_with_effect(funnel_mmm_data, ObservedDemandEffect(prefix="m"))
+
+        with pytest.raises(NotImplementedError) as excinfo:
+            refuse_blocked_spend_paths(mmm, resolve_channel_dependent_effects(mmm))
+        assert "pm.Potential removes this error but not the problem" in str(
+            excinfo.value
+        )
+
     def test_a_likelihood_that_reads_spend_and_feeds_nothing_is_not_on_a_path(self):
         """A calibration likelihood is downstream of spend, and no path runs through it.
 
@@ -549,6 +565,53 @@ class TestRefuseBlockedSpendPaths:
 
         assert refuse_blocked_spend_paths(mmm, effects=()) is None
 
+    def test_a_variable_tied_to_spend_only_by_a_potential_is_not_refused(
+        self, funnel_mmm_data
+    ):
+        """A Potential reads spend, but makes nothing downstream of it.
+
+        ``demand`` is upstream of the predictor and the Potential reads both it
+        and spend, yet ``demand`` is not a function of spend.  It keeps its draws
+        in the counterfactual, as the ``incrementality_spec`` docstring says.
+        """
+        mmm = build_with_effect(
+            funnel_mmm_data, PotentialTiedDemandEffect(prefix="tied")
+        )
+        model = mmm.model
+        tie_reads = set(ancestors([model["tied_tie"]]))
+        assert {model["channel_data"], model["tied_demand"]} <= tie_reads
+        assert model["channel_data"] not in set(ancestors([model["tied_demand"]]))
+
+        assert (
+            refuse_blocked_spend_paths(mmm, resolve_channel_dependent_effects(mmm))
+            is None
+        )
+
+    def test_a_roas_prior_written_as_a_potential_is_not_refused(self, funnel_mmm_data):
+        """A soft calibration prior on the saturation parameters is not a spend path.
+
+        The Potential reads the contribution and spend, and so the saturation
+        parameters, which keep their draws as their author means them to.
+        """
+        mmm = MMM(
+            channel_columns=["channel_1", "channel_2"],
+            date_column="date",
+            target_column="y",
+            adstock=GeometricAdstock(l_max=3),
+            saturation=LogisticSaturation(),
+        )
+        mmm.build_model(funnel_mmm_data["X_df"], funnel_mmm_data["y_series"])
+        model = mmm.model
+        with model:
+            roas = (
+                model["channel_contribution"].values.sum()
+                / model["channel_data"].values.sum()
+            )
+            pm.Potential("roas_prior", pm.logp(pm.Normal.dist(2.0, 0.5), roas))
+        assert model["saturation_beta"] in set(ancestors([model["roas_prior"]]))
+
+        assert refuse_blocked_spend_paths(mmm, effects=()) is None
+
 
 class TestSpendProbe:
     """What the probe establishes, and what happens when it cannot.
@@ -585,32 +648,6 @@ class TestSpendProbe:
         )
 
     # ---------- reach ----------
-
-    def test_a_causal_filter_is_measured_at_its_own_length(self):
-        """A node reaching past the model's adstock widens the window by the excess."""
-        probe = self._probe(
-            self._spend(), **{CHANNEL_CONTRIBUTION: causal_filter(self.l_max + 3)}
-        )
-
-        reach = probe.measure(
-            effects=(), l_max=self.l_max, trailing_lags=self.l_max - 1
-        )
-
-        assert not reach.requires_full_axis
-        # Reaching l_max + 3 dates is l_max + 2 lags, of which l_max is covered.
-        assert reach.effective_l_max == self.l_max + 2
-
-    def test_a_filter_inside_the_model_s_own_window_widens_nothing(self):
-        """The ordinary case has to cost nothing: the same window as before."""
-        probe = self._probe(
-            self._spend(), **{CHANNEL_CONTRIBUTION: causal_filter(self.l_max)}
-        )
-
-        reach = probe.measure(
-            effects=(), l_max=self.l_max, trailing_lags=self.l_max - 1
-        )
-
-        assert reach.effective_l_max == self.l_max
 
     @pytest.mark.parametrize(
         "length, max_lag, effective_l_max",
@@ -1701,6 +1738,167 @@ class TestProbeStatistics:
             for atol, passes in zip(candidates, reference, strict=True)
         )
 
+    @pytest.mark.parametrize("ulps_above", [0, 1])
+    def test_the_tolerance_is_decided_as_allclose_for_float64_nodes(self, ulps_above):
+        """Float64 nodes feeding a float32 predictor get numpy.allclose's answer.
+
+        The predictor's float32 ``eps`` times the float64 node's magnitude sets
+        the tolerance, a float32 value.  A residual exactly at it passes and
+        one float32 ulp above it refuses, in ``residual_within`` as in
+        ``allclose``.
+        """
+        magnitude = 1e4
+        atol = float(
+            COMPLETENESS_ACCUMULATION_SAFETY_FACTOR
+            * np.finfo(np.float32).eps
+            * magnitude
+        )
+        residual = np.float32(atol)
+        for _ in range(ulps_above):
+            residual = np.nextafter(residual, np.float32(np.inf))
+        n_dates = 3
+        baseline = {
+            CHANNEL_CONTRIBUTION: np.zeros((1, n_dates, 1), dtype="float64"),
+            LINEAR_PREDICTOR: np.zeros((1, n_dates), dtype="float32"),
+        }
+        baseline[CHANNEL_CONTRIBUTION][0, 0, 0] = magnitude
+        probed = {name: values.copy() for name, values in baseline.items()}
+        probed[CHANNEL_CONTRIBUTION][0, 1, 0] = residual
+        stats = ProbeStatistics.fold(
+            probed,
+            baseline,
+            accounted=(CHANNEL_CONTRIBUTION,),
+            non_date_dims=FakeEvaluator.non_date_dims,
+        )
+        accounted = (probed[CHANNEL_CONTRIBUTION] - baseline[CHANNEL_CONTRIBUTION]).sum(
+            axis=-1
+        )
+        expected = probed[LINEAR_PREDICTOR] - baseline[LINEAR_PREDICTOR]
+
+        # Exact: atol is built as completeness_tolerance builds it, in the same
+        # order and dtype.
+        assert stats.tolerance() == atol
+        within = ulps_above == 0
+        assert stats.residual_within(stats.tolerance()) is within
+        assert (
+            bool(np.allclose(accounted, expected, rtol=0.0, atol=stats.tolerance()))
+            is within
+        )
+
+    def test_a_float64_tolerance_is_rounded_by_allclose_to_a_float32_predictor(self):
+        """A caller's float64 tolerance gets allclose's float32 answer.
+
+        ``completeness_tolerance`` with a float64 dtype puts the tolerance a
+        quarter float32 ulp below the residual.  ``allclose`` rounds a Python
+        float ``atol`` to the float32 predictor and passes; a ``np.float64``
+        would not be rounded and would refuse.
+        """
+        residual = np.float32(0.1)
+        target = float(residual) - float(np.spacing(residual)) / 4
+        magnitude = target / (
+            COMPLETENESS_ACCUMULATION_SAFETY_FACTOR * np.finfo(np.float64).eps
+        )
+        atol = completeness_tolerance(scale=0.0, magnitude=magnitude, dtype="float64")
+
+        # The tolerance lies in the quarter ulp that rounds up to the residual.
+        assert atol < float(residual) <= float(np.float32(atol))
+        assert np.allclose(
+            np.array([float(residual)]),
+            np.zeros(1, dtype="float32"),
+            rtol=0.0,
+            atol=atol,
+        )
+
+    def test_a_float32_predictor_over_float64_nodes_gets_a_float32_floor(self):
+        """A float32 predictor rounds on float32's grid, whatever feeds it.
+
+        The float64 channel move is reproduced in full by the predictor, but
+        rounding the predictor near 1e6 to float32 leaves a residual of about
+        1e-2, far above the float64 floor of the nodes.
+        """
+        n_dates = 4
+        offset = 1e6
+        baseline = {CHANNEL_CONTRIBUTION: np.full((1, n_dates, 1), 1e4)}
+        probed = {CHANNEL_CONTRIBUTION: baseline[CHANNEL_CONTRIBUTION].copy()}
+        probed[CHANNEL_CONTRIBUTION][0, 1, 0] += 0.3
+        for values in (baseline, probed):
+            values[LINEAR_PREDICTOR] = (
+                values[CHANNEL_CONTRIBUTION].sum(-1) + offset
+            ).astype(np.float32)
+        stats = ProbeStatistics.fold(
+            probed,
+            baseline,
+            accounted=(CHANNEL_CONTRIBUTION,),
+            non_date_dims=FakeEvaluator.non_date_dims,
+        )
+
+        assert stats.max_residual > 1e-3
+        assert stats.accounting_gap() is None
+
+    def test_float64_terms_that_cancel_in_a_float32_predictor_get_a_float32_floor(
+        self,
+    ):
+        """Each float64 term is rounded to float32 at its own size, not at mu's.
+
+        Two channels near +1e6 and -1e6 cancel, so ``|mu|`` stays small, but
+        each term is cast to float32 before the sum and carries float32
+        rounding of 1e6.
+        """
+        n_dates = 4
+        baseline = {CHANNEL_CONTRIBUTION: np.zeros((1, n_dates, 2))}
+        baseline[CHANNEL_CONTRIBUTION][..., 0] = 1e6
+        baseline[CHANNEL_CONTRIBUTION][..., 1] = -1e6
+        probed = {CHANNEL_CONTRIBUTION: baseline[CHANNEL_CONTRIBUTION].copy()}
+        probed[CHANNEL_CONTRIBUTION][0, 1, 0] += 0.3
+        for values in (baseline, probed):
+            values[LINEAR_PREDICTOR] = (
+                values[CHANNEL_CONTRIBUTION].astype(np.float32).sum(-1)
+            )
+        stats = ProbeStatistics.fold(
+            probed,
+            baseline,
+            accounted=(CHANNEL_CONTRIBUTION,),
+            non_date_dims=FakeEvaluator.non_date_dims,
+        )
+
+        assert stats.max_residual > 1e-3
+        assert stats.accounting_gap() is None
+
+    @pytest.mark.parametrize(
+        "unattributed, complete",
+        [(0.0, True), (1.0, False)],
+        ids=["matched", "unattributed"],
+    )
+    def test_float32_nodes_summed_in_float32_under_a_float64_predictor_get_a_float32_floor(
+        self, unattributed, complete
+    ):
+        """Float32 terms summed before the upcast to a float64 mu round in float32.
+
+        float32 contributions plus a float64 term upcast mu to float64.  When
+        the channels are summed in float32 first, the sum carries float32
+        rounding of its size, far above mu's float64 floor.  The floor is
+        float32's at the nodes' own size, about 0.12, not at mu's, about 12: a
+        move of 1 in mu that the nodes do not carry is still refused.
+        """
+        n_dates = 4
+        baseline = {CHANNEL_CONTRIBUTION: np.full((1, n_dates, 3), 1e4, np.float32)}
+        probed = {CHANNEL_CONTRIBUTION: baseline[CHANNEL_CONTRIBUTION].copy()}
+        probed[CHANNEL_CONTRIBUTION][0, 1, 0] += np.float32(0.37)
+        for values in (baseline, probed):
+            values[LINEAR_PREDICTOR] = (
+                values[CHANNEL_CONTRIBUTION].sum(-1).astype(np.float64) + 1e6
+            )
+        probed[LINEAR_PREDICTOR][0, 1] += unattributed
+        stats = ProbeStatistics.fold(
+            probed,
+            baseline,
+            accounted=(CHANNEL_CONTRIBUTION,),
+            non_date_dims=FakeEvaluator.non_date_dims,
+        )
+
+        assert stats.max_residual > 1e-4
+        assert (stats.accounting_gap() is None) is complete
+
     @pytest.mark.parametrize("with_predictor", [True, False])
     def test_one_probe_evaluation_alive_at_a_time(self, with_predictor):
         """No array of an earlier probe is alive while the next one is evaluated.
@@ -1882,3 +2080,123 @@ class TestProbeStatistics:
             probe.assert_increment_is_complete(
                 effects=(), non_date_dims=evaluator.non_date_dims
             )
+
+
+HUB = "funnel_hub"
+
+
+def predictor_of(*nodes):
+    """A linear predictor that is the sum of *nodes*, each summed over its channels."""
+
+    def node(spend):
+        total = 0.0
+        for term in nodes:
+            value = term(spend)
+            total = total + (value.sum(axis=-1) if value.ndim == 3 else value)
+        return total
+
+    return node
+
+
+class TestMediatorNodes:
+    """Nodes the probe is asked to measure without counting them in the predictor.
+
+    A request that reports a mediator evaluates it next to the accounted terms.
+    The mediator is not a term of the linear predictor, so it stays out of the
+    completeness check, and its reach sizes the window like any other node's.
+    """
+
+    l_max = 3
+
+    def _probe(self, *, mediators=(HUB,)):
+        """A probe over a causal contribution, its predictor and a slower hub."""
+        contribution = causal_filter(self.l_max)
+        nodes = {
+            CHANNEL_CONTRIBUTION: contribution,
+            LINEAR_PREDICTOR: predictor_of(contribution),
+            HUB: single_channel_filter(self.l_max + 3, channel=0),
+        }
+        evaluator = FakeEvaluator(**nodes)
+        evaluator.non_date_dims = {**FakeEvaluator.non_date_dims, HUB: ()}
+        spend = TestSpendProbe._spend()
+        baseline = evaluator.evaluate_baseline(spend)
+        probe = SpendProbe(
+            evaluator=evaluator,
+            baseline=baseline,
+            baseline_array=spend,
+            counterfactual_spend_factor=0.0,
+            mediators=mediators,
+        )
+        return probe, evaluator
+
+    def test_a_mediator_stays_out_of_the_accounting(self):
+        """Summed into the accounted move, the hub would read as an unattributed path."""
+        probe, evaluator = self._probe()
+
+        compared = probe.assert_increment_is_complete(
+            effects=(), non_date_dims=evaluator.non_date_dims
+        )
+
+        assert compared
+
+    def test_a_node_that_is_not_named_as_a_mediator_is_accounted(self):
+        """The same graph without the declaration fails, which is what the check is for."""
+        probe, evaluator = self._probe(mediators=())
+        hub_as_effect = ChannelDependentEffect(
+            contribution_var=HUB,
+            label="hub",
+            declared_carryover_lags=None,
+            declared_evaluation_mode="auto",
+        )
+
+        with pytest.raises(NotImplementedError, match="Some path from spend"):
+            probe.assert_increment_is_complete(
+                effects=(hub_as_effect,), non_date_dims=evaluator.non_date_dims
+            )
+
+    def test_a_mediator_that_outlives_the_contribution_widens_the_window(self):
+        """Its movement is summed on the same window, so the window has to hold it."""
+        probe, _ = self._probe()
+
+        reach = probe.measure(
+            effects=(), l_max=self.l_max, trailing_lags=self.l_max - 1
+        )
+
+        # Six dates are five lags, three of which the model's own window carries.
+        assert reach.measured[HUB].max_lag == self.l_max + 2
+        assert reach.max_lag == self.l_max + 2
+        assert reach.effective_l_max == self.l_max + 2
+        assert reach.measured[CHANNEL_CONTRIBUTION].max_lag == self.l_max - 1
+
+
+class TestCompletenessReport:
+    """The tolerance the completeness check shares with the requests' own rows."""
+
+    @pytest.mark.parametrize(
+        "predictor_move, gap",
+        [
+            pytest.param(2.0, None, id="the terms account for the whole move"),
+            pytest.param(3.0, 1.0 / 3.0, id="a third of the move is unaccounted"),
+            pytest.param(0.0, 1.0, id="the terms move and the predictor does not"),
+        ],
+    )
+    def test_the_gap_is_a_share_of_the_larger_move(self, predictor_move, gap):
+        """One tolerance, for the probe and for a request's own rows."""
+        stats = ProbeStatistics(accounted=(CHANNEL_CONTRIBUTION,))
+        stats.update(
+            {
+                CHANNEL_CONTRIBUTION: np.ones((2, 4, 2)),
+                LINEAR_PREDICTOR: np.full((2, 4), predictor_move),
+            },
+            {
+                CHANNEL_CONTRIBUTION: np.zeros((2, 4, 2)),
+                LINEAR_PREDICTOR: np.zeros((2, 4)),
+            },
+            non_date_dims={CHANNEL_CONTRIBUTION: ("channel",), LINEAR_PREDICTOR: ()},
+        )
+
+        assert stats.accounting_gap() == (None if gap is None else pytest.approx(gap))
+
+    def test_statistics_with_nothing_folded_report_no_gap(self):
+        """Nothing was compared, so nothing can be missing."""
+        assert ProbeStatistics().accounting_gap() is None

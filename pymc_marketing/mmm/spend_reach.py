@@ -79,6 +79,8 @@ from pymc_marketing.names.mmm import Dim, Var
 from pymc_marketing.pytensor_utils import blocked_between
 
 if TYPE_CHECKING:
+    from numpy.typing import DTypeLike
+
     from pymc_marketing.mmm.mmm import MMM
 
 _PKG_PREFIX = str(Path(__file__).resolve().parent.parent)
@@ -151,12 +153,18 @@ class ChannelDependentEffect:
         ``None`` to have it measured.
     declared_evaluation_mode : {"auto", "window", "full"}
         The spec's ``evaluation_mode``.
+    spec : object, optional
+        The spec the effect returned, as returned.  Carried for the requests
+        that read an effect's role and mediator nodes
+        (:mod:`~pymc_marketing.mmm.mediation`), which validate it again before
+        they do.  A total reads neither.
     """
 
     contribution_var: str
     label: str
     declared_carryover_lags: int | None
     declared_evaluation_mode: Literal["auto", "window", "full"]
+    spec: object | None = None
 
 
 def resolve_channel_dependent_effects(
@@ -173,7 +181,10 @@ def resolve_channel_dependent_effects(
 
     Effects that do not depend on ``channel_data`` -- a linear trend, an event
     window, seasonality -- are part of the baseline.  They cancel in the
-    difference and are skipped without consulting their spec.
+    difference and are skipped here without consulting their spec.  A request
+    that reads roles or mediator nodes consults it anyway, through
+    :func:`~pymc_marketing.mmm.mediation.resolve_mediators`, because such an
+    effect may declare a node spend drives.
 
     An effect whose contribution cannot be located at all is *not* an error here.
     Duck-typed effects are a documented pattern (see the module docstring of
@@ -272,6 +283,7 @@ def resolve_channel_dependent_effects(
                 label=label,
                 declared_carryover_lags=spec.additional_carryover_lags,
                 declared_evaluation_mode=spec.evaluation_mode,
+                spec=spec,
             )
         )
 
@@ -384,7 +396,10 @@ def refuse_blocked_spend_paths(
         "Normal(f(spend), sigma), write the node as a Deterministic of spend "
         "plus a noise term that does not depend on spend, and list a "
         "date-indexed noise term in the effect's 'frozen_deterministics' so "
-        "that it is cut to each evaluation window.  For a quantity meant to "
+        "that it is cut to each evaluation window.  Moving the tie into a "
+        "pm.Potential removes this error but not the problem: a Potential is "
+        "not a spend path, so the increment would still leave the mediated "
+        "effect out.  For a quantity meant to "
         "stay fixed while spend moves, such as a prior scale or a normalizer "
         "computed from the channel data, compute it outside the graph and "
         "pass the value in."
@@ -542,6 +557,46 @@ class TemporalReach:
             max_lag=max((reach.max_lag for reach in reaches), default=0),
         )
 
+    @staticmethod
+    def longest_bounded_lag(reaches: Iterable[TemporalReach], *, floor: int) -> int:
+        """Return the last lag at which spend moves a node the probe bounded.
+
+        A node whose reach needs the full axis is left out, because its last
+        moved lag is not carryover known to land there.  One still moving at
+        the last date only shows that the axis ended first.  One that reduces
+        over ``date`` moves dates that carryover does not reach: dividing spend
+        by its date-mean moves every date that carries spend.  One that moves a
+        date before the perturbed one through a ``Before`` or ``Overlap``
+        kernel, such as an effect whose term reads ``channel_contribution``, is
+        left out as well, even though its forward lag is carryover: the probe
+        keeps one flag for both kinds of backward move.
+        ``channel_contribution`` itself loses nothing there, since its forward
+        lag is the kernel's trailing lags, which *floor* is.
+
+        When no node needs the full axis this is the horizon
+        :meth:`SpendProbe.measure` reports as :attr:`SpendReach.max_lag`.
+        Otherwise it is a lower bound on how far carryover lands.
+
+        Parameters
+        ----------
+        reaches : iterable of TemporalReach
+            The per-node reaches.
+        floor : int
+            The least lag returned: the adstock kernel's own trailing lags.
+
+        Returns
+        -------
+        int
+            The number of lags.
+        """
+        return max(
+            floor,
+            max(
+                (reach.max_lag for reach in reaches if not reach.requires_full_axis),
+                default=0,
+            ),
+        )
+
 
 @dataclass(frozen=True)
 class SpendReach:
@@ -583,12 +638,22 @@ class SpendReach:
         ``requires_full_axis``: no window bounds the reach, so there is no
         longest lag to report.  Any other combination raises ``ValueError``, so
         a windowed reach always carries a horizon.
+    uncut_date_paths : tuple of str, default=()
+        Posterior variables with a ``date`` dimension that the evaluator does not
+        cut to windows and whose ``date`` axis meets a windowed one in a term
+        the request reads on each window (the linear predictor only for a path
+        request); see
+        :meth:`~pymc_marketing.mmm.counterfactual.CounterfactualEvaluator.uncut_date_paths`.
+        When there are any, every period is evaluated on the full date axis,
+        where they line up with the dates they were fitted on.  The reach and
+        ``max_lag`` stay as measured: the probe evaluates on the full axis.
     """
 
     effective_l_max: int
     requires_full_axis: bool
     measured: Mapping[str, TemporalReach] = field(default_factory=dict)
     max_lag: int | None = None
+    uncut_date_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Reject a windowed reach without a horizon, and the reverse.
@@ -609,6 +674,91 @@ class SpendReach:
                 f"is set; got requires_full_axis={self.requires_full_axis} with "
                 f"max_lag={self.max_lag}."
             )
+
+
+def unattributed_path_error(
+    accounted: Sequence[str], gap: float
+) -> NotImplementedError:
+    """Build the refusal for accounted nodes that do not reproduce the predictor's move.
+
+    Parameters
+    ----------
+    accounted : sequence of str
+        The nodes the increment is assembled from.
+    gap : float
+        What :meth:`ProbeStatistics.accounting_gap` returned.
+
+    Returns
+    -------
+    NotImplementedError
+        The error to raise.
+    """
+    return NotImplementedError(
+        "Perturbing channel spend moved the linear predictor by more than "
+        f"the variables incrementality is evaluating "
+        f"({', '.join(accounted)}) "
+        f"account for -- by {gap:.1%} of the largest move either side "
+        "makes.  Some path from spend to the response is unattributed, so "
+        "the increment would report part of it as the whole.  Every "
+        "mu_effect that spend reaches has to register the term it adds to "
+        "the linear predictor as a Deterministic, return that name from "
+        "'contribution_var_name', and opt in through 'incrementality_spec'."
+    )
+
+
+def completeness_tolerance(
+    *, scale: float, magnitude: float, dtype: DTypeLike
+) -> float:
+    """Return the absolute tolerance of the completeness check.
+
+    The one tolerance for every comparison of a move against what accounts for
+    it: the accounted terms against the linear predictor
+    (:meth:`ProbeStatistics.accounting_gap`), and a node on a window against
+    the same node on the full date axis.
+
+    A move is a difference of two full-magnitude evaluations, so its rounding
+    floor is ``eps * |node|``, not ``eps * |move|``: two sums of the same terms
+    assembled through different chains of operations (adstock, saturation, one
+    reduction per ``mu_effect``) round independently, and nothing keeps their
+    errors from surviving the subtraction.  A tolerance proportional only to
+    *scale* cannot absorb that, and under float32 (``eps`` around 1.2e-7, a
+    supported pytensor config) it does not have to be small before the
+    accumulated rounding exceeds it.  The dtype is the one the compared arrays
+    carry, so a float64 model is not loosened by a float32-sized floor; when
+    they carry several, :meth:`ProbeStatistics.tolerance` combines a floor per
+    dtype with one from the predictor's dtype over every compared node.
+
+    The tradeoff cannot be avoided: under float32 a real discrepancy smaller
+    than roughly ``COMPLETENESS_ACCUMULATION_SAFETY_FACTOR * eps * |node| /
+    |move|`` of the move passes undetected.  Under float64 that floor is on the
+    order of 1e-11 relative and never binds in practice.
+
+    Parameters
+    ----------
+    scale : float
+        The largest move compared.
+    magnitude : float
+        The largest absolute value of any compared node, on either side.
+    dtype : dtype
+        The dtype of the compared arrays.  A dtype that is not inexact is
+        taken as float64.
+
+    Returns
+    -------
+    float
+        ``max(COMPLETENESS_TOLERANCE * scale, safety * eps * magnitude)``, as a
+        Python float: :func:`numpy.allclose` rounds it to the dtype of its
+        second argument, the predictor, as
+        :meth:`ProbeStatistics.residual_within` does, and would not round a
+        ``np.float64`` to a float32 predictor.
+    """
+    eps = np.finfo(dtype if np.issubdtype(dtype, np.inexact) else np.float64).eps
+    return float(
+        max(
+            SpendProbe.COMPLETENESS_TOLERANCE * scale,
+            COMPLETENESS_ACCUMULATION_SAFETY_FACTOR * eps * magnitude,
+        )
+    )
 
 
 def _sample_runs(n_samples: int, per_sample: int) -> list[slice]:
@@ -650,7 +800,11 @@ class ProbeStatistics:
         folded for the completeness check then.
     per_date_move : dict
         Per node, the largest ``|probed - baseline|`` over samples and every
-        non-date dimension, one value per date.
+        non-date dimension, one value per date.  Empty unless
+        ``measures_reach``.
+    measures_reach : bool
+        Whether :attr:`per_date_move` is folded.  Only the probe reads a
+        reach; a request that checks its own rows reads the accounting alone.
     max_expected : float
         Largest move of the linear predictor.
     max_accounted : float
@@ -663,20 +817,44 @@ class ProbeStatistics:
         move's, made inexact.  ``None`` until a slice with a predictor is
         folded.
     node_magnitude : float
-        Largest ``|value|`` of any compared node, baseline or probed.
+        Largest ``|value|`` of any compared node, baseline or probed.  Sets
+        the rounding floor of the predictor's dtype.
     dtype : np.dtype or None
-        The result type of the compared arrays, which sets the rounding floor.
+        The result type of the compared arrays.  Kept for compatibility: the
+        tolerance does not read it, and takes its floor per dtype instead; see
+        :meth:`tolerance`.
+    magnitude_by_dtype : dict
+        Per dtype, the largest ``|value|`` of any compared node of that dtype,
+        baseline or probed.  Each dtype sets its own rounding floor: a float32
+        predictor rounds on float32's grid even when float64 nodes feed it.
+
+    Notes
+    -----
+    The rounding floor uses the magnitudes of ``mu`` and the accounted nodes.
+    A large intercept and an opposing control contribution can cancel inside
+    ``mu``, leaving a small predictor value. In float32, adding a channel
+    contribution to the intercept can round away part of the increment before
+    the control cancels the intercept. The completeness check can then report
+    an unattributed path even when the channel accounts for the full increment.
+
+    To investigate, inspect the individual intercept and control contributions
+    at the affected draws and dates. If they are large and opposite in sign,
+    recompute the baseline and probed predictors in float64 with the same
+    inputs. A smaller residual supports rounding as the cause.
     """
 
     FOLD_ELEMENTS: ClassVar[int] = 4_000_000
     """Elements one slice of the largest node may hold while it is folded.
 
-    Smaller than :attr:`CounterfactualEvaluator.MAX_BATCH_ELEMENTS`, which sizes
-    a compiled call's output: here the evaluation already exists, and the slice
-    only bounds the temporaries the fold builds from it.
+    Also sizes the slices :meth:`SpendProbe.mixes_channels` folds its probes
+    over.  Smaller than
+    :attr:`~pymc_marketing.mmm.counterfactual.CounterfactualEvaluator.MAX_BATCH_ELEMENTS`,
+    which sizes a compiled call's output: here the evaluation already exists,
+    and the slice only bounds the temporaries the fold builds from it.
     """
 
     accounted: tuple[str, ...] = ()
+    measures_reach: bool = True
     per_date_move: dict[str, np.ndarray] = field(default_factory=dict)
     max_expected: float = 0.0
     max_accounted: float = 0.0
@@ -684,6 +862,7 @@ class ProbeStatistics:
     expected_dtype: np.dtype | None = None
     node_magnitude: float = 0.0
     dtype: np.dtype | None = None
+    magnitude_by_dtype: dict[np.dtype, float] = field(default_factory=dict)
 
     @classmethod
     def fold(
@@ -693,6 +872,7 @@ class ProbeStatistics:
         *,
         accounted: Sequence[str],
         non_date_dims: Mapping[str, tuple[str, ...]],
+        measures_reach: bool = True,
     ) -> ProbeStatistics:
         """Fold one probe evaluation over slices of its samples.
 
@@ -707,13 +887,15 @@ class ProbeStatistics:
         non_date_dims : mapping
             Per node, its dimensions after ``sample`` and ``date``.  Read only
             for the compared nodes.
+        measures_reach : bool, default=True
+            Whether to fold each node's per-date move as well.
 
         Returns
         -------
         ProbeStatistics
             The statistics of the whole evaluation.
         """
-        stats = cls(accounted=tuple(accounted))
+        stats = cls(accounted=tuple(accounted), measures_reach=measures_reach)
         n_samples = next(iter(probed.values())).shape[0]
         per_sample = max(int(np.prod(array.shape[1:])) for array in probed.values())
         for samples in _sample_runs(n_samples, per_sample):
@@ -748,7 +930,8 @@ class ProbeStatistics:
             if name != Var.MU or self.accounted
         }
         # The reach is measured on the accounted nodes, never on the predictor.
-        for name, values in moved.items():
+        reached = moved.items() if self.measures_reach else []
+        for name, values in reached:
             if name == Var.MU:
                 continue
             per_date = (
@@ -766,12 +949,12 @@ class ProbeStatistics:
 
         def as_array(name: str) -> xr.DataArray:
             return xr.DataArray(
-                moved[name], dims=("sample", "date", *non_date_dims[name])
+                moved[name], dims=("sample", Dim.DATE, *non_date_dims[name])
             )
 
         # channel_contribution carries a channel dimension the predictor does
         # not: it enters mu summed over channels.
-        accounted = as_array(Var.CHANNEL_CONTRIBUTION).sum("channel")
+        accounted = as_array(Var.CHANNEL_CONTRIBUTION).sum(Dim.CHANNEL)
         for name in self.accounted[1:]:
             accounted = accounted + as_array(name)
         expected = as_array(Var.MU)
@@ -806,18 +989,26 @@ class ProbeStatistics:
             for name in (Var.MU, *self.accounted)
             for array in (baseline[name], probed[name])
         ]
+        magnitudes = [(array.dtype, float(np.abs(array).max())) for array in compared]
         self.node_magnitude = max(
-            self.node_magnitude, *(float(np.abs(array).max()) for array in compared)
+            self.node_magnitude, *(magnitude for _, magnitude in magnitudes)
         )
         self.dtype = np.result_type(*compared)
+        for dtype, magnitude in magnitudes:
+            self.magnitude_by_dtype[dtype] = max(
+                self.magnitude_by_dtype.get(dtype, 0.0), magnitude
+            )
 
     def residual_within(self, atol: float) -> bool:
         """Whether the largest residual is within *atol*, as :func:`numpy.allclose` decides it.
 
         ``np.allclose(accounted, expected, rtol=0.0, atol=atol)`` compares each
-        ``|accounted - expected|`` against ``atol`` cast to the predictor's dtype,
-        so *atol* is rounded to that dtype first.  Both sides are then exact in
-        float64, so comparing them there decides it the same way.
+        ``|accounted - expected|`` against *atol* rounded to the predictor's
+        dtype when *atol* is a Python float or int, or a NumPy floating scalar
+        no wider than that dtype.  Both sides are then exact in float64, so
+        comparing them there decides it the same way.  A ``np.float64`` *atol*
+        against a float32 predictor is not rounded, which is why
+        :meth:`tolerance` returns a Python float.
 
         Parameters
         ----------
@@ -832,6 +1023,60 @@ class ProbeStatistics:
         if self.expected_dtype is None:
             return True
         return self.max_residual <= float(self.expected_dtype.type(atol))
+
+    def tolerance(self) -> float:
+        """Return the absolute tolerance the folded moves are judged by.
+
+        See :func:`completeness_tolerance`.  The scale is whichever side moved
+        more, so that a predictor which did not move cannot excuse accounted
+        nodes that did: taking the predictor's scale alone would pass a
+        misattribution vacuously.  The magnitude is the largest baseline or
+        probed value of every node the identity compares, which is where
+        cancellation inside the accounted sum sets the true floor when large
+        terms offset; the predictor alone would understate it.  Each dtype
+        gives a floor from its own ``eps`` and its own nodes' magnitude, and
+        the predictor's dtype gives one from every node's magnitude: every
+        term reaches the predictor in its dtype, so a float32 predictor rounds
+        each float64 term on float32's grid at that term's size.  The largest
+        floor wins.
+
+        Returns
+        -------
+        float
+            The tolerance, or ``0.0`` when nothing was folded to compare.
+        """
+        scale = max(self.max_expected, self.max_accounted)
+        floors = list(self.magnitude_by_dtype.items())
+        if self.expected_dtype is not None:
+            floors.append((self.expected_dtype, self.node_magnitude))
+        return max(
+            (
+                completeness_tolerance(scale=scale, magnitude=magnitude, dtype=dtype)
+                for dtype, magnitude in floors
+            ),
+            default=0.0,
+        )
+
+    def accounting_gap(self) -> float | None:
+        """Return how far the accounted move falls from the predictor's, if at all.
+
+        The one tolerance of the completeness check, shared by the probe
+        (:meth:`SpendProbe.assert_increment_is_complete`) and by the requests
+        that check their own rows; see :meth:`tolerance`.
+
+        Returns
+        -------
+        float or None
+            ``None`` when the accounted nodes reproduce the predictor's move, or
+            when nothing was folded to compare.  Otherwise the largest residual
+            as a share of the largest move either side makes.
+        """
+        if self.expected_dtype is None or self.dtype is None:
+            return None
+        scale = max(self.max_expected, self.max_accounted)
+        if scale == 0.0 or self.residual_within(self.tolerance()):
+            return None
+        return self.max_residual / scale
 
 
 class SpendProbe:
@@ -867,6 +1112,11 @@ class SpendProbe:
         The factor the caller will apply, so the measurement is taken where the
         analysis will be run.  A factor of exactly ``1.0`` perturbs nothing, so
         the probe falls back to zeroing the date out.
+    mediators : sequence of str, default ()
+        Nodes of *baseline* that are measured and not accounted: mediator
+        nodes a request reports next to the increment.  They are no term of
+        the linear predictor, so the completeness check leaves them out, and
+        their reach sizes the window like any other node's.
 
     Attributes
     ----------
@@ -915,6 +1165,7 @@ class SpendProbe:
         baseline: dict[str, np.ndarray],
         baseline_array: np.ndarray,
         counterfactual_spend_factor: float,
+        mediators: Sequence[str] = (),
     ) -> None:
         self.baseline = baseline
         for name, array in baseline.items():
@@ -927,10 +1178,11 @@ class SpendProbe:
         self._baseline_array = baseline_array
         self._counterfactual_spend_factor = counterfactual_spend_factor
         self._mixes_channels: bool | None = None
+        self._mediators = tuple(mediators)
         self.probe_indices = self._select_probe_indices(baseline_array)
-        # The completeness check sums every node but the predictor against it,
-        # which is what the caller evaluated the probe for:
-        # assert_increment_is_complete refuses any other set of effects.
+        # The completeness check sums every node but the predictor and the
+        # mediators against it, which is what the caller evaluated the probe
+        # for: assert_increment_is_complete refuses any other set of effects.
         self._accounted: tuple[str, ...] = ()
         if Var.MU in baseline:
             self._accounted = (
@@ -938,7 +1190,7 @@ class SpendProbe:
                 *(
                     name
                     for name in baseline
-                    if name not in (Var.CHANNEL_CONTRIBUTION, Var.MU)
+                    if name not in (Var.CHANNEL_CONTRIBUTION, Var.MU, *self._mediators)
                 ),
             )
         # One probe evaluation alive at a time, and none once its statistics
@@ -1265,6 +1517,8 @@ class SpendProbe:
         effects: Sequence[ChannelDependentEffect],
         l_max: int,
         trailing_lags: int,
+        accounting_needs_probe: bool = True,
+        mediators_need_full_axis: bool = False,
     ) -> SpendReach:
         r"""Measure how far in time a change in spend moves the evaluated nodes.
 
@@ -1304,6 +1558,18 @@ class SpendProbe:
             :func:`~pymc_marketing.mmm.incrementality.kernel_trailing_lags`.
             Passed in rather than derived here, so this module needs nothing
             about convolution modes.
+        accounting_needs_probe : bool, default=True
+            Whether the completeness of an increment the request returns rests
+            on the probe.  It does not for a request that checks its own rows,
+            as one for the direct or the mediated path does, nor for one that
+            returns no increment, nor for a model without ``mu_effects``, where
+            spend reaches the predictor through ``channel_contribution`` alone.
+            Only decides what the warning says when no probe could be placed.
+        mediators_need_full_axis : bool, default=False
+            Whether an effect that declares a mediator node the request reads
+            asks for ``evaluation_mode="full"``.  Honoured like the declaration
+            of a channel-dependent effect, also when the declaring effect's own
+            term does not read spend and so is not among *effects*.
 
         Returns
         -------
@@ -1314,15 +1580,19 @@ class SpendProbe:
             # No date could be perturbed, so nothing about the window was
             # established.  Fall back to the only mode that is correct without a
             # measurement rather than trusting an unmeasured one.
+            unverified = (
+                "  With no probe, the completeness of the increment -- "
+                "that the evaluated nodes account for the whole move in the "
+                "linear predictor -- also goes unverified."
+                if accounting_needs_probe
+                else ""
+            )
             warnings.warn(
                 "Some channel's spend carries no non-zero date after the first or "
                 "before the last, so the reach of a spend counterfactual could "
                 "not be measured.  "
                 "Every period will be evaluated on the full date axis, which is "
-                "correct but slower than a window.  With no probe, the "
-                "completeness of the increment -- that the evaluated nodes "
-                "account for the whole move in the linear predictor -- also "
-                "goes unverified.",
+                "correct but slower than a window." + unverified,
                 UserWarning,
                 skip_file_prefixes=(_PKG_PREFIX,),
             )
@@ -1350,30 +1620,34 @@ class SpendProbe:
             for name in (
                 Var.CHANNEL_CONTRIBUTION,
                 *(effect.contribution_var for effect in effects),
+                *self._mediators,
             )
         }
+        # A mediator's movement is summed on the same window as the increment,
+        # so the window has to hold its reach too.
         combined = TemporalReach.widest(
             [
                 measured[Var.CHANNEL_CONTRIBUTION],
                 *self._reconcile_declarations(effects, measured),
+                *(measured[name] for name in self._mediators),
             ]
         )
         # The longest lag spend was measured to move anything at, floored at the
-        # kernel's own trailing lags, the same lags full-axis evaluation uses as
-        # its lower bound.  Read off the measurements, not the window: the
-        # window keeps one date of slack past a plain kernel and honours wider
-        # declarations, neither of which is carryover that lands.
+        # kernel's own trailing lags: the same rule the split's unobserved tail
+        # follows under full-axis evaluation.  Read off the measurements, not
+        # the window: the window keeps one date of slack past a plain kernel and
+        # honours wider declarations, neither of which is carryover that lands.
+        requires_full_axis = combined.requires_full_axis or mediators_need_full_axis
         max_lag = (
             None
-            if combined.requires_full_axis
-            else max(
-                trailing_lags,
-                max(reach.max_lag for reach in measured.values()),
+            if requires_full_axis
+            else TemporalReach.longest_bounded_lag(
+                measured.values(), floor=trailing_lags
             )
         )
         return SpendReach(
             effective_l_max=l_max + combined.additional_carryover_lags,
-            requires_full_axis=combined.requires_full_axis,
+            requires_full_axis=requires_full_axis,
             measured=measured,
             max_lag=max_lag,
         )
@@ -1613,7 +1887,7 @@ class SpendProbe:
             return True
 
         # `+ 2` for the sample and date axes the evaluations carry in front.
-        channel_axis = non_date_dims[Var.CHANNEL_CONTRIBUTION].index("channel") + 2
+        channel_axis = non_date_dims[Var.CHANNEL_CONTRIBUTION].index(Dim.CHANNEL) + 2
         baseline = self.baseline[Var.CHANNEL_CONTRIBUTION]
         for channel, probe_index in placements.items():
             probed = self._evaluator.evaluate_baseline(
@@ -1659,7 +1933,7 @@ class SpendProbe:
         *,
         effects: Sequence[ChannelDependentEffect],
         non_date_dims: Mapping[str, tuple[str, ...]],
-    ) -> None:
+    ) -> bool:
         r"""Check the evaluated nodes account for the whole move in the predictor.
 
         Everything downstream rests on one identity:
@@ -1686,12 +1960,22 @@ class SpendProbe:
         Parameters
         ----------
         effects : sequence of ChannelDependentEffect
-            The effects being evaluated alongside ``channel_contribution``.
+            The effects being evaluated alongside ``channel_contribution``,
+            whose ``contribution_var`` names are the nodes of the baseline
+            other than ``channel_contribution``, the predictor and the
+            mediators, in the baseline's order.
         non_date_dims : mapping
             Per node, the dimensions its evaluation carries after ``sample`` and
             ``date``.  The terms are added by name: an effect may legitimately
             drop a dimension the predictor has, and a panel model's predictor
             need not order the ones it keeps the way spend does.
+
+        Returns
+        -------
+        bool
+            Whether anything was compared.  ``False`` when no date could be
+            probed, or when the baseline carries no linear predictor: the
+            increment is then computed on an assumption nobody checked.
 
         Raises
         ------
@@ -1699,11 +1983,11 @@ class SpendProbe:
             If the accounted nodes do not reproduce the predictor's move.
         ValueError
             If *effects* or *non_date_dims* differ from what the probe was folded
-            for: every node of the baseline but the predictor, with the
-            evaluator's dimensions.
+            for: every node of the baseline but the predictor and the
+            mediators, with the evaluator's dimensions.
         """
         if not self.probes or not self._accounted:
-            return
+            return False
 
         accounted_names = (
             Var.CHANNEL_CONTRIBUTION,
@@ -1724,53 +2008,7 @@ class SpendProbe:
         # Every probe has to satisfy the identity: an unattributed path from one
         # channel is visible only under a probe at a date that channel spends.
         for stats in self.probes.values():
-            # Scaled by whichever side moved more, so that a predictor which did
-            # not move cannot excuse accounted nodes that did.  Taking the
-            # predictor's scale alone would pass a misattribution vacuously.
-            scale = max(stats.max_expected, stats.max_accounted)
-
-            # The predictor's move and the accounted move are each a difference
-            # of two full-magnitude evaluations, so their rounding floor is
-            # eps * |node|, not eps * |move|: two sums of the same terms
-            # assembled through different chains of operations (adstock,
-            # saturation, one reduction per mu_effect) round independently, and
-            # nothing keeps their errors from surviving the subtraction.  A
-            # tolerance proportional only to `scale` -- the size of the move --
-            # cannot absorb that, and under float32 (eps around 1.2e-7, a
-            # supported pytensor config) it does not have to be small before
-            # the accumulated rounding exceeds it.  So the floor also accounts
-            # for the magnitude of the nodes themselves: the largest baseline
-            # or probed value among every node the identity compares, which is
-            # where cancellation inside the accounted sum sets the true floor
-            # when large terms offset -- the predictor alone would understate
-            # it.
-            node_magnitude = stats.node_magnitude
-            # The dtype actually produced by the compared arrays, not an
-            # assumption: nothing here gates on the model's floatX, and a
-            # float64 model must not be loosened by a float32-sized floor.
-            eps = np.finfo(stats.dtype).eps
-            # Unavoidable tradeoff: under float32 a real unattributed path
-            # smaller than roughly
-            # COMPLETENESS_ACCUMULATION_SAFETY_FACTOR * eps * |node| / |move|
-            # of the move now passes undetected.  Under float64 the floor is
-            # on the order of 1e-11 relative and never binds in practice, so
-            # float64 behaviour is unchanged.
-            atol = max(
-                self.COMPLETENESS_TOLERANCE * scale,
-                COMPLETENESS_ACCUMULATION_SAFETY_FACTOR * eps * node_magnitude,
-            )
-            if scale == 0.0 or stats.residual_within(atol):
-                continue
-
-            largest = stats.max_residual / scale
-            raise NotImplementedError(
-                "Perturbing channel spend moved the linear predictor by more than "
-                f"the variables incrementality is evaluating "
-                f"({', '.join(accounted_names)}) "
-                f"account for -- by {largest:.1%} of the largest move either side "
-                "makes.  Some path from spend to the response is unattributed, so "
-                "the increment would report part of it as the whole.  Every "
-                "mu_effect that spend reaches has to register the term it adds to "
-                "the linear predictor as a Deterministic, return that name from "
-                "'contribution_var_name', and opt in through 'incrementality_spec'."
-            )
+            gap = stats.accounting_gap()
+            if gap is not None:
+                raise unattributed_path_error(accounted_names, gap)
+        return True

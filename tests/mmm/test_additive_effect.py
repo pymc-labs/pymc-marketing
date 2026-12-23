@@ -18,6 +18,7 @@ import pymc.dims as pmd
 import pytensor.tensor as pt
 import pytest
 import xarray as xr
+from pydantic import ValidationError
 from pymc_extras.prior import Prior
 from pytensor.graph.traversal import ancestors
 
@@ -25,12 +26,19 @@ from pymc_marketing.mmm.additive_effect import (
     ControlMuEffect,
     DataVarMuEffect,
     FourierEffect,
+    IncrementalitySpec,
     LinearTrendEffect,
     MediaMuEffect,
+    MediatorSpec,
 )
 from pymc_marketing.mmm.components.adstock import GeometricAdstock
 from pymc_marketing.mmm.components.saturation import LogisticSaturation
-from pymc_marketing.mmm.fourier import MonthlyFourier, WeeklyFourier, YearlyFourier
+from pymc_marketing.mmm.fourier import (
+    MonthlyFourier,
+    WeeklyFourier,
+    WindowedYearlyFourier,
+    YearlyFourier,
+)
 from pymc_marketing.mmm.linear_trend import LinearTrend
 from pymc_marketing.mmm.media_transformation import MediaTransformation
 from pymc_marketing.serialization import DeserializationContext, serialization
@@ -223,6 +231,61 @@ def test_fourier_components_sum_to_contribution(
 
     # Align dims just in case ordering differs (should not) and compare
     xr.testing.assert_allclose(summed, contribution)
+
+
+def test_windowed_fourier_effect_inside_outside_window(
+    create_mock_mmm,
+    create_fourier_model,
+    new_dates,
+) -> None:
+    """A windowed fourier effect is active inside its window and ~0 outside."""
+    rng = np.random.default_rng(0)
+    fourier = WindowedYearlyFourier(
+        n_order=3,
+        start_date="11-01",
+        end_date="02-28",
+        window_sigma=3.0,
+    )
+    effect = FourierEffect(fourier=fourier)
+
+    mmm = create_mock_mmm(dims=(), model=create_fourier_model(coords={}))
+
+    with mmm.model:
+        effect.create_data(mmm)
+        effect.create_effect(mmm)
+
+    assert set(mmm.model.named_vars) == {
+        "fourier_day",
+        "fourier_beta",
+        "fourier_components",
+        "fourier_contribution",
+    }
+
+    with mmm.model:
+        idata = pm.sample_prior_predictive(draws=50, random_seed=rng)
+
+    components = idata.prior["fourier_components"]
+    contribution = idata.prior["fourier_contribution"]
+    xr.testing.assert_allclose(components.sum(dim="fourier"), contribution)
+
+    months = pd.DatetimeIndex(contribution.date.values).month.to_numpy()
+    values = np.abs(contribution.transpose("chain", "draw", "date").values)
+    inside = values[:, :, np.isin(months, [11, 12, 1, 2])].mean()
+    outside = values[:, :, np.isin(months, [6, 7, 8])].mean()
+    assert inside > 0
+    assert outside < 1e-3 * inside
+
+    with mmm.model:
+        set_new_model_dates(new_dates)
+        effect.set_data(mmm, mmm.model, None)
+        predictions = pm.sample_posterior_predictive(
+            idata.prior,
+            var_names=["fourier_contribution"],
+            random_seed=rng,
+        ).posterior_predictive["fourier_contribution"]
+
+    np.testing.assert_allclose(predictions.notnull().mean().item(), 1.0)
+    pd.testing.assert_index_equal(predictions.date.to_index(), new_dates)
 
 
 @pytest.fixture(scope="function")
@@ -1311,3 +1374,90 @@ class TestControlMuEffect:
         assert restored.data_vars == ["ctrl_national"]
         assert restored.prefix == "test_ctrl"
         assert restored == original
+
+
+class TestMediatorSpec:
+    """What a declared node may be called, and what its reporting fields need."""
+
+    @pytest.mark.parametrize("name", ["mediated", "complete", "date"])
+    def test_a_name_a_result_already_uses_is_refused(self, name):
+        """A mediator's name becomes a variable of a ``Dataset`` next to these."""
+        with pytest.raises(ValidationError, match="reserved"):
+            MediatorSpec(name=name, variable="funnel_hub")
+
+    @pytest.mark.parametrize("name", ["lf spend", "2nd_hub"])
+    def test_a_name_that_is_not_an_identifier_is_refused(self, name):
+        """The name is what a user types after ``result.``."""
+        with pytest.raises(ValidationError, match="name"):
+            MediatorSpec(name=name, variable="funnel_hub")
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            pytest.param({"is_spend": True}, id="spend without a currency"),
+            pytest.param({"scale": 2.5}, id="rescaled without units"),
+        ],
+    )
+    def test_a_reported_quantity_names_its_units(self, fields):
+        """Money and a rescaled movement both say what they are counted in."""
+        with pytest.raises(ValidationError, match="units"):
+            MediatorSpec(name="lf_spend", variable="funnel_spend", **fields)
+
+    @pytest.mark.parametrize("scale", [0.0, float("inf"), True])
+    def test_a_scale_is_a_positive_finite_number(self, scale):
+        """A scale multiplies a movement, so zero, ``inf`` and a flag are mistakes."""
+        with pytest.raises(ValidationError, match="scale"):
+            MediatorSpec(
+                name="lf_spend", variable="funnel_spend", units="USD", scale=scale
+            )
+
+
+class TestRoleAndMediators:
+    """The two fields a path request reads off an ``IncrementalitySpec``."""
+
+    def test_a_mediator_role_names_at_least_one_node(self):
+        """The claim is that spend reaches the term only through declared nodes."""
+        with pytest.raises(ValidationError, match="at least one"):
+            IncrementalitySpec(role="mediator")
+
+    @pytest.mark.parametrize(
+        "second, complaint",
+        [
+            pytest.param(
+                {"name": "hub", "variable": "funnel_spend"},
+                "distinct names",
+                id="one name for two variables",
+            ),
+            pytest.param(
+                {"name": "spend", "variable": "funnel_hub"},
+                "distinct variables",
+                id="one variable under two names",
+            ),
+            pytest.param(
+                {"name": "funnel_hub", "variable": "funnel_spend"},
+                "another mediator's variable",
+                id="a name that is another node's variable",
+            ),
+        ],
+    )
+    def test_names_and_variables_do_not_collide(self, second, complaint):
+        """A result is keyed by name and the graph by variable; neither may repeat."""
+        first = MediatorSpec(name="hub", variable="funnel_hub")
+
+        with pytest.raises(ValidationError, match=complaint):
+            IncrementalitySpec(
+                role="mediator", mediators=(first, MediatorSpec(**second))
+            )
+
+    def test_the_order_of_declaration_carries_no_meaning(self):
+        """Two specs that declare the same nodes are equal, whatever their order."""
+        hub = MediatorSpec(name="hub", variable="funnel_hub")
+        spend = MediatorSpec(
+            name="lf_spend", variable="funnel_spend", units="USD", is_spend=True
+        )
+
+        forward = IncrementalitySpec(role="mediator", mediators=(hub, spend))
+        backward = IncrementalitySpec(role="mediator", mediators=(spend, hub))
+
+        assert forward == backward
+        assert [mediator.name for mediator in backward.mediators] == ["hub", "lf_spend"]
