@@ -165,7 +165,8 @@ class TestEndogeneityBias:
 
 class TestWeakInstruments:
     @pytest.fixture(scope="class")
-    def weak_iv_fit(self):
+    @classmethod
+    def weak_iv_fit(cls):
         df, truth = generate_blp_panel(
             T=40,
             J=3,
@@ -185,7 +186,8 @@ class TestWeakInstruments:
         ), truth
 
     @pytest.fixture(scope="class")
-    def strong_iv_fit(self):
+    @classmethod
+    def strong_iv_fit(cls):
         df, truth = generate_blp_panel(
             T=40,
             J=3,
@@ -227,7 +229,8 @@ class TestWeakInstruments:
 
 class TestHierarchicalPooling:
     @pytest.fixture(scope="class")
-    def hierarchical_fit(self):
+    @classmethod
+    def hierarchical_fit(cls):
         df, truth = generate_blp_panel(
             T=20,
             J=3,
@@ -276,7 +279,8 @@ class TestHierarchicalPooling:
 
 class TestSimulationStability:
     @pytest.fixture(scope="class")
-    def panel_for_stability(self):
+    @classmethod
+    def panel_for_stability(cls):
         return generate_blp_panel(
             T=40,
             J=3,
@@ -293,7 +297,8 @@ class TestSimulationStability:
         )
 
     @pytest.fixture(scope="class")
-    def fit_R100(self, panel_for_stability):
+    @classmethod
+    def fit_R100(cls, panel_for_stability):
         df, truth = panel_for_stability
         return _fit(
             _make_model(
@@ -302,7 +307,8 @@ class TestSimulationStability:
         ), truth
 
     @pytest.fixture(scope="class")
-    def fit_R400(self, panel_for_stability):
+    @classmethod
+    def fit_R400(cls, panel_for_stability):
         df, truth = panel_for_stability
         return _fit(
             _make_model(

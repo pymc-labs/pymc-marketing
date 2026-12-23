@@ -302,9 +302,9 @@ class TestBuild:
 
     def test_log_link(self, data, design):
         X, y = data
-        mmm = _make_mmm(link="log").add_mu_effect(BudgetModelEffect(design=design))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
+            mmm = _make_mmm(link="log").add_mu_effect(BudgetModelEffect(design=design))
             mmm.build_model(X, y)
         assert mmm.model.named_vars_to_dims["budget_effect_contribution"] == ("date",)
         assert np.isfinite(mmm.model.compile_logp()(mmm.model.initial_point()))
@@ -414,6 +414,9 @@ class TestInterventions:
             )
         assert "channel" in inc.dims
 
+    @pytest.mark.filterwarnings(
+        "ignore:No budget bounds provided. Using default bounds:UserWarning"
+    )
     def test_budget_optimizer_runs(self, fitted):
         mmm, _ = fitted
         start = DATES[-1] + pd.Timedelta(weeks=1)
@@ -454,6 +457,9 @@ class TestSerialization:
                 assert getattr(restored, name) == getattr(effect, name), name
 
     @pytest.mark.parametrize("config", ["default", "all_options", "panel"])
+    @pytest.mark.filterwarnings(
+        "ignore:trend=True adds a trend to the spend equation:UserWarning"
+    )
     def test_save_load(self, config, data, panel_data, design, tmp_path):
         mmm_kwargs: dict = {"yearly_seasonality": 2}
         if config == "default":
@@ -793,7 +799,8 @@ def test_instrument_validation(data, name, dims, match):
 
 class TestSurpriseLags:
     @pytest.fixture(scope="class")
-    def lagged(self, data, design):
+    @classmethod
+    def lagged(cls, data, design):
         X, y = data
         effect = BudgetModelEffect(design=design, surprise_lags=2)
         mmm = _make_mmm().add_mu_effect(effect)

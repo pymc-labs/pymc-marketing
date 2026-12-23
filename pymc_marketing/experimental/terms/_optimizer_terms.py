@@ -201,7 +201,13 @@ def _fitted_cadence(scm: SCM) -> str | pd.Timedelta:
             "Temporal scenarios require at least two training dates to infer the fitted cadence."
         )
     dates = _dates(training.get_index(Dim.DATE)).as_unit("us")
-    frequency = pd.infer_freq(dates) if len(dates) >= 3 else dates[1] - dates[0]
+    # pandas deprecates infer_freq's string return; read the offset-backed
+    # freqstr the same way mmm.utils.infer_frequency does
+    frequency = (
+        pd.DatetimeIndex(dates, freq="infer").freqstr
+        if len(dates) >= 3
+        else dates[1] - dates[0]
+    )
     if frequency is None:
         raise ValueError("Temporal scenarios require regularly spaced training dates.")
     return frequency

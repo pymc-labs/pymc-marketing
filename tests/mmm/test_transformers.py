@@ -870,7 +870,8 @@ class TestSaturationTransformers:
         np.testing.assert_allclose(y, 0.5, rtol=1e-12)
 
     @pytest.fixture(scope="class")
-    def raw_spend_dlogp(self):
+    @classmethod
+    def raw_spend_dlogp(cls):
         """dlogp evaluator for a one-row intercept-free hill model.
 
         The observed value contributes a constant to logp; passing x via
