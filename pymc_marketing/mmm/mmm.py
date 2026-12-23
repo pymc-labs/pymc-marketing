@@ -4208,6 +4208,57 @@ class MMM(RegressionModelBuilder):
             "is not supported."
         )
 
+    def _fitted_date_lifts_to_freeze(
+        self, dataset: xr.Dataset, var_names: str | Sequence[str] | None
+    ) -> list[str]:
+        """Names of the model-implied lifts to take from the posterior on *dataset*.
+
+        A lift test over a window, or under time-varying media, reads the graph
+        at the positions of its dates. The positions hold while the dates of
+        *dataset* start with the fitted ones; on any other dates the lift has to
+        keep its posterior draws instead of being recomputed.
+
+        Parameters
+        ----------
+        dataset : xr.Dataset
+            The data to predict on, as the model will receive it.
+        var_names : str, sequence of str, or None
+            The variables to sample; None samples every observed variable.
+
+        Raises
+        ------
+        ValueError
+            If a lift to sample has no posterior draws, because its test was
+            added after the fit.
+        """
+        names = [
+            record["name"]
+            for record in self._lift_test_calibrations
+            if self.time_varying_media or Calibration.START_DATE in record["dtypes"]
+        ]
+        if not names:
+            return []
+
+        fitted_dates = safe_to_datetime(self.model_coords[Dim.DATE], Dim.DATE)
+        dates = safe_to_datetime(dataset.coords[Dim.DATE].values, Dim.DATE)
+        if dates[: len(fitted_dates)].equals(fitted_dates):
+            return []
+
+        sampled = {var_names} if isinstance(var_names, str) else set(var_names or ())
+        lifts = []
+        for name in names:
+            lift = f"{name}_model_estimated_lift"
+            if lift in self.idata.posterior:  # type: ignore[union-attr]
+                lifts.append(lift)
+            elif var_names is None or sampled & {name, lift, original_scale_name(lift)}:
+                raise ValueError(
+                    f"The lift tests {name!r} were added after the fit, so their "
+                    "model-implied lift has no posterior draws, and it cannot be "
+                    "computed on dates other than the fitted ones. Fit again, or "
+                    f"leave it out with var_names=[{self.output_var!r}]."
+                )
+        return lifts
+
     def sample_posterior_predictive(
         self,
         X: pd.DataFrame | xr.Dataset | None = None,  # type: ignore
@@ -4250,10 +4301,19 @@ class MMM(RegressionModelBuilder):
         ------
         ValueError
             If ``X`` is ``None``, or has custom-dim labels the model was not fit on.
+            Also if ``X`` does not start with the fitted dates and the call samples
+            a lift test over a window, or under time-varying media, that was added
+            after the fit.
         NotImplementedError
             If ``X`` is not on the dates the MMM was fitted on and a mu effect takes
             only those dates (``supports_new_dates=False``). With
             ``include_last_observations=True`` the dates always differ.
+
+        Notes
+        -----
+        The model-implied lift of a test over a window, or under time-varying
+        media, is a quantity of the fitted dates. When ``X`` does not start with
+        those dates, it keeps its posterior draws.
         """
         # Update model data with xarray
         if X is None:
@@ -4263,6 +4323,14 @@ class MMM(RegressionModelBuilder):
             include_last_observations=include_last_observations,
         )
         self._validate_mu_effects_support_dates(dataset_xarray)
+        if lifts := self._fitted_date_lifts_to_freeze(
+            dataset_xarray, sample_posterior_predictive_kwargs.get("var_names")
+        ):
+            frozen = sample_posterior_predictive_kwargs.get("freeze_vars") or []
+            frozen = [frozen] if isinstance(frozen, str) else frozen
+            sample_posterior_predictive_kwargs["freeze_vars"] = list(
+                dict.fromkeys([*frozen, *lifts])
+            )
         if names := self.frozen_deterministics:
             # This always clone
             model = deterministics_to_flat(self.model, names=names)
@@ -4901,8 +4969,9 @@ class MMM(RegressionModelBuilder):
         reuses a built model, so it refuses ``X`` with other dates while such
         a table is present; to fit new data, call :meth:`build_model` with it
         and add the tests again. For the same reason the model-implied lift
-        describes the tests only on the fitted dates, not in a
-        :meth:`sample_posterior_predictive` call on new ones.
+        describes the tests only on the fitted dates, and a
+        :meth:`sample_posterior_predictive` call on new ones keeps its
+        posterior draws.
 
         Parameters
         ----------

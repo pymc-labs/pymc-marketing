@@ -18,6 +18,7 @@ import os
 import warnings
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -12296,6 +12297,143 @@ def test_fit_refuses_new_dates_with_window_lift_tests(mock_pymc_sample):
     # could not replay them on load.
     with pytest.raises(ValueError, match="X has 'date' labels other than"):
         mmm.fit(X_new, y)
+
+
+def _mmm_with_lift_on_fitted_dates(
+    table: str, add_after_fit: bool = False
+) -> tuple[MMM, pd.DataFrame, str]:
+    """Fit an MMM whose lift test reads the graph at positions of the fitted dates.
+
+    ``one_date`` and ``three_dates`` are steady-state tables under time-varying
+    media; ``window`` is a table of tests over windows.
+    """
+    if table == "window":
+        mmm, X, y = _mediated_mmm()
+        df_lift_test = _window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0])
+    else:
+        _, X, y = _mediated_mmm()
+        mmm = MMM(
+            channel_columns=_FUNNEL_CHANNELS,
+            date_column="date",
+            target_column="y",
+            adstock=GeometricAdstock(l_max=3),
+            saturation=LogisticSaturation(),
+            time_varying_media=True,
+        )
+        mmm.build_model(X, y)
+        # One date is a slice of the date axis; three unevenly spaced ones are not.
+        positions = [10] if table == "one_date" else [5, 6, 10]
+        df_lift_test = pd.DataFrame(
+            {
+                "channel": _FUNNEL_CHANNELS[0],
+                "date": X["date"].iloc[positions].to_numpy(),
+                "x": 1.0,
+                "delta_x": 0.5,
+                "delta_y": 0.2,
+                "sigma": 0.1,
+            }
+        )
+    if add_after_fit:
+        mmm.fit(X, y)
+        mmm.add_lift_test_measurements(df_lift_test)
+    else:
+        mmm.add_lift_test_measurements(df_lift_test)
+        mmm.fit(X, y)
+    return mmm, X, "lift_measurements_model_estimated_lift"
+
+
+def _later_dates(X: pd.DataFrame, n: int = 4) -> pd.DataFrame:
+    return X.iloc[:n].assign(date=X["date"].iloc[:n] + pd.Timedelta(weeks=len(X)))
+
+
+@pytest.mark.parametrize("include_last_observations", [False, True])
+@pytest.mark.parametrize("mode", [None, "FAST_COMPILE"])
+@pytest.mark.parametrize("table", ["one_date", "three_dates", "window"])
+def test_posterior_predictive_on_other_dates_keeps_fitted_lift(
+    table, mode, include_last_observations, mock_pymc_sample
+):
+    mmm, X, lift = _mmm_with_lift_on_fitted_dates(table)
+    kwargs = {
+        "extend_idata": False,
+        "combined": False,
+        "include_last_observations": include_last_observations,
+        "compile_kwargs": {"mode": mode},
+    }
+
+    predictive = mmm.sample_posterior_predictive(_later_dates(X), **kwargs)
+
+    assert predictive.sizes["date"] == 4
+    assert np.isfinite(predictive["y"]).all()
+    assert np.isfinite(predictive["lift_measurements"]).all()
+
+    names = [lift, f"{lift}_original_scale"]
+    lifts = mmm.sample_posterior_predictive(
+        _later_dates(X), var_names=["y", *names], **kwargs
+    )
+    for name in names:
+        np.testing.assert_allclose(
+            lifts[name].transpose("chain", "draw", ...),
+            mmm.idata.posterior[name].transpose("chain", "draw", ...),
+        )
+
+
+@pytest.mark.parametrize("table", ["three_dates", "window"])
+def test_posterior_predictive_from_the_fitted_dates_on_recomputes_the_lift(
+    table, mock_pymc_sample
+):
+    mmm, X, lift = _mmm_with_lift_on_fitted_dates(table)
+
+    with patch.object(
+        pm, "sample_posterior_predictive", wraps=pm.sample_posterior_predictive
+    ) as spy:
+        predictive = mmm.sample_posterior_predictive(
+            pd.concat([X, _later_dates(X)]),
+            extend_idata=False,
+            combined=False,
+            var_names=[lift],
+        )
+
+    assert "freeze_vars" not in spy.call_args.kwargs
+    np.testing.assert_allclose(
+        predictive[lift].transpose("chain", "draw", ...),
+        mmm.idata.posterior[lift].transpose("chain", "draw", ...),
+    )
+
+
+def test_posterior_predictive_on_other_dates_keeps_user_freeze_vars(mock_pymc_sample):
+    mmm, X, lift = _mmm_with_lift_on_fitted_dates("three_dates")
+
+    with patch.object(
+        pm, "sample_posterior_predictive", wraps=pm.sample_posterior_predictive
+    ) as spy:
+        mmm.sample_posterior_predictive(
+            _later_dates(X), extend_idata=False, freeze_vars="intercept_contribution"
+        )
+
+    assert spy.call_args.kwargs["freeze_vars"] == ["intercept_contribution", lift]
+
+
+@pytest.mark.parametrize("table", ["one_date", "window"])
+def test_posterior_predictive_on_other_dates_with_lift_added_after_fit(
+    table, mock_pymc_sample
+):
+    """Such a lift has no posterior draws to keep, so only calls that skip it work."""
+    mmm, X, lift = _mmm_with_lift_on_fitted_dates(table, add_after_fit=True)
+    X_later = _later_dates(X)
+
+    for var_names in (None, "lift_measurements", [lift], [f"{lift}_original_scale"]):
+        with pytest.raises(ValueError, match=r"'lift_measurements'.*after the fit"):
+            mmm.sample_posterior_predictive(
+                X_later, extend_idata=False, var_names=var_names
+            )
+
+    for var_names in ("y", ["y"]):
+        predictive = mmm.sample_posterior_predictive(
+            X_later, extend_idata=False, var_names=var_names
+        )
+        assert np.isfinite(predictive["y"]).all()
+    in_sample = mmm.sample_posterior_predictive(X, extend_idata=False)
+    assert np.isfinite(in_sample["lift_measurements"]).all()
 
 
 @pytest.mark.parametrize(
