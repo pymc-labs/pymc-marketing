@@ -211,7 +211,27 @@ addopts = [
     "--durations=50",
     "--color=yes",
 ]
+# Turn every warning into a test failure. Only warnings that originate
+# outside this repo and cannot be fixed here get an entry after "error";
+# each one should be as narrowly scoped as possible. Warnings emitted by
+# pymc_marketing itself never get an ignore here: the tests that trigger
+# them deliberately use pytest.warns or a filterwarnings mark.
 filterwarnings = [
+    "error",
+    # pytensor/numba link: object mode fallback inside custom RV perform
+    "ignore:Numba will use object mode to run .*:UserWarning",
+    # numba caching: compiled function cannot be cached
+    "ignore:Cannot cache compiled function .*:numba.core.errors.NumbaWarning",
+    # pandas: infer_string option deprecation ahead of pandas 4
+    "ignore:The 'future.infer_string' option is deprecated.*:pandas.errors.Pandas4Warning",
+    # zarr: consolidated metadata not in the Zarr v3 spec
+    "ignore:Consolidated metadata is currently not part in .*:zarr.errors.ZarrUserWarning",
+    # pymc: Potentials ignored during preliminary sampling
+    "ignore:The effect of Potentials on other parameters is ignored during .*:UserWarning",
+    # dowhy: invalid escape sequences raise SyntaxWarning at import time;
+    # compile-time warnings carry the bare filename as module, so a
+    # dowhy-scoped module filter does not match
+    "ignore:invalid escape sequence .*:SyntaxWarning",
     "ignore::DeprecationWarning:bokeh.core.property.primitive:37",
     "ignore::SyntaxWarning:dowhy.*",
 ]
