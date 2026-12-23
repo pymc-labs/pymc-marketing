@@ -5,9 +5,11 @@
 - [Lift Test Data Format](#lift-test-data-format)
 - [Time-Varying Media and Date Alignment](#time-varying-media-and-date-alignment)
 - [Adding Lift Tests to the Model](#adding-lift-tests-to-the-model)
+- [Funnel Models: Calibrating the Total Effect](#funnel-models-calibrating-the-total-effect)
 - [Calibrated vs Uncalibrated Comparison](#calibrated-vs-uncalibrated-comparison)
 - [How It Works Internally](#how-it-works-internally)
 - [Geo-Level Lift Tests](#geo-level-lift-tests)
+- [Cost-Per-Target Calibration](#cost-per-target-calibration)
 - [Practical Guidelines](#practical-guidelines)
 
 ## Why Calibrate
@@ -39,10 +41,12 @@ df_lift_test = pd.DataFrame({
 | Column | Description |
 |--------|-------------|
 | `channel` | Channel name (must match `channel_columns`) |
-| `x` | Baseline spend at which the test was run |
-| `delta_x` | Change in spend during the experiment |
+| `x` | Baseline level of the channel data at which the test was run: spend, or delivery units for a channel converted by `cost_per_unit` |
+| `delta_x` | Change in the channel data during the experiment, in the units of `x` |
 | `delta_y` | Measured causal effect on the target variable |
 | `sigma` | Uncertainty in `delta_y` (standard deviation) |
+
+This steady-state table calibrates one point on the saturation curve, with no window and no carryover, and it requires the identity link. In a funnel model it is the right format only for channels whose spend no `mu_effect` reads; for the others use the [test-window format](#test-window-format).
 
 ### Geo-Level Lift Tests
 
@@ -115,6 +119,68 @@ mmm.fit(X=X, y=y, ...)
 
 Each call adds a distinct likelihood term, so multiple experiments are jointly used for calibration.
 
+## Funnel Models: Calibrating the Total Effect
+
+When a `mu_effect` reads a channel's spend (a funnel mediator or a halo effect, for example), an experiment on that channel measures the direct path plus every mediated path. The saturation curve is the direct path alone, so calibrating it to such a test counts the mediated part twice. `add_lift_test_measurements` and `add_cost_per_target_calibration` both take `paths`, named after the argument of `Incrementality`:
+
+| `paths` | What is calibrated |
+|---|---|
+| `"total"` | The change in the response recomputed from the whole linear predictor with the channel's spend replaced by the counterfactual, so it runs through every `mu_effect` that reads that spend, with its carryover |
+| `"direct"` | The `channel_contribution` term alone, which is what earlier releases calibrated |
+| `None` (default) | `"total"`, except for two cases that fall back to `"direct"` with a `FutureWarning`: an `x`/`delta_x` lift table with a test on a channel a `mu_effect` reads, and a `LogNormal` cost-per-target call on such a channel |
+
+For a channel no `mu_effect` reads, the total and direct increments are equal draw for draw and the cheaper direct graph is kept. Which channels an effect reads is taken from the graph, channel by channel: a read that selects channels by integer position from `channel_data` or `channel_contribution` (`mmm.scaled_channel("x")`, `.isel(channel=[0, 2])`) counts for those channels only, and any other read counts for every channel. In a funnel model, pass `paths` explicitly so the fallback does not pick the path for you.
+
+A total-effect likelihood constrains the sum of the paths; the split between the direct and the mediated part still comes from the mediator's own likelihood or from the priors. `paths="direct"` equals `Incrementality`'s direct path only when every spend-reading effect is a `role="mediator"` effect.
+
+### Test-Window Format
+
+To calibrate the total effect with `add_lift_test_measurements`, describe each test by its window and the spend it is compared with, in place of `x`/`delta_x`:
+
+```python
+df_lift_windows = pd.DataFrame({
+    "channel": ["tv", "social"],
+    "geo": ["geo_a", "geo_b"],                       # one column per model dim
+    "start_date": pd.to_datetime(["2024-03-04", "2024-06-03"]),
+    "end_date": pd.to_datetime(["2024-03-25", "2024-06-24"]),
+    "measurement_end": pd.to_datetime(["2024-04-22", None]),  # cooldown; empty means end_date
+    "counterfactual_spend_factor": [0.0, 0.5],       # holdout; a test that doubled spend
+    "delta_y": [4_000.0, 1_500.0],                   # summed over start_date..measurement_end
+    "sigma": [800.0, 500.0],
+})
+
+mmm.build_model(X, y)
+mmm.add_lift_test_measurements(df_lift_windows, paths="total", name="lift_windows")
+mmm.fit(X=X, y=y, nuts_sampler="nutpie", target_accept=0.9, random_seed=rng)
+```
+
+| Column | Description |
+|--------|-------------|
+| `channel` | Channel name (must match `channel_columns`) |
+| `start_date`, `end_date` | First and last date of the test, both dates of the model |
+| `measurement_end` | Optional last date the lift is summed over, for a cooldown; defaults to `end_date`, also in a row that leaves it empty |
+| `counterfactual_spend_factor` | Multiplies the model's spend in the window to give the counterfactual spend: `0` for a holdout study that measures what the spend that ran earned, `0.5` for a test that doubled the spend |
+| `delta_x` | Alternative to the factor (give exactly one of the two): the model's spend minus the counterfactual spend in each period of the window, in the units of the channel data |
+| `delta_y` | Target under the model's spend minus target under the counterfactual spend, summed from `start_date` to `measurement_end`, in original target units |
+| `sigma` | Standard error of `delta_y` |
+
+The model's spend is the spend that ran. A scale-up test that ran in a modeled cell and on modeled dates is already in `X`, so its counterfactual is the spend that was planned without it. A go-dark test has no spend in the window of the data, so it is described by the spend it replaced (`delta_x` equal to minus the planned spend per period) and its `delta_y` is negative. The method warns when the sign of `delta_y` is opposite to the difference in spend.
+
+Points to check before using a window table:
+
+- The likelihood is `Normal` (default) or `StudentT`. `Gamma` is refused, because the difference of two runs of the model has no fixed sign.
+- `central_tendency="mean"` (default) is the scale of an experiment, the change in the expected response; under the log link it multiplies the median-scale change by `exp(sigma**2 / 2)`. It is ignored for the `x`/`delta_x` table.
+- The window table works under both links. The `x`/`delta_x` table needs the identity link.
+- A table with both `x` and `start_date` raises a `ValueError`, as does a window table with `paths="direct"`. An `x`/`delta_x` table that only had a spare `start_date` column was accepted before; drop or rename that column.
+- Each row changes one channel in one cell and is its own counterfactual. A test that moved several channels or cells at once is not the sum of such rows when an effect pools their spend. `delta_x` is one number per test, so a flighted counterfactual plan is described only by its mean per period.
+- The window refers to the model's dates by position: `fit` refuses `X` with other dates or dimension labels while a window table is present (call `build_model` with the new data and add the tests again), and the model-implied lift describes the fitted dates only, not a `sample_posterior_predictive` call on new dates.
+- A random variable on a path from spend to `mu` (a mediator written as `Normal(f(spend), sigma)`) raises `NotImplementedError`; `paths="direct"` still works there. An effect that keeps its own copy of spend in a `pm.Data` is not moved by the counterfactual (`Incrementality` has the same blind spot).
+- Each test adds one more evaluation of the model at every gradient step. On two years of weekly data with 8 channels and one mediator, 20 lift tests made a gradient about 9 times slower than none.
+
+`<name>_model_estimated_lift_original_scale` holds the model-implied lift in the units of `delta_y`; compare its posterior with the table to check the fit.
+
+Saved models keep `paths` in the calibration records, and records saved without it load as `"direct"`. A window lift table is saved as `format_version: 2`, which older releases cannot load.
+
 ## Calibrated vs Uncalibrated Comparison
 
 Always compare a calibrated model against an uncalibrated baseline to quantify the lift test's impact:
@@ -177,7 +243,7 @@ axes[1].set_title("Adstock Alpha")
 
 ## How It Works Internally
 
-`add_lift_test_measurements()` adds one observed likelihood term per row, centred on the model's incremental effect of moving spend from `x` to `x + delta_x`:
+For the `x`/`delta_x` table, `add_lift_test_measurements()` adds one observed likelihood term per row, centred on the model's incremental effect of moving spend from `x` to `x + delta_x`:
 
 ```
 delta_y ~ Normal(mu=saturation(x + delta_x) - saturation(x), sigma=sigma)
@@ -195,7 +261,7 @@ mmm.add_lift_test_measurements(df_lift_test, likelihood=Prior("Gamma"))         
 ```
 
 - `StudentT` needs `nu`; it lets the model walk away from an experiment that may itself be wrong.
-- `Gamma` is only valid when every `delta_y` and `delta_x` in the table is strictly positive, and the model-implied lift must be positive as well: every free variable upstream of it needs a positive-support prior and the lift must be positive at the initial point. A spend decrease or a null result is refused under `Gamma` and accepted under the default `Normal`.
+- `Gamma` is only available for the `x`/`delta_x` table, and only valid when every `delta_y` and `delta_x` in the table is strictly positive, and the model-implied lift must be positive as well: every free variable upstream of it needs a positive-support prior and the lift must be positive at the initial point. A spend decrease or a null result is refused under `Gamma` and accepted under the default `Normal`.
 - `StudentT`'s `nu` is the only parameter the `Prior` takes: the model, the `sigma` column and the rows decide the others, so they, `dims` (also inside `nu`) and `centered=False` are refused, as is a `nu` that is a non-positive number or has a prior that can go negative (`Normal`, `StudentT`, a `Uniform` or `TruncatedNormal` with a lower bound below zero, ...). A `transform` only renames the observed variable to `{name}_raw`. A `Prior`-valued `nu` adds a free variable named `{name}_nu`.
 
 ## Geo-Level Lift Tests
@@ -287,6 +353,10 @@ Pick the family by the error the experiment reports:
 
 `LogNormal`'s `sigma / target` width translates an additive standard error to first order, which is accurate while `sigma / target` is about 0.3 or less; at 0.5 it allows ratios from 0.38x to 2.66x the target where the Normal allows 0.02x to 1.98x. It requires positive values, a positive mean spend and mean contribution for every calibrated row at the initial point (a channel with no spend over the dates is refused), and contributions that stay positive while sampling (positive-support channel priors); past a `1e-12` floor a negative contribution gets a large finite penalty with no gradient. The family is saved with the model and restored on load.
 
+In a funnel model, `paths` works as described in [Funnel Models](#funnel-models-calibrating-the-total-effect). With the default, a channel that a `mu_effect` reads is calibrated on its total increment, `target_scale * (inv(mu) - inv(mu with the channel's spend set to zero))`; at the same `central_tendency` the ratio matches `mmm.incrementality.contribution_over_spend(frequency="all_time", paths="total")` draw for draw (its reciprocal for a cost-per-target table) and covers the fitted dates only. When one calibrated channel of a call is read, every channel of that call is calibrated on the counterfactual, at one more model evaluation per channel per gradient step; calibrate the other channels in a call of their own to keep the cheaper direct graph. `LogNormal` cannot calibrate a total effect, whose sign no prior fixes: with `paths` unset it warns and stays direct, and `paths="total"` raises. A total cost-per-target record on such a channel is saved as `format_version: 3`, which older releases refuse.
+
+Every call registers the ratio it calibrates as `<name_prefix>_model_estimated_ratio`, one entry per row of `calibration_data`, in the table's units and for the path calibrated. Compare its posterior with the calibration values to check the fit. A ratio name that is already taken is refused before the graph changes.
+
 Use the mean scale (`central_tendency="mean"`, the default) when the values come from an experiment; see the [ROAS calibration notebook](https://www.pymc-marketing.io/en/stable/notebooks/mmm/mmm_roas_calibration.html) for the full argument, including a comparison of the families on a confounded dataset.
 
 ## Practical Guidelines
@@ -318,6 +388,10 @@ Use the mean scale (`central_tendency="mean"`, the default) when the values come
 | Model posteriors very wide | Lift tests narrow uncertainty by adding information |
 | Prior and posterior nearly identical | Data is not informative; lift tests break the tie |
 | Time-varying media models | Include `date` so lift constraints align to the right latent multiplier |
+
+### Lift Tests in Time-Slice Cross-Validation
+
+`TimeSliceCrossValidator.run` adds lift tests to each fold's model with `df_lift_test`, `lift_test_date_column`, `lift_test_likelihood`, `lift_test_paths` and `lift_test_central_tendency`. The last three default to the template model's settings. A window test enters a fold only once its `measurement_end`, or its `end_date` when that is empty, is a training date, whatever column `lift_test_date_column` names; that column can still hold a test back further. When the folds fall back to the direct path, the first fold warns and the later ones take the same path.
 
 ### When Not to Use Lift Tests
 
