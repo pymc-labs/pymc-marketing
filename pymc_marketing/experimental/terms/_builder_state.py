@@ -39,7 +39,7 @@ from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.experimental.terms._frozen_transform import _check_op
-from pymc_marketing.terms import build_param
+from pymc_marketing.terms import ModelTerm, Product, Sum, build_param
 from pymc_marketing.terms._graph import _attributes
 
 
@@ -258,6 +258,17 @@ class BuilderBindings:
             return setting
         for key, cell in zip(code.co_freevars, method.__closure__ or (), strict=True):
             if key == "__class__":
+                # super().field bypasses the owned operand installed on
+                # the instance. Calling an inherited method is still safe.
+                for instruction in get_instructions(code):
+                    if instruction.opname == "LOAD_SUPER_ATTR" and any(
+                        isinstance(
+                            vars(base).get(instruction.argval),
+                            (ModelTerm, Sum, Product),
+                        )
+                        for base in cell.cell_contents.__mro__[1:]
+                    ):
+                        return f"super().{instruction.argval}"
                 continue
             if not operation(cell.cell_contents):
                 return key

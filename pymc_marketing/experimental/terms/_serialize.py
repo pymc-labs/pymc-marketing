@@ -44,6 +44,7 @@ from pymc_marketing.experimental.terms._latent import LatentState, LatentStateSp
 from pymc_marketing.mmm.components.base import Transformation
 from pymc_marketing.mmm.fourier import FourierBase
 from pymc_marketing.names import Key
+from pymc_marketing.names.mmm import SCMKey
 from pymc_marketing.serialization import (
     DeferredFactory,
     SerializationError,
@@ -120,7 +121,17 @@ def _node_fields(term: Any) -> dict[str, Any]:
 
 def _encode_labels(index: pd.Index) -> dict[str, Any]:
     if isinstance(index, pd.DatetimeIndex):
-        return {"datetime": True, "values": [label.isoformat() for label in index]}
+        labels: dict[str, Any] = {
+            "datetime": True,
+            "values": [label.isoformat() for label in index],
+        }
+        if index.freq is not None:
+            if pd.tseries.frequencies.to_offset(index.freqstr) != index.freq:
+                raise SerializationError(
+                    "Cannot encode a custom datetime frequency without losing its settings."
+                )
+            labels[SCMKey.FREQUENCY] = index.freqstr
+        return labels
     return {"datetime": False, "values": index.tolist()}
 
 
@@ -139,7 +150,7 @@ def _encode_array(array: xr.DataArray) -> dict[str, Any]:
 
 def _decode_array(data: Mapping[str, Any]) -> xr.DataArray:
     coords = {
-        dim: pd.DatetimeIndex(labels["values"])
+        dim: pd.DatetimeIndex(labels["values"], freq=labels.get(SCMKey.FREQUENCY))
         if labels["datetime"]
         else labels["values"]
         for dim, labels in data["coords"].items()
@@ -393,8 +404,6 @@ def _omitted_state(term: Any) -> dict[str, Any]:
         if isinstance(value, MethodType):
             owner = value.__self__
             return (value.__func__, type(term) if owner is term else owner)
-        if isinstance(value, pd.Index):
-            return (value.name, value.to_numpy())
         if isinstance(value, np.generic):
             return value.item()
         if isinstance(value, partial):

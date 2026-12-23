@@ -13,7 +13,7 @@
 #   limitations under the License.
 """Own and align explicit mechanism replacements."""
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -98,12 +98,37 @@ def _aligned(
         raise ValueError(f"{name}: {error}") from error
 
 
+def _check_integer_promotion(pieces: Sequence[xr.Variable], name: str) -> None:
+    """Reject integer measurements that would round in the combined floating dtype."""
+    dtype = np.result_type(*(piece.dtype for piece in pieces))
+    if dtype.kind != "f":
+        return
+
+    exact = 1 << (np.finfo(dtype).nmant + 1)
+    for piece in pieces:
+        if piece.dtype.kind not in "iu":
+            continue
+        limit = int(np.iinfo(piece.dtype).max) + 1
+        if limit <= exact:
+            continue
+        integers = piece.values
+        largest = integers.max()
+        if int(largest) <= exact and (
+            piece.dtype.kind == "u" or int(integers.min()) >= -exact
+        ):
+            continue
+        # Rounding up to the exclusive upper bound can make a cast back saturate.
+        if largest.astype(dtype) >= dtype.type(limit) or not np.array_equal(
+            integers.astype(dtype).astype(piece.dtype), integers
+        ):
+            raise ValueError(
+                f"{name} would lose integer precision when combined as {dtype}."
+            )
+
+
 def _prepend(prefix: xr.DataArray, value: xr.DataArray, name: str) -> xr.DataArray:
     """Join windows only when their shared dtype preserves the measurements."""
-    if np.result_type(prefix.dtype, value.dtype).kind == "f":
-        for part in (prefix, value):
-            if part.dtype.kind in "iu":
-                BuildContext._canonical_input(part, name)
+    _check_integer_promotion([prefix.variable, value.variable], name)
     return xr.concat([prefix, value], dim=Dim.DATE, join="exact")
 
 

@@ -19,6 +19,7 @@ from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from copy import copy, deepcopy
 from datetime import date, datetime, time, timedelta
+from inspect import getattr_static
 from random import Random
 from types import ModuleType
 from typing import Any, cast
@@ -42,7 +43,13 @@ from pymc_marketing.experimental.terms._latent import LatentStateSpace
 from pymc_marketing.mmm.components.base import Transformation
 from pymc_marketing.mmm.fourier import FourierBase
 from pymc_marketing.terms import ModelTerm, Product, Sum, Transform
-from pymc_marketing.terms._graph import Equation, _attributes, copy_prior, walk
+from pymc_marketing.terms._graph import (
+    Equation,
+    GraphTerm,
+    _attributes,
+    copy_prior,
+    walk,
+)
 
 type _Node = ModelTerm | Product | Sum
 type Aliases = dict[int, tuple[ReferenceType[_Node], _Node]]
@@ -295,6 +302,25 @@ def _prepare(
             _prepare(item, memo, seen, bindings)
 
 
+def _own_class_operands(term: ModelTerm, memo: dict[int, Any]) -> None:
+    """Shadow the class declarations that the term lifecycle treats as operands."""
+    instance = vars(term)
+    for name, operand in _attributes(term).items():
+        if (
+            name in instance
+            or not isinstance(operand, (ModelTerm, Product, Sum))
+            or getattr_static(type(term), name, None) is not operand
+        ):
+            continue
+        clone = deepcopy(term, memo)
+        child = deepcopy(operand, memo)
+        if clone is not term and child is not operand:
+            object.__setattr__(clone, name, child)
+            if vars(clone).get(name) is child and getattr(clone, name) is child:
+                continue
+        raise ValueError(f"Cannot snapshot {type(term).__name__}.{name} independently.")
+
+
 def snapshot(
     roots: tuple[Equation, ...],
 ) -> tuple[tuple[Equation, ...], Aliases, BuilderBindings]:
@@ -302,11 +328,18 @@ def snapshot(
     memo: dict[int, Any] = {}
     bindings = BuilderBindings()
     _prepare(roots, memo, set(), bindings)
+    nodes = tuple(walk(roots))
+    for node in nodes:
+        if isinstance(node, ModelTerm) and not isinstance(node, GraphTerm):
+            # One memo is shared with any direct equation use of these operands.
+            _own_class_operands(node, memo)
     owned = deepcopy(roots, memo)
+    owned_ids = {id(node) for node in walk(owned)}
     aliases: Aliases = {}
-    for node in walk(roots):
-        clone = memo.get(id(node))
-        if clone is None or clone is node:
+    for node in nodes:
+        key = id(node)
+        clone = memo.get(key)
+        if clone is None or key in owned_ids or id(clone) not in owned_ids:
             raise ValueError(f"Cannot snapshot {type(node).__name__} independently.")
-        aliases[id(node)] = ref(node), clone
+        aliases[key] = ref(node), clone
     return owned, aliases, bindings

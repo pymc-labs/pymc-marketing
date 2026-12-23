@@ -30,6 +30,10 @@ from pymc_marketing.experimental.terms._dependencies import Dependencies
 from pymc_marketing.experimental.terms._interventions import Intervention
 from pymc_marketing.experimental.terms._latent import LatentStateSpace
 from pymc_marketing.experimental.terms._replay import frozen_names
+from pymc_marketing.experimental.terms._scenario import (
+    callback_data,
+    input_role_changed,
+)
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms import Data, Dot, Equation, ModelTerm, Parameter, Ref
 from pymc_marketing.terms._data import validate_dataset
@@ -374,10 +378,11 @@ class Selection:
             shape = tuple(result.sizes[dim] for dim in reference.dims)
             fill = np.datetime64("NaT", "us") if reference.dtype.kind == "M" else np.nan
             result[name] = (reference.dims, np.full(shape, fill))
-        return result
+        return callback_data(result, training)
 
-    def validate_latents(self, data: xr.Dataset, fitted: SCMContext) -> None:
-        """Reuse fixed latent draws only for the same upstream observations and inputs."""
+    def validate_latents(self, data: xr.Dataset, fitted: SCMContext) -> dict[str, str]:
+        """Validate latent inputs and return the registrations to compare after replay."""
+        registrations: dict[str, str] = {}
         for node in self.nodes:
             if not isinstance(node, Equation) or self.stopped(node):
                 continue
@@ -400,6 +405,9 @@ class Selection:
                 ancestors([fitted.variables[id(node)]], blockers=blocked)
             )
             inputs.update(_inspection._input_names(self.dependencies.input_nodes(used)))
+            for value in used:
+                if value.name in fitted.data_registrations:
+                    registrations[str(value.name)] = binding.name
             for parent in parents:
                 if parent is node or not isinstance(parent, Equation):
                     continue
@@ -414,14 +422,21 @@ class Selection:
                     raise ValueError(
                         f"Cannot reuse latent equation {binding.name!r} with generated parent {source.name!r}."
                     )
+            # A declared coordinate can affect a symbolic operation without
+            # changing (or even creating) a registered PyMC container.
             for name in sorted(inputs):
                 original = fitted.ds[name]
                 supplied = data[name].transpose(*original.dims)
-                if not original.variable.equals(supplied.variable) or any(
-                    not original.get_index(dim).equals(supplied.get_index(dim))
-                    for dim in original.dims
+                if (
+                    input_role_changed(fitted.ds, data, name)
+                    or not original.variable.equals(supplied.variable)
+                    or any(
+                        not original.get_index(dim).equals(supplied.get_index(dim))
+                        for dim in original.dims
+                    )
                 ):
                     raise ValueError(
                         f"Cannot reuse latent equation {binding.name!r} with changed input {name!r}. "
                         "Refit for the new inputs or specify a generative mechanism."
                     )
+        return registrations

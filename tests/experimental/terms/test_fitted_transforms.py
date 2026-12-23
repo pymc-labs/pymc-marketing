@@ -40,7 +40,15 @@ from scipy.special import softmax
 
 from pymc_marketing.experimental.terms import SCM
 from pymc_marketing.serialization import SerializationError
-from pymc_marketing.terms import Data, Equation, Parameter, Ref, Transform, build_param
+from pymc_marketing.terms import (
+    Data,
+    Equation,
+    ModelTerm,
+    Parameter,
+    Ref,
+    Transform,
+    build_param,
+)
 from pymc_marketing.terms._graph import BuildContext, GraphTerm
 
 _SAMPLE_KWARGS = {
@@ -264,13 +272,34 @@ def test_custom_term_cannot_rebuild_using_external_settings() -> None:
         def _build(self, context: BuildContext) -> XTensorVariable:
             return context.data("dose") + self.settings["shift"]
 
+    class Base(ModelTerm):
+        dose = Data("dose")
+
+    class Bypass(Base):
+        def create_variable(self) -> XTensorVariable:
+            return build_param(super().dose)
+
+    class LifecycleSetting(ModelTerm):
+        dose = Data("dose")
+        settings = config
+
+        def create_variable(self) -> XTensorVariable:
+            return build_param(self.dose) + self.settings["shift"]
+
     class DefaultSetting(GraphTerm):
         def _build(
             self, context: BuildContext, *, settings: dict[str, float] = config
         ) -> XTensorVariable:
             return context.data("dose") + settings["shift"]
 
-    for term in (External(), Nested(), ClassSetting(), DefaultSetting()):
+    for term in (
+        External(),
+        Nested(),
+        ClassSetting(),
+        Bypass(),
+        LifecycleSetting(),
+        DefaultSetting(),
+    ):
         source = SCM(Equation(observed="reading", mu=term + Parameter("bias")))
         with pytest.raises(ValueError, match=r"external setting .*term instance"):
             source.fit_result(
@@ -817,6 +846,61 @@ def test_custom_builder_explicit_operations_work_on_undated_labels() -> None:
         xr.testing.assert_allclose(prediction, oracle.transpose(*prediction.dims))
         score = fit.compile(expected).evaluate(plan).term.unstack("sample")
         xr.testing.assert_allclose(score, oracle.transpose(*score.dims))
+
+
+def test_fit_owns_class_declared_operands_after_source_changes() -> None:
+    driver = Data("dose")
+    gain = Parameter("gain", Prior("Normal"))
+    correction = 3.0 * gain
+    original_ref = Ref("gain")
+
+    class Base(ModelTerm):
+        dose = driver
+
+    class Calibrated(Base):
+        extra = correction
+        reference = original_ref
+
+        def create_variable(self) -> XTensorVariable:
+            return (
+                build_param(self.dose)
+                + build_param(self.extra)
+                + build_param(self.reference)
+            )
+
+    mean = (driver + gain + Calibrated()).named("expected")
+    source = SCM(Equation(observed="reading", mu=mean))
+    train = xr.Dataset(
+        {"dose": ("cell", [1.0, 2.0]), "reading": ("cell", [3.0, 5.0])},
+        coords={"cell": ["b", "a"]},
+    )
+    fit = source.fit_result(train, **_SAMPLE_KWARGS)
+
+    driver.var_name = "unfitted_dose"
+    correction.left = 100.0
+    original_ref.name = "unfitted_gain"
+    Calibrated.reference = Ref("dose")
+
+    assert fit.inputs == ("dose",)
+    plan = 2 * train[["dose"]]
+    scores = fit.compile(
+        {
+            "original": mean,
+            "named": Ref("expected"),
+            "gain": original_ref,
+        },
+        plan,
+        vary=(),
+    ).evaluate()
+    draws = fit.sample_posterior_predictive(
+        plan, var_names="expected", progressbar=False
+    ).expected.stack(sample=("chain", "draw"))
+    posterior = fit.idata.posterior.gain.stack(sample=("chain", "draw"))
+    oracle = 2 * plan.dose + 5 * posterior
+    xr.testing.assert_allclose(scores.original, oracle.transpose(*scores.original.dims))
+    xr.testing.assert_allclose(scores.original, scores.named)
+    xr.testing.assert_allclose(scores.original, draws.transpose(*scores.original.dims))
+    xr.testing.assert_allclose(scores.gain, posterior)
 
 
 def test_fitted_transform_rejects_external_shared_tensor_before_sampling() -> None:

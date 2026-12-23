@@ -50,14 +50,47 @@ def varying_inputs(required: set[str], vary: Sequence[str] | None) -> set[str]:
     return varying
 
 
+def callback_data(data: xr.Dataset, source: xr.Dataset) -> xr.Dataset:
+    """Restore both input roles without relabeling dimensions or mutating the caller."""
+    # A fresh callback and a fitted one can consume the same input under
+    # different roles, even within a single scoring expression.
+    extra = (data.xindexes.keys() - source.xindexes.keys()).difference(data.dims)
+    if extra:
+        data = data.drop_indexes(sorted(extra))
+    variables = (data.coords.keys() & source.data_vars.keys()).difference(data.dims)
+    if variables:
+        data = data.reset_coords(sorted(variables))
+    if auxiliary := source.coords.keys() & data.data_vars.keys():
+        data = data.set_coords(sorted(auxiliary))
+    # Alignment operates on dimension indexes only. Rebuild auxiliary
+    # lookup indexes from the aligned values, never the source row order.
+    for name in (source.xindexes.keys() & data.coords.keys()) - data.xindexes.keys():
+        if type(source.xindexes[name]) is xr.indexes.PandasIndex:
+            data = data.set_xindex(name)
+    return data
+
+
+def input_role_changed(training: xr.Dataset, data: xr.Dataset, name: str) -> bool:
+    """Check the input schema used by a fitted mechanism, independently of row values."""
+    return (
+        (name in data.coords) != (name in training.coords)
+        or (name in data.xindexes) != (name in training.xindexes)
+        or (name in data.coords and training[name].dtype != data[name].dtype)
+    )
+
+
 def active_data(data: xr.Dataset, names: set[str], clocks: set[str]) -> xr.Dataset:
-    """Keep active values and dimension labels, promoting any auxiliary GP clock."""
+    """Keep active values and dimension labels, promoting auxiliary inputs and clocks."""
     return xr.Dataset(
         {
             name: data[name].variable
             for name in sorted((names | clocks).difference(data.dims))
         },
-        coords={dim: data.coords[dim] for dim in data.dims if dim in data.coords},
+        # A dimension DataArray can carry the original auxiliary coordinates
+        # back into the dataset, silently undoing their promotion.
+        coords={
+            dim: data.coords[dim].variable for dim in data.dims if dim in data.coords
+        },
     )
 
 
@@ -71,6 +104,7 @@ class Scenario:
         Every dimension has explicit labels. No particular dimension is required.
     vary : sequence of str, optional
         Selected raw inputs that each plan supplies or that an optimizer may change.
+        Auxiliary coordinates can supply decision values, but dimension labels must stay fixed.
         By default all active predictors vary, except held observations. Use ``()`` to fix all.
         Prediction uses the actual values in ``data`` regardless of this choice.
     history : xarray.Dataset, optional
@@ -110,12 +144,14 @@ class Scenario:
         self._interventions = normalize_assignments(interventions, copy=True)
         self._vary = None if vary is None else _names(vary, "vary")
         self._condition_on = _names(condition_on, "condition_on")
-        if self._vary is not None and (
-            missing := set(self._vary) - set(data.data_vars)
-        ):
-            raise ValueError(
-                f"Scenario data are missing varying inputs: {sorted(missing)}."
-            )
+        if self._vary is not None:
+            varying = set(self._vary)
+            if missing := varying.difference(data.variables):
+                raise ValueError(
+                    f"Scenario data are missing varying inputs: {sorted(missing)}."
+                )
+            if labels := varying.intersection(data.dims):
+                raise ValueError(f"Dimension coordinates {sorted(labels)} cannot vary.")
         self._data = data.copy(deep=True).load()
         self._history = self._window(history, before=True)
         self._continuation = self._window(continuation, before=False)

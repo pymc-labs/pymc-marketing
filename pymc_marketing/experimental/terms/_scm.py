@@ -58,7 +58,7 @@ from pymc_marketing.experimental.terms._interventions import (
 )
 from pymc_marketing.experimental.terms._latent import Marginalization
 from pymc_marketing.experimental.terms._replay import frozen_names, replay_gp
-from pymc_marketing.experimental.terms._scenario import Scenario
+from pymc_marketing.experimental.terms._scenario import Scenario, callback_data
 from pymc_marketing.experimental.terms._selection import (
     Selection,
     bind_producers,
@@ -152,7 +152,18 @@ class SCM:
     ``Ref(name)`` can refer to a declared equation, named expression or parameter in any root order.
     It has the same upstream dependencies as using that term directly, including held values and measured history.
     Declare custom inputs with ``data_vars`` or ``Data`` and dependencies on other builders with ``Ref``.
+    List columns read directly by ``register_data`` in ``data_vars`` to allow independent output selection.
     Do not infer dependencies from the presence of unrelated variables in the model.
+    Do not both evaluate and retain the same tensor in ``register_data``: Python evaluation hides the dependency.
+    To reuse a reference, keep the ``Ref`` declaration and resolve it again in ``create_variable``.
+    Register shared data only: evaluating a random variable here is not a posterior draw.
+    Keep stochastic expressions symbolic in ``create_variable``.
+    Preserve coordinate roles, lookup indexes and coordinate dtypes for inputs to fixed latents and measured history.
+    Native graph builders see typed coordinates. Declared numeric inputs to ``register_data`` use ``float64``.
+    Predictions and fresh scoring expressions use the scenario's base input roles throughout its supplied windows.
+    Scoring a fitted registration replays its training roles on the new values.
+    To persist a custom term, expose shared operands as constructor fields rather than class defaults.
+    The recipe stores dimension labels and standard datetime frequencies, not arbitrary index metadata.
     Give independent temporal operations separate terms with their own ``required_history``.
     Keep temporal operations symbolic in ``create_variable``.
     A declared lookback sets the prefix length, but does not establish that a transformation preserves date order.
@@ -587,6 +598,7 @@ class SCM:
         Its graph is captured while building the snapshot, including values read from Python closures.
         External shared tensors and callbacks that cannot be isolated are unsupported.
         Custom builders must store settings on the instance and use supported operations.
+        Access symbolic operands through the instance, not directly through a class or ``super()``.
         Construct helpers before fitting, not during a build. Initialization hooks are not checked for replay.
         Use ``fit`` for callbacks such as a function that builds a state-space covariance prior.
         The snapshot raises ``ValueError`` for detected external state.
@@ -943,6 +955,15 @@ class SCM:
                     )
                 data = data.assign_coords({dim: labels})
         data = validate_dataset(data)
+        numeric = set(required)
+        active = numeric.union(time_references)
+        # Promote only requested auxiliary predictors before alignment. Extra
+        # indexes on their values must not compete with fitted dimension labels.
+        auxiliary = active.intersection(data.coords).difference(data.dims)
+        if auxiliary:
+            if indexed := auxiliary.intersection(data.xindexes):
+                data = data.drop_indexes(sorted(indexed))
+            data = data.reset_coords(sorted(auxiliary))
         for dim, old in fitted.items():
             new = data.get_index(dim)
             if len(old) != len(new) or not old.isin(new).all():
@@ -957,9 +978,8 @@ class SCM:
 
         # A registered container can have a different name from the raw column.
         # Always align on the declaration, never on a PyMC variable of the same name.
-        numeric = set(required)
         updates: dict[str, xr.DataArray] = {}
-        for name in sorted(numeric.union(time_references)):
+        for name in sorted(active):
             if name not in data:
                 raise ValueError(f"Required data variable {name!r} is missing.")
             value = data[name]
@@ -985,9 +1005,9 @@ class SCM:
                     )
             else:
                 validated = BuildContext._canonical_input(value, name)
-                # A discrete measurement can also be requested explicitly as a predictor.
-                # BuildContext floats its input view separately from the held observation.
-                if name not in observations:
+                # Builders can use typed coordinates for lookup and discrete
+                # observations as measurements. Data gets its own floating view.
+                if name not in observations and name not in auxiliary:
                     value = validated
             if name in data.data_vars and (
                 value.dims != data[name].dims or value.dtype != data[name].dtype
@@ -1089,8 +1109,11 @@ class SCM:
         Returns
         -------
         xarray.Dataset
-            Required predictors, time references and held observations with their fitted dimensions.
+            Predictors, time references and held observations with their fitted dimensions and coordinate roles.
             Fill missing values before prediction. Supply any history and continuation separately.
+            Dataset-wide ``fillna`` skips coordinates. Replace auxiliary coordinates using their fitted dtype.
+            For example, assign integer flags with ``template.coords["flag"] = ("unit", flags)``.
+            If replacement removes a lookup index, restore it with ``set_xindex``.
             Use ``validate_prediction`` on the resulting scenario to check the full window and assignment labels.
         """
         selection = self._selection(
@@ -1199,13 +1222,15 @@ class SCM:
     ) -> _Prediction:
         """Bind inputs after selectors have been resolved to model identities."""
         fitted = cast(SCMContext, self._context)
+        supplied = data._data if isinstance(data, Scenario) else data
         if isinstance(data, Scenario):
-            base = self._prediction_inputs(data._data, selection)
+            base = self._prediction_inputs(supplied, selection)
             data, history_length, history_equations = explicit_window(
                 fitted, selection, data, base
             )
+            data = callback_data(data, supplied)
         else:
-            data = self._prediction_inputs(data, selection)
+            data = callback_data(self._prediction_inputs(data, selection), supplied)
             data, history_length, history_equations = prediction_window(
                 fitted,
                 selection,
@@ -1215,7 +1240,7 @@ class SCM:
                 else include_last_observations,
             )
         # Validate what the mechanism will actually see, including any tail.
-        selection.validate_latents(data, fitted)
+        latent_inputs = selection.validate_latents(data, fitted)
         model, context = self._new_model(
             data,
             selection.dependencies,
@@ -1223,6 +1248,22 @@ class SCM:
             history_length=history_length,
             history_equations=history_equations,
         )
+        # Identical raw values can yield different calibrated inputs when
+        # a callback reads coordinate roles or other dataset metadata.
+        for name, latent in latent_inputs.items():
+            if (
+                name not in model.named_vars
+                or model[name].dtype != fitted.model[name].dtype
+                or model.named_vars_to_dims.get(name)
+                != fitted.model.named_vars_to_dims.get(name)
+                or not np.array_equal(
+                    model[name].get_value(borrow=True),
+                    fitted.model[name].get_value(borrow=True),
+                )
+            ):
+                raise ValueError(
+                    f"Cannot reuse latent equation {latent!r} with changed registered input {name!r}."
+                )
         resample = selection.innovations()
         # One builder may also register parameters used only by sibling
         # outputs. Stop at the actual trace inputs, not redrawn innovations.

@@ -13,14 +13,17 @@
 #   limitations under the License.
 """Standalone deterministic SCM scores on labeled plans and explicit windows."""
 
+import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
 from pymc_extras.prior import Prior
+from pytensor.tensor.shape import Shape_i
+from pytensor.xtensor.type import as_xtensor
 
-from pymc_marketing.experimental.terms import SCM
+from pymc_marketing.experimental.terms import SCM, Scenario
 from pymc_marketing.mmm import GeometricAdstock
-from pymc_marketing.terms import Data, Equation, Parameter, Ref
+from pymc_marketing.terms import Data, Equation, Parameter, Ref, Transform
 
 
 def _fit(scm: SCM, data: xr.Dataset) -> xr.Dataset:
@@ -56,7 +59,8 @@ def fitted_undated() -> tuple[SCM, xr.Dataset, xr.Dataset]:
         },
         coords={"station": ["east", "west"]},
     )
-    return scm, data, _fit(scm, data)
+    # The fitted predictor is an auxiliary coordinate, not a dimension.
+    return scm, data, _fit(scm, data.set_coords("signal"))
 
 
 def test_undated_labeled_plans_keep_fixed_inputs_and_joint_draws(
@@ -92,8 +96,13 @@ def test_undated_labeled_plans_keep_fixed_inputs_and_joint_draws(
         xr.testing.assert_equal(scores["control"], 2 * setting)
     assert evaluator.inputs["signal"].isnull().all()
 
+    fixed = (
+        xr.Dataset({"setting": setting}, coords={"signal": changed})
+        .isel(station=[1, 0])
+        .set_xindex("signal")
+    )
     prediction = scm.sample_posterior_predictive(
-        xr.Dataset({"signal": changed, "setting": setting}),
+        fixed,
         var_names="expected",
         random_seed=13,
         progressbar=False,
@@ -101,6 +110,20 @@ def test_undated_labeled_plans_keep_fixed_inputs_and_joint_draws(
     xr.testing.assert_allclose(
         scores["mean"], prediction.transpose(*scores["mean"].dims)
     )
+    xr.testing.assert_allclose(
+        scm.compile(expected, fixed, vary=()).evaluate().term, scores["mean"]
+    )
+    assert "signal" in fixed.xindexes
+    scenario_with_labels = Scenario(fixed, vary=("signal",))
+    auxiliary = scm.compile(expected, scenario_with_labels)
+    assert set(auxiliary.inputs.data_vars) == {"signal"}
+    rescaled = auxiliary.evaluate({"signal": signal}).term
+    joint = posterior["slope"] * signal + posterior["offset"] * setting
+    xr.testing.assert_allclose(rescaled, joint.transpose(*rescaled.dims))
+    with pytest.raises(
+        ValueError, match=r"Dimension coordinates.*station.*cannot vary"
+    ):
+        Scenario(fixed, vary=("station",))
     wrong = changed.assign_coords(station=["east", "wrong"]).to_dataset(name="signal")
     with pytest.raises(ValueError, match=r"labels.*station"):
         evaluator.evaluate(wrong)
@@ -138,6 +161,21 @@ def test_score_names_cannot_replace_input_labels_or_posterior_indexes(
         scm.compile({name: Ref("expected")})
 
 
+def test_auxiliary_shape_uses_the_scoring_window_without_training_rows() -> None:
+    dates = pd.date_range("2026-03-01", periods=4)
+    signal = Data("signal")
+    mean = (Parameter("gain") * signal).named("mean")
+    scm = SCM(Equation(observed="y", mu=mean))
+    train = xr.Dataset(
+        {"signal": ("date", [1.0, 2.0, 3.0, 4.0]), "y": ("date", [1.0, 2.0, 3.0, 4.0])},
+        coords={"date": dates},
+    )
+    _fit(scm, train)
+    count = Transform(mean, lambda value: as_xtensor(Shape_i(0)(value.values)))
+    plan = train[["signal"]].isel(date=slice(-2, None)).set_coords("signal")
+    assert scm.compile(count, plan, vary=()).evaluate().term.item() == 2
+
+
 def test_dated_plans_use_only_explicit_history_and_continuation() -> None:
     dates = pd.date_range("2025-01-01", periods=7).as_unit("us")
     training = xr.Dataset(
@@ -154,7 +192,7 @@ def test_dated_plans_use_only_explicit_history_and_continuation() -> None:
     scm = SCM(
         Equation(observed="reading", mu=term, likelihood=Prior("Normal", sigma=1))
     )
-    posterior = _fit(scm, training)
+    posterior = _fit(scm, training.set_coords("driver"))
 
     def assert_response(
         scores: xr.Dataset, values: list[float], index: pd.DatetimeIndex
@@ -181,13 +219,28 @@ def test_dated_plans_use_only_explicit_history_and_continuation() -> None:
     future = scm.compile(term, dates=dates[4:6])
     xr.testing.assert_equal(future.inputs, xr.full_like(plan, float("nan")))
     assert_response(future.evaluate(plan), [3.0, 6.5], dates[4:6])
+    # Ordinary prediction, unlike a standalone plan, prepends the fitted row.
+    forecast = scm.sample_posterior_predictive(
+        plan.set_coords("driver"),
+        var_names="response",
+        random_seed=13,
+        progressbar=False,
+    )
+    assert_response(
+        forecast.rename(response="term").stack(sample=("chain", "draw")),
+        [5.0, 6.5],
+        dates[4:6],
+    )
 
     windowed = scm.compile(
         term,
         dates=dates[4:6],
-        history=training[["driver"]].isel(date=slice(-1, None)),
+        history=training[["driver"]]
+        .isel(date=slice(-1, None))
+        .astype(np.longdouble)
+        .set_coords("driver"),
         continuation=xr.Dataset(
-            {"driver": ("date", [7.0])}, coords={"date": dates[6:]}
+            coords={"driver": ("date", [np.longdouble(7)]), "date": dates[6:]}
         ),
     )
     xr.testing.assert_equal(windowed.inputs, future.inputs)

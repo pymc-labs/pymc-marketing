@@ -16,13 +16,23 @@
 from dataclasses import dataclass
 
 import pandas as pd
+import pytensor.xtensor as ptx
 import pytest
 import xarray as xr
 from pymc_extras.prior import Prior
+from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.experimental.terms import SCM, MediaTransform, Problem, Scenario
 from pymc_marketing.mmm import GeometricAdstock
-from pymc_marketing.terms import Data, Equation, Named, Parameter, Ref
+from pymc_marketing.terms import (
+    Data,
+    Equation,
+    ModelTerm,
+    Named,
+    Parameter,
+    Ref,
+    build_param,
+)
 
 
 @dataclass
@@ -231,3 +241,110 @@ def test_observation_history_is_only_required_where_a_lag_reads_it() -> None:
         date=1, fill_value=40.0
     )
     xr.testing.assert_allclose(simulated.smoothed, expected_draws)
+
+
+class _PeriodChange(ModelTerm):
+    required_history = 1
+
+    def __init__(self, source: Ref) -> None:
+        self.source = source
+
+    def create_variable(self) -> XTensorVariable:
+        values = ptx.as_xtensor(build_param(self.source))
+        previous = ptx.concat(
+            [values.isel(date=slice(1)) * 0, values.isel(date=slice(-1))],
+            dim="date",
+        )
+        return values - previous
+
+
+@pytest.fixture(scope="module")
+def fitted_change() -> tuple[SCM, pd.DatetimeIndex]:
+    dates = pd.date_range("2026-03-01", periods=6).as_unit("us")
+    count = Equation(name="count", observed="meter", likelihood=Prior("Poisson", mu=3))
+    change = _PeriodChange(Ref("count")).named("count_change")
+    scm = SCM(count, Equation(observed="reported", mu=change))
+    train = xr.Dataset(
+        {
+            "meter": ("date", [1.0, 2.0, 3.0, 5.0]),
+            "reported": ("date", [0.8, 1.2, 1.1, 2.1]),
+        },
+        coords={"date": dates[:4]},
+    )
+    scm.fit(
+        train,
+        draws=4,
+        tune=10,
+        chains=1,
+        cores=1,
+        random_seed=86,
+        progressbar=False,
+        compute_convergence_checks=False,
+    )
+    return scm, dates
+
+
+def test_fitted_history_rejects_lossy_held_observation(
+    fitted_change: tuple[SCM, pd.DatetimeIndex],
+) -> None:
+    scm, dates = fitted_change
+    future = xr.Dataset({"meter": ("date", [2**53 + 1])}, coords={"date": dates[4:5]})
+    with pytest.raises(
+        ValueError, match=r"Held observation 'meter'.*lose integer precision"
+    ):
+        scm.sample_posterior_predictive(
+            future, condition_on=("count",), var_names="count_change", progressbar=False
+        )
+
+
+@pytest.mark.parametrize(
+    ("history_value", "base_value", "tail_value", "expected_values"),
+    [
+        pytest.param(2**53 + 1, 2.0, 3, None, id="lossy-history"),
+        pytest.param(1, 2.0, 2**53 + 1, None, id="lossy-continuation"),
+        pytest.param(1, 2**63 - 1, 3.0, None, id="rounds-out-of-int64-range"),
+        pytest.param(
+            2**53 + 2, float(2**53 + 4), 2**53 + 6, [2, 2], id="exact-float-promotion"
+        ),
+        pytest.param(2**53 + 1, 2**53 + 2, 2**53 + 3, [1, 1], id="all-integer"),
+    ],
+)
+def test_held_windows_preserve_measurement_precision(
+    fitted_change: tuple[SCM, pd.DatetimeIndex],
+    history_value: int | float,
+    base_value: int | float,
+    tail_value: int | float,
+    expected_values: list[int] | None,
+) -> None:
+    scm, dates = fitted_change
+
+    def window(value: int | float, row: int) -> xr.Dataset:
+        return xr.Dataset(
+            {"meter": ("date", [value])}, coords={"date": dates[row : row + 1]}
+        )
+
+    scenario = Scenario(
+        window(base_value, 4),
+        condition_on=("count",),
+        history=window(history_value, 3),
+        continuation=window(tail_value, 5),
+    )
+    if expected_values is None:
+        message = r"Held observation 'meter'.*lose integer precision"
+        with pytest.raises(ValueError, match=message):
+            scm.sample_posterior_predictive(
+                scenario, var_names="count_change", random_seed=17, progressbar=False
+            )
+        with pytest.raises(ValueError, match=message):
+            scm.compile(Ref("count_change"), scenario)
+    else:
+        expected = xr.DataArray(
+            expected_values, dims="date", coords={"date": dates[4:]}
+        )
+        xr.testing.assert_equal(
+            scm.compile(Ref("count_change"), scenario).evaluate().term, expected
+        )
+        forecast = scm.sample_posterior_predictive(
+            scenario, var_names="count_change", random_seed=17, progressbar=False
+        ).count_change
+        xr.testing.assert_equal(forecast, expected.broadcast_like(forecast))
