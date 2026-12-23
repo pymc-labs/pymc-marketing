@@ -25,7 +25,7 @@ repos:
       - id: mypy
         args: [--ignore-missing-imports]
         files: ^pymc_marketing/
-        additional_dependencies: [numpy>=1.20, pandas-stubs]
+        additional_dependencies: [numpy>=2.5.5, pandas-stubs]
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
     rev: v1.33.1
     hooks:
