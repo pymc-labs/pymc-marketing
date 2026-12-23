@@ -292,19 +292,26 @@ def test_custom_term_cannot_rebuild_using_external_settings() -> None:
         ) -> XTensorVariable:
             return context.data("dose") + settings["shift"]
 
-    for term in (
-        External(),
-        Nested(),
-        ClassSetting(),
-        Bypass(),
-        LifecycleSetting(),
-        DefaultSetting(),
-    ):
+    data = xr.Dataset({"dose": 0.5, "reading": 3.5})
+    for term in (External(), Nested(), ClassSetting(), DefaultSetting()):
         source = SCM(Equation(observed="reading", mu=term + Parameter("bias")))
         with pytest.raises(ValueError, match=r"external setting .*term instance"):
-            source.fit_result(
-                xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
-            )
+            source.fit_result(data, **_SAMPLE_KWARGS)
+
+    bypass = SCM(Equation(observed="reading", mu=Bypass() + Parameter("bias")))
+    with pytest.raises(
+        ValueError, match=r"external setting 'super\(\)\.dose'.*term instance"
+    ):
+        bypass.fit_result(data, **_SAMPLE_KWARGS)
+
+    mutable = SCM(
+        Equation(observed="reading", mu=LifecycleSetting() + Parameter("bias"))
+    )
+    match = (
+        r"LifecycleSetting\.settings: external setting 'class attribute'.*term instance"
+    )
+    with pytest.raises(ValueError, match=match):
+        mutable.fit_result(data, **_SAMPLE_KWARGS)
 
 
 def test_snapshot_refuses_external_namespaces_in_custom_builders() -> None:
@@ -346,6 +353,7 @@ def test_snapshot_refuses_external_namespaces_in_custom_builders() -> None:
         ) -> XTensorVariable:
             return context.data("dose") + namespace.random.random()
 
+    data = xr.Dataset({"dose": 0.5, "reading": 3.5})
     for term in (
         LocalImport(),
         Inherited(),
@@ -355,9 +363,7 @@ def test_snapshot_refuses_external_namespaces_in_custom_builders() -> None:
     ):
         model = SCM(Equation(observed="reading", mu=term + Parameter("bias")))
         with pytest.raises(ValueError, match=r"external setting .*term instance"):
-            model.fit_result(
-                xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
-            )
+            model.fit_result(data, **_SAMPLE_KWARGS)
 
 
 def test_snapshot_rejects_live_settings_through_composed_objects() -> None:
@@ -439,6 +445,7 @@ def test_snapshot_rejects_live_settings_through_composed_objects() -> None:
         def _build(self, context: BuildContext) -> XTensorVariable:
             return context.data("dose") * self.curves[0].gain
 
+    data = xr.Dataset({"dose": 0.5, "reading": 3.5})
     for curves in (
         deque([Curve()]),
         np.array([Curve()], dtype=object),
@@ -452,9 +459,7 @@ def test_snapshot_rejects_live_settings_through_composed_objects() -> None:
         with pytest.raises(
             ValueError, match=r"(external setting|Python object).*term instance"
         ):
-            model.fit_result(
-                xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
-            )
+            model.fit_result(data, **_SAMPLE_KWARGS)
 
     for term in (
         Shift(Curve()),
@@ -470,9 +475,7 @@ def test_snapshot_rejects_live_settings_through_composed_objects() -> None:
         with pytest.raises(
             ValueError, match=r"(external setting|class namespace).*term instance"
         ):
-            model.fit_result(
-                xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
-            )
+            model.fit_result(data, **_SAMPLE_KWARGS)
 
 
 def test_builder_rejects_indirect_callbacks_with_live_state() -> None:
@@ -535,6 +538,7 @@ def test_builder_rejects_indirect_callbacks_with_live_state() -> None:
             prior = Prior("Normal", transform=self.transform)
             return context.data("dose") * build_param(prior, name="weight")
 
+    data = xr.Dataset({"dose": 0.5, "reading": 3.5})
     for term, reason in [
         (Registry(), "external setting 'Prior'"),
         (Calibrated(), r"Key\.__repr__: external setting 'settings'"),
@@ -546,9 +550,7 @@ def test_builder_rejects_indirect_callbacks_with_live_state() -> None:
     ]:
         model = SCM(Equation(observed="reading", mu=term + Parameter("bias")))
         with pytest.raises(ValueError, match=reason):
-            model.fit_result(
-                xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
-            )
+            model.fit_result(data, **_SAMPLE_KWARGS)
 
 
 def test_builder_rejects_live_random_generator_in_instance_state() -> None:
@@ -602,13 +604,12 @@ def test_custom_builder_replays_composite_labels_and_private_settings() -> None:
     )
     term.config._weight = 10.0
     term.rates.iloc[0] = 100.0
+    bias = fit.idata.posterior.bias
     for dose in (2.0, 3.0):
         draws = fit.sample_posterior_predictive(
             xr.Dataset({"dose": dose}), var_names="expected", progressbar=False
         )
-        xr.testing.assert_allclose(
-            draws.expected, fit.idata.posterior.bias + 3.0 * dose
-        )
+        xr.testing.assert_allclose(draws.expected, bias + 3.0 * dose)
 
 
 def test_builder_copies_record_settings_and_detects_rebound_operations(
@@ -669,9 +670,9 @@ def test_builder_copies_record_settings_and_detects_rebound_operations(
         _ = fit.inputs
 
 
-def test_table_axis_metadata_is_owned_even_when_the_model_is_undated() -> None:
-    class Lookup(GraphTerm):
-        data_vars = ("dose",)
+def test_undated_builders_own_pandas_frequency_and_categorical_metadata() -> None:
+    class FrequencyLookup(GraphTerm):
+        data_vars = ("frequency_dose",)
 
         def __init__(self) -> None:
             rows = pd.date_range("2026-01-01", periods=2)
@@ -685,27 +686,13 @@ def test_table_axis_metadata_is_owned_even_when_the_model_is_undated() -> None:
             row = 0 if self.weights.index.freq else 1
             col = 0 if self.table.columns.freq else 1
             return (
-                context.data("dose")
+                context.data("frequency_dose")
                 * self.weights.iloc[row]
                 * self.table.iloc[row, col]
             )
 
-    lookup = Lookup()
-    mean = (lookup + Parameter("bias")).named("expected")
-    fit = SCM(Equation(observed="reading", mu=mean)).fit_result(
-        xr.Dataset({"dose": 1.0, "reading": 3.2}), **_SAMPLE_KWARGS
-    )
-    lookup.weights.index.freq = None
-    lookup.table.columns.freq = None
-    draws = fit.sample_posterior_predictive(
-        xr.Dataset({"dose": 2.0}), var_names="expected", progressbar=False
-    )
-    xr.testing.assert_allclose(draws.expected, fit.idata.posterior.bias + 6.0)
-
-
-def test_categorical_lookup_settings_own_all_label_metadata() -> None:
-    class Lookup(GraphTerm):
-        data_vars = ("dose",)
+    class CategoricalLookup(GraphTerm):
+        data_vars = ("categorical_dose",)
 
         def __init__(self) -> None:
             labels = pd.date_range("2026-01-01", periods=2)
@@ -724,21 +711,56 @@ def test_categorical_lookup_settings_own_all_label_metadata() -> None:
                 and self.table.attrs["labels"].categories.freq
                 and self.weights.attrs["labels"].categories.freq
             )
-            return context.data("dose") * self.weights.iloc[0 if active else 1]
+            return (
+                context.data("categorical_dose") * self.weights.iloc[0 if active else 1]
+            )
 
-    lookup = Lookup()
-    mean = (lookup + Parameter("bias")).named("expected")
-    fit = SCM(Equation(observed="reading", mu=mean)).fit_result(
-        xr.Dataset({"dose": 1.0, "reading": 2.2}), **_SAMPLE_KWARGS
+    frequency = FrequencyLookup()
+    categorical = CategoricalLookup()
+    frequency_mean = (frequency + Parameter("frequency_bias")).named("frequency_mean")
+    categorical_mean = (categorical + Parameter("categorical_bias")).named(
+        "categorical_mean"
     )
-    lookup.groups.cat.categories.freq = None
-    lookup.table["group"].cat.categories.freq = None
-    lookup.table.attrs["labels"].categories.freq = None
-    lookup.weights.attrs["labels"].categories.freq = None
-    draws = fit.sample_posterior_predictive(
-        xr.Dataset({"dose": 2.0}), var_names="expected", progressbar=False
+    fit = SCM(
+        Equation(observed="frequency_reading", mu=frequency_mean),
+        Equation(observed="categorical_reading", mu=categorical_mean),
+    ).fit_result(
+        xr.Dataset(
+            {
+                "frequency_dose": 1.0,
+                "frequency_reading": 3.2,
+                "categorical_dose": 1.0,
+                "categorical_reading": 2.2,
+            }
+        ),
+        **_SAMPLE_KWARGS,
     )
-    xr.testing.assert_allclose(draws.expected, fit.idata.posterior.bias + 4.0)
+
+    frequency.weights.index.freq = None
+    frequency.table.columns.freq = None
+    categorical.groups.cat.categories.freq = None
+    categorical.table["group"].cat.categories.freq = None
+    categorical.table.attrs["labels"].categories.freq = None
+    categorical.weights.attrs["labels"].categories.freq = None
+
+    posterior = fit.idata.posterior
+    frequency_draws = fit.sample_posterior_predictive(
+        xr.Dataset({"frequency_dose": 2.0}),
+        var_names="frequency_mean",
+        progressbar=False,
+    )
+    xr.testing.assert_allclose(
+        frequency_draws.frequency_mean, posterior.frequency_bias + 6.0
+    )
+
+    categorical_draws = fit.sample_posterior_predictive(
+        xr.Dataset({"categorical_dose": 2.0}),
+        var_names="categorical_mean",
+        progressbar=False,
+    )
+    xr.testing.assert_allclose(
+        categorical_draws.categorical_mean, posterior.categorical_bias + 4.0
+    )
 
 
 @pytest.mark.parametrize("rename", [False, True])

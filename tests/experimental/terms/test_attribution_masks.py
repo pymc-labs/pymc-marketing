@@ -124,37 +124,43 @@ def test_cell_players_keep_labels_draws_and_fixed_continuation(
 ) -> None:
     evaluator, window, slope = fitted_window
     reference, alternative, masks = mask_plans
-    reference = reference.sel(site=["east", "west"]).transpose("site", "date")
+    cell_reference = (
+        reference.sel(site=["east", "west"]).transpose("site", "date").copy(deep=True)
+    )
+    cell_alternative = alternative.copy(deep=True)
     masks["last-west"] = (
         masks["last-west"].sel(site=["east", "west"]).transpose("date", "site")
     )
-    attribution = Attribution(evaluator, "response", reference, alternative, masks)
+    cells = Attribution(evaluator, "response", cell_reference, cell_alternative, masks)
     expected = _expected_mask_effects(window, slope)
+
+    cell_reference.driver.values[:] += 10
+    cell_alternative.driver.values[:] -= 3
+    masks["last-west"].driver.values[:] = False
+    original_reference = cell_reference.copy(deep=True)
+    original_alternative = cell_alternative.copy(deep=True)
+    original_masks = {name: mask.copy(deep=True) for name, mask in masks.items()}
+
     response_dims = evaluator.evaluate(alternative)["response"].dims
 
-    joint = attribution.joint()
+    def assert_allocations(game: Attribution, expected: xr.DataArray) -> None:
+        for allocation in (game.removal(batch_size=1), game.shapley(batch_size=2)):
+            assert allocation.dims == ("player", *response_dims)
+            xr.testing.assert_allclose(allocation, expected.transpose(*allocation.dims))
+
+    joint = cells.joint()
     assert joint.dims == response_dims
     # The expected date index includes the fixed continuation but excludes history.
-    xr.testing.assert_allclose(joint, expected.sum("player").transpose(*response_dims))
-    for player in masks:
-        contrast = attribution.contrast([player])
-        xr.testing.assert_allclose(
-            contrast, expected.sel(player=player, drop=True).transpose(*response_dims)
-        )
-    for allocation in (
-        attribution.removal(batch_size=1),
-        attribution.shapley(batch_size=2),
-    ):
-        assert allocation.dims == ("player", *response_dims)
-        xr.testing.assert_allclose(allocation, expected.transpose(*allocation.dims))
+    lagged_effect = expected.sum("player")
+    xr.testing.assert_allclose(joint, lagged_effect.transpose(*response_dims))
+    xr.testing.assert_allclose(
+        cells.contrast(["last-west"]),
+        expected.sel(player="last-west", drop=True).transpose(*response_dims),
+    )
+    assert_allocations(cells, expected)
 
-
-def test_grouped_whole_inputs_receive_their_combined_effect(
-    fitted_window: FittedWindow, mask_plans: MaskPlans
-) -> None:
-    evaluator, window, slope = fitted_window
-    reference, alternative, _ = mask_plans
-    alternative = alternative.assign(
+    # The same evaluator must rebind a coalition varying three inputs, then return to driver only.
+    grouped_alternative = alternative.assign(
         control=alternative.control + np.array([1.0, -2.0]),
         adjustment=alternative.adjustment + np.array([2.0, 3.0]),
     )
@@ -162,73 +168,90 @@ def test_grouped_whole_inputs_receive_their_combined_effect(
         "driver-and-control": ["driver", "control"],
         "adjustment-only": ("adjustment",),
     }
-    attribution = Attribution(evaluator, "response", reference, alternative, players)
+    grouped = Attribution(
+        evaluator, "response", reference, grouped_alternative, players
+    )
     control_effect = xr.DataArray(
         [1.0, -2.0, 0.0], dims="date", coords={"date": window.date}
     )
     adjustment_effect = xr.DataArray(
         [2.0, 3.0, 0.0], dims="date", coords={"date": window.date}
     )
-    combined = _expected_mask_effects(window, slope).sum("player") + control_effect
-    expected = xr.concat(
+    combined = lagged_effect + control_effect
+    expected_groups = xr.concat(
         [combined, adjustment_effect.broadcast_like(combined)],
         dim=xr.IndexVariable("player", list(players)),
     )
-    response_dims = evaluator.evaluate(alternative)["response"].dims
     xr.testing.assert_allclose(
-        attribution.contrast(["driver-and-control"]), combined.transpose(*response_dims)
+        grouped.contrast(["driver-and-control"]), combined.transpose(*response_dims)
     )
-    for allocation in (
-        attribution.removal(batch_size=1),
-        attribution.shapley(batch_size=2),
-    ):
-        assert allocation.dims == ("player", *response_dims)
-        xr.testing.assert_allclose(allocation, expected.transpose(*allocation.dims))
+    assert_allocations(grouped, expected_groups)
+    xr.testing.assert_allclose(
+        cells.contrast(["first-east"]),
+        expected.sel(player="first-east", drop=True).transpose(*response_dims),
+    )
 
-
-def test_attribution_snapshots_plans_and_masks(
-    fitted_window: FittedWindow, mask_plans: MaskPlans
-) -> None:
-    evaluator, window, slope = fitted_window
-    reference, alternative, masks = mask_plans
-    attribution = Attribution(evaluator, "response", reference, alternative, masks)
-    reference.driver.values[:] += 10
-    alternative.driver.values[:] -= 3
-    masks["last-west"].driver.values[:] = False
-    contrast = attribution.contrast(["last-west"])
-    expected = _expected_mask_effects(window, slope).sel(player="last-west", drop=True)
-    xr.testing.assert_allclose(contrast, expected.transpose(*contrast.dims))
+    xr.testing.assert_identical(cell_reference, original_reference)
+    xr.testing.assert_identical(cell_alternative, original_alternative)
+    assert tuple(masks) == tuple(original_masks)
+    for name, mask in original_masks.items():
+        xr.testing.assert_identical(masks[name], mask)
 
 
 @pytest.mark.parametrize(
-    "invalidate",
+    ("invalidate", "match"),
     [
-        pytest.param(lambda west, east: west | east, id="overlapping-cells"),
-        pytest.param(lambda west, east: west & False, id="empty-player"),
         pytest.param(
-            lambda west, east: west.assign_coords(site=["west", "other"]),
+            lambda west, east: (west | east, east),
+            r"overlaps another player on input 'driver'",
+            id="overlapping-cells",
+        ),
+        pytest.param(
+            lambda west, east: (west & False, west | east),
+            "must select at least one input cell",
+            id="empty-player",
+        ),
+        pytest.param(
+            lambda west, east: (west.assign_coords(site=["west", "other"]), east),
+            "Coordinate labels for dimension 'site'",
             id="wrong-label",
         ),
         pytest.param(
-            lambda west, east: west.assign_coords(site=["west", "west"]),
+            lambda west, east: (west.assign_coords(site=["west", "west"]), east),
+            "Coordinate labels for dimension 'site'",
             id="duplicate-label",
         ),
         pytest.param(
-            lambda west, east: west.isel(site=0, drop=True), id="missing-dimension"
+            lambda west, east: (west.isel(site=0, drop=True), east),
+            "must be boolean with dimensions",
+            id="missing-dimension",
         ),
-        pytest.param(lambda west, east: west.astype(int), id="non-boolean"),
         pytest.param(
-            lambda west, east: west.rename({"driver": "unknown"}), id="unknown-input"
+            lambda west, east: (west.astype(int), east),
+            "must be boolean with dimensions",
+            id="non-boolean",
+        ),
+        pytest.param(
+            lambda west, east: (west.rename({"driver": "unknown"}), east),
+            "Unknown player input 'unknown'",
+            id="unknown-input",
         ),
     ],
 )
 def test_rejects_invalid_player_masks(
     fitted_window: FittedWindow,
     mask_plans: MaskPlans,
-    invalidate: Callable[[xr.Dataset, xr.Dataset], xr.Dataset],
+    invalidate: Callable[[xr.Dataset, xr.Dataset], tuple[xr.Dataset, xr.Dataset]],
+    match: str,
 ) -> None:
     evaluator, _, _ = fitted_window
     reference, alternative, masks = mask_plans
-    masks["last-west"] = invalidate(masks["last-west"], masks["first-east"])
-    with pytest.raises((TypeError, ValueError)):
-        Attribution(evaluator, "response", reference, alternative, masks)
+    west, east = invalidate(masks["last-west"], masks["first-east"])
+    with pytest.raises(ValueError, match=match):
+        Attribution(
+            evaluator,
+            "response",
+            reference,
+            alternative,
+            {"first-east": east, "last-west": west},
+        )

@@ -132,19 +132,13 @@ def observation_logp(model: pm.Model, name: str = "lat", **point) -> float:
     return model.compile_logp(vars=[model[f"{name}_observations"]])(point)
 
 
-def test_marginal_likelihood_matches_numpy_filter(data):
-    lat = latent()
-    model = SCM(*equations(lat)).build_model(data)
-    assert not model.free_RVs
-    # pymc-extras stabilises the observed covariance with a small jitter (cov_jitter)
-    np.testing.assert_allclose(observation_logp(model), varmax_loglike(data), rtol=1e-6)
-
-
 def test_observed_equations_are_marginalized(data):
     lat = latent()
     a = Observed("Normal", observed="a", mu=Data("z") + lat["a"], sigma=SIGMA[0])
     b = Observed("Normal", observed="b", mu=lat["b"], sigma=SIGMA[1])
     model = SCM(a, b).build_model(data)
+    assert not model.free_RVs
+    # The state-space filter adds a small jitter to the observed covariance.
     np.testing.assert_allclose(observation_logp(model), varmax_loglike(data), rtol=1e-6)
 
 
@@ -158,14 +152,20 @@ def test_marginalization_cannot_hide_a_reference_to_its_own_observation(data):
         SCM(a, b).build_model(data)
 
 
-def test_equation_can_use_another_equation_of_the_same_latent(data):
+def test_nested_members_share_the_joint_likelihood_and_use_measured_offsets(data):
     lat = latent()
     a, _ = equations(lat)
     b = Equation(
         observed="b", mu=lat["b"] + a, likelihood=Prior("Normal", sigma=SIGMA[1])
     )
-    model = SCM(a, b).build_model(data)
-    # a's value is its observations, a known offset for b
+    downstream = Equation(
+        observed="c", mu=Data("z") + b, likelihood=Prior("Normal", sigma=1.0)
+    )
+    # Only c reaches b. The filter uses the observed a, not a generated value.
+    model = SCM(downstream, a).build_model(data)
+    assert not model.free_RVs
+    assert set(model.coords["lat_equation"]) == {"a", "b"}
+    assert "c" in model.named_vars
     np.testing.assert_allclose(
         observation_logp(model),
         varmax_loglike(data, offset_b=data["a"].values),
@@ -231,6 +231,7 @@ def test_labeled_fixed_values_line_up_by_name(data, reorder):
         },
     )
     model = SCM(*equations(latent(ar_params=reorder(arr)))).build_model(data)
+    assert not model.free_RVs
     np.testing.assert_allclose(observation_logp(model), varmax_loglike(data), rtol=1e-6)
 
 
@@ -436,13 +437,19 @@ def test_time_varying_design_matches_numpy_filter(data):
     np.testing.assert_allclose(observation_logp(model), expected, rtol=1e-6)
 
 
-def test_prior_predictive_draws_states_forward(data):
-    lat = latent()
-    draws = SCM(*equations(lat)).sample_prior_predictive(data, draws=20, random_seed=3)
-    assert {"a", "b"} <= set(draws["prior_predictive"].data_vars)
+def test_prior_predictive_draws_states_without_conditioning_on_observations(data):
+    scm = SCM(*equations(latent()))
+    shifted = data.assign(a=data["a"] + 100.0, b=data["b"] - 100.0)
+    draws = scm.sample_prior_predictive(data, draws=20, random_seed=3)
+    other = scm.sample_prior_predictive(shifted, draws=20, random_seed=3)
     assert draws["prior"]["lat_latent"].dims[-2:] == ("date", "lat_state")
+    for name in ("a", "b"):
+        xr.testing.assert_allclose(
+            draws.prior_predictive[name], other.prior_predictive[name]
+        )
 
-    # Without initial or shock variance the path is the deterministic recursion
+
+def test_zero_variance_states_follow_the_varmax_recursion(data):
     still = latent(P0=np.zeros((2, 2)), state_cov=np.zeros((2, 2)))
     _, model, _ = SCM(*equations(still))._training_model(data, simulate_latents=True)
     states = pm.draw(model["lat_latent"])
@@ -453,55 +460,6 @@ def test_prior_predictive_draws_states_forward(data):
     np.testing.assert_allclose(states, np.array(expected), rtol=1e-6, atol=1e-6)
 
 
-def test_prior_predictive_ignores_the_observations(data):
-    lat = latent()
-    scm = SCM(*equations(lat))
-    shifted = data.assign(a=data["a"] + 100.0, b=data["b"] - 100.0)
-    first, second = (
-        scm.sample_prior_predictive(ds, draws=10, random_seed=4)["prior_predictive"]
-        for ds in (data, shifted)
-    )
-    xr.testing.assert_allclose(first["a"], second["a"])
-
-
-def test_nested_observed_equations_are_marginalized(data):
-    lat = latent()
-    a, b = equations(lat)
-    downstream = Equation(
-        observed="c", mu=Data("z") + a, likelihood=Prior("Normal", sigma=1.0)
-    )
-    model = SCM(downstream, b).build_model(data)
-    assert set(model.coords["lat_equation"]) == {"a", "b"}
-    assert "c" in model.named_vars
-
-
-def test_save_and_load_keep_the_marginalized_latent(data, tmp_path):
-    lat = latent(
-        trend_params=Prior("Normal", sigma=1, dims=("observed_state", "trend"))
-    )
-    scm = SCM(*equations(lat))
-    scm.fit(data, draws=20, tune=20, chains=1, random_seed=5, progressbar=False)
-    path = tmp_path / "model.zarr"
-    scm.save(path)
-    manifest = json.loads((path / "zarr.json").read_text())
-    factors = manifest["attributes"]["logp_check"]["factors"]
-    assert set(factors) == {"lat_observations"}
-    assert factors["lat_observations"]["members"] == ["a", "b"]
-    loaded = SCM.load(path)  # recomputes the joint log-density at saved draws
-    (restored,) = {
-        id(node): node
-        for node in walk(loaded.equations)
-        if isinstance(node, LatentStateSpace)
-    }.values()
-    assert restored.model is pmss.BayesianVARMAX
-    assert restored.model_kwargs == VARMAX
-    assert "lat_observations" in loaded.model.named_vars
-    factors["lat_observations"]["members"] = ["a"]
-    (path / "zarr.json").write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match=r"(?i)factor|member|equation"):
-        SCM.load(path, check=False)
-
-
 @pytest.fixture(scope="module")
 def fitted_with_latent(data):
     lat = latent(
@@ -509,8 +467,33 @@ def fitted_with_latent(data):
     )
     a, b = equations(lat)
     scm = SCM(a, b)
-    scm.fit(data, draws=10, tune=10, chains=1, random_seed=1, progressbar=False)
+    scm.fit(
+        data, draws=20, tune=20, chains=1, cores=1, random_seed=5, progressbar=False
+    )
     return scm, lat, next(term for term in a.mu.terms if isinstance(term, Data))
+
+
+def test_save_and_load_keep_the_marginalized_latent(fitted_with_latent, tmp_path):
+    scm, _, _ = fitted_with_latent
+    path = tmp_path / "model.zarr"
+    scm.save(path)
+    manifest = json.loads((path / "zarr.json").read_text())
+    factors = manifest["attributes"]["logp_check"]["factors"]
+    assert set(factors) == {"lat_observations"}
+    assert factors["lat_observations"]["members"] == ["a", "b"]
+    with SCM.load(path) as loaded:
+        (restored,) = {
+            id(node): node
+            for node in walk(loaded.equations)
+            if isinstance(node, LatentStateSpace)
+        }.values()
+        assert restored.model is pmss.BayesianVARMAX
+        assert restored.model_kwargs == VARMAX
+        assert "lat_observations" in loaded.model.named_vars
+    factors["lat_observations"]["members"] = ["a"]
+    (path / "zarr.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match=r"(?i)factor|member|equation"):
+        SCM.load(path, check=False)
 
 
 def test_pointwise_scores_do_not_split_a_marginalized_likelihood(fitted_with_latent):
@@ -559,7 +542,7 @@ def test_optimizer_runs_on_terms_that_do_not_touch_the_latent(data, fitted_with_
         bounds={"z": (0.0, 1.0)},
     )
     plan = xr.Dataset({"z": ("date", np.full(4, 0.5))}, coords={"date": dates})
-    assert "z" in problem.evaluate(plan)
+    xr.testing.assert_equal(problem.evaluate(plan).z, plan.z)
 
 
 def test_selection_stops_before_marginalized_equations(data, fitted_with_latent):

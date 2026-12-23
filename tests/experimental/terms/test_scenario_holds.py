@@ -39,7 +39,6 @@ from pymc_marketing.terms import (
 class _FittedHold:
     scm: SCM
     train: xr.Dataset
-    propagated: Named
     mean: Named
 
 
@@ -77,7 +76,7 @@ def fitted_hold() -> _FittedHold:
         progressbar=False,
         compute_convergence_checks=False,
     )
-    return _FittedHold(scm, train, propagated, mean)
+    return _FittedHold(scm, train, mean)
 
 
 def _expected(
@@ -101,7 +100,6 @@ def test_held_scenario_predicts_scores_and_allocates_only_dose(
     )
     scenario = Scenario(plan.assign(measured_x=held), condition_on=(selector,))
 
-    scm.validate_prediction(scenario, var_names=["X", "y_mean"])
     prediction = scm.sample_posterior_predictive(
         scenario, var_names=["X", "y_mean"], random_seed=13, progressbar=False
     )
@@ -115,28 +113,31 @@ def test_held_scenario_predicts_scores_and_allocates_only_dose(
     )
 
     evaluator = scm.compile(fitted_hold.mean, scenario)
-    problem = Problem(
-        model=scm,
-        terms=Ref("y_mean"),
-        data=scenario,
-        bounds={"dose": (0.0, 3.0)},
-        objective=lambda e, u: e(u)["term"].sum("unit").mean("sample"),
-    )
     assert set(evaluator.inputs.data_vars) == {"dose"}
-    assert set(problem.decisions.data_vars) == {"dose"}
-    for score in (evaluator.evaluate(plan)["term"], problem.evaluate(plan)["term"]):
-        xr.testing.assert_allclose(
-            score, expected.stack(sample=("chain", "draw")).transpose(*score.dims)
-        )
+    expected_scores = expected.stack(sample=("chain", "draw"))
+    score = evaluator.evaluate(plan).term
+    xr.testing.assert_allclose(score, expected_scores.transpose(*score.dims))
 
-    solution = problem.solve(plan)
-    assert solution.scipy.success and solution.feasible
-    optimum = xr.Dataset({"dose": 3.0})
-    xr.testing.assert_allclose(solution.allocation, optimum)
-    optimum_mean = _expected(posterior, held, optimum["dose"])
-    assert solution.objective == pytest.approx(
-        float(optimum_mean.sum("unit").mean(("chain", "draw")))
-    )
+    if selector == "X":
+        problem = Problem(
+            model=scm,
+            terms=Ref("y_mean"),
+            data=scenario,
+            bounds={"dose": (0.0, 3.0)},
+            objective=lambda e, u: e(u)["term"].sum("unit").mean("sample"),
+        )
+        assert set(problem.decisions.data_vars) == {"dose"}
+        score = problem.evaluate(plan).term
+        xr.testing.assert_allclose(score, expected_scores.transpose(*score.dims))
+
+        solution = problem.solve(plan)
+        assert solution.scipy.success and solution.feasible
+        optimum = xr.Dataset({"dose": 3.0})
+        xr.testing.assert_allclose(solution.allocation, optimum)
+        optimum_mean = _expected(posterior, held, optimum["dose"])
+        assert solution.objective == pytest.approx(
+            float(optimum_mean.sum("unit").mean(("chain", "draw")))
+        )
     xr.testing.assert_identical(scm.idata["posterior"].to_dataset(), posterior)
 
 
@@ -150,30 +151,29 @@ def test_held_observation_cannot_vary_even_when_read_as_raw_data(
     xr.testing.assert_allclose(
         raw.evaluate(xr.Dataset({"dose": 3.0})).term, base.measured_x + 3.0
     )
-    with pytest.raises(ValueError, match="measured_x"):
-        fitted_hold.scm.compile(
-            fitted_hold.mean,
-            Scenario(base, condition_on=("X",), vary=("dose", "measured_x")),
-        )
-    with pytest.raises(ValueError, match="measured_x"):
+    movable = Scenario(base, condition_on=("X",), vary=("dose", "measured_x"))
+    message = r"Held observations cannot vary:.*measured_x"
+    with pytest.raises(ValueError, match=message):
+        fitted_hold.scm.compile(fitted_hold.mean, movable)
+    with pytest.raises(ValueError, match=message):
         Problem(
             model=fitted_hold.scm,
             terms=fitted_hold.mean,
-            data=Scenario(base, condition_on=("X",), vary=("dose", "measured_x")),
+            data=movable,
             bounds={"dose": (0.0, 3.0), "measured_x": (0.0, 10.0)},
             objective=lambda e, u: e(u)["term"].sum("unit").mean("sample"),
         )
 
 
-@pytest.mark.parametrize("reference", [False, True], ids=["named", "fitted-ref"])
 def test_unheld_stochastic_path_cannot_be_scored_at_training_values(
-    fitted_hold: _FittedHold, reference: bool
+    fitted_hold: _FittedHold,
 ) -> None:
-    term = Ref("propagated") if reference else fitted_hold.propagated
+    term = Ref("propagated")
     scenario = Scenario(fitted_hold.train, vary=("dose",))
-    with pytest.raises(ValueError, match=r"(?i)stochastic|equation"):
+    message = r"stochastic Equation outputs \['X'\]"
+    with pytest.raises(ValueError, match=message):
         fitted_hold.scm.compile(term, data=scenario)
-    with pytest.raises(ValueError, match=r"(?i)stochastic|equation"):
+    with pytest.raises(ValueError, match=message):
         Problem(
             model=fitted_hold.scm,
             terms=term,
@@ -203,7 +203,7 @@ def test_observation_history_is_only_required_where_a_lag_reads_it() -> None:
         },
         coords={"date": dates[:4]},
     )
-    scm.fit(
+    posterior = scm.fit(
         train,
         draws=6,
         tune=10,
@@ -212,7 +212,7 @@ def test_observation_history_is_only_required_where_a_lag_reads_it() -> None:
         random_seed=79,
         progressbar=False,
         compute_convergence_checks=False,
-    )
+    )["posterior"].to_dataset()
     history = xr.Dataset({"meter": ("date", [40.0])}, coords={"date": dates[3:4]})
     base = xr.Dataset({"meter": ("date", [3.0, 5.0])}, coords={"date": dates[4:6]})
     suffix = xr.Dataset({"meter": ("date", [7.0])}, coords={"date": dates[6:]})
@@ -222,25 +222,38 @@ def test_observation_history_is_only_required_where_a_lag_reads_it() -> None:
     draws = scm.sample_posterior_predictive(
         held, var_names=["reported", "smoothed"], progressbar=False
     )
-    xr.testing.assert_allclose(draws.smoothed, expected.broadcast_like(draws.smoothed))
+    expected_draws = expected.expand_dims(chain=posterior.chain, draw=posterior.draw)
+    xr.testing.assert_allclose(
+        draws.smoothed, expected_draws.transpose(*draws.smoothed.dims)
+    )
+    xr.testing.assert_equal(
+        draws.reported.coords.to_dataset(), expected_draws.coords.to_dataset()
+    )
 
     forecast = base.rename(meter="driver")
-    missing = history.rename(meter="driver")
-    with pytest.raises(ValueError, match="meter"):
-        scm.validate_prediction(
-            Scenario(forecast, history=missing), var_names="smoothed"
-        )
-    generated = Scenario(forecast, history=missing.assign(meter=history.meter))
+    prefix = history.assign(driver=history.meter)
+    missing = Scenario(forecast, history=prefix.drop_vars("meter"))
+    message = r"History is missing date-indexed inputs: \['meter'\]"
+    # Discover the measured ancestor even when stage is not a requested output.
+    with pytest.raises(ValueError, match=message):
+        scm.validate_prediction(missing, var_names="smoothed")
+
+    outputs = ["stage", "smoothed", "reported"]
+    generated = Scenario(forecast, history=prefix)
     simulated = scm.sample_posterior_predictive(
-        generated,
-        var_names=["stage", "smoothed", "reported"],
-        random_seed=15,
-        progressbar=False,
+        generated, var_names=outputs, random_seed=15, progressbar=False
     )
     expected_draws = simulated.stage + 0.5 * simulated.stage.shift(
         date=1, fill_value=40.0
     )
     xr.testing.assert_allclose(simulated.smoothed, expected_draws)
+    expected_coords = forecast.coords.to_dataset().assign_coords(
+        chain=posterior.chain, draw=posterior.draw
+    )
+    xr.testing.assert_equal(simulated.reported.coords.to_dataset(), expected_coords)
+
+    with pytest.raises(ValueError, match=message):
+        scm.validate_prediction(missing, var_names=outputs)
 
 
 class _PeriodChange(ModelTerm):

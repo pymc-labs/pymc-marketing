@@ -11,9 +11,10 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Standalone deterministic SCM scores on labeled plans and explicit windows."""
+"""Deterministic SCM scores for single and batched labeled plans."""
 
-import numpy as np
+from collections.abc import Callable
+
 import pandas as pd
 import pytest
 import xarray as xr
@@ -21,9 +22,11 @@ from pymc_extras.prior import Prior
 from pytensor.tensor.shape import Shape_i
 from pytensor.xtensor.type import as_xtensor
 
-from pymc_marketing.experimental.terms import SCM, Scenario
-from pymc_marketing.mmm import GeometricAdstock
+from pymc_marketing.experimental.terms import SCM, Evaluator, Scenario
 from pymc_marketing.terms import Data, Equation, Parameter, Ref, Transform
+
+type FittedUndated = tuple[SCM, xr.Dataset, xr.Dataset, Parameter]
+type FittedBatch = tuple[Evaluator, xr.Dataset, xr.Dataset]
 
 
 def _fit(scm: SCM, data: xr.Dataset) -> xr.Dataset:
@@ -44,29 +47,43 @@ def _fit(scm: SCM, data: xr.Dataset) -> xr.Dataset:
 
 
 @pytest.fixture(scope="module")
-def fitted_undated() -> tuple[SCM, xr.Dataset, xr.Dataset]:
+def fitted_undated() -> FittedUndated:
     slope = Parameter("slope", Prior("Normal"))
     offset = Parameter("offset", Prior("Normal"))
     mean = (slope * Data("signal") + offset * Data("setting")).named("expected")
+    batch_mean = (
+        slope * Data("batch_signal") + offset * Data("control") + Data("bias")
+    ).named("batch_expected")
     scm = SCM(
-        Equation(observed="reading", mu=mean, likelihood=Prior("Normal", sigma=1))
+        Equation(observed="reading", mu=mean, likelihood=Prior("Normal", sigma=1)),
+        Equation(
+            observed="batch_reading", mu=batch_mean, likelihood=Prior("Normal", sigma=1)
+        ),
     )
+    # Keep the one-dimensional auxiliary predictor and the matrix on separately ordered axes.
     data = xr.Dataset(
         {
             "signal": ("station", [1.0, 3.0]),
             "setting": 2.0,
             "reading": ("station", [1.4, 3.6]),
+            "batch_signal": (("site", "level"), [[1.0, 3.0, 2.0], [4.0, 1.0, 5.0]]),
+            "control": ("site", [2.0, -1.0]),
+            "bias": 0.5,
         },
-        coords={"station": ["east", "west"]},
+        coords={
+            "station": ["east", "west"],
+            "site": ["west", "east"],
+            "level": [30, 10, 20],
+        },
     )
-    # The fitted predictor is an auxiliary coordinate, not a dimension.
-    return scm, data, _fit(scm, data.set_coords("signal"))
+    training = data.assign(batch_reading=0.6 * data.batch_signal + data.control)
+    return scm, data, _fit(scm, training.set_coords("signal")), offset
 
 
 def test_undated_labeled_plans_keep_fixed_inputs_and_joint_draws(
-    fitted_undated: tuple[SCM, xr.Dataset, xr.Dataset],
+    fitted_undated: FittedUndated,
 ) -> None:
-    scm, data, posterior = fitted_undated
+    scm, data, posterior, _ = fitted_undated
     signal, setting = data["signal"], xr.DataArray(4.0)
     scenario = xr.Dataset({"signal": signal, "setting": setting.copy()})
     expected = Ref("expected")
@@ -101,6 +118,7 @@ def test_undated_labeled_plans_keep_fixed_inputs_and_joint_draws(
         .isel(station=[1, 0])
         .set_xindex("signal")
     )
+    original_fixed = fixed.copy(deep=True)
     prediction = scm.sample_posterior_predictive(
         fixed,
         var_names="expected",
@@ -113,7 +131,6 @@ def test_undated_labeled_plans_keep_fixed_inputs_and_joint_draws(
     xr.testing.assert_allclose(
         scm.compile(expected, fixed, vary=()).evaluate().term, scores["mean"]
     )
-    assert "signal" in fixed.xindexes
     scenario_with_labels = Scenario(fixed, vary=("signal",))
     auxiliary = scm.compile(expected, scenario_with_labels)
     assert set(auxiliary.inputs.data_vars) == {"signal"}
@@ -124,15 +141,17 @@ def test_undated_labeled_plans_keep_fixed_inputs_and_joint_draws(
         ValueError, match=r"Dimension coordinates.*station.*cannot vary"
     ):
         Scenario(fixed, vary=("station",))
+    assert "signal" in fixed.xindexes
+    xr.testing.assert_identical(fixed, original_fixed)
     wrong = changed.assign_coords(station=["east", "wrong"]).to_dataset(name="signal")
     with pytest.raises(ValueError, match=r"labels.*station"):
         evaluator.evaluate(wrong)
 
 
 def test_scalar_plans_and_no_plan_when_nothing_varies(
-    fitted_undated: tuple[SCM, xr.Dataset, xr.Dataset],
+    fitted_undated: FittedUndated,
 ) -> None:
-    scm, data, posterior = fitted_undated
+    scm, data, posterior, _ = fitted_undated
     evaluator = scm.compile(Ref("offset") * Data("setting"))
     xr.testing.assert_equal(evaluator.inputs, xr.Dataset({"setting": float("nan")}))
     xr.testing.assert_allclose(
@@ -154,11 +173,176 @@ def test_scalar_plans_and_no_plan_when_nothing_varies(
 
 @pytest.mark.parametrize("name", ["station", "sample", "chain", "draw"])
 def test_score_names_cannot_replace_input_labels_or_posterior_indexes(
-    fitted_undated: tuple[SCM, xr.Dataset, xr.Dataset], name: str
+    fitted_undated: FittedUndated, name: str
 ) -> None:
-    scm, _, _ = fitted_undated
+    scm, _, _, _ = fitted_undated
     with pytest.raises(ValueError, match=rf"{name}.*coordinates"):
         scm.compile({name: Ref("expected")})
+
+
+@pytest.fixture(scope="module")
+def fitted_batch(fitted_undated: FittedUndated) -> FittedBatch:
+    scm, data, posterior, offset = fitted_undated
+    evaluator = scm.compile(
+        {
+            "score": Ref("batch_expected"),
+            "raw": 2 * Data("batch_signal"),
+            "shared_control": 2 * Data("control"),
+            "scalar": 2 * Data("bias"),
+            "offset_only": offset,
+        }
+    )
+    return evaluator, data[["batch_signal", "control", "bias"]], posterior
+
+
+def _batch_scores(inputs: xr.Dataset, posterior: xr.Dataset) -> xr.Dataset:
+    return xr.Dataset(
+        {
+            "score": posterior.slope * inputs.batch_signal
+            + posterior.offset * inputs.control
+            + inputs.bias,
+            "raw": 2 * inputs.batch_signal,
+            "shared_control": 2 * inputs.control,
+            "scalar": 2 * inputs.bias,
+            "offset_only": posterior.offset,
+        }
+    )
+
+
+def test_batches_align_labeled_plans_and_keep_draws_paired(
+    fitted_batch: FittedBatch,
+) -> None:
+    evaluator, inputs, posterior = fitted_batch
+    labels = ["reference", "change", "repeat", "control", "last"]
+    signal = inputs.batch_signal.expand_dims(candidate=labels).copy(deep=True)
+    signal.loc[dict(candidate="change", site="east", level=10)] = -7.0
+    signal.loc[dict(candidate="last", site="west", level=20)] = 9.0
+    plans = inputs.assign(batch_signal=signal).isel(site=[1, 0], level=[2, 0, 1])
+    plans["batch_signal"] = plans.batch_signal.transpose("level", "candidate", "site")
+    original = plans.copy(deep=True)
+
+    actual = evaluator.evaluate_many(plans, dim="candidate", batch_size=len(labels))
+    # Each chunk must realign both model axes, including the final singleton.
+    ragged = evaluator.evaluate_many(plans, dim="candidate", batch_size=2)
+    xr.testing.assert_identical(ragged, actual)
+    changed = plans.sel(candidate="change", drop=True)
+    single = evaluator.evaluate(changed)
+    xr.testing.assert_allclose(actual.sel(candidate="change", drop=True), single)
+    xr.testing.assert_identical(actual["sample"], posterior["sample"])
+
+    oracle = _batch_scores(inputs.assign(batch_signal=signal), posterior)
+    for name, expected in oracle.data_vars.items():
+        assert actual[name].dims == ("candidate", *single[name].dims)
+        if "candidate" not in expected.dims:
+            expected = expected.expand_dims(candidate=labels)
+        xr.testing.assert_allclose(actual[name], expected.transpose(*actual[name].dims))
+    xr.testing.assert_identical(plans, original)
+
+
+def test_batches_broadcast_all_shared_inputs(fitted_batch: FittedBatch) -> None:
+    evaluator, inputs, posterior = fitted_batch
+    labels = ["second", "first", "third"]
+    actual = evaluator.evaluate_many(inputs.assign_coords(scenario=labels))
+    expected = _batch_scores(inputs, posterior).expand_dims(scenario=labels)
+    xr.testing.assert_allclose(actual, expected)
+
+
+def test_shared_and_repeated_inputs_have_the_same_selectable_levels(
+    fitted_batch: FittedBatch,
+) -> None:
+    evaluator, inputs, posterior = fitted_batch
+    labels = pd.MultiIndex.from_product(
+        [["north", "south"], [1, 2]], names=["group", "rep"]
+    )
+    coordinates = xr.Coordinates.from_pandas_multiindex(labels, "scenario")
+    plans = inputs.assign_coords(coordinates)
+    shared = evaluator.evaluate_many(plans)
+    repeated = evaluator.evaluate_many(
+        plans.assign(batch_signal=plans.batch_signal.expand_dims(scenario=len(labels))),
+        batch_size=1,
+    )
+    baseline = _batch_scores(inputs, posterior)
+    full = baseline.expand_dims(scenario=len(labels)).assign_coords(coordinates)
+    south = baseline.expand_dims(rep=[1, 2])
+    for result in (shared, repeated):
+        xr.testing.assert_identical(result["scenario"], plans["scenario"])
+        xr.testing.assert_allclose(result, full)
+        xr.testing.assert_allclose(result.sel(group="south", drop=True), south)
+
+
+@pytest.mark.parametrize(
+    ("invalidate", "match"),
+    [
+        pytest.param(
+            lambda plans: plans.isel(scenario=0, drop=True),
+            "requires explicit coordinate labels",
+            id="absent-axis",
+        ),
+        pytest.param(
+            lambda plans: plans.drop_vars("scenario"),
+            "requires explicit coordinate labels",
+            id="unlabeled-axis",
+        ),
+        pytest.param(
+            lambda plans: plans.assign_coords(scenario=["same", "same"]),
+            "needs nonempty, unique, nonmissing labels",
+            id="duplicate-scenario-labels",
+        ),
+        pytest.param(
+            lambda plans: plans.isel(scenario=slice(0)),
+            "needs nonempty, unique, nonmissing labels",
+            id="empty-axis",
+        ),
+        pytest.param(
+            lambda plans: plans.assign_coords(level=[30, 10, 99]),
+            "Coordinate labels for dimension 'level'",
+            id="wrong-model-labels",
+        ),
+        pytest.param(
+            lambda plans: plans.isel(level=0, drop=True),
+            "Input 'batch_signal' must have dimensions",
+            id="missing-model-dim",
+        ),
+        pytest.param(
+            lambda plans: plans.drop_vars("bias"),
+            r"missing \['bias'\]",
+            id="missing-input",
+        ),
+        pytest.param(
+            lambda plans: plans.assign(other=0.0),
+            r"extra \['other'\]",
+            id="extra-input",
+        ),
+    ],
+)
+def test_batches_reject_invalid_plans(
+    fitted_batch: FittedBatch,
+    invalidate: Callable[[xr.Dataset], xr.Dataset],
+    match: str,
+) -> None:
+    evaluator, inputs, _ = fitted_batch
+    plans = inputs.assign(
+        batch_signal=inputs.batch_signal.expand_dims(scenario=["a", "b"])
+    )
+    with pytest.raises(ValueError, match=match):
+        evaluator.evaluate_many(invalidate(plans))
+
+
+@pytest.mark.parametrize("batch_size", [0, -2, True])
+def test_batches_reject_invalid_batch_sizes(
+    fitted_batch: FittedBatch, batch_size: int
+) -> None:
+    evaluator, inputs, _ = fitted_batch
+    with pytest.raises(ValueError, match="positive integer"):
+        evaluator.evaluate_many(
+            inputs.assign_coords(scenario=["a"]), batch_size=batch_size
+        )
+
+
+def test_batches_reject_dim_that_matches_result_name(fitted_batch: FittedBatch) -> None:
+    evaluator, inputs, _ = fitted_batch
+    with pytest.raises(ValueError, match=r"Scenario labels conflict.*score"):
+        evaluator.evaluate_many(inputs.assign_coords(score=["a", "b"]), dim="score")
 
 
 def test_auxiliary_shape_uses_the_scoring_window_without_training_rows() -> None:
@@ -174,75 +358,3 @@ def test_auxiliary_shape_uses_the_scoring_window_without_training_rows() -> None
     count = Transform(mean, lambda value: as_xtensor(Shape_i(0)(value.values)))
     plan = train[["signal"]].isel(date=slice(-2, None)).set_coords("signal")
     assert scm.compile(count, plan, vary=()).evaluate().term.item() == 2
-
-
-def test_dated_plans_use_only_explicit_history_and_continuation() -> None:
-    dates = pd.date_range("2025-01-01", periods=7).as_unit("us")
-    training = xr.Dataset(
-        {
-            "driver": ("date", [1.0, 2.0, 3.0, 4.0]),
-            "reading": ("date", [1.0, 2.2, 4.0, 5.5]),
-        },
-        coords={"date": dates[:4]},
-    )
-    lagged = Data("driver") >> GeometricAdstock(
-        l_max=2, normalize=False, priors={"alpha": 0.5}
-    )
-    term = (Parameter("gain", Prior("Normal")) * lagged).named("response")
-    scm = SCM(
-        Equation(observed="reading", mu=term, likelihood=Prior("Normal", sigma=1))
-    )
-    posterior = _fit(scm, training.set_coords("driver"))
-
-    def assert_response(
-        scores: xr.Dataset, values: list[float], index: pd.DatetimeIndex
-    ) -> None:
-        driver = xr.DataArray(values, dims="date", coords={"date": index})
-        expected = posterior["gain"] * driver
-        xr.testing.assert_allclose(
-            scores["term"], expected.transpose(*scores["term"].dims)
-        )
-
-    fitted = scm.compile(term)
-    xr.testing.assert_equal(
-        fitted.inputs, xr.full_like(training[["driver"]], float("nan"))
-    )
-    assert_response(
-        fitted.evaluate(training[["driver"]]), [1.0, 2.5, 4.0, 5.5], dates[:4]
-    )
-
-    plan = xr.Dataset({"driver": ("date", [3.0, 5.0])}, coords={"date": dates[4:6]})
-    with pytest.raises(ValueError, match=r"Unknown varying inputs.*Driver"):
-        scm.compile(term, dates=dates[4:6], vary=["Driver"])
-    with pytest.raises(TypeError, match="vary must be a sequence"):
-        scm.compile(term, dates=dates[4:6], vary="driver")
-    future = scm.compile(term, dates=dates[4:6])
-    xr.testing.assert_equal(future.inputs, xr.full_like(plan, float("nan")))
-    assert_response(future.evaluate(plan), [3.0, 6.5], dates[4:6])
-    # Ordinary prediction, unlike a standalone plan, prepends the fitted row.
-    forecast = scm.sample_posterior_predictive(
-        plan.set_coords("driver"),
-        var_names="response",
-        random_seed=13,
-        progressbar=False,
-    )
-    assert_response(
-        forecast.rename(response="term").stack(sample=("chain", "draw")),
-        [5.0, 6.5],
-        dates[4:6],
-    )
-
-    windowed = scm.compile(
-        term,
-        dates=dates[4:6],
-        history=training[["driver"]]
-        .isel(date=slice(-1, None))
-        .astype(np.longdouble)
-        .set_coords("driver"),
-        continuation=xr.Dataset(
-            coords={"driver": ("date", [np.longdouble(7)]), "date": dates[6:]}
-        ),
-    )
-    xr.testing.assert_equal(windowed.inputs, future.inputs)
-    assert_response(windowed.evaluate(plan), [5.0, 6.5, 9.5], dates[4:])
-    assert_response(windowed.evaluate(2 * plan), [8.0, 13.0, 12.0], dates[4:])

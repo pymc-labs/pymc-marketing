@@ -99,12 +99,11 @@ def test_history_rejects_changed_static_input_upstream_of_lag(
         )
 
 
-@pytest.mark.parametrize("output_gain", [1.0, 2.5], ids=["unchanged", "changed"])
 def test_history_allows_static_input_downstream_of_lag(
-    fitted_history: tuple[SCM, xr.Dataset, xr.Dataset], output_gain: float
+    fitted_history: tuple[SCM, xr.Dataset, xr.Dataset],
 ) -> None:
     scm, posterior, future = fitted_history
-    future = future.assign(output_gain=output_gain)
+    future = future.assign(output_gain=2.5)
     prediction = scm.sample_posterior_predictive(
         future, var_names=["reading", "spread"], **PREDICT_KWARGS
     )

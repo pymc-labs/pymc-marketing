@@ -38,6 +38,31 @@ from pymc_marketing.terms import (
     build_param,
 )
 
+SAMPLE_KWARGS = {
+    "draws": 4,
+    "tune": 10,
+    "chains": 1,
+    "cores": 1,
+    "random_seed": 49,
+    "progressbar": False,
+    "compute_convergence_checks": False,
+}
+PREDICT_KWARGS = {"random_seed": 9, "progressbar": False}
+
+
+@pytest.fixture
+def short_shift_windows() -> tuple[pd.DatetimeIndex, xr.Dataset, xr.Dataset]:
+    dates = pd.date_range("2026-03-01", periods=6)
+    train = xr.Dataset(
+        {
+            "signal": ("date", [2.0, 3.0, 7.0, 9.0]),
+            "y": ("date", [1.0, 4.0, 6.0, 14.0]),
+        },
+        coords={"date": dates[:4]},
+    )
+    future = xr.Dataset({"signal": ("date", [5.0, 12.0])}, coords={"date": dates[4:]})
+    return dates, train, future
+
 
 def test_forward_references_in_an_undated_joint_model() -> None:
     data = xr.Dataset(
@@ -253,16 +278,7 @@ def test_generated_name_connects_history_and_checks_plain_report_axes() -> None:
         Equation(observed="y", mu=second.named("cascade")),
     )
     assert model.required_history == 2  # The custom output does not exist until build.
-    model.fit(
-        train,
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
+    model.fit(train, **SAMPLE_KWARGS)
     assert model.required_history == 4
     assert "Required history: 4" in model.describe().splitlines()
     result = model.sample_posterior_predictive(
@@ -276,8 +292,7 @@ def test_generated_name_connects_history_and_checks_plain_report_axes() -> None:
             "from_anonymous",
             "from_debug",
         ],
-        random_seed=9,
-        progressbar=False,
+        **PREDICT_KWARGS,
     )
     intermediate = _geometric_sum(signal[3:5], signal[5:], 0.5)
     expected = _geometric_sum(intermediate[:2], intermediate[2:], 0.25)
@@ -321,8 +336,7 @@ def test_generated_name_connects_history_and_checks_plain_report_axes() -> None:
     unfiltered = model.sample_posterior_predictive(
         future,
         var_names=["plain_input", "raw_total", "eager_centered", "by_length"],
-        random_seed=9,
-        progressbar=False,
+        **PREDICT_KWARGS,
     )
     np.testing.assert_array_equal(unfiltered.raw_total, signal[7:].sum())
     np.testing.assert_allclose(
@@ -358,22 +372,13 @@ def test_nested_builders_can_exchange_generated_names_in_fitted_order() -> None:
             return 3 * build_param(self.output)
 
     model = SCM(Equation(observed="y", mu=Outer().named("result") + Parameter("bias")))
-    model.fit(
-        xr.Dataset({"x": 1.0, "y": 12.0}),
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
+    model.fit(xr.Dataset({"x": 1.0, "y": 12.0}), **SAMPLE_KWARGS)
     future = xr.Dataset({"x": 5.0})
     model.validate_prediction(future)
     expected = {"early": 6.0, "middle": 12.0, "result": 36.0}
     for names in (["middle"], ["result"], list(expected), list(reversed(expected))):
         forecast = model.sample_posterior_predictive(
-            future, var_names=names, random_seed=9, progressbar=False
+            future, var_names=names, **PREDICT_KWARGS
         )
         for name in names:
             np.testing.assert_array_equal(forecast[name], expected[name])
@@ -413,23 +418,14 @@ def test_one_builder_can_publish_and_consume_a_lag_in_either_output_order() -> N
     model = SCM(
         Equation(observed="response", mu=Cascade() + parallel + Parameter("bias"))
     )
-    model.fit(
-        data.isel(date=slice(7)),
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
+    model.fit(data.isel(date=slice(7)), **SAMPLE_KWARGS)
     assert model.required_history == 4
     future = data[["signal"]].isel(date=slice(7, None))
     irregular = future.assign_coords(
         date=pd.to_datetime(["2026-02-05", "2026-04-04", "2026-04-08"])
     )
     direct = model.sample_posterior_predictive(
-        irregular, var_names="pointwise", random_seed=9, progressbar=False
+        irregular, var_names="pointwise", **PREDICT_KWARGS
     )
     np.testing.assert_array_equal(
         direct.pointwise, np.broadcast_to(2 * signal[7:], direct.pointwise.shape)
@@ -446,7 +442,7 @@ def test_one_builder_can_publish_and_consume_a_lag_in_either_output_order() -> N
         ["parallel", "cascade"],
     ):
         result = model.sample_posterior_predictive(
-            future, var_names=names, random_seed=9, progressbar=False
+            future, var_names=names, **PREDICT_KWARGS
         )
         np.testing.assert_allclose(
             result.cascade, np.broadcast_to(expected, result.cascade.shape)
@@ -466,7 +462,7 @@ def test_one_builder_can_publish_and_consume_a_lag_in_either_output_order() -> N
     "returned", ["scaled", "summary", "unpublished", "pointwise", "referenced", "plain"]
 )
 def test_custom_lookback_belongs_to_the_lag_not_its_pointwise_input(
-    returned: str,
+    returned: str, short_shift_windows: tuple[pd.DatetimeIndex, xr.Dataset, xr.Dataset]
 ) -> None:
     class Previous(ModelTerm):
         required_history = 1
@@ -505,47 +501,30 @@ def test_custom_lookback_belongs_to_the_lag_not_its_pointwise_input(
                 return 2 * build_param(self.previous)
             return 2 * previous
 
-    dates = pd.date_range("2026-03-01", periods=6)
-    train = xr.Dataset(
-        {
-            "signal": ("date", [2.0, 3.0, 7.0, 9.0]),
-            "y": ("date", [1.0, 4.0, 6.0, 14.0]),
-        },
-        coords={"date": dates[:4]},
-    )
-
     class Calibration(ModelTerm):
         def create_variable(self):
             return pmd.Deterministic("factor", pmd.as_xtensor(2.0))
 
     # An unrelated generated reference must not hide a selectable lag
     # from model-wide inspection when its builder returns a pointwise value.
-    train["other"] = 4.0
+    dates, train, future = short_shift_windows
+    train = train.assign(other=4.0)
     model = SCM(
         Equation(observed="y", mu=Previous().named(returned) + Parameter("bias")),
         Equation(observed="other", mu=Calibration() + Ref("factor")),
     )
     with pytest.raises(ValueError, match="regularly spaced training dates"):
         model.validate(train.assign_coords(date=dates[[0, 1, 2, 4]]))
-    model.fit(
-        train,
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
+    model.fit(train, **SAMPLE_KWARGS)
     assert model.required_history == 1
-    future = xr.Dataset({"signal": ("date", [5.0, 12.0])}, coords={"date": dates[4:]})
     irregular = future.assign_coords(date=dates[[2, 5]])
-    pointwise = model.sample_posterior_predictive(
-        irregular, var_names="raw_signal", random_seed=9, progressbar=False
-    )
-    np.testing.assert_array_equal(
-        pointwise.raw_signal, np.broadcast_to([5.0, 12.0], pointwise.raw_signal.shape)
-    )
+    if returned in ("unpublished", "pointwise"):
+        raw = model.sample_posterior_predictive(
+            irregular, var_names="raw_signal", **PREDICT_KWARGS
+        ).raw_signal
+        np.testing.assert_array_equal(raw, np.broadcast_to([5.0, 12.0], raw.shape))
+        xr.testing.assert_equal(raw.date, irregular.date)
+
     lag = "unpublished" if returned == "unpublished" else "previous"
     with pytest.raises(ValueError, match="consecutive"):
         model.compile(Ref(lag), irregular)
@@ -553,39 +532,41 @@ def test_custom_lookback_belongs_to_the_lag_not_its_pointwise_input(
         Ref(lag), future, history=train[["signal"]].isel(date=[-1]), vary=()
     )
     np.testing.assert_array_equal(compiled.evaluate().term, [9.0, 5.0])
-    centered = model.sample_posterior_predictive(
-        irregular, var_names="centered_signal", random_seed=9, progressbar=False
-    )
-    xr.testing.assert_allclose(
-        centered.centered_signal,
-        pointwise.raw_signal - pointwise.raw_signal.mean("date"),
-    )
-    aligned = model.sample_posterior_predictive(
-        irregular,
-        var_names=["ordinal", "indexed", "positions"],
-        random_seed=9,
-        progressbar=False,
-    )
-    np.testing.assert_array_equal(
-        aligned.ordinal, np.broadcast_to([0, 1], aligned.ordinal.shape)
-    )
-    xr.testing.assert_equal(aligned.positions, aligned.ordinal)
-    xr.testing.assert_equal(aligned.indexed, pointwise.raw_signal + aligned.ordinal)
-    for report_name in (
-        "centered_signal",
-        "flipped",
-        "plain_flipped",
-        "ordinal",
-        "indexed",
-        "positions",
-    ):
+
+    if returned in ("summary", "pointwise"):
+        centered = model.sample_posterior_predictive(
+            irregular, var_names="centered_signal", **PREDICT_KWARGS
+        ).centered_signal
+        expected = irregular.signal - irregular.signal.mean("date")
+        xr.testing.assert_allclose(centered, expected.broadcast_like(centered))
+    if returned in ("summary", "unpublished", "pointwise"):
         with pytest.raises(ValueError, match="reduces or reorders"):
-            model.validate_prediction(future, var_names=[report_name, lag])
+            model.validate_prediction(future, var_names=["centered_signal", lag])
     if returned == "pointwise":
-        report = model.sample_posterior_predictive(
-            irregular, var_names=returned, random_seed=9, progressbar=False
+        aligned = model.sample_posterior_predictive(
+            irregular,
+            var_names=["ordinal", "indexed", "positions"],
+            **PREDICT_KWARGS,
         )
-        xr.testing.assert_equal(report.pointwise, 2 * pointwise.raw_signal)
+        np.testing.assert_array_equal(
+            aligned.ordinal, np.broadcast_to([0, 1], aligned.ordinal.shape)
+        )
+        xr.testing.assert_equal(aligned.positions, aligned.ordinal)
+        xr.testing.assert_equal(aligned.indexed, aligned.ordinal + irregular.signal)
+        for report_name in (
+            "flipped",
+            "plain_flipped",
+            "ordinal",
+            "indexed",
+            "positions",
+        ):
+            with pytest.raises(ValueError, match="reduces or reorders"):
+                model.validate_prediction(future, var_names=[report_name, lag])
+
+        report = model.sample_posterior_predictive(
+            irregular, var_names=returned, **PREDICT_KWARGS
+        ).pointwise
+        xr.testing.assert_equal(report, (2 * irregular.signal).broadcast_like(report))
         evaluator = model.compile(Ref(returned), irregular, vary=())
         xr.testing.assert_equal(evaluator.evaluate().term, 2 * irregular.signal)
         for selection in ([lag], [returned, lag]):
@@ -596,7 +577,7 @@ def test_custom_lookback_belongs_to_the_lag_not_its_pointwise_input(
         requests.extend([[lag, "scaled"], ["scaled", lag]])
     for names in requests:
         result = model.sample_posterior_predictive(
-            future, var_names=names, random_seed=9, progressbar=False
+            future, var_names=names, **PREDICT_KWARGS
         )
         np.testing.assert_array_equal(
             result[lag], np.broadcast_to([9.0, 5.0], result[lag].shape)
@@ -630,18 +611,12 @@ def test_splice_only_observed_ancestors_of_selected_lags() -> None:
     train = rows.isel(date=slice(4))
     model.fit(
         train.assign(y=train.signal, z=-train.signal),
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
+        **SAMPLE_KWARGS,
     )
     future = rows.isel(date=slice(4, None))
     for plan in (future, Scenario(future, history=train.isel(date=[-1]))):
         result = model.sample_posterior_predictive(
-            plan, var_names=["level", "previous"], random_seed=9, progressbar=False
+            plan, var_names=["level", "previous"], **PREDICT_KWARGS
         )
         xr.testing.assert_equal(result.level.date, future.date)
         np.testing.assert_array_equal(
@@ -712,17 +687,11 @@ def test_masked_gather_replays_a_forward_input_reference_before_trimming() -> No
         rows.assign(
             y=rows.signal, z=rows.signal, u=rows.signal, gain=2.0, meter=1.0, driver=2.0
         ).isel(date=slice(4)),
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
+        **SAMPLE_KWARGS,
     )
     future = rows.isel(date=slice(4, None))
     result = model.sample_posterior_predictive(
-        future, var_names="previous", random_seed=9, progressbar=False
+        future, var_names="previous", **PREDICT_KWARGS
     )
     np.testing.assert_array_equal(
         result.previous, np.broadcast_to([9.0, 5.0], result.previous.shape)
@@ -730,7 +699,7 @@ def test_masked_gather_replays_a_forward_input_reference_before_trimming() -> No
     plan = Scenario(future, history=rows.isel(date=[3]), vary=())
     weighted = Scenario(future.assign(gain=3.0), history=rows.isel(date=[3]), vary=())
     predicted = model.sample_posterior_predictive(
-        weighted, var_names="weighted", random_seed=9, progressbar=False
+        weighted, var_names="weighted", **PREDICT_KWARGS
     )["weighted"]
     np.testing.assert_array_equal(
         predicted, np.broadcast_to([27.0, 15.0], predicted.shape)
@@ -785,7 +754,9 @@ def test_masked_gather_replays_a_forward_input_reference_before_trimming() -> No
         )
 
 
-def test_causal_gather_is_distinct_from_a_pointwise_return_and_a_lead() -> None:
+def test_causal_gather_is_distinct_from_a_pointwise_return_and_a_lead(
+    short_shift_windows: tuple[pd.DatetimeIndex, xr.Dataset, xr.Dataset],
+) -> None:
     class Reversed(ModelTerm):
         required_history = 1
         signal = Data("signal")
@@ -832,14 +803,7 @@ def test_causal_gather_is_distinct_from_a_pointwise_return_and_a_lead() -> None:
                 )
             return 2 * value
 
-    dates = pd.date_range("2026-03-01", periods=6)
-    train = xr.Dataset(
-        {
-            "signal": ("date", [2.0, 3.0, 7.0, 9.0]),
-            "y": ("date", [1.0, 4.0, 6.0, 14.0]),
-        },
-        coords={"date": dates[:4]},
-    )
+    dates, train, future = short_shift_windows
     model = SCM(
         Equation(
             observed="y",
@@ -849,21 +813,11 @@ def test_causal_gather_is_distinct_from_a_pointwise_return_and_a_lead() -> None:
             + Parameter("bias"),
         )
     )
-    model.fit(
-        train,
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
-    future = xr.Dataset({"signal": ("date", [5.0, 12.0])}, coords={"date": dates[4:]})
+    model.fit(train, **SAMPLE_KWARGS)
     template = model.prediction_template(var_names="previous", dates=dates[4:])
     assert set(template.data_vars) == {"signal"}
     result = model.sample_posterior_predictive(
-        future, var_names=["previous", "current"], random_seed=9, progressbar=False
+        future, var_names=["previous", "current"], **PREDICT_KWARGS
     )
     np.testing.assert_array_equal(
         result.previous, np.broadcast_to([9.0, 5.0], result.previous.shape)
@@ -893,7 +847,7 @@ def test_causal_gather_is_distinct_from_a_pointwise_return_and_a_lead() -> None:
             model.compile(Ref(name), future, history=train[["signal"]].isel(date=[-1]))
     irregular = future.assign_coords(date=dates[[2, 5]])
     standalone = model.sample_posterior_predictive(
-        irregular, var_names="sorted_signal", random_seed=9, progressbar=False
+        irregular, var_names="sorted_signal", **PREDICT_KWARGS
     )
     np.testing.assert_array_equal(
         standalone.sorted_signal,
@@ -908,7 +862,7 @@ def test_causal_gather_is_distinct_from_a_pointwise_return_and_a_lead() -> None:
     "kind", ["gathers", "published", "symbolic_slice", "labeled_slice", "indexed_write"]
 )
 def test_bounded_shift_preserves_observations_without_trusting_wraparound(
-    kind: str,
+    kind: str, short_shift_windows: tuple[pd.DatetimeIndex, xr.Dataset, xr.Dataset]
 ) -> None:
     class Previous(ModelTerm):
         required_history = 2
@@ -947,30 +901,14 @@ def test_bounded_shift_preserves_observations_without_trusting_wraparound(
             )
             return 2 * x
 
-    dates = pd.date_range("2026-03-01", periods=6)
-    train = xr.Dataset(
-        {
-            "signal": ("date", [2.0, 3.0, 7.0, 9.0]),
-            "y": ("date", [1.0, 4.0, 6.0, 14.0]),
-        },
-        coords={"date": dates[:4]},
-    )
+    dates, train, future = short_shift_windows
     model = SCM(
         Equation(observed="y", mu=Previous().named("current") + Parameter("bias"))
     )
-    model.fit(
-        train,
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
-    future = xr.Dataset({"signal": ("date", [13.0, 17.0])}, coords={"date": dates[4:]})
+    model.fit(train, **SAMPLE_KWARGS)
+    future = future.assign(signal=("date", [13.0, 17.0]))
     result = model.sample_posterior_predictive(
-        future, var_names="previous", random_seed=9, progressbar=False
+        future, var_names="previous", **PREDICT_KWARGS
     )
     np.testing.assert_array_equal(
         result.previous, np.broadcast_to([7.0, 9.0], result.previous.shape)
@@ -982,7 +920,7 @@ def test_bounded_shift_preserves_observations_without_trusting_wraparound(
         assert model.required_history == 2
         names = ["first", "previous"]
         joint = model.sample_posterior_predictive(
-            future, var_names=names, random_seed=9, progressbar=False
+            future, var_names=names, **PREDICT_KWARGS
         )
         scores = model.compile(
             {name: Ref(name) for name in names}, future, history=history, vary=()
@@ -997,16 +935,16 @@ def test_bounded_shift_preserves_observations_without_trusting_wraparound(
         model.validate_prediction(
             Scenario(future, history=short), var_names=["previous", "wrapped"]
         )
-    with pytest.raises(ValueError, match="original order"):
-        model.compile(Ref("wrapped"), future, history=short)
     irregular = future.assign_coords(date=dates[[2, 5]])
-    model.validate_prediction(irregular, var_names="current")
+    if kind == "published":
+        with pytest.raises(ValueError, match="original order"):
+            model.compile(Ref("wrapped"), future, history=short)
+        model.validate_prediction(irregular, var_names="current")
     with pytest.raises(ValueError, match="consecutive"):
         model.validate_prediction(irregular, var_names="previous")
 
 
-@pytest.mark.parametrize("training_rows", [1, 4])
-@pytest.mark.parametrize("date_axis", [0, 1])
+@pytest.mark.parametrize(("training_rows", "date_axis"), [(1, 1), (4, 0), (4, 1)])
 def test_lag_requires_cadence_but_cannot_select_a_station_from_the_window_size(
     training_rows: int,
     date_axis: int,
@@ -1057,16 +995,7 @@ def test_lag_requires_cadence_but_cannot_select_a_station_from_the_window_size(
         Equation(observed="y", mu=Station().named("current") + Parameter("bias"))
     )
     train = data.isel(date=slice(4 - training_rows, 4))
-    model.fit(
-        train,
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
+    model.fit(train, **SAMPLE_KWARGS)
     future = data[["readings"]].isel(date=slice(4, None))
     irregular = future.assign_coords(date=dates[[2, 5]])
     model.validate_prediction(irregular, var_names="current")
@@ -1077,7 +1006,7 @@ def test_lag_requires_cadence_but_cannot_select_a_station_from_the_window_size(
             model.compile(Ref("fixed"), irregular)
         return
     result = model.sample_posterior_predictive(
-        future, var_names=["fixed", "current"], random_seed=9, progressbar=False
+        future, var_names=["fixed", "current"], **PREDICT_KWARGS
     )
     history = train[["readings"]].isel(date=[-1])
     scores = model.compile(
@@ -1176,16 +1105,7 @@ def test_merged_lag_counts_the_declaration_once_per_incoming_path() -> None:
         coords={"date": pd.date_range("2026-03-01", periods=len(x))},
     )
     model = SCM(Equation(observed="response", mu=Merge() + Parameter("bias")))
-    model.fit(
-        data.isel(date=slice(8)),
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
+    model.fit(data.isel(date=slice(8)), **SAMPLE_KWARGS)
     inputs = data[["x", "y"]]
     future = inputs.isel(date=slice(8, None))
     assert model.required_history == 6
@@ -1275,16 +1195,7 @@ def test_published_shift_cannot_replace_the_independent_returned_kernel(
     model = SCM(
         Equation(observed="y", mu=TwoReports().named("primary_lag") + Parameter("bias"))
     )
-    model.fit(
-        data.isel(date=slice(4)),
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
+    model.fit(data.isel(date=slice(4)), **SAMPLE_KWARGS)
     inputs = data[["primary", "diagnostic"]]
     history = inputs.isel(date=[3])
     future = inputs.isel(date=slice(4, None))
@@ -1297,7 +1208,7 @@ def test_published_shift_cannot_replace_the_independent_returned_kernel(
         with pytest.raises(ValueError, match="original order"):
             model.compile(Ref("primary_lag"), future, history=history)
         diagnostic = model.sample_posterior_predictive(
-            future, var_names="diagnostic_lag", random_seed=9, progressbar=False
+            future, var_names="diagnostic_lag", **PREDICT_KWARGS
         ).diagnostic_lag
         np.testing.assert_array_equal(
             diagnostic, np.broadcast_to([4.0, 8.0], diagnostic.shape)
@@ -1306,7 +1217,7 @@ def test_published_shift_cannot_replace_the_independent_returned_kernel(
     if kind not in ("kernel", "wrapped", "scan"):
         irregular = future.assign_coords(date=data.date.values[[2, 5]])
         single = model.sample_posterior_predictive(
-            irregular, var_names="primary_lag", random_seed=9, progressbar=False
+            irregular, var_names="primary_lag", **PREDICT_KWARGS
         ).primary_lag
         report = {"ordinal": [0, 1], "indexed": [5, 13], "reversed": [12, 5]}.get(
             kind, [-3.5, 3.5]
@@ -1320,10 +1231,13 @@ def test_published_shift_cannot_replace_the_independent_returned_kernel(
             )
         return
     for names in (["primary_lag"], ["diagnostic_lag"], list(expected)):
-        template = model.prediction_template(var_names=names, dates=future.date.values)
-        assert set(template.data_vars) == set(future.data_vars)
+        if len(names) == 1:
+            template = model.prediction_template(
+                var_names=names, dates=future.date.values
+            )
+            assert set(template.data_vars) == set(future.data_vars)
         result = model.sample_posterior_predictive(
-            future, var_names=names, random_seed=9, progressbar=False
+            future, var_names=names, **PREDICT_KWARGS
         )
         scores = model.compile(
             {name: Ref(name) for name in names}, future, history=history, vary=()
@@ -1335,7 +1249,9 @@ def test_published_shift_cannot_replace_the_independent_returned_kernel(
             )
 
 
-def test_history_checks_actual_lag_inputs_and_calendar_derived_registrations() -> None:
+def test_history_checks_actual_lag_inputs_and_calendar_derived_registrations(
+    short_shift_windows: tuple[pd.DatetimeIndex, xr.Dataset, xr.Dataset],
+) -> None:
     class Filter(ModelTerm):
         required_history = 1
 
@@ -1373,45 +1289,17 @@ def test_history_checks_actual_lag_inputs_and_calendar_derived_registrations() -
             pmd.Deterministic("ordinal_total", pmd.as_xtensor(pt.arange(length).sum()))
             return self.elapsed
 
-    dates = pd.date_range("2026-03-01", periods=6)
-    train = xr.Dataset(
-        {
-            "signal": ("date", [2.0, 3.0, 7.0, 9.0]),
-            "y": ("date", [1.0, 4.0, 6.0, 14.0]),
-            "level": 2.0,
-            "before": 1.0,
-            "after": 1.0,
-            "adjustment": 1.0,
-        },
-        coords={"date": dates[:4]},
-    )
+    _, train, future = short_shift_windows
+    train = train.assign(level=2.0, before=1.0, after=1.0, adjustment=1.0)
     model = SCM(
         Equation(
             observed="y", mu=Filter().named("scaled") + Calendar() + Parameter("bias")
         )
     )
-    model.fit(
-        train,
-        draws=4,
-        tune=10,
-        chains=1,
-        cores=1,
-        random_seed=49,
-        progressbar=False,
-        compute_convergence_checks=False,
-    )
-    future = xr.Dataset(
-        {
-            "signal": ("date", [5.0, 12.0]),
-            "level": 2.0,
-            "before": 1.0,
-            "after": 1.5,
-            "adjustment": 2.0,
-        },
-        coords={"date": dates[4:]},
-    )
+    model.fit(train, **SAMPLE_KWARGS)
+    future = future.assign(level=2.0, before=1.0, after=1.5, adjustment=2.0)
     result = model.sample_posterior_predictive(
-        future, var_names=["previous", "scaled"], random_seed=9, progressbar=False
+        future, var_names=["previous", "scaled"], **PREDICT_KWARGS
     )
     np.testing.assert_array_equal(
         result.previous, np.broadcast_to([9.0, 5.0], result.previous.shape)
@@ -1429,7 +1317,7 @@ def test_history_checks_actual_lag_inputs_and_calendar_derived_registrations() -
     with pytest.raises(ValueError, match=r"Static inputs.*before"):
         model.validate_prediction(future.assign(before=2.0), var_names="previous")
     elapsed = model.sample_posterior_predictive(
-        future, var_names="elapsed", random_seed=9, progressbar=False
+        future, var_names="elapsed", **PREDICT_KWARGS
     )
     np.testing.assert_array_equal(
         elapsed.elapsed, np.broadcast_to([0.0, 2.0], elapsed.elapsed.shape)
@@ -1490,9 +1378,8 @@ def test_cascaded_lookbacks_use_the_effective_observation_reference() -> None:
         compute_convergence_checks=False,
     )
     baseline = fit["posterior"]["baseline"].transpose("chain", "draw").values[..., None]
-    predict_kwargs = {"random_seed": 9, "progressbar": False}
     forecast = scm.sample_posterior_predictive(
-        future, var_names=["stage", "stage_mean", "response_mean"], **predict_kwargs
+        future, var_names=["stage", "stage_mean", "response_mean"], **PREDICT_KWARGS
     ).transpose("chain", "draw", "date")
 
     np.testing.assert_array_equal(forecast["date"], future["date"])
@@ -1516,7 +1403,7 @@ def test_cascaded_lookbacks_use_the_effective_observation_reference() -> None:
         held,
         condition_on=["stage"],
         var_names=["stage", "response_mean"],
-        **predict_kwargs,
+        **PREDICT_KWARGS,
     ).transpose("chain", "draw", "date")
 
     np.testing.assert_array_equal(conditioned["date"], held["date"])

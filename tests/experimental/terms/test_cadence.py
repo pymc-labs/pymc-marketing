@@ -23,9 +23,9 @@ from pymc_marketing.mmm import GeometricAdstock
 from pymc_marketing.mmm.components.adstock import NoAdstock
 from pymc_marketing.terms import Data, Equation, Parameter
 
-WEEKLY = pd.date_range("2025-01-06", periods=4, freq="W-MON")
+BIWEEKLY = pd.date_range("2025-01-06", periods=4, freq="2W-MON")
 IRREGULAR = pd.to_datetime(["2025-01-06", "2025-01-14", "2025-01-20", "2025-01-30"])
-FUTURE = pd.date_range("2025-03-03", periods=3, freq="W-MON")
+FUTURE = pd.date_range("2025-04-14", periods=3, freq="2W-MON")
 IRREGULAR_FUTURE = FUTURE[[0, 2]] + pd.Timedelta(days=1)
 PREDICT_KWARGS = {"random_seed": 13, "progressbar": False}
 
@@ -62,7 +62,7 @@ def _temporal_equation(l_max: int, gain: Parameter) -> Equation:
 
 
 @pytest.fixture(scope="module")
-def fitted_weekly() -> tuple[SCM, xr.Dataset]:
+def fitted_biweekly() -> tuple[SCM, xr.Dataset]:
     gain = Parameter("gain", Prior("Normal"))
     plain = Equation(
         observed="y",
@@ -70,25 +70,39 @@ def fitted_weekly() -> tuple[SCM, xr.Dataset]:
         likelihood=Prior("Normal", sigma=1),
     )
     scm = SCM(_temporal_equation(1, gain), _temporal_equation(2, gain), plain)
-    train = _training(WEEKLY)
+    train = _training(BIWEEKLY)
     train = train.assign(load=2 * train.driver, y1=train.y, y2=train.y + 0.5)
     return scm, _fit(scm, train)
 
 
-@pytest.mark.parametrize("var_name", ["mean1", "mean2"])
-@pytest.mark.parametrize("kind", ["gap", "off-phase"])
+@pytest.mark.parametrize(
+    ("var_name", "dates", "message"),
+    [
+        pytest.param(
+            "mean1",
+            FUTURE[:2] + pd.Timedelta(weeks=1),
+            "match the fitted cadence's phase",
+            id="off-phase",
+        ),
+        pytest.param(
+            "mean2", FUTURE[[0, 2]], "consecutive at the fitted cadence", id="gap"
+        ),
+    ],
+)
 def test_selected_temporal_forecast_requires_cadence_without_history(
-    fitted_weekly: tuple[SCM, xr.Dataset], var_name: str, kind: str
+    fitted_biweekly: tuple[SCM, xr.Dataset],
+    var_name: str,
+    dates: pd.DatetimeIndex,
+    message: str,
 ) -> None:
-    scm, _ = fitted_weekly
-    dates = FUTURE[[0, 2]] if kind == "gap" else FUTURE[:2] + pd.Timedelta(days=1)
+    scm, _ = fitted_biweekly
     future = xr.Dataset({"driver": ("date", [3.0, 5.0])}, coords={"date": dates})
 
-    with pytest.raises(ValueError, match="cadence"):
+    with pytest.raises(ValueError, match=message):
         scm.validate_prediction(
             future, var_names=var_name, include_last_observations=False
         )
-    with pytest.raises(ValueError, match="cadence"):
+    with pytest.raises(ValueError, match=message):
         scm.sample_posterior_predictive(
             future,
             var_names=var_name,
@@ -98,9 +112,9 @@ def test_selected_temporal_forecast_requires_cadence_without_history(
 
 
 def test_aligned_temporal_forecast_without_history_can_start_later(
-    fitted_weekly: tuple[SCM, xr.Dataset],
+    fitted_biweekly: tuple[SCM, xr.Dataset],
 ) -> None:
-    scm, posterior = fitted_weekly
+    scm, posterior = fitted_biweekly
     future = xr.Dataset({"driver": ("date", [3.0, 5.0, 1.0])}, coords={"date": FUTURE})
     prediction = scm.sample_posterior_predictive(
         future,
@@ -118,9 +132,9 @@ def test_aligned_temporal_forecast_without_history_can_start_later(
 
 
 def test_selecting_unrelated_dated_mean_does_not_require_cadence(
-    fitted_weekly: tuple[SCM, xr.Dataset],
+    fitted_biweekly: tuple[SCM, xr.Dataset],
 ) -> None:
-    scm, posterior = fitted_weekly
+    scm, posterior = fitted_biweekly
     future = xr.Dataset(
         {"load": ("date", [3.0, 5.0])}, coords={"date": IRREGULAR_FUTURE}
     )
@@ -131,12 +145,8 @@ def test_selecting_unrelated_dated_mean_does_not_require_cadence(
     xr.testing.assert_allclose(prediction.plain_mean, posterior.gain * future["load"])
 
 
-@pytest.mark.parametrize("identity_adstock", [False, True], ids=["plain", "identity"])
-def test_non_temporal_fit_and_forecast_allow_irregular_dates(
-    identity_adstock: bool,
-) -> None:
-    driver = Data("driver")
-    predictor = driver >> NoAdstock(l_max=3) if identity_adstock else driver
+def test_identity_adstock_with_nominal_lag_allows_irregular_dates() -> None:
+    predictor = Data("driver") >> NoAdstock(l_max=3)
     gain = Parameter("gain", Prior("Normal"))
     scm = SCM(
         Equation(

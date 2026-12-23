@@ -106,34 +106,44 @@ def test_common_cause_contrasts_condition_on_the_fitted_latent_only_if_undated(
     )
     posterior = fit.idata.posterior.C
     outputs = ["expected", "C"]
-    for value in (0.0, 2.0):
-        policy = {"treatment": xr.full_like(train.treatment, value)}
-        kwargs = {"dates": labels} if dim == "date" else {}
-        template = fit.prediction_template(
-            var_names=outputs, interventions=policy, **kwargs
-        )
-        assert set(template.data_vars) == {"offset"}
-        template["offset"] = train.offset
+    policies = {
+        value: {"treatment": xr.full_like(train.treatment, value)}
+        for value in (0.0, 2.0)
+    }
+    paired_value = 2.0 if dim == "date" else 0.0
+    template = fit.prediction_template(
+        var_names=outputs,
+        interventions=policies[paired_value],
+        dates=labels if dim == "date" else None,
+    )
+    assert set(template.data_vars) == {"offset"}
+    template["offset"] = train.offset
+
+    for value, policy in policies.items():
         assigned = Scenario(template, interventions=policy)
-        held = Scenario(template.assign(policy), condition_on=("treatment",))
-        results = [
-            fit.sample_posterior_predictive(
-                case, var_names=outputs, random_seed=84, progressbar=False
-            )
-            for case in (assigned, held)
-        ]
-        xr.testing.assert_equal(*results)
-        draws = results[0]
+        draws = fit.sample_posterior_predictive(
+            assigned, var_names=outputs, random_seed=84, progressbar=False
+        )
         if dim == "date":
-            assert not draws.C.equals(posterior)
+            xr.testing.assert_equal(
+                draws.C.coords.to_dataset(), posterior.coords.to_dataset()
+            )
+            assert (draws.C != posterior).any().item()
         else:
             xr.testing.assert_equal(draws.C, posterior)
         expected = value + (2 + value) * draws.C + train.offset
         xr.testing.assert_allclose(
             draws.expected, expected.transpose(*draws.expected.dims)
         )
-        with pytest.raises(ValueError, match=r"stochastic Equation.*C"):
-            fit.compile(mean, assigned)
+
+        if value == paired_value:
+            held = Scenario(template.assign(policy), condition_on=("treatment",))
+            conditioned = fit.sample_posterior_predictive(
+                held, var_names=outputs, random_seed=84, progressbar=False
+            )
+            xr.testing.assert_equal(draws, conditioned)
+            with pytest.raises(ValueError, match=r"stochastic Equation.*C"):
+                fit.compile(mean, assigned)
 
 
 def test_misplaced_scenario_cannot_silently_change_cut_points(
@@ -164,9 +174,8 @@ def test_intervention_replaces_observation_for_prediction_and_scoring(
     data["U"].values[...] = 99.0
     policies["measured_x"] = -1.0
 
+    names = ["X", "referenced_x", "Y_mean"]
     for scenario, x_value, y_value in [(hold, 1.0, 6.0), (assigned, 3.0, 10.0)]:
-        names = ["X", "referenced_x", "Y_mean"]
-        scm.validate_prediction(scenario, var_names=names)
         predicted = scm.sample_posterior_predictive(
             scenario, var_names=names, random_seed=13, progressbar=False
         )
@@ -221,42 +230,53 @@ def test_intervention_aligns_labeled_policy_and_can_be_reused_for_other_outputs(
 
 
 @pytest.mark.parametrize(
-    ("condition_on", "vary"),
-    [(("X",), None), ((), ("X",)), ((), ("measured_x",))],
-    ids=["held", "vary-equation", "vary-alias"],
+    ("condition_on", "vary", "message"),
+    [
+        pytest.param(("X",), None, r"Equation 'X' cannot be both held", id="held"),
+        pytest.param(
+            (), ("X",), r"Intervention target 'X'.*cannot vary", id="vary-equation"
+        ),
+        pytest.param(
+            (),
+            ("measured_x",),
+            r"Intervention target 'X'.*cannot vary",
+            id="vary-alias",
+        ),
+    ],
 )
 def test_intervention_conflicts_with_hold_or_vary(
     fitted_intervention: tuple[SCM, Named],
     condition_on: tuple[str, ...],
     vary: tuple[str, ...] | None,
+    message: str,
 ) -> None:
     scm, mean = fitted_intervention
-    with pytest.raises(ValueError, match=r"X|measured_x"):
-        scenario = Scenario(
-            xr.Dataset({"U": 4.0, "X": 1.0, "measured_x": 1.0}),
-            interventions={"measured_x": 3.0},
-            condition_on=condition_on,
-            vary=vary,
-        )
+    scenario = Scenario(
+        xr.Dataset({"U": 4.0, "X": 1.0, "measured_x": 1.0}),
+        interventions={"measured_x": 3.0},
+        condition_on=condition_on,
+        vary=vary,
+    )
+    with pytest.raises(ValueError, match=message):
         scm.compile(mean, scenario)
 
 
-@pytest.mark.parametrize(
-    ("values", "message"),
-    [
-        ({"X": 1.0, "measured_x": 2.0}, "Multiple interventions"),
-        ({"upstream": 2.0}, "Unknown intervention"),
-    ],
-)
-def test_interventions_require_unambiguous_equations(
-    fitted_intervention: tuple[SCM, Named], values: dict[str, float], message: str
+def test_intervention_cannot_target_one_equation_twice(
+    fitted_intervention: tuple[SCM, Named],
 ) -> None:
     scm, mean = fitted_intervention
-    case = Scenario(xr.Dataset({"U": 4.0}), interventions=values)
-    with pytest.raises(ValueError, match=message):
-        scm.validate_prediction(case, var_names="Y_mean")
-    with pytest.raises(ValueError, match=message):
+    case = Scenario(xr.Dataset({"U": 4.0}), interventions={"X": 1.0, "measured_x": 2.0})
+    with pytest.raises(ValueError, match="Multiple interventions target equation 'X'"):
         scm.compile(mean, case)
+
+
+def test_intervention_requires_a_known_equation(
+    fitted_intervention: tuple[SCM, Named],
+) -> None:
+    scm, _ = fitted_intervention
+    case = Scenario(xr.Dataset({"U": 4.0}), interventions={"upstream": 2.0})
+    with pytest.raises(ValueError, match="Unknown intervention target 'upstream'"):
+        scm.validate_prediction(case, var_names="Y_mean")
 
 
 def test_intervention_rejects_explicit_raw_observation_in_same_expression(
@@ -271,26 +291,55 @@ def test_intervention_rejects_explicit_raw_observation_in_same_expression(
 
 
 @pytest.mark.parametrize(
-    ("target", "policy"),
+    "policy",
     [
-        ("X", float("nan")),
-        ("Z", 3.0),
-        ("Z", xr.DataArray([[1.0, 2.0], [3.0, 4.0]], dims=("site", "shift"))),
+        float("nan"),
+        xr.DataArray(
+            [[float("inf"), 1.0]],
+            dims=("date", "region"),
+            coords={
+                "date": pd.DatetimeIndex(["2026-03-05"]),
+                "region": ["east", "west"],
+            },
+        ),
+    ],
+)
+def test_scenario_rejects_nonfinite_intervention(policy: xr.DataArray | float) -> None:
+    with pytest.raises(ValueError, match=r"Intervention 'X'.*nonfinite observations"):
+        Scenario(xr.Dataset(), interventions={"X": policy})
+
+
+def test_scenario_requires_labels_on_each_policy_dimension() -> None:
+    policy = xr.DataArray(
+        [[1.0, 2.0]],
+        dims=("date", "region"),
+        coords={"date": pd.DatetimeIndex(["2026-03-05"])},
+    )
+    with pytest.raises(
+        ValueError, match=r"dimension 'region' needs.*coordinate labels"
+    ):
+        Scenario(xr.Dataset(), interventions={"meter": policy})
+
+
+@pytest.mark.parametrize(
+    ("policy", "message"),
+    [
+        (3.0, r"Intervention 'Z' must have dimensions"),
         (
-            "Z",
             xr.DataArray(
                 [[1.0, 2.0], [3.0, 4.0]],
                 dims=("site", "shift"),
                 coords={"site": ["east", "unknown"], "shift": ["early", "late"]},
             ),
+            r"Intervention 'Z': Coordinate labels for dimension 'site' do not match",
         ),
     ],
-    ids=["nonfinite", "scalar-for-array", "missing-labels", "wrong-labels"],
+    ids=["scalar-for-array", "wrong-labels"],
 )
-def test_intervention_rejects_invalid_policy(
-    fitted_intervention: tuple[SCM, Named], target: str, policy: xr.DataArray | float
+def test_intervention_rejects_incompatible_policy(
+    fitted_intervention: tuple[SCM, Named], policy: xr.DataArray | float, message: str
 ) -> None:
     scm, _ = fitted_intervention
-    with pytest.raises(ValueError, match=r"(?i)intervention"):
-        scenario = Scenario(xr.Dataset(), interventions={target: policy})
-        scm.validate_prediction(scenario, var_names=target)
+    scenario = Scenario(xr.Dataset(), interventions={"Z": policy})
+    with pytest.raises(ValueError, match=message):
+        scm.validate_prediction(scenario, var_names="Z")

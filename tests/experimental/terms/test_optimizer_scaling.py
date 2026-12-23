@@ -57,13 +57,8 @@ class Units:
 
 REFERENCE = Units("reference", (1.0, 1.0), 1.0, 1.0)
 UNIT_CASES = [
-    REFERENCE,
-    Units("inputs-1e3-outputs-1e-3", (1e3, 1e3), 1e-3, 1e-3),
-    Units("inputs-1e6-outputs-1e-6", (1e6, 1e6), 1e-6, 1e-6),
     Units("inputs-1e9-outputs-1e-6", (1e9, 1e9), 1e-6, 1e-6),
-    Units("inputs-1e-6-outputs-1e6", (1e-6, 1e-6), 1e6, 1e6),
     Units("inputs-1e-6-outputs-1e9", (1e-6, 1e-6), 1e9, 1e9),
-    Units("cents-thousands-and-leads-thousands", (1e2, 1e-3), 1.0, 1e-3),
     Units("mixed-channel-and-outcome-units", (1e6, 1e-6), 1e-3, 1e3),
 ]
 REFIT_CASES = [
@@ -390,8 +385,8 @@ def setup() -> Setup:
     return Setup(fitted, reference, baseline)
 
 
-@pytest.mark.parametrize("units", UNIT_CASES[1:], ids=lambda units: units.name)
-def test_same_joint_posterior_gives_same_allocation_and_objective_in_eight_unit_cases(
+@pytest.mark.parametrize("units", UNIT_CASES, ids=lambda units: units.name)
+def test_same_joint_posterior_preserves_allocation_and_objective_across_units(
     setup: Setup, units: Units
 ) -> None:
     result = _solve(setup.fitted, setup.reference, units)

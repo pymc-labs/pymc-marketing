@@ -127,8 +127,9 @@ def test_unnamed_equation_is_visible_once_bound_in_a_scalar_model() -> None:
     assert scm.parameters == ()
     assert "<unnamed> ~ HalfNormal (latent; dims=())" in scm.describe()
 
-    scm.build_model(xr.Dataset({"reading": 1.0}))
+    model = scm.build_model(xr.Dataset({"reading": 1.0}))
 
+    assert [rv.name for rv in model.observed_RVs] == ["reading"]
     assert scm.parameters == ("reading_sigma",)
     assert scm.terms["reading_sigma"] is scale
     assert scm.outputs == ("reading",)

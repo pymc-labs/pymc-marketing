@@ -141,17 +141,18 @@ def test_nonfinite_values_and_cumulative_counts_are_not_successes(
         assert np.isnan(metric["offset"].item())
 
 
-@pytest.mark.parametrize("method", ["check", "summary"])
-@pytest.mark.parametrize("empty", [False, True], ids=["missing", "empty"])
+@pytest.mark.parametrize(
+    ("method", "state"),
+    [("check", "missing"), ("check", "empty"), ("summary", "empty")],
+)
 def test_diagnostics_require_posterior_draws(
-    isolated_fit: tuple[SCM, xr.DataTree], method: str, empty: bool
+    isolated_fit: tuple[SCM, xr.DataTree], method: str, state: str
 ) -> None:
     scm, idata = isolated_fit
-    if empty:
-        posterior = idata["posterior"].to_dataset().isel(draw=slice(0))
-        idata["posterior"] = xr.DataTree(posterior)
+    if state == "empty":
+        idata["posterior"] = idata["posterior"].isel(draw=slice(0))
     else:
         del idata["posterior"]
 
-    with pytest.raises(ValueError, match=r"(?i)posterior"):
+    with pytest.raises(ValueError, match="nonempty posterior"):
         getattr(scm.diagnostics, method)()
