@@ -2219,6 +2219,6 @@ class ModelSamplerEstimator:
             "draws": int(self.draws),
             "chains": int(self.chains),
             "seed": int(self.seed) if self.seed is not None else None,
-            "timestamp": pd.Timestamp.utcfromtimestamp(int(time.time())),
+            "timestamp": pd.Timestamp.fromtimestamp(int(time.time()), "UTC"),
         }
         return pd.DataFrame([data])

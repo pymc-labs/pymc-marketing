@@ -44,9 +44,14 @@ from pymc_marketing.special_priors import LogNormalPrior
 
 # Most tests in this module build models with the experimental log link; the
 # deprecation of the link itself is asserted explicitly where it matters.
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:The 'log' link is experimental and under active development:UserWarning"
-)
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:The 'log' link is experimental and under active development:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:BudgetOptimizerWrapper is deprecated:DeprecationWarning"
+    ),
+]
 
 
 def _make_positive_panel(
