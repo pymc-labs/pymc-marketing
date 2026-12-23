@@ -46,7 +46,7 @@ def test_schema(market):
     assert len(market.data) == 104 + 4 + 12
     assert market.n_history == 104
     assert market.demand_shock.shape == (len(market.data),)
-    assert pd.infer_freq(market.data["date"]) == "W-MON"
+    assert pd.DatetimeIndex(market.data["date"], freq="infer").freqstr == "W-MON"
     assert not market.data.isna().any().any()
 
 

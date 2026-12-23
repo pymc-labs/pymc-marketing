@@ -32,7 +32,12 @@ import pytest
 
 from pymc_marketing.customer_choice import BayesianBLP, generate_blp_panel
 
-pytestmark = pytest.mark.slow
+pytestmark = [
+    pytest.mark.slow,
+    # The panel fixtures build models with near-zero shares, which trips the
+    # min_share floor warning in these recovery fits.
+    pytest.mark.filterwarnings("ignore:Floored [0-9]+ share value.*:UserWarning"),
+]
 
 
 _FIT_KWARGS = dict(

@@ -367,7 +367,7 @@ class TestBetaGeoModel:
         if method == "mcmc":
             sample_kwargs = dict(random_seed=self.seed, chains=2)
         elif method == "map":
-            sample_kwargs = dict(seed=self.seed)
+            sample_kwargs = dict(random_seed=self.seed)
 
         model.fit(data=self.data, method=method, progressbar=False, **sample_kwargs)
 
