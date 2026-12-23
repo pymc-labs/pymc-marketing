@@ -451,7 +451,7 @@ _SUPPORT_CHECKS = {
 class LinkSpec(ABC):
     """Strategy object that centralises all link-dependent behaviour.
 
-    Subclasses implement the six link-specific decisions:
+    Subclasses implement the seven link-specific decisions:
 
     * :meth:`inverse_link` -- map the linear predictor to the response scale.
     * :meth:`default_likelihood` -- default likelihood prior.
@@ -463,6 +463,9 @@ class LinkSpec(ABC):
     * :meth:`channel_incremental_contribution` -- the per-channel level change
       a cost-per-target calibration constrains, registered under
       :attr:`channel_increment_var`.
+    * :meth:`steady_state_lift` -- the level change a steady-state lift test
+      measures, which reads the rest of the linear predictor when
+      :attr:`lift_needs_baseline` is set.
 
     One concrete helper is shared by all links:
     :meth:`create_total_response_deterministic` (the mu-effect objective
@@ -478,6 +481,11 @@ class LinkSpec(ABC):
     #: ``MMM.add_original_scale_contribution_variable``, so only a link whose
     #: increment *is* that transform of a model variable may use one.
     channel_increment_var: str
+
+    #: Whether :meth:`steady_state_lift` reads its *baseline*.  When it does, the
+    #: same change in spend moves the response by a different amount on each date,
+    #: so a lift test has to say which date it refers to.
+    lift_needs_baseline: bool
 
     @abstractmethod
     def inverse_link(self, mu: XTensorVariable) -> XTensorVariable:
@@ -582,6 +590,39 @@ class LinkSpec(ABC):
         XTensorVariable
             The increment, dims ``("date", *dims, "channel")``, on the
             original scale of the target.
+        """
+
+    @abstractmethod
+    def steady_state_lift(
+        self,
+        response_before: XTensorVariable,
+        response_after: XTensorVariable,
+        baseline: XTensorVariable | None,
+    ) -> XTensorVariable:
+        r"""Change in the scaled response when one channel's term moves.
+
+        .. math::
+
+            \text{inv}(b + m_\text{after}) - \text{inv}(b + m_\text{before})
+
+        with :math:`b` the rest of the linear predictor, held fixed.  Like
+        :meth:`channel_incremental_contribution`, which is the case
+        :math:`m_\text{before} = 0` times the target scale, it is on the
+        conditional-**median** scale; :meth:`mean_ratio_tensor` is the factor to
+        the conditional mean.
+
+        Parameters
+        ----------
+        response_before, response_after : XTensorVariable
+            The channel's term of the linear predictor under each spend.
+        baseline : XTensorVariable or None
+            The rest of the linear predictor. ``None`` when
+            :attr:`lift_needs_baseline` is ``False``.
+
+        Returns
+        -------
+        XTensorVariable
+            The lift, in units of the scaled target.
         """
 
     def mean_ratio_tensor(
@@ -1050,6 +1091,7 @@ class IdentityLinkSpec(LinkSpec):
     # add_original_scale_contribution_variable registers under this name, so
     # the two share one node and the name is rebuilt on load.
     channel_increment_var = Var.CHANNEL_CONTRIBUTION_ORIGINAL_SCALE
+    lift_needs_baseline = False
 
     def inverse_link(self, mu: XTensorVariable) -> XTensorVariable:
         """Return *mu* unchanged (identity transform)."""
@@ -1104,6 +1146,15 @@ class IdentityLinkSpec(LinkSpec):
         registers as ``channel_contribution_original_scale``.
         """
         return channel_contribution * target_scale
+
+    def steady_state_lift(
+        self,
+        response_before: XTensorVariable,
+        response_after: XTensorVariable,
+        baseline: XTensorVariable | None,
+    ) -> XTensorVariable:
+        """Return ``response_after - response_before``; the baseline cancels."""
+        return response_after - response_before
 
     def to_mean_scale(
         self,
@@ -1382,6 +1433,7 @@ class LogLinkSpec(LinkSpec):
     # exp(variable) * target_scale, and there is no variable whose transform
     # the increment is, so build_from_idata could not rebuild it.
     channel_increment_var = Var.CHANNEL_INCREMENTAL_CONTRIBUTION
+    lift_needs_baseline = True
 
     def inverse_link(self, mu: XTensorVariable) -> XTensorVariable:
         """Return ``exp(mu)`` (the conditional median of the LogNormal response)."""
@@ -1482,6 +1534,22 @@ class LogLinkSpec(LinkSpec):
         cell's ratio by that cell's factor rather than every ratio by one.
         """
         return -ptxm.expm1(-channel_contribution) * ptxm.exp(mu_var) * target_scale
+
+    def steady_state_lift(
+        self,
+        response_before: XTensorVariable,
+        response_after: XTensorVariable,
+        baseline: XTensorVariable | None,
+    ) -> XTensorVariable:
+        r"""Return ``exp(baseline + before) * (exp(after - before) - 1)``.
+
+        Written with ``expm1`` so that a small change in spend does not cancel.
+        It is on the **median** scale; :meth:`mean_ratio_tensor`,
+        :math:`\exp(\sigma^2 / 2)`, takes it to the conditional mean.
+        """
+        return ptxm.exp(baseline + response_before) * ptxm.expm1(
+            response_after - response_before
+        )
 
     def to_mean_scale(
         self,
