@@ -239,6 +239,11 @@ filterwarnings = [
     "ignore:`passing log_likelihood` is deprecated*:FutureWarning",
     # numpy: numeric overflow in the model math; NaNs are asserted downstream
     "ignore:overflow encountered:RuntimeWarning",
+    # fastprogress: asyncio deprecation fires inside a blackjax/jax progress
+    # bar callback, where an error becomes a JaxRuntimeError
+    "ignore:'asyncio.iscoroutinefunction' is deprecated*:DeprecationWarning",
+    # numpy: divide by zero in the model math, like the invalid-value one
+    "ignore:divide by zero encountered:RuntimeWarning",
     # scipy optimizer option surfaced through the pymc find_MAP call chain
     "ignore:`maxeval` is deprecated, use `maxiter` instead:FutureWarning",
     # pymc find_MAP: scipy stops at the iteration cap on toy test fits
