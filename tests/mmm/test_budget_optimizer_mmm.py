@@ -3300,7 +3300,5 @@ pytestmark = [
     pytest.mark.filterwarnings(
         "ignore:_set_predictors_for_optimization is deprecated:DeprecationWarning"
     ),
-    pytest.mark.filterwarnings(
-        "ignore:lf_budget: price_response: the first breakpoint:UserWarning"
-    ),
+    pytest.mark.filterwarnings("ignore:lf_budget.*the first breakpoint:UserWarning"),
 ]
