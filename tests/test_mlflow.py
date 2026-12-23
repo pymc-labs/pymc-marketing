@@ -1747,7 +1747,6 @@ def bass_data() -> np.ndarray:
         pytest.param(
             "zarr",
             marks=pytest.mark.xfail(
-                CASE_INSENSITIVE_FS,
                 reason="BassModel constant_data holds both T and t (#3177)",
                 strict=True,
             ),

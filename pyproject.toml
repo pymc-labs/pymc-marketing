@@ -236,6 +236,7 @@ filterwarnings = [
     # pymc: deprecation of idata_kwargs log_likelihood; migrate the
     # customer_choice fit recipes to pm.compute_log_likelihood separately
     "ignore:Passing `log_likelihood` via `idata_kwargs`*:FutureWarning",
+    "ignore:`passing log_likelihood` is deprecated*:FutureWarning",
     # numpy: numeric overflow in the model math; NaNs are asserted downstream
     "ignore:overflow encountered:RuntimeWarning",
     # scipy optimizer option surfaced through the pymc find_MAP call chain
