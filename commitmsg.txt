@@ -1,0 +1,26 @@
+Fix the warning classes CI round two flushed out
+
+Library fixes:
+
+- Dataset.to_array -> to_dataarray (hsgp, summary/cv, plotting
+  decomposition) and the pytensor ancestors import moved off
+  graph.basic to graph.traversal
+- read_json: drop the deprecated convert_dates keyword everywhere;
+  default conversion kept in _deserialize_cost_per_unit, and the
+  calibration record path keeps explicit dtype restoration
+- xarray merge/concat call sites pass join/compat/data_vars explicitly
+  where inputs can misalign (mmm data conversion, budget optimizer
+  merge helpers, time-slice cross validation folds)
+- assert_index_equal calls pass check_freq=False to preserve the
+  current no-freq-check behavior ahead of the pandas default change
+- test_incrementality infers the cadence via DatetimeIndex(freq="infer")
+  instead of pd.infer_freq's deprecated string result
+
+Test-side marks: modules whose fixtures deliberately exercise deprecated
+or experimental paths (legacy budget wrappers, experimental log link,
+TBFPC, bundle loading, mlflow Any hints, implicit-freeze sampling) now
+carry narrow filterwarnings pytestmarks with comments pointing at the
+tests that assert the warnings themselves.
+
+New third-party ini ignores: pyparsing setParseAction, scipy
+delta_grad-0 message, mlflow Any-type import-time warning.

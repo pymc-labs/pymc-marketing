@@ -385,6 +385,7 @@ class TestCreateZeroDataset:
             ("QS-OCT", "2020-01-01", 16, "2024-01-01", "2024-07-01", 3),
         ],
     )
+    @pytest.mark.filterwarnings("ignore:MMM._window_layout is deprecated:FutureWarning")
     def test_carryover_counts_whole_periods(
         self, freq, start, periods, window_start, window_end, decisions
     ):
@@ -404,7 +405,10 @@ class TestCreateZeroDataset:
         assert zeros.sizes["date"] == decisions + l_max
         expected = pd.date_range(window_start, periods=decisions + l_max, freq=freq)
         pd.testing.assert_index_equal(
-            pd.DatetimeIndex(zeros.coords["date"].values), expected, check_names=False
+            pd.DatetimeIndex(zeros.coords["date"].values),
+            expected,
+            check_names=False,
+            check_freq=False,
         )
 
         model = mmm.create_optimization_model(window_start, window_end)
@@ -1606,7 +1610,10 @@ class TestPlannedControlsToDataArray:
         planned = planned_controls_to_dataarray(da, "week", ("geo",), CONTROLS)
 
         pd.testing.assert_index_equal(
-            pd.DatetimeIndex(planned.indexes["date"]), PLAN_DATES, check_names=False
+            pd.DatetimeIndex(planned.indexes["date"]),
+            PLAN_DATES,
+            check_names=False,
+            check_freq=False,
         )
 
     @pytest.mark.parametrize(
@@ -1735,3 +1742,16 @@ class TestAlignPlannedControls:
     def test_gap_raises(self, planned):
         with pytest.raises(ValueError, match="no value, or NaN"):
             align_planned_controls(planned, self.window(), PLAN_DATES)
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:`channel_xr` does not supply values for:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:No budget bounds provided. Using default bounds:UserWarning"
+    ),
+]

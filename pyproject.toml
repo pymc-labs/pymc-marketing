@@ -240,12 +240,18 @@ filterwarnings = [
     "ignore:`maxeval` is deprecated, use `maxiter` instead:FutureWarning",
     # pymc find_MAP: scipy stops at the iteration cap on toy test fits
     "ignore:The optimizer did not converge:UserWarning",
+    # scipy approximate gradient in the optimizer line search
+    "ignore:delta_grad == 0.0. Check if the approximated function is linear:UserWarning",
     # pymc: find_MAP will jitter its initial point by default in the future
     "ignore:`find_MAP` will jitter its initial point by default*:FutureWarning",
     # numpy: 0/0 inside the model math; NaNs are asserted downstream
     "ignore:invalid value encountered in divide:RuntimeWarning",
     # pandas: the sqlframe DBAPI2 connection in the warehouse-pushdown tests
     "ignore:pandas only supports SQLAlchemy connectable*:UserWarning",
+    # pyparsing: legacy camelCase API used inside pymc/arviz parsers
+    "ignore:'setParseAction' deprecated*:pyparsing.warnings.PyparsingDeprecationWarning",
+    # mlflow schema validation: Any type hints at test module import time
+    "ignore:Any type hint is inferred as AnyType*:UserWarning",
     # dowhy: invalid escape sequences raise SyntaxWarning at import time;
     # compile-time warnings carry the bare filename as module, so a
     # dowhy-scoped module filter does not match, and the message starts

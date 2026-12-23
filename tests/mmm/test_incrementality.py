@@ -356,7 +356,9 @@ def compute_log_link_ground_truth_by_period(
     periods = mmm.incrementality._create_period_groups(start, end, frequency)
     if l_max is None:
         l_max = mmm.adstock.l_max
-    freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+    freq_offset = pd.tseries.frequencies.to_offset(
+        pd.DatetimeIndex(dates, freq="infer").freq
+    )
 
     baseline = evaluate_under_spend(mmm, actual_data, response_var)
 
@@ -486,7 +488,9 @@ def mediated_identity_oracle(mmm, *effect_vars, l_max=None, sum_channels=False):
     target_scale = mmm.idata.constant_data["target_scale"].squeeze(drop=True)
     if l_max is None:
         l_max = effective_l_max(mmm)
-    freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+    freq_offset = pd.tseries.frequencies.to_offset(
+        pd.DatetimeIndex(dates, freq="infer").freq
+    )
     eval_dates = dates[dates <= dates[-1] + l_max * freq_offset]
     # Panel models lay channel_data out as (date, *custom_dims, channel), so the
     # axis a per-channel counterfactual zeroes has to be looked up, not assumed.
@@ -554,7 +558,9 @@ def identity_joint_oracle(mmm, *effect_vars, l_max=None):
     target_scale = mmm.idata.constant_data["target_scale"].squeeze(drop=True)
     if l_max is None:
         l_max = effective_l_max(mmm)
-    freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+    freq_offset = pd.tseries.frequencies.to_offset(
+        pd.DatetimeIndex(dates, freq="infer").freq
+    )
     eval_dates = dates[dates <= dates[-1] + l_max * freq_offset]
 
     def predictor(channel_data):
@@ -1282,7 +1288,9 @@ class TestHelperMethods:
         """An interior period reaches l_max fitted dates either side."""
         incr, l_max = incrementality_lite
         dates = incr.data.dates
-        freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+        freq_offset = pd.tseries.frequencies.to_offset(
+            pd.DatetimeIndex(dates, freq="infer").freq
+        )
 
         # Pick a period well within the data
         mid_idx = len(dates) // 2
@@ -1307,7 +1315,9 @@ class TestHelperMethods:
         """
         incr, l_max = incrementality_lite
         dates = incr.data.dates
-        freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+        freq_offset = pd.tseries.frequencies.to_offset(
+            pd.DatetimeIndex(dates, freq="infer").freq
+        )
 
         windows = EvaluationWindows.build(
             periods=[(dates[0], dates[0])],
@@ -1324,7 +1334,9 @@ class TestHelperMethods:
         """Full-axis mode gives every period the complete date axis."""
         incr, l_max = incrementality_lite
         dates = incr.data.dates
-        freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+        freq_offset = pd.tseries.frequencies.to_offset(
+            pd.DatetimeIndex(dates, freq="infer").freq
+        )
         periods = incr._create_period_groups(dates[0], dates[-1], "monthly")
 
         windows = EvaluationWindows.build(
@@ -1345,7 +1357,9 @@ class TestHelperMethods:
         """Counterfactual array has correct shape."""
         incr, l_max = incrementality_lite
         dates = incr.data.dates
-        freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+        freq_offset = pd.tseries.frequencies.to_offset(
+            pd.DatetimeIndex(dates, freq="infer").freq
+        )
         baseline_array = incr.data.get_channel_spend().values
         extra_shape = baseline_array.shape[1:]
 
@@ -1379,7 +1393,9 @@ class TestHelperMethods:
         """Counterfactual factor is only applied to target period dates."""
         incr, l_max = incrementality_lite
         dates = incr.data.dates
-        freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+        freq_offset = pd.tseries.frequencies.to_offset(
+            pd.DatetimeIndex(dates, freq="infer").freq
+        )
         baseline_array = incr.data.get_channel_spend().values
         extra_shape = baseline_array.shape[1:]
 
@@ -3077,7 +3093,9 @@ class TestMediatedMuEffects:
         """An auxiliary input is cut position for position like spend is."""
         incr, l_max = incrementality_lite
         dates = incr.data.dates
-        freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+        freq_offset = pd.tseries.frequencies.to_offset(
+            pd.DatetimeIndex(dates, freq="infer").freq
+        )
         periods = incr._create_period_groups(dates[0], dates[-1], "original")
         windows = EvaluationWindows.build(
             periods=periods, dates=dates, l_max=l_max, freq_offset=freq_offset
@@ -3098,7 +3116,9 @@ class TestMediatedMuEffects:
         """Build scenarios directly, bypassing the compiled evaluation."""
         incr, l_max = incrementality_lite
         dates = incr.data.dates
-        freq_offset = pd.tseries.frequencies.to_offset(pd.infer_freq(dates))
+        freq_offset = pd.tseries.frequencies.to_offset(
+            pd.DatetimeIndex(dates, freq="infer").freq
+        )
         baseline_array = incr.data.get_channel_spend().values
         periods = incr._create_period_groups(dates[0], dates[-1], frequency)
         windows = EvaluationWindows.build(
@@ -10181,3 +10201,14 @@ class TestPathDeltas:
                 assert got.released is None
             else:
                 xr.testing.assert_identical(got.released, released)
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:The 'log' link is experimental and under active development:UserWarning"
+    ),
+    pytest.mark.filterwarnings("ignore::pymc.exceptions.ImplicitFreezeWarning"),
+]

@@ -1048,3 +1048,13 @@ def test_named_wrapped_bart_recipe_keeps_sample_vars(small_corpus):
     )
     model.build_model(X, y)
     assert model._recipe_sample_vars == ["bart"]
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:Options linear and mix are experimental:UserWarning"
+    ),
+]
