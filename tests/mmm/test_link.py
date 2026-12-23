@@ -51,6 +51,9 @@ pytestmark = [
     pytest.mark.filterwarnings(
         "ignore:BudgetOptimizerWrapper is deprecated:DeprecationWarning"
     ),
+    pytest.mark.filterwarnings(
+        "ignore:No budget bounds provided. Using default bounds:UserWarning"
+    ),
 ]
 
 
