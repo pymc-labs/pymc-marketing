@@ -41,50 +41,26 @@
 `pymc_marketing.terms` hosts the observed-equation language: declare a likelihood
 statement whose parameters are model expressions or dataset variables, and fit
 or forecast it through `pymc_marketing.experimental.terms.SCM`.
-
-```{eval-rst}
-.. currentmodule:: pymc_marketing.terms
-.. autosummary::
-  :toctree: generated/
-
-  Bart
-  Data
-  Equation
-  Observed
-```
+See the [observed equations reference](terms.md).
 
 ## Gaussian process terms
 
 `pymc_marketing.terms.gp` composes Hilbert Space Gaussian Processes into a
 term recipe: a trend, seasonality, or time-varying multiplier over the time
 reference, serialized with the rest of the recipe.
-
-```{eval-rst}
-.. currentmodule:: pymc_marketing.terms.gp
-.. autosummary::
-  :toctree: generated/
-
-  GPDataTerm
-  HSGPTerm
-  HSGPPeriodicTerm
-  SoftPlusHSGPTerm
-```
+See the [GP terms reference](terms-gp.md).
 
 ## Experimental graph-first terms
 
 `pymc_marketing.experimental.terms` provides graph-first Structural Causal Models (SCMs) and term-first optimization.
-Shared primitives remain in `pymc_marketing.terms`, and MMM components remain in `pymc_marketing.mmm`.
 These APIs are under active development and do not replace the stable `MMM` optimizer.
-See the [term-first optimization guide](../guide/mmm/experimental_optimizer.md) for the `Problem` → `evaluate` → `solve` workflow.
+See the [experimental terms reference](experimental-terms.md).
 
-```{eval-rst}
-.. currentmodule:: pymc_marketing.experimental.terms
-.. autosummary::
-  :toctree: generated/
+```{toctree}
+:hidden:
+:maxdepth: 1
 
-  SCM
-  LatentStateSpace
-  MediaTransform
-  OptimizationResult
-  Problem
+terms
+terms-gp
+experimental-terms
 ```

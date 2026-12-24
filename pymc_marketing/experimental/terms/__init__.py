@@ -81,6 +81,9 @@ Inputs, bounds, objectives, residuals, and allocations remain in original units.
 ``OptimizationResult`` reports fixed per-solve scaling and untouched SciPy diagnostics.
 Measured history and carryover rows are explicit and fixed; outputs exclude history,
 while allocations contain only decided rows.
+
+See the :doc:`term-first optimization guide </guide/mmm/experimental_optimizer>`
+for the ``Problem`` → ``evaluate`` → ``solve`` workflow.
 """
 
 import warnings
