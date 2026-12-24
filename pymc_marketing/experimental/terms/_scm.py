@@ -166,15 +166,12 @@ class SCM:
                 condition_on=condition_on,
                 history_length=history_length,
             )
-            latents = Marginalization(self._roots)
             # Only fitting integrates the latents out; other builds are generative
             fitting = not (simulate_latents or prediction)
-            if fitting:
-                latents.attach(context)
+            latents = Marginalization(self._roots, context, marginalize=fitting)
             for root in self._roots:
                 context.build(root)
-            if fitting:
-                latents.build(context)
+            latents.build(context)
         return model, context
 
     def _training_model(

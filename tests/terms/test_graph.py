@@ -566,6 +566,21 @@ def test_numpy_and_symbolic_parameters_keep_their_values_and_recipes() -> None:
     assert specification_key(equation, symbolic) == before
 
 
+def test_zero_dimensional_array_parameter_builds_as_a_number() -> None:
+    data = xr.Dataset({"y": ("geo", [0.0, 2.0])}, coords={"geo": ["a", "b"]})
+    equation = Equation(
+        mu=1.0,
+        observed="y",
+        likelihood=Prior("Normal"),
+        parameters={"sigma": np.array(2.0)},
+    )
+
+    model = SCM(equation).build_model(data)
+
+    expected = _normal_logp(data["y"].values, 1.0, 2.0).sum()
+    assert_allclose(model.compile_logp()({}), expected)
+
+
 @pytest.mark.parametrize(
     "likelihood",
     [
