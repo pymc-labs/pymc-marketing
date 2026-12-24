@@ -1352,12 +1352,39 @@ class TestParameterRecipes:
                 }
             )
 
+    def test_recipe_with_empty_legacy_keys_builds(self, covariate_data):
+        """An empty legacy key (present in old saved models) does not block a recipe."""
+        config = {
+            "alpha": create_purchase_covariates(PURCHASE_COLS),
+            "a": create_dropout_covariates(DROPOUT_COLS)[0],
+            "b": create_dropout_covariates(DROPOUT_COLS)[1],
+            "purchase_covariate_cols": [],
+            "dropout_covariate_cols": [],
+        }
+        model = BetaGeoModel(model_config=config)
+        model.build_model(data=covariate_data)
+
+        assert model.purchase_covariate_cols == PURCHASE_COLS
+        assert model.dropout_covariate_cols == DROPOUT_COLS
+
     def test_ab_recipes_with_different_cols_raise(self, covariate_data):
         """The model reads one dropout_data variable: columns must agree."""
         _, b = create_dropout_covariates(["x", "y"])
         a = create_dropout_covariates(["x"])[0]
         with pytest.raises(ValueError, match="different covariate columns"):
             BetaGeoModel(model_config={"a": a, "b": b})
+
+    def test_ab_recipe_with_columns_and_plain_b_raises(self, covariate_data):
+        """An 'a' recipe with columns and a plain 'b' prior is a mismatch.
+
+        Both must use the same columns: the model reads one shared
+        dropout_data variable, and the plain 'b' prior leaves no
+        dropout_coefficient_b to evaluate at prediction time.
+        """
+        a = create_dropout_covariates(DROPOUT_COLS)[0]
+        config = {"a": a, "b": Parameter("b", prior=Prior("Beta", alpha=2, beta=3))}
+        with pytest.raises(ValueError, match="different covariate columns"):
+            BetaGeoModel(model_config=config)
 
     def test_shared_coefficient_prior(self, covariate_data):
         """One Prior object passed to both helpers must not cross-contaminate."""
@@ -1428,6 +1455,93 @@ class TestParameterRecipes:
         loaded.build_model(data=covariate_data)
         assert set(loaded.model.named_vars) == set(model.model.named_vars)
 
+    def test_mixed_dtype_covariate_columns_build(self):
+        """Mixed float/bool columns and nullable dtypes convert to float arrays."""
+        data = pd.DataFrame(
+            {
+                "customer_id": range(5),
+                "frequency": [0.0, 1.0, 2.0, 0.0, 1.0],
+                "recency": [0.0, 5.0, 10.0, 0.0, 3.0],
+                "T": [10.0, 20.0, 30.0, 15.0, 25.0],
+                "income": [1.0, 2.0, 3.0, 4.0, 5.0],
+                # bool column, as produced by pd.get_dummies
+                "premium": [True, False, True, False, True],
+                # nullable pandas dtype without missing values
+                "visits": pd.array([1, 2, 3, 4, 5], dtype="Int64"),
+            }
+        )
+        purchase_cols = ["income", "premium"]
+        dropout_cols = ["visits"]
+        config = {
+            "alpha": create_purchase_covariates(purchase_cols),
+            "a": create_dropout_covariates(dropout_cols)[0],
+            "b": create_dropout_covariates(dropout_cols)[1],
+        }
+        model = BetaGeoModel(model_config=config)
+        model.build_model(data=data)
+
+        purchase_data = model.model["purchase_data"].get_value()
+        assert purchase_data.dtype == np.float64
+        np.testing.assert_allclose(
+            purchase_data, data[purchase_cols].to_numpy(dtype=float, na_value=np.nan)
+        )
+        dropout_data = model.model["dropout_data"].get_value()
+        assert dropout_data.dtype == np.float64
+        np.testing.assert_allclose(dropout_data, [[1.0], [2.0], [3.0], [4.0], [5.0]])
+
+    def test_nan_covariate_raises_at_build(self, covariate_data):
+        """NaN covariates fail at build with a clear error, not in the sampler."""
+        data = covariate_data.copy()
+        data.loc[3, "purchase_cov1"] = np.nan
+        model = BetaGeoModel(model_config=_recipe_config())
+
+        with pytest.raises(ValueError, match="missing values"):
+            model.build_model(data=data)
+
+    def test_r_recipe_reading_data_refused_at_prediction(self, covariate_data):
+        """An 'r' recipe that reads data cannot be predicted: refuse loudly.
+
+        Predictions re-compose alpha/a/b from their scale and coefficient
+        draws, but read 'r' straight from the posterior, so a data-bound 'r'
+        recipe would silently ignore new covariate values.
+        """
+        alpha = create_purchase_covariates(PURCHASE_COLS)
+        r = Named(
+            "r",
+            Parameter("r_scale", prior=Prior("Weibull", alpha=2, beta=1))
+            * Transform(
+                Dot(
+                    var_name="purchase_data",
+                    name="purchase_coefficient_r",
+                    prior=Prior("Normal", dims="purchase_covariate"),
+                ),
+                func=_ptx.math.exp,
+            ),
+            dims="customer_id",
+        )
+        model = BetaGeoModel(model_config={"alpha": alpha, "r": r})
+        model.build_model(data=covariate_data)
+        _mock_recipe_fit(model)
+
+        with pytest.raises(NotImplementedError, match="'r'"):
+            model.expected_purchases_new_customer(t=10)
+
+    def test_config_change_after_init_is_honored(self, covariate_data):
+        """Recipes resolve at build time: config edits after init apply."""
+
+        def core_op_name(model):
+            op = model.model["alpha"].owner.op
+            return type(getattr(op, "core_op", op)).__name__
+
+        model = BetaGeoModel()
+        model.model_config["alpha"] = Prior("HalfNormal", sigma=2)
+        model.build_model(data=covariate_data)
+        assert core_op_name(model) == "HalfNormalRV"
+
+        reference = BetaGeoModel()
+        reference.build_model(data=covariate_data)
+        assert core_op_name(reference) == "WeibullBetaRV"
+
     def test_custom_ab_recipes_self_contained(self, covariate_data):
         recipes = {
             "a": Named(
@@ -1486,6 +1600,13 @@ class TestDatasetInput:
         ds = modeling_dataset.assign_coords(purchase_covariate=["x1", "x2"])
         model = BetaGeoModel(model_config=_recipe_config())
         with pytest.raises(ValueError, match="do not match"):
+            model.build_model(data=ds)
+
+    def test_dataset_missing_coordinate_raises(self, modeling_dataset):
+        """A missing covariate coordinate is a mismatch, not a bare KeyError."""
+        ds = modeling_dataset.drop_vars("purchase_covariate")
+        model = BetaGeoModel(model_config=_recipe_config())
+        with pytest.raises(ValueError, match="missing the 'purchase_covariate'"):
             model.build_model(data=ds)
 
 

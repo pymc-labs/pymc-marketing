@@ -84,16 +84,20 @@ def _covariate_dataset(
     dropout_cols: Sequence[str],
 ) -> xarray.Dataset:
     """Build the single dataset all covariate terms share."""
+    # dtype=float with na_value: mixed float/bool frames (e.g. pd.get_dummies
+    # output) and nullable pandas dtypes would otherwise become object arrays
+    # PyMC cannot consume ("Unsupported dtype for TensorType: object").
+    # Missing values become NaN and are rejected in ``build_model``.
     data_vars = {}
     if purchase_cols:
         data_vars["purchase_data"] = (
             (Dim.CUSTOMER_ID, Dim.PURCHASE_COVARIATE),
-            data[purchase_cols].to_numpy(),
+            data[purchase_cols].to_numpy(dtype=float, na_value=np.nan),
         )
     if dropout_cols:
         data_vars["dropout_data"] = (
             (Dim.CUSTOMER_ID, Dim.DROPOUT_COVARIATE),
-            data[dropout_cols].to_numpy(),
+            data[dropout_cols].to_numpy(dtype=float, na_value=np.nan),
         )
     return xarray.Dataset(
         data_vars,
@@ -404,7 +408,14 @@ def _validate_modeling_dataset(
         (Dim.PURCHASE_COVARIATE, purchase_cols),
         (Dim.DROPOUT_COVARIATE, dropout_cols),
     ):
-        if cols and dim in ds.coords and list(ds.coords[dim].values) != list(cols):
+        if not cols:
+            continue
+        if dim not in ds.coords:
+            raise ValueError(
+                f"The dataset is missing the {dim!r} coordinate required by "
+                f"the configured covariate columns {list(cols)}."
+            )
+        if list(ds.coords[dim].values) != list(cols):
             raise ValueError(
                 f"The dataset's {dim!r} coordinate labels {list(ds.coords[dim].values)} "
                 f"do not match the configured covariate columns {list(cols)}."
@@ -470,18 +481,15 @@ class BetaGeoModel(CLVModel):
         * ``recency``: Time between the first and the last purchase
         * ``T``: Time between the first purchase and the end of the observation period
     model_config : dict, optional
-        Dictionary of model prior parameters:
-
-        * ``alpha``: Scale parameter for time between purchases; defaults to ``Prior("Weibull", alpha=2, beta=10)``
-        * ``r``: Shape parameter for time between purchases; defaults to ``Prior("Weibull", alpha=2, beta=1)``
-        * ``a``: Shape parameter of dropout process; defaults to ``phi_purchase * kappa_purchase``
-        * ``b``: Shape parameter of dropout process; defaults to ``(1 - phi_dropout) * kappa_dropout``
-        * ``phi_dropout``: Nested prior for a and b priors; defaults to ``Prior("Uniform", lower=0, upper=1)``
-        * ``kappa_dropout``: Nested prior for a and b priors; defaults to ``Prior("Pareto", alpha=1, m=1)``
-        * ``purchase_covariates``: Coefficients for purchase rate covariates; defaults to ``Normal(0, 1)``
-        * ``dropout_covariates``: Coefficients for dropout covariates; defaults to ``Normal.dist(0, 1)``
-        * ``purchase_covariate_cols``: List containing column names of covariates for customer purchase rates.
-        * ``dropout_covariate_cols``: List containing column names of covariates for customer dropouts.
+        Dictionary of model prior parameters. ``alpha``, ``a``, ``b``, and
+        ``r`` accept term recipes composed with
+        ``create_purchase_covariates`` and ``create_dropout_covariates``
+        (the covariate columns become part of the recipe); the deprecated
+        ``purchase_covariate_cols`` / ``dropout_covariate_cols`` keys and
+        the nested ``phi_dropout`` / ``kappa_dropout`` priors still work.
+        Defaults: ``alpha`` ``Prior("Weibull", alpha=2, beta=10)``, ``r``
+        ``Prior("Weibull", alpha=2, beta=1)``, ``a`` and ``b`` pooled from
+        ``phi_dropout`` * ``kappa_dropout``.
     sampler_config : dict, optional
         Dictionary of sampler parameters. Defaults to *None*.
 
@@ -621,40 +629,44 @@ class BetaGeoModel(CLVModel):
                     stacklevel=3,
                 )
 
-    def _resolve_parameter_recipes(self) -> None:
-        """Resolve the parameter terms for this instance, outside any PyMC context."""
+    def _resolve_parameter_recipes(self) -> dict[str, ModelTerm]:
+        """Resolve the parameter terms from the current ``model_config``.
+
+        Runs on every ``_parameter_spec`` access (and once eagerly in
+        ``__init__`` to surface configuration errors at creation), so config
+        changes after instantiation are honored at build time.
+        """
         config = self.model_config
+        spec: dict[str, ModelTerm] = {}
 
         alpha = config["alpha"]
         if _is_recipe(alpha):
-            if "purchase_covariate_cols" in config:
+            if config.get("purchase_covariate_cols"):
                 raise ValueError(
                     "Pass either an 'alpha' term recipe or "
                     "'purchase_covariate_cols', not both: the recipe carries "
                     "its own columns, and the legacy key would be ignored."
                 )
-            self._alpha_recipe: ModelTerm = _named_recipe("alpha", alpha)
+            spec["alpha"] = _named_recipe("alpha", alpha)
         else:
-            self._alpha_recipe = _default_purchase_recipe(config)
+            spec["alpha"] = _default_purchase_recipe(config)
 
         a, b = config.get("a"), config.get("b")
         a_is_recipe, b_is_recipe = _is_recipe(a), _is_recipe(b)
         if a_is_recipe != b_is_recipe:
             raise ValueError("Provide both 'a' and 'b' term recipes or neither.")
         if a_is_recipe:
-            if "dropout_covariate_cols" in config:
+            if config.get("dropout_covariate_cols"):
                 raise ValueError(
                     "Pass either 'a'/'b' term recipes or "
                     "'dropout_covariate_cols', not both: the recipes carry "
                     "their own columns, and the legacy key would be ignored."
                 )
-            self._dropout_recipes = {
-                "a": _named_recipe("a", a),
-                "b": _named_recipe("b", b),
-            }
-            a_cols = getattr(self._dropout_recipes["a"], "cols", ())
-            b_cols = getattr(self._dropout_recipes["b"], "cols", ())
-            if a_cols and b_cols and list(a_cols) != list(b_cols):
+            spec["a"] = _named_recipe("a", a)
+            spec["b"] = _named_recipe("b", b)
+            a_cols = getattr(spec["a"], "cols", ())
+            b_cols = getattr(spec["b"], "cols", ())
+            if list(a_cols) != list(b_cols):
                 raise ValueError(
                     "'a' and 'b' recipes consume different covariate columns "
                     f"({list(a_cols)} != {list(b_cols)}): the model reads one "
@@ -662,9 +674,13 @@ class BetaGeoModel(CLVModel):
                     "the same columns."
                 )
         elif "a" in config and "b" in config:
-            self._dropout_recipes = _default_nested_dropout_recipes(config)
+            spec.update(_default_nested_dropout_recipes(config))
         else:
-            self._dropout_recipes = _default_hierarchical_dropout_recipes(config)
+            spec.update(_default_hierarchical_dropout_recipes(config))
+
+        r = config["r"]
+        spec["r"] = _named_recipe("r", r) if _is_recipe(r) else Parameter("r", prior=r)
+        return spec
 
     @property
     def default_model_config(self) -> ModelConfig:
@@ -683,26 +699,23 @@ class BetaGeoModel(CLVModel):
 
     @property
     def _parameter_spec(self) -> dict[str, ModelTerm]:
-        """Ordered parameter terms for ``build_model``."""
-        spec: dict[str, ModelTerm] = {
-            "alpha": self._alpha_recipe,
-            **self._dropout_recipes,
-        }
-        r = self.model_config["r"]
-        spec["r"] = _named_recipe("r", r) if _is_recipe(r) else Parameter("r", prior=r)
-        return spec
+        """Ordered parameter terms for ``build_model``, from the current config."""
+        return self._resolve_parameter_recipes()
 
     @property
     def purchase_covariate_cols(self) -> list[str]:
         """Purchase covariate column names from the recipe or model_config."""
-        if isinstance(self._alpha_recipe, _Covariates):
-            return list(self._alpha_recipe.cols)
+        recipe = self._parameter_spec["alpha"]
+        if isinstance(recipe, _Covariates):
+            return list(recipe.cols)
         return list(self.model_config.get("purchase_covariate_cols", []))
 
     @property
     def dropout_covariate_cols(self) -> list[str]:
         """Dropout covariate column names from the recipes or model_config."""
-        for recipe in self._dropout_recipes.values():
+        spec = self._parameter_spec
+        for name in ("a", "b"):
+            recipe = spec[name]
             if isinstance(recipe, _Covariates) and recipe.cols:
                 return list(recipe.cols)
         return list(self.model_config.get("dropout_covariate_cols", []))
@@ -760,8 +773,8 @@ class BetaGeoModel(CLVModel):
             data_bound.update(data_vars(term))
 
         if isinstance(data, xarray.Dataset):
-            # shallow copy: later edits to the caller's Dataset stay out of the model
-            ds = data.copy()
+            # deep copy so later edits to the caller's Dataset stay out of the model
+            ds = data.copy(deep=True)
             _validate_modeling_dataset(
                 ds,
                 purchase_cols=self.purchase_covariate_cols,
@@ -783,6 +796,16 @@ class BetaGeoModel(CLVModel):
                 purchase_cols=self.purchase_covariate_cols,
                 dropout_cols=self.dropout_covariate_cols,
             )
+        # Fail fast on missing values in recipe-bound data: NaNs here would
+        # only surface as "All initialization points failed" deep in the
+        # sampler otherwise.
+        for var_name in sorted(data_bound):
+            if var_name in ds.data_vars and bool(ds[var_name].isnull().any()):
+                raise ValueError(
+                    f"The data variable {var_name!r} bound by a parameter "
+                    "recipe contains missing values (NaN). Fill or drop them "
+                    "before building the model."
+                )
         # Persist the dataset the recipes actually bound so it survives
         # serialization (see ``create_fit_data_group``). A DataFrame build
         # without recipe-bound data keeps the base (old-shape) fit_data, so
@@ -841,10 +864,7 @@ class BetaGeoModel(CLVModel):
 
     def _check_recipes_predictable(self) -> None:
         """Raise for parameter recipes without a predictive evaluation."""
-        for name, recipe in [
-            ("alpha", self._alpha_recipe),
-            *self._dropout_recipes.items(),
-        ]:
+        for name, recipe in self._parameter_spec.items():
             if isinstance(recipe, (Parameter, _Covariates)):
                 continue
             if not data_vars(recipe):
