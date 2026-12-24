@@ -196,6 +196,7 @@ import pytensor.xtensor as ptx
 import xarray as xr
 from pydantic import ConfigDict, Field, InstanceOf, StrictBool, validate_call
 from pymc.model.transform.optimization import freeze_dims_and_data
+from pymc.sampling.forward import observed_dependent_deterministics
 from pymc.util import RandomState
 from pymc_extras.deserialize import DeserializableError
 from pymc_extras.prior import Prior
@@ -2851,9 +2852,9 @@ class MMM(RegressionModelBuilder):
         Raises
         ------
         ValueError
-            If the model carries cost-per-target calibration or lift tests
-            over windows and ``X`` has dates or dimension labels other than
-            those the model was built with; the built model is reused, and its
+            If the model carries cost-per-target calibration, or lift tests
+            over windows or under time-varying media, and ``X`` has dates or
+            dimension labels other than those the model was built with; the built model is reused, and its
             calibration covers only those.
 
         Notes
@@ -4208,6 +4209,113 @@ class MMM(RegressionModelBuilder):
             "is not supported."
         )
 
+    def _lift_tests_on_fitted_dates(self) -> list[dict[str, Any]]:
+        """Return the records of lift tests that read the graph at fitted-date positions."""
+        return [
+            record
+            for record in self._lift_test_calibrations
+            if self.time_varying_media or Calibration.START_DATE in record["dtypes"]
+        ]
+
+    def _keep_fitted_lifts(self, dataset: xr.Dataset, kwargs: dict[str, Any]) -> None:
+        """Make a posterior predictive call take the lifts of the fitted dates from the posterior.
+
+        A lift test over a window, or under time-varying media, reads the graph
+        at the positions of its dates. Its model-implied lift describes the fitted
+        data, so it keeps its posterior draws whatever *dataset* holds. A test
+        added or changed after the fit has none. Its lift can only be computed
+        while the dates of *dataset* start with the fitted ones; on other dates
+        it is left out of a call that does not name it.
+
+        Parameters
+        ----------
+        dataset : xr.Dataset
+            The data to predict on, as the model will receive it.
+        kwargs : dict
+            The arguments of ``pm.sample_posterior_predictive``, updated in place.
+
+        Raises
+        ------
+        ValueError
+            If the call names a lift that has no posterior draws, and the dates of
+            *dataset* do not start with the fitted ones.
+        """
+        records = self._lift_tests_on_fitted_dates()
+        if not records or self.idata is None or "posterior" not in self.idata:
+            return
+
+        def as_list(names: str | Sequence[str] | None) -> list[str]:
+            return [names] if isinstance(names, str) else list(names or ())
+
+        sample_vars = as_list(kwargs.get("sample_vars"))
+        fitted_records = {
+            record["name"]: record
+            for record in _canonical_calibration_records(
+                json.loads(self.idata.attrs.get(Attr.LIFT_TEST_CALIBRATIONS, "[]"))
+            )
+        }
+        lifts, unfitted = [], []
+        for record in _canonical_calibration_records(records):
+            name = record["name"]
+            lift = f"{name}_model_estimated_lift"
+            if (
+                lift in self.idata.posterior
+                and fitted_records.get(name, record) == record
+            ):
+                lifts.append(lift)
+            else:
+                unfitted.append(name)
+
+        if lifts:
+            kwargs["freeze_vars"] = list(
+                dict.fromkeys(
+                    [
+                        *as_list(kwargs.get("freeze_vars")),
+                        *(lift for lift in lifts if lift not in sample_vars),
+                    ]
+                )
+            )
+
+        fitted_dates = safe_to_datetime(self.model_coords[Dim.DATE], Dim.DATE)
+        dates = safe_to_datetime(dataset.coords[Dim.DATE].values, Dim.DATE)
+        if not unfitted or dates[: len(fitted_dates)].equals(fitted_dates):
+            return
+
+        reason = (
+            f"The lift tests {unfitted} were added or changed after the fit, so "
+            "their model-implied lift has no posterior draws, and it cannot be "
+            "computed on dates other than the fitted ones."
+        )
+        unavailable = {
+            variable
+            for name in unfitted
+            for variable in (
+                name,
+                f"{name}_raw",
+                f"{name}_model_estimated_lift",
+                original_scale_name(f"{name}_model_estimated_lift"),
+            )
+        }
+        # PyMC returns var_names, or sample_vars without them, or else every
+        # observed variable and the deterministics that depend on one.
+        requested = as_list(kwargs.get("var_names")) or sample_vars
+        if named := sorted(unavailable.intersection(requested)):
+            raise ValueError(f"{reason} Fit again, or do not ask for {named}.")
+        if not requested:
+            kwargs["var_names"] = [
+                variable.name
+                for variable in (
+                    *self.model.observed_RVs,
+                    *observed_dependent_deterministics(self.model),
+                )
+                if variable.name not in unavailable
+            ]
+            warnings.warn(
+                f"{reason} They are left out of these draws; fit again to include them.",
+                UserWarning,
+                stacklevel=3,
+            )
+
     def sample_posterior_predictive(
         self,
         X: pd.DataFrame | xr.Dataset | None = None,  # type: ignore
@@ -4250,10 +4358,20 @@ class MMM(RegressionModelBuilder):
         ------
         ValueError
             If ``X`` is ``None``, or has custom-dim labels the model was not fit on.
+            Also if ``X`` does not start with the fitted dates and ``var_names`` or
+            ``sample_vars`` names a lift test over a window, or under time-varying
+            media, that was added or changed after the fit.
         NotImplementedError
             If ``X`` is not on the dates the MMM was fitted on and a mu effect takes
             only those dates (``supports_new_dates=False``). With
             ``include_last_observations=True`` the dates always differ.
+
+        Notes
+        -----
+        The model-implied lift of a test over a window, or under time-varying
+        media, describes the fitted data, so it keeps its posterior draws whatever
+        ``X`` is. A test added or changed after the fit has no draws to keep: when
+        ``X`` does not start with the fitted dates, it is left out with a warning.
         """
         # Update model data with xarray
         if X is None:
@@ -4263,6 +4381,7 @@ class MMM(RegressionModelBuilder):
             include_last_observations=include_last_observations,
         )
         self._validate_mu_effects_support_dates(dataset_xarray)
+        self._keep_fitted_lifts(dataset_xarray, sample_posterior_predictive_kwargs)
         if names := self.frozen_deterministics:
             # This always clone
             model = deterministics_to_flat(self.model, names=names)
@@ -4901,8 +5020,8 @@ class MMM(RegressionModelBuilder):
         reuses a built model, so it refuses ``X`` with other dates while such
         a table is present; to fit new data, call :meth:`build_model` with it
         and add the tests again. For the same reason the model-implied lift
-        describes the tests only on the fitted dates, not in a
-        :meth:`sample_posterior_predictive` call on new ones.
+        describes the tests only on the fitted data, and
+        :meth:`sample_posterior_predictive` keeps its posterior draws.
 
         Parameters
         ----------
@@ -6314,7 +6433,7 @@ class MMM(RegressionModelBuilder):
 
         :meth:`fit` reuses a built model. The cost-per-target spend of that
         model covers the dates and dimension labels it was built with, and a
-        lift test over a window refers to its dates. The fit data is what
+        lift test over a window, or under time-varying media, refers to its dates. The fit data is what
         :meth:`build_from_idata` rebuilds the model from on load, where neither
         could be replayed for other labels, so such data is refused before
         sampling.
@@ -6322,15 +6441,14 @@ class MMM(RegressionModelBuilder):
         Raises
         ------
         ValueError
-            If the model carries cost-per-target calibration or lift tests
-            over windows and the fit data has dates or dimension labels other
+            If the model carries cost-per-target calibration, or lift tests
+            over windows or under time-varying media, and the fit data has dates or dimension labels other
             than the model's.
         """
         super()._prepare_fit(data)
         fit_data = self.create_fit_data_group()
-        tied_to_labels = self._cost_per_target_calibrations or any(
-            Calibration.START_DATE in record["dtypes"]
-            for record in self._lift_test_calibrations
+        tied_to_labels = (
+            self._cost_per_target_calibrations or self._lift_tests_on_fitted_dates()
         )
         if not tied_to_labels or fit_data is None:
             return
@@ -6338,9 +6456,10 @@ class MMM(RegressionModelBuilder):
             fit_labels = pd.Index(fit_data[coord].values)
             if _label_indexer(fit_labels, pd.Index(self.model.coords[dim])) is None:
                 raise ValueError(
-                    f"X has {dim!r} labels other than those the model was built "
-                    "with. fit reuses the built model, whose cost-per-target "
-                    "spend and lift-test windows cover its labels only, so a "
+                    f"X has {dim!r} labels other than those the model holds, from "
+                    "`build_model` or a prediction with `clone_model=False`. fit "
+                    "reuses the built model, whose cost-per-target spend and "
+                    "lift-test dates cover the labels it was built with only, so a "
                     "model saved from this fit could not be loaded. Call "
                     "`build_model(X, y)`, re-add the calibration for X, then fit."
                 )
