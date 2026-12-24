@@ -582,7 +582,9 @@ class TimeSliceCrossValidator:
                 )
 
             train_end = pd.to_datetime(X_train[self.date_column]).max()
-            lift_dates = pd.to_datetime(df_lift_test[lift_test_date_column])
+            # An empty date compares as False, so its row is not in the fold.
+            in_fold = pd.to_datetime(df_lift_test[lift_test_date_column]) <= train_end
+            filtered_by = f"`{lift_test_date_column}`"
             if {Calibration.START_DATE, Calibration.END_DATE} <= set(
                 df_lift_test.columns
             ):
@@ -592,13 +594,27 @@ class TimeSliceCrossValidator:
                 measured_end = pd.to_datetime(
                     df_lift_test.get(Calibration.MEASUREMENT_END, end_date)
                 ).fillna(end_date)
-                lift_dates = pd.concat([lift_dates, measured_end], axis=1).max(axis=1)
-            fold_lift_df = df_lift_test.loc[lift_dates <= train_end].copy()
+                measured = measured_end <= train_end
+                if lift_test_date_column in (
+                    Calibration.START_DATE,
+                    Calibration.END_DATE,
+                    Calibration.MEASUREMENT_END,
+                ):
+                    # None of these is later than the measured end, and the model
+                    # refuses a row without a start_date or an end_date.
+                    in_fold = measured
+                else:
+                    in_fold &= measured
+                filtered_by += (
+                    " and the measured end (`measurement_end`, or `end_date` when "
+                    "that is empty)"
+                )
+            fold_lift_df = df_lift_test.loc[in_fold].copy()
 
             if fold_lift_df.empty:
                 raise ValueError(
                     "No lift test rows available for the fold after filtering by "
-                    f"`{lift_test_date_column}` <= train end ({train_end})."
+                    f"{filtered_by} <= train end ({train_end})."
                 )
 
             # Only the options that were set, so that a model whose method
@@ -884,26 +900,30 @@ class TimeSliceCrossValidator:
             ``lift_test_date_column`` and the fold training end date.
         lift_test_date_column : str, optional
             Name of the date column in ``df_lift_test``. Required when
-            ``df_lift_test`` is provided.
+            ``df_lift_test`` is provided. A row enters a fold once this date
+            is in the fold's training dates, and no fold while the date is
+            empty. A test in a table of test windows (``start_date``, ...)
+            enters a fold once the end of its measurement is in the training
+            dates: its ``measurement_end``, or its ``end_date`` when that is
+            empty. For such a test, a column other than the window's own dates
+            is a second condition, for example the date its result is known.
         lift_test_likelihood : Prior, optional
             Serializable lift-test sampling model used for every fold. Defaults
-            to the template MMM's likelihood when its lift tests agree on one,
-            and to ``Prior("Normal")`` when it has none; lift tests with
-            different likelihoods raise. The template's lift rows are replaced
-            by date-filtered ``df_lift_test`` rows in each fold.
+            to the likelihood of the template MMM's lift tests in the format
+            of ``df_lift_test`` (test windows, or ``x``/``delta_x``) when they
+            agree on one, and to ``Prior("Normal")`` when it has none in that
+            format, whatever the likelihood of its other lift tests; tests in
+            that format with different likelihoods raise. The template's lift
+            rows are replaced by date-filtered ``df_lift_test`` rows in each
+            fold.
         lift_test_paths : {"total", "direct"}, optional
             ``paths`` passed to ``MMM.add_lift_test_measurements`` for every
-            fold. Defaults to the template MMM's ``paths`` when its lift tests
-            agree on one, and to the method's default when it has none:
-            ``"total"``, or ``"direct"`` with a ``FutureWarning`` for an
-            ``x``/``delta_x`` table with a test on a channel whose spend a
-            ``mu_effect`` reads; the first fold that falls back warns, and the
-            later folds take the same path. Lift tests with different
-            ``paths`` raise. A test in a table of test windows (``start_date``,
-            ...) also waits for the dates it is measured over: it enters a
-            fold only when its ``measurement_end``, or its ``end_date`` when
-            that is empty, is in the fold's training dates, whatever column
-            ``lift_test_date_column`` names.
+            fold. Defaults to ``"direct"`` for an ``x``/``delta_x`` table when
+            the template MMM has such a table calibrated on it, and to the
+            method's default otherwise: ``"total"``, or ``"direct"`` with a
+            ``FutureWarning`` for an ``x``/``delta_x`` table with a test on a
+            channel whose spend a ``mu_effect`` reads; the first fold that
+            falls back warns, and the later folds take the same path.
         lift_test_central_tendency : {"median", "mean"}, optional
             ``central_tendency`` passed to ``MMM.add_lift_test_measurements``
             for every fold; it only matters for a table of test windows.
@@ -1005,27 +1025,27 @@ class TimeSliceCrossValidator:
         if lift_test_central_tendency is not None and df_lift_test is None:
             raise ValueError("`lift_test_central_tendency` requires `df_lift_test`.")
 
-        if (
-            df_lift_test is not None
-            and Calibration.START_DATE not in df_lift_test.columns
-            and getattr(mmm, "link", None) == LinkFunction.LOG
-        ):
-            raise NotImplementedError(
-                "Lift-test calibration with the 'x'/'delta_x' table is not "
-                "supported with link='log': the saturation difference is on the "
-                "log-median scale, while delta_y is a level change. Describe the "
-                "tests by their windows ('start_date', 'end_date')."
-            )
-
         if df_lift_test is not None:
+            windowed = Calibration.START_DATE in df_lift_test.columns
+            if not windowed and getattr(mmm, "link", None) == LinkFunction.LOG:
+                raise NotImplementedError(
+                    "Lift-test calibration with the 'x'/'delta_x' table is not "
+                    "supported with link='log': the saturation difference is on the "
+                    "log-median scale, while delta_y is a level change. Describe the "
+                    "tests by their windows ('start_date', 'end_date')."
+                )
+
+            # What the template chose for a table of the other format can be
+            # refused for this one.
+            template_records = [
+                record
+                for record in getattr(mmm, "_lift_test_calibrations", [])
+                if (Calibration.START_DATE in record.get("dtypes", ())) == windowed
+            ]
 
             def template_option(key: str, label: str, argument: str) -> Any:
                 """Return what the template's lift tests have under *key*, if they agree."""
-                values = [
-                    calibration[key]
-                    for calibration in getattr(mmm, "_lift_test_calibrations", [])
-                    if key in calibration
-                ]
+                values = [record[key] for record in template_records if key in record]
                 if len({json.dumps(value, sort_keys=True) for value in values}) > 1:
                     raise ValueError(
                         f"The template has lift tests with different {label}; "
@@ -1033,10 +1053,13 @@ class TimeSliceCrossValidator:
                     )
                 return values[0] if values else None
 
-            if lift_test_paths is None:
-                lift_test_paths = template_option(
-                    Calibration.PATHS, "`paths`", "lift_test_paths"
-                )
+            # "total" is not a choice to pass on: it is all a window table can
+            # have, and an x/delta_x table has it when no effect reads its
+            # channels, where both paths are the same likelihood.
+            if lift_test_paths is None and any(
+                record.get(Calibration.PATHS) == "direct" for record in template_records
+            ):
+                lift_test_paths = "direct"
             if lift_test_central_tendency is None:
                 lift_test_central_tendency = template_option(
                     Calibration.CENTRAL_TENDENCY,

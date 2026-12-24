@@ -5188,7 +5188,11 @@ class MMM(RegressionModelBuilder):
             df_lift_test, spend_change = self._validate_window_lift_tests(
                 df_lift_test, likelihood
             )
-            self._refuse_random_spend_paths("lift-test calibration")
+            self._refuse_random_spend_paths(
+                "lift-test calibration",
+                direct="with the 'x'/'delta_x' table, whose delta_y is per period "
+                "and which needs the identity link, and paths='direct'",
+            )
             # Built before the graph changes, so a model that cannot give the
             # mean scale (a wrapped likelihood, a fixed LogNormal sigma) is
             # refused without leaving a node behind.
@@ -5533,13 +5537,14 @@ class MMM(RegressionModelBuilder):
         with self.model:
             return pmd.Deterministic(name, increment)
 
-    def _refuse_random_spend_paths(self, calibration: str) -> None:
+    def _refuse_random_spend_paths(self, calibration: str, *, direct: str) -> None:
         """Refuse a total-effect calibration that a random variable would cut.
 
         The counterfactual response is a copy of the graph from ``channel_data``
         to ``mu``. A random variable on that path, such as a mediator written
         ``Normal(f(spend), sigma)``, has no value of its own in the copy, so
-        the calibration cannot be built.
+        the calibration cannot be built. *direct* says how to calibrate the
+        direct path instead.
         """
         blocked = blocked_between(
             self.model, self.model[Var.CHANNEL_DATA], [self.model[Var.MU]]
@@ -5553,7 +5558,7 @@ class MMM(RegressionModelBuilder):
                 "of the channel data, so this also applies to a channel the "
                 "variable does not depend on. Write a mediator as a deterministic "
                 "function of spend plus a noise term that does not depend on "
-                "spend, or calibrate with paths='direct'."
+                f"spend, or calibrate the direct path only, {direct}."
             )
 
     def _mu_under_spend(self, spend: XTensorVariable) -> XTensorVariable:
@@ -6153,7 +6158,9 @@ class MMM(RegressionModelBuilder):
             )
             paths, total = "direct", False
         if total:
-            self._refuse_random_spend_paths("cost-per-target calibration")
+            self._refuse_random_spend_paths(
+                "cost-per-target calibration", direct="with paths='direct'"
+            )
             if default_paths:
                 warnings.warn(
                     "add_cost_per_target_calibration calibrates the total effect "

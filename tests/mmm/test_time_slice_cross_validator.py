@@ -957,39 +957,30 @@ def test_run_rejects_lift_paths_without_lift_tests():
         )
 
 
-def test_run_uses_the_templates_lift_paths():
+@pytest.mark.parametrize("recorded", [["direct"], ["total", "direct"]])
+def test_run_uses_the_templates_direct_path(recorded):
+    """Both paths of an ``x``/``delta_x`` table are one likelihood, so they agree."""
     dates = pd.date_range("2025-01-01", periods=6, freq="D")
     X = pd.DataFrame({"date": dates})
     y = pd.Series(np.arange(len(dates), dtype=float))
 
     class Template(_RecordingFoldModel):
-        def __init__(self, paths):
+        def __init__(self):
             super().__init__()
             self._lift_test_calibrations = [
-                {"paths": p, "likelihood": {"dist": "Normal"}} for p in paths
+                {"paths": p, "likelihood": {"dist": "Normal"}} for p in recorded
             ]
 
-        def add_lift_test_measurements(
-            self, df_lift_test, likelihood=None, paths="total"
-        ):
+        def add_lift_test_measurements(self, df_lift_test, likelihood=None, paths=None):
             self._paths = paths
 
     cv = TimeSliceCrossValidator(
         n_init=3, forecast_horizon=1, date_column="date", step_size=1
     )
-    with pytest.raises(ValueError, match="different `paths`"):
-        cv.run(
-            X,
-            y,
-            mmm=Template(["total", "direct"]),
-            df_lift_test=_lift_frame(dates),
-            lift_test_date_column="date",
-        )
-
     _, models = cv.run(
         X,
         y,
-        mmm=Template(["direct"]),
+        mmm=Template(),
         df_lift_test=_lift_frame(dates),
         lift_test_date_column="date",
         return_models=True,
@@ -1070,11 +1061,24 @@ def test_run_rejects_log_link_lift_before_first_fold():
         cv.run(X, y, mmm=template, df_lift_test=pd.DataFrame({"date": dates}))
 
 
-@pytest.mark.parametrize("date_column", ["measurement_end", "end_date", "start_date"])
-def test_run_filters_window_lift_tests_by_their_measured_dates(date_column):
+@pytest.mark.parametrize(
+    "date_column, expected",
+    [
+        # The second test enters with the fold that holds its end_date, the
+        # third with the one that holds its measurement_end.
+        ("measurement_end", [1, 2, 3]),
+        ("end_date", [1, 2, 3]),
+        ("start_date", [1, 2, 3]),
+        # The second result comes in later than the test is measured, and the
+        # third is not known yet.
+        ("result_known", [1, 1, 2]),
+    ],
+)
+def test_run_filters_window_lift_tests_by_their_measured_dates(date_column, expected):
     """A window test enters a fold once its measured dates are in it.
 
-    Without a ``measurement_end`` it is measured to its ``end_date``.
+    Without a ``measurement_end`` it is measured to its ``end_date``. An empty
+    date in another filter column keeps the test out.
     """
     dates = pd.date_range("2025-01-01", periods=4, freq="D")
     X = pd.DataFrame({"date": dates, "geo": ["g1"] * len(dates)})
@@ -1089,6 +1093,7 @@ def test_run_filters_window_lift_tests_by_their_measured_dates(date_column):
             "start_date": [dates[0], dates[0], dates[0]],
             "end_date": [dates[0], dates[1], dates[1]],
             "measurement_end": [dates[0], pd.NaT, dates[2]],
+            "result_known": [dates[0], dates[2], pd.NaT],
             "counterfactual_spend_factor": [0.0, 0.0, 0.0],
             "delta_y": [1.0, 2.0, 3.0],
             "sigma": [3.0, 3.0, 3.0],
@@ -1111,9 +1116,28 @@ def test_run_filters_window_lift_tests_by_their_measured_dates(date_column):
         )
         for result in cv._cv_results
     ]
-    # The second test enters with the fold that holds its end_date, the third
-    # with the one that holds its measurement_end.
-    assert rows_used == [1, 2, 3]
+    assert rows_used == expected
+
+
+def test_run_window_lift_tests_empty_after_filter_names_the_measured_end():
+    """The row meets the ``start_date`` condition, so the message names the other one."""
+    dates = pd.date_range("2025-01-01", periods=4, freq="D")
+    cv = TimeSliceCrossValidator(n_init=1, forecast_horizon=1, date_column="date")
+    with pytest.raises(ValueError, match=r"measured end .*`measurement_end`"):
+        cv.run(
+            pd.DataFrame({"date": dates}),
+            pd.Series(np.arange(len(dates))),
+            mmm=_RecordingFoldModel(),
+            df_lift_test=pd.DataFrame(
+                {
+                    "channel": ["x1"],
+                    "start_date": [dates[0]],
+                    "end_date": [dates[0]],
+                    "measurement_end": [dates[2]],
+                }
+            ),
+            lift_test_date_column="start_date",
+        )
 
 
 def test_run_lift_tests_empty_after_filter_raises():
@@ -1658,6 +1682,88 @@ def test_run_warns_once_when_folds_fall_back_to_the_direct_path(mock_pymc_sample
         "direct",
         "direct",
     ]
+
+
+def _x_lift_table(channel, dates):
+    return pd.DataFrame(
+        {
+            "channel": [channel],
+            "country": ["A"],
+            "x": [50.0],
+            "delta_x": [10.0],
+            "delta_y": [5.0],
+            "sigma": [2.0],
+            "test_end": [dates[2]],
+        }
+    )
+
+
+def _window_lift_table(channel, dates):
+    return pd.DataFrame(
+        {
+            "channel": [channel],
+            "country": ["A"],
+            "start_date": [dates[1]],
+            "end_date": [dates[2]],
+            "counterfactual_spend_factor": [0.0],
+            "delta_y": [10.0],
+            "sigma": [5.0],
+            "test_end": [dates[2]],
+        }
+    )
+
+
+@pytest.mark.filterwarnings("ignore:A mu_effect of this model reads:FutureWarning")
+@pytest.mark.parametrize(
+    "template_table, template_channel, template_likelihood, table, expected",
+    [
+        (_x_lift_table, "C1", None, _window_lift_table, "total"),
+        (_x_lift_table, "C2", Prior("Gamma"), _window_lift_table, "total"),
+        (_window_lift_table, "C1", Prior("StudentT", nu=4), _x_lift_table, "direct"),
+        (_x_lift_table, "C2", None, _x_lift_table, "direct"),
+    ],
+    ids=["direct-to-window", "gamma-to-window", "window-to-x", "unread-x-to-x"],
+)
+def test_run_does_not_inherit_what_the_lift_table_cannot_take(
+    template_table,
+    template_channel,
+    template_likelihood,
+    table,
+    expected,
+    mock_pymc_sample,
+):
+    """The folds get the options a direct call with the table would get.
+
+    An effect reads the spend of ``C1`` and not of ``C2``.
+    """
+    X, y = _positive_panel()
+    dates = pd.DatetimeIndex(sorted(X["date"].unique()))
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        dims=("country",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    mmm.add_mu_effect(_FirstChannelEffect())
+    mmm.build_model(X, y)
+    mmm.add_lift_test_measurements(
+        template_table(template_channel, dates), likelihood=template_likelihood
+    )
+
+    cv = TimeSliceCrossValidator(n_init=4, forecast_horizon=1, date_column="date")
+    _, models = cv.run(
+        X,
+        y,
+        mmm=mmm,
+        df_lift_test=table("C1", dates),
+        lift_test_date_column="test_end",
+        return_models=True,
+    )
+
+    records = [model._lift_test_calibrations[0] for model in models]
+    assert [record["paths"] for record in records] == [expected] * 2
+    assert {record["likelihood"]["dist"] for record in records} == {"Normal"}
 
 
 @pytest.mark.parametrize("link", ["identity", "log"])

@@ -12181,26 +12181,39 @@ def test_cost_per_target_calibration_rejects_unknown_paths(
     assert "cpt_calibration" not in funnel_calibration_mmm.model.named_vars
 
 
-@pytest.mark.parametrize("method", ["lift", "cpt"])
-def test_total_effect_refuses_random_spend_path(funnel_mmm_data, method):
+def test_total_lift_refuses_random_spend_path(funnel_mmm_data):
     mmm = _funnel_calibration_mmm(
         funnel_mmm_data, [LatentDemandEffect(prefix="latent")]
     )
-    with pytest.raises(NotImplementedError, match="latent_demand"):
-        if method == "lift":
-            mmm.add_lift_test_measurements(
-                _window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0])
-            )
-        else:
-            mmm.add_cost_per_target_calibration(
-                data=funnel_mmm_data["X_df"], calibration_data=_funnel_cpt_table()
-            )
-    # The direct path is still available.
-    mmm.add_cost_per_target_calibration(
-        data=funnel_mmm_data["X_df"],
-        calibration_data=_funnel_cpt_table(),
+    # paths="direct" refuses a window table, so the message names the other one.
+    with pytest.raises(
+        NotImplementedError, match=r"latent_demand.*'x'/'delta_x' table"
+    ):
+        mmm.add_lift_test_measurements(
+            _window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0])
+        )
+    mmm.add_lift_test_measurements(
+        pd.DataFrame(
+            {
+                "channel": ["channel_1"],
+                "x": [1.0],
+                "delta_x": [0.5],
+                "delta_y": [0.2],
+                "sigma": [0.1],
+            }
+        ),
         paths="direct",
     )
+
+
+def test_total_cost_per_target_refuses_random_spend_path(funnel_mmm_data):
+    mmm = _funnel_calibration_mmm(
+        funnel_mmm_data, [LatentDemandEffect(prefix="latent")]
+    )
+    arguments = dict(data=funnel_mmm_data["X_df"], calibration_data=_funnel_cpt_table())
+    with pytest.raises(NotImplementedError, match=r"latent_demand.*paths='direct'"):
+        mmm.add_cost_per_target_calibration(**arguments)
+    mmm.add_cost_per_target_calibration(**arguments, paths="direct")
 
 
 def test_total_effect_calibrations_round_trip(mock_pymc_sample, tmp_path):
