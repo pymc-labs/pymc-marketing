@@ -16,6 +16,7 @@ import pandas as pd
 import pymc as pm
 import pymc.dims as pmd
 import pytensor.tensor as pt
+import pytensor.xtensor as ptx
 import pytest
 from pymc.model_graph import fast_eval
 from pymc_extras.prior import Censored, Prior, Scaled
@@ -887,7 +888,7 @@ def test_tvp_needs_exact_date() -> None:
 
     assert "lift_measurements" not in model
 
-    match = "The following rows of the DataFrame are not aligned"
+    match = r"The following rows of the DataFrame are not aligned.*columns: "
     with pytest.raises(
         UnalignedValuesError,
         match=match,
@@ -1739,3 +1740,56 @@ def test_cost_per_target_preserves_numeric_string_conversion(dummy_mmm_model):
     np.testing.assert_allclose(targets, [-2.0])
     np.testing.assert_allclose(sigmas, [0.2])
     assert likelihood == Prior("Normal")
+
+
+def test_add_saturation_observations_applies_lift_function():
+    """The Gamma check runs on the saturation difference, not on the lift.
+
+    ``level`` can be negative, so the check would refuse a lift that reads it.
+    """
+    df_lift_test = pd.DataFrame(
+        {
+            "channel": ["a", "b"],
+            "x": [1.0, 2.0],
+            "delta_x": [0.5, 1.0],
+            "delta_y": [0.2, 0.3],
+            "sigma": [0.1, 0.1],
+        }
+    )
+    saturation = LogisticSaturation()
+    with pm.Model(coords={"channel": ["a", "b"]}) as model:
+        pmd.HalfNormal("saturation_lam", dims="channel")
+        pmd.HalfNormal("saturation_beta", dims="channel")
+        level = pmd.Normal("level")
+        add_saturation_observations(
+            df_lift_test,
+            variable_mapping=saturation.variable_mapping,
+            saturation_function=saturation.function,
+            likelihood=Prior("Gamma"),
+            lift_function=lambda before, after: ptx.math.exp(level) * (after - before),
+        )
+
+    names = [
+        "lift_measurements_model_estimated_lift",
+        "saturation_lam",
+        "saturation_beta",
+    ]
+    lift, lam, beta = model.compile_fn(
+        model.replace_rvs_by_values([model[name] for name in names]),
+        inputs=model.value_vars,
+        on_unused_input="ignore",
+    )({**model.initial_point(), "level": np.array(-1.0)})
+    x, x_after = df_lift_test["x"], df_lift_test["x"] + df_lift_test["delta_x"]
+    difference = beta * (np.tanh(lam * x_after / 2) - np.tanh(lam * x / 2))
+    np.testing.assert_allclose(lift, np.exp(-1.0) * difference)
+
+
+@pytest.mark.parametrize(("column", "hint"), [("date", True), ("geo", False)])
+def test_exact_row_indices_names_the_unaligned_column(column, hint):
+    dates = pd.date_range("2025-01-06", periods=2, freq="W-MON")
+    model = pm.Model(coords={"date": dates, "geo": ["a", "b"]})
+    rows = pd.DataFrame({"date": dates, "geo": ["a", "b"]})
+    rows[column] = "elsewhere"
+    with pytest.raises(UnalignedValuesError, match=rf"columns: \['{column}'\]") as err:
+        exact_row_indices(rows, model)
+    assert ("pd.to_datetime" in str(err.value)) == hint
