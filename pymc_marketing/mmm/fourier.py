@@ -82,7 +82,7 @@ Use yearly fourier seasonality for custom Marketing Mix Model.
 
     dates = pd.date_range("2023-01-01", periods=52, freq="W-MON")
 
-    dayofyear = dates.dayofyear.to_numpy()
+    dayofyear = dates.day_of_year.to_numpy()
 
     with pm.Model() as model:
         fourier_trend = yearly.apply(dayofyear)
@@ -177,7 +177,7 @@ used in the model.
     with pm.Model(coords=coords) as model:
         dayofyear = pm.Data(
             "dayofyear",
-            training_dates.dayofyear.to_numpy(),
+            training_dates.day_of_year.to_numpy(),
             dims="date",
         )
 
@@ -191,7 +191,7 @@ used in the model.
 
     with model:
         pm.set_data(
-            {"dayofyear": testing_dates.dayofyear.to_numpy()},
+            {"dayofyear": testing_dates.day_of_year.to_numpy()},
             coords={"date": testing_dates},
         )
 
@@ -221,7 +221,7 @@ conflicts.
     monthly = MonthlyFourier(n_order=3, prefix="monthly")
 
     dates = pd.date_range("2023-01-01", periods=52, freq="W-MON")
-    dayofyear = dates.dayofyear.to_numpy()
+    dayofyear = dates.day_of_year.to_numpy()
 
     coords = {
         "date": dates,
@@ -511,7 +511,7 @@ class FourierBase(BaseModel):
             coords = {"date": dates}
             with pm.Model(coords=coords) as model:
                 dayofyear = pmd.Data(
-                    "dayofyear", dates.dayofyear.to_numpy(), dims=("date",)
+                    "dayofyear", dates.day_of_year.to_numpy(), dims=("date",)
                 )
                 components = fourier.apply(dayofyear, sum=False)
                 pmd.Deterministic(
@@ -978,7 +978,7 @@ class YearlyFourier(FourierBase):
         int or float
             The relevant period within the characteristic periodicity
         """
-        return dates.dayofyear
+        return dates.day_of_year
 
 
 @serialization.register
@@ -1218,7 +1218,7 @@ class WindowedYearlyFourier(FourierBase):
         int or float
             The relevant period within the characteristic periodicity
         """
-        return dates.dayofyear - (dates.is_leap_year & (dates.month > 2))
+        return dates.day_of_year - (dates.is_leap_year & (dates.month > 2))
 
 
 @serialization.register
@@ -1282,7 +1282,7 @@ class MonthlyFourier(FourierBase):
         int or float
             The relevant period within the characteristic periodicity
         """
-        return dates.dayofyear
+        return dates.day_of_year
 
 
 @serialization.register
@@ -1353,4 +1353,4 @@ class WeeklyFourier(FourierBase):
         int or float
             The relevant period within the characteristic periodicity
         """
-        return dates.dayofyear
+        return dates.day_of_year

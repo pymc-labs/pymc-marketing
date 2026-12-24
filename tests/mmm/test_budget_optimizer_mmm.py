@@ -3276,3 +3276,29 @@ def test_a_dict_schedule_reaches_every_geo(dummy_df, fitted_mmm):
     )
     first_capped = next(cell for cell in media.flat_labels() if "channel_1" in cell)
     assert f"{first_capped} (breakpoint" in message
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:BudgetOptimizerWrapper is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:No budget bounds provided. Using default bounds:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:The 'log' link is experimental and under active development:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:channel_contribution_original_scale already in the model, skipping:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:BuildMergedModel is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:_set_predictors_for_optimization is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings("ignore:lf_budget.*the first breakpoint:UserWarning"),
+]

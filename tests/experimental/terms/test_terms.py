@@ -67,7 +67,7 @@ def _fourier_modes(
     dates: pd.DatetimeIndex, n_order: int, days_in_period: float
 ) -> np.ndarray:
     angle = (
-        2 * np.pi * np.outer(dates.dayofyear / days_in_period, range(1, n_order + 1))
+        2 * np.pi * np.outer(dates.day_of_year / days_in_period, range(1, n_order + 1))
     )
     return np.concatenate([np.sin(angle), np.cos(angle)], axis=1)
 

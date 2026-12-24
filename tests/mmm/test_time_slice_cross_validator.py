@@ -1571,3 +1571,13 @@ def test_add_original_scale_predictions_warns_on_non_datatree_idata():
     with pytest.warns(UserWarning, match=_HELPER_WARNING) as record:
         _add_original_scale_predictions(_NotATree(), output_var="y")
     assert "not an xr.DataTree" in str(record[0].message)
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:The 'log' link is experimental and under active development:UserWarning"
+    ),
+]

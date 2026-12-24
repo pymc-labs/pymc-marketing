@@ -760,6 +760,9 @@ def test_get_unique_adjustment_nodes(dag, treatment, outcome, expected_adjustmen
         "mixed_controls",
     ],
 )
+@pytest.mark.filterwarnings(
+    "ignore:Column .* in adjustment set not found in data:UserWarning"
+)
 def test_compute_adjustment_sets(
     dag, treatment, outcome, control_columns, channel_columns, expected_controls
 ):
@@ -889,3 +892,17 @@ def test_tbfpc_has_forbidden_blocks_edges(df_non_ts: pd.DataFrame):
     # Build minimal state to call _ci_independent
     m.fit(df_non_ts, drivers=["A", "B", "C"])  # initializes y_sh and bic_fn
     assert m._ci_independent(df_non_ts, "A", "Y", []) is True
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:TBFPC is experimental:UserWarning"),
+    pytest.mark.filterwarnings(
+        "ignore:[0-9]+ variables are assumed unobserved:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:Columns .* are not in the adjustment set. Controls are being modified:UserWarning"
+    ),
+]

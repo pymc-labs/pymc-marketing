@@ -10004,7 +10004,8 @@ class TestChannelOrderingIntegration:
     CONTROLS = ["Z_ctrl", "A_ctrl"]
 
     @pytest.fixture(scope="class")
-    def integration_model(self, mock_pymc_sample):
+    @classmethod
+    def integration_model(cls, mock_pymc_sample):
         """Build and fit an MMM with non-alphabetical channels/controls
         and distinct per-channel spend levels."""
         n = 14
@@ -10031,8 +10032,8 @@ class TestChannelOrderingIntegration:
 
         mmm = MMM(
             date_column="date",
-            channel_columns=list(self.CHANNELS),
-            control_columns=list(self.CONTROLS),
+            channel_columns=list(cls.CHANNELS),
+            control_columns=list(cls.CONTROLS),
             dims=("geo",),
             target_column="target",
             adstock=GeometricAdstock(l_max=4),
@@ -10104,6 +10105,9 @@ class TestChannelOrderingIntegration:
             "values are likely swapped due to alphabetical sorting"
         )
 
+    @pytest.mark.filterwarnings(
+        "ignore:BudgetOptimizerWrapper is deprecated:DeprecationWarning"
+    )
     def test_optimizer_asymmetric_bounds_respected(self, integration_model):
         """Regression for #2323: asymmetric bounds must apply to the correct
         channels. Z_tv (first in user order) gets the tightest upper bound;
@@ -11358,3 +11362,37 @@ def test_cost_per_target_persistence_object_selectors(
         np.testing.assert_allclose(
             loaded_grad(p), original_grad(p), rtol=1e-11, atol=1e-8
         )
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:The 'log' link is experimental and under active development:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:No budget bounds provided. Using default bounds:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:This model routes part of the media response through a mu_effect:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:[0-9]+ variables are assumed unobserved:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:[0-9]+ of [0-9]+ prior-predictive draws .+ are exactly zero:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:BudgetOptimizerWrapper is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:Columns .* are not in the adjustment set. Controls are being modified:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:The saved observed data has likelihood terms:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:Yearly seasonality excluded as it's not required for adjustment:UserWarning"
+    ),
+]

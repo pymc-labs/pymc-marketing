@@ -134,7 +134,8 @@ class TestShiftedBetaGeoModel:
         return model
 
     @pytest.fixture(scope="class")
-    def covariate_test_data(self):
+    @classmethod
+    def covariate_test_data(cls):
         """Test data with covariates for testing covariate functionality."""
         return pd.DataFrame(
             {
@@ -179,7 +180,8 @@ class TestShiftedBetaGeoModel:
         )
 
     @pytest.fixture(scope="class")
-    def covariate_pred_data(self):
+    @classmethod
+    def covariate_pred_data(cls):
         """Prediction data with covariates for testing predictions."""
         return pd.DataFrame(
             {
@@ -192,7 +194,8 @@ class TestShiftedBetaGeoModel:
         )
 
     @pytest.fixture(scope="class")
-    def custom_model_config(self):
+    @classmethod
+    def custom_model_config(cls):
         return {
             "alpha": Prior("HalfNormal", sigma=10, dims="cohort"),
             "beta": Prior("HalfStudentT", nu=4, sigma=10, dims="cohort"),
@@ -238,7 +241,8 @@ class TestShiftedBetaGeoModel:
         }
 
     @pytest.fixture(scope="class")
-    def prediction_targets(self):
+    @classmethod
+    def prediction_targets(cls):
         """Validation data for testing predictive methods."""
         # Data found in Table 1 on pg(3) of paper: https://faculty.wharton.upenn.edu/wp-content/uploads/2012/04/Fader_hardie_jim_07.pdf
         df = pd.DataFrame(
@@ -301,7 +305,8 @@ class TestShiftedBetaGeoModel:
         )
 
     @pytest.fixture(scope="class")
-    def predicted_time_series_data(self):
+    @classmethod
+    def predicted_time_series_data(cls):
         """Format prediction data to compare against observed prediction_targets."""
         # model was trained on 8 time periods, but will be evaluated against full time series
         max_T = 13
@@ -319,7 +324,8 @@ class TestShiftedBetaGeoModel:
         )
 
     @pytest.fixture(scope="class")
-    def erl_test_data(self):
+    @classmethod
+    def erl_test_data(cls):
         """Test data for expected_residual_lifetime with case1/case2 cohorts."""
         # Create test data for (T=1,2,3,4,5) renewals for both case1 and case2 cohorts
         n_periods = 5

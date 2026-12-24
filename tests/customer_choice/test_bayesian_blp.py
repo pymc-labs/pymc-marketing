@@ -21,6 +21,13 @@ import xarray as xr
 
 from pymc_marketing.customer_choice import BayesianBLP, generate_blp_panel
 
+# The shared panel fixtures build models with near-zero shares, which trips
+# the min_share floor warning in almost every test here. The warning itself
+# is asserted explicitly in TestValidation::test_min_share_floor_warns.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:Floored [0-9]+ share value.*:UserWarning"
+)
+
 
 class TestBuild:
     def test_single_region_build_creates_expected_vars(self, blp_panel_small):
@@ -239,12 +246,15 @@ class TestValidation:
         df.loc[df.index[1:4], "share"] = df.loc[df.index[1:4], "share"] + (
             -df.loc[df.index[0], "share"] / 3
         )
-        with pytest.warns(UserWarning, match="Floored"):
+        # Building without instruments warns separately, so assert on the
+        # collected warnings instead of a single matched warning.
+        with pytest.warns(UserWarning) as record:
             BayesianBLP(
                 market_data=df,
                 characteristics=truth["characteristic_cols"],
                 random_seed=0,
             )
+        assert any("Floored" in str(w.message) for w in record)
 
     def test_invalid_hierarchical_parameterisation_raises(self, blp_panel_small):
         df, truth = blp_panel_small

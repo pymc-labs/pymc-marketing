@@ -2353,3 +2353,13 @@ def test_monthly_contribution_over_spend(request, mmm_name):
     assert over_spend.dims == ("chain", "draw", "date", "channel")
     assert over_spend.sizes["date"] == 7
     assert np.isfinite(over_spend).all()
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:No budget bounds provided. Using default bounds:UserWarning"
+    ),
+]

@@ -2173,3 +2173,12 @@ def test_a_restored_model_predicts_the_same_as_the_original(tmp_path):
         _posterior_predictive(restored, idata, seed=99),
         _posterior_predictive(model, idata, seed=99),
     )
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:loading a bundle unpickles:UserWarning"),
+    pytest.mark.filterwarnings("ignore:could not compute a reference logp:UserWarning"),
+]

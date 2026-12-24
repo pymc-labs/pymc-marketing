@@ -284,7 +284,7 @@ class MMMCVSummaryFactory:
             y_obs_da = _select_dims(y_obs_da, dims)
 
         split_ds = xr.Dataset({"train": y_train_da, "test": y_test_da})
-        stacked = split_ds.to_array(dim="split")
+        stacked = split_ds.to_dataarray(dim="split")
         stacked.name = "prediction"
 
         df = compute_summary_stats_with_hdi(stacked, hdi_probs)

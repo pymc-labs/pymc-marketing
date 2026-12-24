@@ -1852,3 +1852,13 @@ class TestMMMSummaryProperty:
         saturation_df = mmm.summary.saturation_curves()
         assert len(saturation_df) > 0
         assert "x" in saturation_df.columns
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:For log-link models with original_scale=True, controls and seasonality:UserWarning"
+    ),
+]

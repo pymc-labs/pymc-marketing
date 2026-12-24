@@ -94,7 +94,8 @@ class TestBetaGeoBetaBinomModel:
         mock_fit(cls.model, chains=cls.chains, draws=cls.draws, rng=cls.rng)
 
     @pytest.fixture(scope="class")
-    def model_config(self):
+    @classmethod
+    def model_config(cls):
         return {
             "alpha": Prior("HalfNormal"),
             "beta": Prior("HalfStudentT", nu=4),

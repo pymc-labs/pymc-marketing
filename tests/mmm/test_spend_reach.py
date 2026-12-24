@@ -2200,3 +2200,13 @@ class TestCompletenessReport:
     def test_statistics_with_nothing_folded_report_no_gap(self):
         """Nothing was compared, so nothing can be missing."""
         assert ProbeStatistics().accounting_gap() is None
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:The 'log' link is experimental and under active development:UserWarning"
+    ),
+]

@@ -105,7 +105,8 @@ class TestBetaGeoModel:
         cls.pred_data_N = len(cls.pred_data)
 
     @pytest.fixture(scope="class")
-    def model_config(self):
+    @classmethod
+    def model_config(cls):
         return {
             "a": Prior("HalfNormal"),
             "b": Prior("HalfStudentT", nu=4),
@@ -114,7 +115,8 @@ class TestBetaGeoModel:
         }
 
     @pytest.fixture(scope="class")
-    def default_model_config(self):
+    @classmethod
+    def default_model_config(cls):
         return {
             "a": Prior("HalfFlat"),
             "b": Prior("HalfFlat"),
@@ -365,7 +367,7 @@ class TestBetaGeoModel:
         if method == "mcmc":
             sample_kwargs = dict(random_seed=self.seed, chains=2)
         elif method == "map":
-            sample_kwargs = dict(seed=self.seed)
+            sample_kwargs = dict(random_seed=self.seed)
 
         model.fit(data=self.data, method=method, progressbar=False, **sample_kwargs)
 

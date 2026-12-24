@@ -463,3 +463,13 @@ def test_refit_with_same_values_from_another_library(mocker):
     model.fit(data=pl.from_pandas(data), tune=0, chains=2, draws=10)
     with pytest.raises(ValueError, match="built with different data"):
         model.fit(data=pl.from_pandas(data + 1), tune=0, chains=2, draws=10)
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:The following keyword arguments are not accepted by .*:UserWarning"
+    ),
+]

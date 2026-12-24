@@ -908,7 +908,7 @@ class BudgetModelEffect(MuEffect):
                 [f"sin_{k}" for k in range(1, data.fourier_order + 1)]
                 + [f"cos_{k}" for k in range(1, data.fourier_order + 1)],
             )
-            pmd.Data(f"{p}_dayofyear", data.dates.dayofyear.to_numpy(), dims=Dim.DATE)
+            pmd.Data(f"{p}_dayofyear", data.dates.day_of_year.to_numpy(), dims=Dim.DATE)
         if self.trend:
             pmd.Data(f"{p}_time", _time_index(data.dates, data.dates), dims=Dim.DATE)
 
@@ -1080,7 +1080,7 @@ class BudgetModelEffect(MuEffect):
             .values,
         }
         if data.fourier_order > 0:
-            new_data[f"{p}_dayofyear"] = new_dates.dayofyear.to_numpy()
+            new_data[f"{p}_dayofyear"] = new_dates.day_of_year.to_numpy()
         if self.trend:
             new_data[f"{p}_time"] = _time_index(new_dates, data.dates)
         for name in self.instruments:

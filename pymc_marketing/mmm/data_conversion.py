@@ -309,7 +309,7 @@ def _(X, /, **params) -> xr.Dataset:
             xr.Dataset(_pandas_columns_to_dataarrays(X, date_column, dims, extra_vars))
         )
 
-    ds = xr.merge(datasets).fillna(0)
+    ds = xr.merge(datasets, join="outer", compat="no_conflicts").fillna(0)
     ds = _reindex_to_user_order(ds, channel_columns, control_columns)
     return ds
 

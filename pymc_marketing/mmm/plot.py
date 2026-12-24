@@ -3840,15 +3840,17 @@ class MMMPlotSuite:
                 [*non_numeric_cols, "component", "contribution"]
             )
             # Set index to include all non-numeric columns and component
-            stack_dataframe.set_index([*non_numeric_cols, "component"], inplace=True)
+            stack_dataframe = stack_dataframe.set_index(
+                [*non_numeric_cols, "component"]
+            )
         else:
             stack_dataframe.columns = pd.Index(["component", "contribution"])
-            stack_dataframe.set_index(["component"], inplace=True)
+            stack_dataframe = stack_dataframe.set_index(["component"])
 
         # Group by component and sum, which only affects the contribution column
         dataframe = stack_dataframe.groupby("component").sum(numeric_only=True)
-        dataframe.sort_values(by="contribution", ascending=True, inplace=True)
-        dataframe.reset_index(inplace=True)
+        dataframe = dataframe.sort_values(by="contribution", ascending=True)
+        dataframe = dataframe.reset_index()
 
         total_contribution = dataframe["contribution"].sum()
         dataframe["percentage"] = (dataframe["contribution"] / total_contribution) * 100

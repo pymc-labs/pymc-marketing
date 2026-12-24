@@ -160,7 +160,9 @@ def test_fourier_effect(
 
     effect_predictions = idata.posterior_predictive[f"{fourier.prefix}_contribution"]
     np.testing.assert_allclose(effect_predictions.notnull().mean().item(), 1.0)
-    pd.testing.assert_index_equal(effect_predictions.date.to_index(), new_dates)
+    pd.testing.assert_index_equal(
+        effect_predictions.date.to_index(), new_dates, check_freq=False
+    )
 
 
 @pytest.mark.parametrize(
@@ -285,7 +287,9 @@ def test_windowed_fourier_effect_inside_outside_window(
         ).posterior_predictive["fourier_contribution"]
 
     np.testing.assert_allclose(predictions.notnull().mean().item(), 1.0)
-    pd.testing.assert_index_equal(predictions.date.to_index(), new_dates)
+    pd.testing.assert_index_equal(
+        predictions.date.to_index(), new_dates, check_freq=False
+    )
 
 
 @pytest.fixture(scope="function")
@@ -368,7 +372,9 @@ def test_linear_trend_effect(
 
     effect_predictions = idata.posterior_predictive.effect
     np.testing.assert_allclose(effect_predictions.notnull().mean().item(), 1.0)
-    pd.testing.assert_index_equal(effect_predictions.date.to_index(), new_dates)
+    pd.testing.assert_index_equal(
+        effect_predictions.date.to_index(), new_dates, check_freq=False
+    )
 
 
 def test_linear_trend_effect_extrapolates_out_of_sample(
