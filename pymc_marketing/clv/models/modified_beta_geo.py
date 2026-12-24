@@ -24,10 +24,9 @@ from pymc_extras.prior import Prior
 from scipy.special import hyp2f1
 
 from pymc_marketing.clv.distributions import ModifiedBetaGeoNBD
-from pymc_marketing.clv.models import BetaGeoModel
+from pymc_marketing.clv.models.beta_geo import BetaGeoModel, _is_recipe
 from pymc_marketing.model_config import ModelConfig
 from pymc_marketing.names.clv import NEW_CUSTOMER_VARS, Col, Dim, NewCustomerVar, Var
-from pymc_marketing.terms import ModelTerm, Product, Sum
 
 _TERMS_RECIPE_KEYS = ("alpha", "a", "b", "r")
 
@@ -57,18 +56,14 @@ class ModifiedBetaGeoModel(BetaGeoModel):
         * ``recency``: Time between the first and the last purchase
         * ``T``: Time between the first purchase and the end of the observation period
     model_config : dict, optional
-        Dictionary of model prior parameters:
-
-        * ``alpha``: Scale parameter for time between purchases; defaults to ``Prior("HalfFlat")``
-        * ``r``: Shape parameter for time between purchases; defaults to ``Prior("HalfFlat")``
-        * ``a``: Shape parameter of dropout process; defaults to ``phi_purchase * kappa_purchase``
-        * ``b``: Shape parameter of dropout process; defaults to ``(1 - phi_dropout) * kappa_dropout``
-        * ``phi_dropout``: Nested prior for a and b priors; defaults to ``Prior("Uniform", lower=0, upper=1)``
-        * ``kappa_dropout``: Nested prior for a and b priors; defaults to ``Prior("Pareto", alpha=1, m=1)``
-        * ``purchase_covariates``: Coefficients for purchase rate covariates; defaults to ``Normal(0, 1)``
-        * ``dropout_covariates``: Coefficients for dropout covariates; defaults to ``Normal.dist(0, 1)``
-        * ``purchase_covariate_cols``: List containing column names of covariates for customer purchase rates.
-        * ``dropout_covariate_cols``: List containing column names of covariates for customer dropouts.
+        Dictionary of model prior parameters. Term recipes are not supported
+        by MBG/NBD yet; the covariate columns are configured with the legacy
+        ``purchase_covariate_cols`` / ``dropout_covariate_cols`` keys and the
+        coefficient priors with ``purchase_coefficient`` /
+        ``dropout_coefficient``. These keys are NOT deprecated for
+        MBG/NBD. Defaults: ``alpha`` ``Prior("Weibull", alpha=2, beta=10)``,
+        ``r`` ``Prior("Weibull", alpha=2, beta=1)``, ``a`` and ``b`` pooled
+        from ``phi_dropout`` * ``kappa_dropout``, coefficients ``Normal(0, 1)``.
     sampler_config : dict, optional
         Dictionary of sampler parameters. Defaults to *None*.
 
@@ -164,19 +159,17 @@ class ModifiedBetaGeoModel(BetaGeoModel):
         Raises
         ------
         NotImplementedError
-            If a term recipe is passed for ``alpha``, ``a``, or ``b``. MBG/NBD
-            keeps its legacy ``build_model``, which reads the covariate columns
-            and coefficient priors from ``model_config``; it cannot yet consume
-            composed recipes. Without this guard such a config resolves
+            If a term recipe is passed for ``alpha``, ``a``, ``b``, or ``r``.
+            MBG/NBD keeps its legacy ``build_model``, which reads the covariate
+            columns and coefficient priors from ``model_config``; it cannot yet
+            consume composed recipes. Without this guard such a config resolves
             successfully and then fails at build time with a ``TypeError`` from
             the term's ``create_variable``, naming nothing useful. The terms
             port for MBG/NBD is tracked in #2962.
         """
         supplied = model_config or {}
         recipe_keys = [
-            key
-            for key in _TERMS_RECIPE_KEYS
-            if isinstance(supplied.get(key), (ModelTerm, Sum, Product))
+            key for key in _TERMS_RECIPE_KEYS if _is_recipe(supplied.get(key))
         ]
         if recipe_keys:
             raise NotImplementedError(
@@ -197,8 +190,9 @@ class ModifiedBetaGeoModel(BetaGeoModel):
         """Default model configuration.
 
         The MBG/NBD build path still reads the covariate coefficient priors
-        from ``model_config``; the keys are deprecated in favor of term
-        recipes as part of the BG/NBD terms port (issue #2962).
+        from ``model_config``; unlike BG/NBD, these keys are not deprecated
+        here. Term recipes are rejected in ``__init__`` until the terms port
+        (#2962).
         """
         return {
             **super().default_model_config,
