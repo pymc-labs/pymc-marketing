@@ -4841,6 +4841,139 @@ def test_mmm_with_events(
     assert less_effect_for_out_of_sample.to_pandas().all()
 
 
+@pytest.mark.parametrize("other_effect_first", [False, True])
+@pytest.mark.parametrize("calendar_name_used_for", ["data", "coordinate"])
+def test_event_calendar_does_not_claim_another_effects_name(
+    create_event_effect,
+    mock_pymc_sample,
+    tmp_path,
+    other_effect_first,
+    calendar_name_used_for,
+):
+    dates = pd.date_range("2025-01-05", periods=6)
+    X = pd.DataFrame(
+        {"date": dates, "search": np.arange(1, 7), "winter_days": np.arange(100, 106)}
+    )
+    y = pd.Series(np.arange(10, 16))
+    one_day = pd.DataFrame(
+        {"name": ["sale"], "start_date": [dates[1]], "end_date": [dates[1]]}
+    )
+    m = MMM(
+        date_column="date",
+        channel_columns=["search"],
+        link="log",
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+
+    def event(prefix, reference_date):
+        return EventAdditiveEffect(
+            df_events=one_day,
+            prefix=prefix,
+            reference_date=reference_date,
+            effect=create_event_effect(prefix),
+        )
+
+    billboard = event("billboard", "2024-12-31")
+    winter = event("winter", "2025-01-06")
+    if calendar_name_used_for == "data":
+        other = ControlMuEffect(data_vars=["winter_days"], prefix="external")
+    else:
+        other = event("winter_days", "2024-12-31")
+    for effect in (
+        [other, billboard, winter] if other_effect_first else [billboard, winter, other]
+    ):
+        m.add_mu_effect(effect)
+    m.fit(X, y, draws=3, chains=1, random_seed=123)
+    if calendar_name_used_for == "data":
+        np.testing.assert_array_equal(m.model["winter_days"].get_value(), X.winter_days)
+    else:
+        assert m.model.coords["winter_days"] == ("sale",)
+    np.testing.assert_array_equal(
+        m.model["days"].get_value(), (dates - pd.Timestamp("2024-12-31")).days
+    )
+
+    path = tmp_path / "named-event-model.nc"
+    m.save(str(path))
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error", message="The saved posterior may have used a shared event calendar"
+        )
+        loaded = MMM.load(str(path))
+    future = X.assign(date=dates + pd.Timedelta(days=2), winter_days=X.winter_days + 30)
+    prediction = loaded.sample_posterior_predictive(
+        future,
+        var_names=["winter_total_effect"],
+        combined=False,
+        clone_model=True,
+        extend_idata=False,
+        random_seed=123,
+    )
+    sigma = loaded.posterior.winter_sigma
+    offsets = xr.DataArray(
+        (future.date - dates[1]).dt.days.to_numpy(),
+        dims="date",
+        coords={"date": future.date.to_numpy()},
+    )
+    expected = (
+        loaded.posterior.winter_effect_size
+        * np.exp(-0.5 * (offsets / sigma) ** 2)
+        / (np.sqrt(2 * np.pi) * sigma)
+    )
+    xr.testing.assert_allclose(
+        prediction.winter_total_effect, expected.transpose("chain", "draw", "date")
+    )
+    np.testing.assert_array_equal(loaded.model.coords["date"], dates)
+
+
+@pytest.mark.parametrize("calendar_name_collision", [False, True])
+def test_loading_an_old_mixed_reference_event_posterior_warns_to_refit(
+    df_events,
+    create_event_effect,
+    mmm,
+    df,
+    target_column,
+    mock_pymc_sample,
+    tmp_path,
+    calendar_name_collision,
+):
+    mmm.add_events(df_events, prefix="holiday", effect=create_event_effect("holiday"))
+    mmm.add_mu_effect(
+        EventAdditiveEffect(
+            df_events=df_events,
+            prefix="promotion",
+            reference_date="2025-01-03",
+            effect=create_event_effect("promotion"),
+        )
+    )
+    X = df.drop(columns=target_column)
+    if calendar_name_collision:
+        mmm.add_mu_effect(
+            ControlMuEffect(data_vars=["promotion_days"], prefix="external")
+        )
+        X = X.assign(promotion_days=30.0)
+    mmm.fit(X, df[target_column], draws=3, chains=1)
+    calendar = mmm.mu_effects[1]._days_data_name(mmm.model)
+    # Older files stored only one calendar even when the origins differed.
+    del mmm.idata.constant_data[calendar]
+    path = tmp_path / "old-event-posterior.nc"
+    mmm.save(str(path))
+
+    with pytest.warns(UserWarning, match="Refit on the original training data"):
+        loaded = MMM.load(str(path))
+
+    xr.testing.assert_identical(loaded.posterior, mmm.posterior)
+    assert loaded.mu_effects[1].reference_date == "2025-01-03"
+    dates = pd.DatetimeIndex(loaded.model.coords["date"])
+    if calendar_name_collision:
+        assert calendar != "promotion_days"
+        np.testing.assert_array_equal(loaded.model["promotion_days"].get_value(), 30.0)
+    np.testing.assert_array_equal(
+        loaded.model[calendar].get_value(),
+        (dates - pd.Timestamp("2025-01-03")).days,
+    )
+
+
 @pytest.mark.parametrize(
     "basis_factory, expected_zero",
     [

@@ -130,6 +130,8 @@ class Attr(names.Attr):
     TIME_AGGREGATION: Final = "time_aggregation"
     LIFT_TEST_CALIBRATIONS: Final = "lift_test_calibrations"
     COST_PER_TARGET_CALIBRATIONS: Final = "cost_per_target_calibrations"
+    CONTRIBUTION_FACTORS: Final = "contribution_factors"
+    SAMPLING_TARGET: Final = "sampling_target"
     ADSTOCK: Final = "adstock"
     SATURATION: Final = "saturation"
     TIME_VARYING_INTERCEPT: Final = "time_varying_intercept"
@@ -218,6 +220,11 @@ def effect_contribution_name(prefix: str) -> str:
         # 'trend_effect_contribution'
     """
     return f"{prefix}{EFFECT_CONTRIBUTION_SUFFIX}"
+
+
+def contribution_factor_name(aggregate_name: str) -> str:
+    """Return the Potential name for a historical contribution aggregate."""
+    return f"{aggregate_name}_factor"
 
 
 LATENT_OBSERVATIONS_SUFFIX: Final = "_observations"

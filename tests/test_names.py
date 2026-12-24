@@ -39,6 +39,7 @@ MODULE_LEVEL = {
         "LATENT_EQUATION_SUFFIX",
         "original_scale_name",
         "effect_contribution_name",
+        "contribution_factor_name",
     },
     clv: {"NewCustomerVar", "NEW_CUSTOMER_VARS"},
     customer_choice: set(),
@@ -118,6 +119,8 @@ EXPECTED = {
         "TIME_AGGREGATION": "time_aggregation",
         "LIFT_TEST_CALIBRATIONS": "lift_test_calibrations",
         "COST_PER_TARGET_CALIBRATIONS": "cost_per_target_calibrations",
+        "CONTRIBUTION_FACTORS": "contribution_factors",
+        "SAMPLING_TARGET": "sampling_target",
         "ADSTOCK": "adstock",
         "SATURATION": "saturation",
         "TIME_VARYING_INTERCEPT": "time_varying_intercept",
@@ -295,6 +298,7 @@ def test_mmm_module_level_names() -> None:
     assert mmm.LATENT_EQUATION_SUFFIX == "_equation"
     assert mmm.original_scale_name("mu") == "mu_original_scale"
     assert mmm.effect_contribution_name("trend") == "trend_effect_contribution"
+    assert mmm.contribution_factor_name("paid_media_share") == "paid_media_share_factor"
 
 
 def test_clv_new_customer_vars() -> None:

@@ -224,6 +224,7 @@ from pymc_marketing.mmm.causal import CausalGraphModel
 from pymc_marketing.mmm.components.adstock import AdstockTransformation
 from pymc_marketing.mmm.components.saturation import SaturationTransformation
 from pymc_marketing.mmm.constraints import Constraint
+from pymc_marketing.mmm.contribution_factors import ContributionFactorState
 from pymc_marketing.mmm.data_conversion import (
     _to_mmm_target,
     has_embedded_target,
@@ -974,6 +975,7 @@ class MMM(RegressionModelBuilder):
 
         self.mu_effects: list[MuEffect] = []
         self._lift_test_calibrations: list[dict[str, Any]] = []
+        self._contribution_factors = ContributionFactorState()
         self._cost_per_target_calibrations: list[dict[str, Any]] = []
         self._cost_per_target_spend: dict[str, xr.DataArray] = {}
 
@@ -1400,6 +1402,7 @@ class MMM(RegressionModelBuilder):
         attrs[Attr.COST_PER_TARGET_CALIBRATIONS] = json.dumps(
             self._cost_per_target_calibrations
         )
+        attrs.update(self._contribution_factors.to_attrs())
         attrs["dag"] = json.dumps(getattr(self, "dag", None))
         attrs["treatment_nodes"] = json.dumps(getattr(self, "treatment_nodes", None))
         attrs["outcome_node"] = json.dumps(getattr(self, "outcome_node", None))
@@ -1514,6 +1517,9 @@ class MMM(RegressionModelBuilder):
         the effects were fitted with; a missing one is taken from its effect now.
         Warns when calibration was added, removed or changed since the last fit,
         because the file carries the calibration recorded at fit time.
+        Include ``fit_data`` when selecting ``groups`` for a model you intend to
+        load. It contains the training cells used to rebuild the model and any
+        contribution factors.
         """
         if self.idata is None or "posterior" not in self.idata:
             raise RuntimeError("The model hasn't been fit yet, call .fit() first")
@@ -2320,8 +2326,13 @@ class MMM(RegressionModelBuilder):
             control_columns=self.control_columns,
             extra_vars=self._effect_extra_vars(X),
             target_column=self.target_column,
-        ).fillna(0)
+        )
         self.xarray_dataset = self._reindex_custom_dims(self.xarray_dataset)
+        # Keep the original observed-cell mask before the likelihood's zero-fill.
+        self._contribution_factors.mask = cast(
+            xr.DataArray, np.isfinite(self.xarray_dataset[DatasetVar.TARGET])
+        )
+        self.xarray_dataset = self.xarray_dataset.fillna(0)
 
         self.xarray_dataset[DatasetVar.CHANNEL] = self.xarray_dataset[
             DatasetVar.CHANNEL
@@ -2832,6 +2843,8 @@ class MMM(RegressionModelBuilder):
             If the model carries cost-per-target calibration and ``X`` has dates
             or dimension labels other than those the model was built with; the
             built model is reused, and its calibration spend covers only those.
+            If the model carries contribution factors and the supplied training
+            cells differ from those the model was built with.
 
         Notes
         -----
@@ -2844,9 +2857,12 @@ class MMM(RegressionModelBuilder):
         Each mu effect's supplementary groups, from its ``idata_groups``, are stored
         too, replacing those of an earlier fit, so the idata holds the data the
         effects were fitted with.
+
+        With contribution factors, fitting restores the built training data if
+        earlier predictions updated the model in place.
         """
-        # A refit replaces the posterior and can move its coordinate labels, which
-        # the evaluator's shared binding would refuse; build against it from scratch.
+        self._contribution_factors.validate_reference(self, X, y)
+        # A refit can move posterior labels, so cached evaluators cannot be reused.
         self._clear_incrementality_evaluator_cache()
         if hasattr(self, "model") and self._target_is_placeholder:
             warnings.warn(
@@ -2945,6 +2961,8 @@ class MMM(RegressionModelBuilder):
 
         Notes
         -----
+        Explicitly rebuilding the model clears any contribution factors.
+
         Sets the following attributes on the instance:
 
         - ``model``: a :class:`pymc.Model` containing all defined stochastic
@@ -2985,11 +3003,11 @@ class MMM(RegressionModelBuilder):
             )
 
         """
-        # A rebuild replaces the graph every compiled incrementality evaluator was built from, so none is reusable.
+        # Rebuilding replaces the graph used by compiled incrementality evaluators.
         self._clear_incrementality_evaluator_cache()
-        # Calibration rows belong to a particular graph. A rebuild creates a
-        # fresh graph, so callers must re-add any lift tests they want to use.
+        # A fresh graph needs new calibration rows and contribution factors.
         self._lift_test_calibrations = []
+        self._contribution_factors = ContributionFactorState()
         self._cost_per_target_calibrations = []
         self._cost_per_target_spend = {}
         self._generate_and_preprocess_model_data(
@@ -3252,6 +3270,185 @@ class MMM(RegressionModelBuilder):
                 observed=target_data_scaled,
                 xdist=True,
             )
+
+    def add_contribution_factor(
+        self,
+        name: str,
+        channels: Sequence[str],
+        quantity: Literal["total", "share"],
+        density: Prior,
+        *,
+        central_tendency: Literal["mean", "median"] = "mean",
+    ) -> Self:
+        """Weight the joint prior by a density on historical media contribution.
+
+        Parameters
+        ----------
+        name : str
+            Unique aggregate Deterministic name. The Potential is ``{name}_factor``.
+        channels : sequence of str
+            Distinct selected channels. Groups may overlap or be nested.
+        quantity : {"total", "share"}
+            Original-unit total over observed training cells, or that total
+            divided by their fixed observed outcome sum. Extra dimensions pool.
+        density : Prior
+            Scalar, centered, untransformed continuous density with support
+            over the full real line and fixed finite scalar parameters. The
+            density is evaluated on the aggregate and multiplies the existing
+            parameter priors. The resulting marginal also depends on the
+            parameter priors and any other contribution factors.
+        central_tendency : {"mean", "median"}, default "mean"
+            Response scale for contributions. Mean-scale contributions require
+            an unwrapped likelihood. With the log link, use
+            ``Prior("LogNormal", sigma=Prior("HalfNormal", sigma=0.5))`` or
+            another standard LogNormal prior with a standard, centered sigma
+            prior. The sigma prior controls observation noise. The ``density``
+            argument expresses the contribution belief. With the identity link, both
+            choices use latent additive contributions. Truncation can shift
+            changes in the observed mean relative to these contributions.
+            The latent change is defined even when the likelihood has no mean
+            (for example, a StudentT with degrees of freedom at or below one).
+            Use ``"median"`` to target the latent contribution with a wrapped
+            likelihood.
+
+        Returns
+        -------
+        Self
+            This MMM for chaining.
+
+        Notes
+        -----
+        Call after building and before fitting. Configure MuEffects first.
+        Factors require inspectable, spend-independent effects. With the log
+        link, each cell's contribution is the original-unit response with all
+        terms minus the response after removing the selected channels together
+        from the linear predictor. These group contributions are nonadditive.
+        Missing original targets are excluded from both aggregates. Shares use
+        the same fixed observed outcome sum on either response scale. This sum
+        must be finite and positive, and shares can exceed one. The sales
+        likelihood remains a separate term when fitting the model.
+
+        On nonnegative contributions, ``Prior("Normal", mu=0, sigma=s)``
+        gives the same relative weights as a HalfNormal of scale ``s``,
+        because their densities differ by a constant factor on that range.
+
+        Use this method for a contribution total or share of observed outcome,
+        including for overlapping channel groups. Use
+        :meth:`add_cost_per_target_calibration` for channel-level ROAS or CPA
+        estimates with uncertainty, whether they come from an experiment or
+        domain knowledge. It adds an observed likelihood term on the ratio.
+
+        Factors retain their historical contribution inputs through prediction
+        and budget allocation. Set custom MuEffect inputs outside the stored
+        MMM data to their training values before adding a factor. For a log-link
+        mean factor, the sigma prior can be scalar or use declared MMM dimensions,
+        including ``date``. Its
+        parameters must be fixed numeric values that do not vary by date, and
+        it may use the built-in ``transform="exp"``. Fixed likelihood sigma,
+        hierarchical priors, symbolic parameters, and custom variable factories
+        or transforms are unsupported for the mean factor. Use
+        ``central_tendency="median"`` when the belief is about the conditional
+        median, including with a custom noise model.
+
+        New draws of date-indexed parameters on a different date grid cannot
+        be used to recompute historical aggregates that depend on them, even
+        when the number of dates matches. To draw fresh parameters for sales,
+        use ``var_names=["y"]`` and list the random variables in ``sample_vars``.
+        For a directly modeled LogNormal scale, use ``sample_vars=["y_sigma"]``.
+        For a scale prior with ``transform="exp"``, use
+        ``sample_vars=["y_sigma_raw"]``. To return a historical aggregate with
+        sales, include the aggregate name in ``var_names`` and ``freeze_vars``
+        to reuse its fitted posterior values.
+
+        Fitting reuses the graph and requires the original training cells.
+        Explicitly rebuilding the model clears its factors. Time-slice
+        cross-validation does not support models carrying factors.
+        Each factor adds a scalar aggregate and Potential to the graph.
+
+        Use :meth:`sample_effective_prior` to inspect the resulting prior.
+        :meth:`sample_prior_predictive` raises because ordinary forward
+        sampling would ignore these factors. Adding a factor discards any
+        previously stored prior and prior predictive draws and warns that
+        they are stale.
+
+        This feature is experimental. PyMC's current XTensor Potential
+        representation prevents :meth:`graphviz`, :meth:`table`, and
+        ``pymc.model_to_networkx`` from inferring all graph shapes after a factor
+        is added. Inspect the base graph before adding factors, then inspect
+        the named aggregate draws and use ``model.check_start_vals`` and the
+        logp and gradient functions for numerical checks.
+        """
+        # TODO: When https://github.com/pymc-devs/pymc/issues/8506 is resolved,
+        # check graph inspection separately from gradient compilation. Exercise
+        # graphviz(), table(), and pm.model_to_networkx() with a registered factor,
+        # then revisit the caveat above and the tutorial's hand-drawn schematic.
+        self._validate_model_was_built()
+        if self.idata is not None and "posterior" in self.idata:
+            raise ValueError(
+                "Add contribution factors before fitting; the existing posterior would be stale. "
+                "Use a fresh MMM to add factors after a fit."
+            )
+        self._contribution_factors.add_contribution_factor(
+            self, name, channels, quantity, density, central_tendency=central_tendency
+        )
+        if self.idata is not None:
+            stale_groups = self.idata.children.keys() & {"prior", "prior_predictive"}
+            if stale_groups:
+                self.idata = self.idata.drop_nodes(stale_groups)
+                warnings.warn(
+                    "Discarded stale prior and prior predictive draws after adding a "
+                    "contribution factor. Use sample_effective_prior() to draw from "
+                    "the updated prior.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        return self
+
+    def sample_effective_prior(
+        self, *, prior_predictive: bool = True, **kwargs: Any
+    ) -> xr.DataTree:
+        """Sample the joint prior reweighted by historical contribution factors.
+
+        Requires a built model. Uses its original training inputs even after
+        prediction, and leaves this model and any fitted posterior unchanged.
+        Observed outcomes enter the sampling target only through fixed scaling
+        and historical share denominators.
+
+        Parameters
+        ----------
+        prior_predictive : bool, default True
+            Generate an outcome on the historical grid for each parameter draw.
+            Set to False to skip this forward simulation.
+        **kwargs : Any
+            Passed to :func:`pymc.sample`, including draws, tune, chains,
+            random_seed and nuts_sampler. Sampling uses MCMC and requires the
+            usual convergence checks. Overrides matching ``sampler_config`` keys.
+
+        Returns
+        -------
+        xr.DataTree
+            Independent result with parameter draws and outcome-independent
+            Deterministics in ``prior`` and diagnostics in ``sample_stats_prior``.
+            When ``prior_predictive=True``, ``prior_predictive[self.output_var]``
+            contains the simulated outcomes in the model's scaled units.
+            To get these draws in original units, use
+            ``MMMIDataWrapper(result).get_predictive_target("prior")``.
+
+        Notes
+        -----
+        Effective-prior MCMC excludes the sales likelihood. Models containing
+        additional likelihoods or unclassified Potentials raise a ValueError.
+        """
+        self._validate_model_was_built()
+        result = self._contribution_factors.sample(
+            self, prior_predictive=prior_predictive, **kwargs
+        )
+        if prior_predictive:
+            self._warn_on_degenerate_lognormal_draws(
+                result.prior_predictive.dataset,
+                group_label="effective-prior-predictive",
+            )
+        return result
 
     def _validate_date_overlap_with_include_last_observations(
         self, X: xr.Dataset, include_last_observations: bool
@@ -3522,6 +3719,39 @@ class MMM(RegressionModelBuilder):
         pm.set_data(data, coords=coords, model=model)
 
         return model
+
+    def _set_training_data(self, model: pm.Model) -> None:
+        """Restore the built MMM inputs on the given model."""
+        dataset = self.xarray_dataset
+        target = dataset[DatasetVar.TARGET]
+        inputs = {
+            Var.CHANNEL_DATA: dataset[DatasetVar.CHANNEL],
+            Var.TARGET_DATA: target,
+            Var.TARGET_SCALED: _scale_target(target, self.scalers[DatasetVar.TARGET]),
+            **self.get_scales_as_xarray(),
+        }
+        if self.control_columns:
+            inputs[Var.CONTROL_DATA] = dataset[DatasetVar.CONTROL]
+        if self.yearly_seasonality is not None:
+            inputs[Var.DAYOFYEAR] = dataset[Dim.DATE].dt.dayofyear
+        if self.time_varying_intercept or self.time_varying_media:
+            inputs[Var.TIME_INDEX] = self._time_index
+
+        # Data nodes retain their build-time dimension order, including when
+        # a Dataset supplies a different layout from the prediction path.
+        data = {
+            name: np.asarray(
+                value.transpose(*model.named_vars_to_dims.get(name, ())),
+                dtype=model[name].dtype,
+            )
+            for name, value in inputs.items()
+        }
+        pm.set_data(data, coords=self.model_coords, model=model)
+        for effect in self.mu_effects:
+            effect.set_data(self, model, dataset)
+        pm.set_data(
+            self._contribution_factors.inputs, coords=self.model_coords, model=model
+        )
 
     def effective_carryover_lags(self) -> int:
         """Periods over which a change in spend can still move the response.
@@ -4085,7 +4315,15 @@ class MMM(RegressionModelBuilder):
         later :meth:`fit` on it, which reuses the built model and would
         train on the placeholder rather than the real target, warns again
         (see issue #2956).
+
+        Models with contribution factors require :meth:`sample_effective_prior`
+        for prior predictive draws.
         """
+        if self._contribution_factors.specs:
+            raise ValueError(
+                "This model has contribution factors. Use sample_effective_prior() "
+                "to draw from the reweighted prior and simulate historical outcomes."
+            )
         placeholder_target = False
         if y is None and has_embedded_target(X, self.target_column):
             if not hasattr(self, "model"):
@@ -4208,7 +4446,9 @@ class MMM(RegressionModelBuilder):
         Raises
         ------
         ValueError
-            If ``X`` is ``None``, or has custom-dim labels the model was not fit on.
+            If ``X`` is ``None``, has custom-dim labels the model was not fit on,
+            or requests recomputation of a historical contribution factor
+            using new draws of a date-indexed parameter on a different date grid.
         NotImplementedError
             If ``X`` is not on the dates the MMM was fitted on and a mu effect takes
             only those dates (``supports_new_dates=False``). With
@@ -4222,6 +4462,11 @@ class MMM(RegressionModelBuilder):
             include_last_observations=include_last_observations,
         )
         self._validate_mu_effects_support_dates(dataset_xarray)
+        self._contribution_factors.validate_prediction(
+            self,
+            dataset_xarray.coords[Dim.DATE].values,
+            sample_posterior_predictive_kwargs,
+        )
         if names := self.frozen_deterministics:
             # This always clone
             model = deterministics_to_flat(self.model, names=names)
@@ -4238,11 +4483,12 @@ class MMM(RegressionModelBuilder):
             mu_effect.set_data(self, model, dataset_xarray)
 
         # Sample from posterior predictive
-        post_pred = pm.sample_posterior_predictive(
-            self.idata,
-            model=model,
-            **sample_posterior_predictive_kwargs,
-        )
+        with self._contribution_factors.predicting(self):
+            post_pred = pm.sample_posterior_predictive(
+                self.idata,
+                model=model,
+                **sample_posterior_predictive_kwargs,
+            )
 
         if extend_idata and self.idata is not None:
             if "posterior_predictive" in self.idata:
@@ -4257,7 +4503,7 @@ class MMM(RegressionModelBuilder):
             post_pred, group, combined=combined, keep_dataset=True
         )
 
-        if include_last_observations:
+        if include_last_observations and Dim.DATE in posterior_predictive_samples.dims:
             # Remove extra observations used for adstock continuity
             posterior_predictive_samples = posterior_predictive_samples.isel(
                 date=slice(self.adstock.l_max, None)
@@ -4284,9 +4530,8 @@ class MMM(RegressionModelBuilder):
         log-scale sigma NaN so the draw is NaN. A genuine LogNormal draw is
         finite and never exactly zero except through float underflow of an
         extremely negative log-scale draw, so either signature almost always
-        indicates this failure mode. Called from both
-        :meth:`sample_posterior_predictive` and :meth:`sample_prior_predictive`
-        (``stacklevel=3`` assumes exactly that one intermediate frame).
+        indicates this failure mode. Predictive sampling methods call this
+        helper directly (``stacklevel=3`` assumes that one intermediate frame).
 
         Parameters
         ----------
@@ -5275,6 +5520,13 @@ class MMM(RegressionModelBuilder):
 
         Notes
         -----
+        Use this method when your estimate is ROAS or CPA for a channel and
+        a model dimension cell. The estimate can come from an experiment or
+        domain knowledge. For a historical contribution total or share of
+        observed outcome, including for a group of channels, use
+        :meth:`add_contribution_factor`. A contribution factor weights the
+        existing parameter priors with a density evaluated on that aggregate.
+
         Every error is raised before the increment node is registered, so a
         refused call leaves the model unchanged.
 
@@ -5560,13 +5812,14 @@ class MMM(RegressionModelBuilder):
         return self
 
     def _prepare_fit(self, data: Any = None) -> None:
-        """Refuse fit data whose labels the cost-per-target spend does not cover.
+        """Prepare the saved fit data for replaying calibrations and factors.
 
         :meth:`fit` reuses a built model, and the cost-per-target spend of that
         model covers the dates and dimension labels it was built with. The fit
         data is what :meth:`build_from_idata` rebuilds the model from on load,
         where spend for other labels could not be replayed, so such data is
-        refused before sampling.
+        refused before sampling. For contribution factors, the saved data uses
+        the built model's label order to retain the historical adstock sequence.
 
         Raises
         ------
@@ -5576,7 +5829,21 @@ class MMM(RegressionModelBuilder):
         """
         super()._prepare_fit(data)
         fit_data = self.create_fit_data_group()
-        if not self._cost_per_target_calibrations or fit_data is None:
+        if fit_data is None:
+            return
+        if self._contribution_factors.specs:
+            # The input cells match, but fit may have received them in a
+            # different order. Adstock on load must see the built sequence.
+            training = self.xarray_dataset.indexes
+            fit_data = fit_data.sel(
+                {
+                    self.date_column: training[Dim.DATE],
+                    **{dim: training[dim] for dim in self.dims},
+                }
+            )
+            self._fit_data_group = fit_data
+            self._set_training_data(self.model)
+        if not self._cost_per_target_calibrations:
             return
         for dim, coord in ((Dim.DATE, self.date_column), *((d, d) for d in self.dims)):
             fit_labels = pd.Index(fit_data[coord].values)
@@ -5811,6 +6078,10 @@ class MMM(RegressionModelBuilder):
         else:
             raise ValueError("Cannot align y with X; incompatible indices / lengths")
 
+        if self._contribution_factors.specs:
+            # Match the date labels from to_mmm_dataset before replaying the
+            # built sequence in _prepare_fit.
+            X_df[self.date_column] = pd.to_datetime(X_df[self.date_column])
         ds = X_df.sort_values(coord_cols).set_index(coord_cols).to_xarray()
         return self._add_effect_data(ds)
 
@@ -5859,6 +6130,9 @@ class MMM(RegressionModelBuilder):
             existed, or saved with ``groups=`` that drops the spend group, load
             without those likelihoods and emit a ``UserWarning``.
 
+        - Restores contribution factors from their recorded specifications.
+            Missing targets and historical order come from ``fit_data``.
+
         Examples
         --------
         .. code-block:: python
@@ -5866,6 +6140,7 @@ class MMM(RegressionModelBuilder):
             mmm.build_from_idata(idata)
 
         """
+        factor_specs = ContributionFactorState.specs_from_idata(idata)
         self.idata = idata
         if Attr.MU_EFFECTS in idata.attrs:
             mu_effects_data = json.loads(idata.attrs[Attr.MU_EFFECTS])
@@ -5916,6 +6191,22 @@ class MMM(RegressionModelBuilder):
             self.build_model(X)  # type: ignore
         finally:
             self._custom_dim_order = {}
+        if "posterior" in idata.children:
+            saved_inputs = idata.children.get("constant_data")
+            if any(
+                (name := effect._days_data_name(self.model)) != "days"
+                and (saved_inputs is None or name not in saved_inputs.data_vars)
+                for effect in self.mu_effects
+                if isinstance(effect, EventAdditiveEffect)
+            ):
+                warnings.warn(
+                    "The saved posterior may have used a shared event calendar for "
+                    "effects that need different calendars. Refit on the original "
+                    "training data before using the corrected event timing.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        self._contribution_factors.replay(self, factor_specs)
 
         # build_model keeps the Dataset it was given as X. Expose the long frame
         # of fit_data instead, from the variables on the dims of the target.
