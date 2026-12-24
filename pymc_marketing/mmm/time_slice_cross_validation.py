@@ -37,7 +37,6 @@ from pymc_marketing.mmm.additive_effect import fitted_dates_only_effects
 from pymc_marketing.mmm.builders.yaml import build_mmm_from_yaml
 from pymc_marketing.mmm.incrementality import CentralTendency
 from pymc_marketing.mmm.lift_test import CalibrationPaths
-from pymc_marketing.mmm.link import LinkFunction
 from pymc_marketing.mmm.plot import MMMPlotSuite
 from pymc_marketing.mmm.plotting.cv import MMMCVPlotSuite
 from pymc_marketing.mmm.summary.cv import MMMCVSummaryFactory
@@ -884,7 +883,9 @@ class TimeSliceCrossValidator:
             ``lift_test_date_column`` and the fold training end date.
         lift_test_date_column : str, optional
             Name of the date column in ``df_lift_test``. Required when
-            ``df_lift_test`` is provided.
+            ``df_lift_test`` is provided. For an ``x``/``delta_x`` table under
+            ``link="log"`` use ``"date"``: each row is read at that date, which
+            has to be in the fold's training dates.
         lift_test_likelihood : Prior, optional
             Serializable lift-test sampling model used for every fold. Defaults
             to the template MMM's likelihood when its lift tests agree on one,
@@ -898,7 +899,8 @@ class TimeSliceCrossValidator:
             ``"total"``, or ``"direct"`` with a ``FutureWarning`` for an
             ``x``/``delta_x`` table with a test on a channel whose spend a
             ``mu_effect`` reads; the first fold that falls back warns, and the
-            later folds take the same path. Lift tests with different
+            later folds take the same path. Under ``link="log"`` such a table
+            raises instead. Lift tests with different
             ``paths`` raise. A test in a table of test windows (``start_date``,
             ...) also waits for the dates it is measured over: it enters a
             fold only when its ``measurement_end``, or its ``end_date`` when
@@ -906,10 +908,10 @@ class TimeSliceCrossValidator:
             ``lift_test_date_column`` names.
         lift_test_central_tendency : {"median", "mean"}, optional
             ``central_tendency`` passed to ``MMM.add_lift_test_measurements``
-            for every fold; it only matters for a table of test windows.
-            Defaults to the template MMM's when its window tests agree on one,
-            and to the method's default, ``"mean"``, when it has none; window
-            tests with different values raise.
+            for every fold; it only matters for a table of test windows, or
+            under ``link="log"``. Defaults to the template MMM's when its lift
+            tests agree on one, and to the method's default, ``"mean"``, when it
+            has none; lift tests with different values raise.
         return_models : bool, optional
             If ``True``, return the fitted MMM instances for each fold
             alongside the combined DataTree. Default is ``False``.
@@ -1004,18 +1006,6 @@ class TimeSliceCrossValidator:
             raise ValueError("`lift_test_paths` requires `df_lift_test`.")
         if lift_test_central_tendency is not None and df_lift_test is None:
             raise ValueError("`lift_test_central_tendency` requires `df_lift_test`.")
-
-        if (
-            df_lift_test is not None
-            and Calibration.START_DATE not in df_lift_test.columns
-            and getattr(mmm, "link", None) == LinkFunction.LOG
-        ):
-            raise NotImplementedError(
-                "Lift-test calibration with the 'x'/'delta_x' table is not "
-                "supported with link='log': the saturation difference is on the "
-                "log-median scale, while delta_y is a level change. Describe the "
-                "tests by their windows ('start_date', 'end_date')."
-            )
 
         if df_lift_test is not None:
 

@@ -46,7 +46,7 @@ df_lift_test = pd.DataFrame({
 | `delta_y` | Measured causal effect on the target variable |
 | `sigma` | Uncertainty in `delta_y` (standard deviation) |
 
-This steady-state table calibrates one point on the saturation curve, with no window and no carryover, and it requires the identity link. In a funnel model it is the right format only for channels whose spend no `mu_effect` reads; for the others use the [test-window format](#test-window-format).
+This steady-state table calibrates one point on the saturation curve, with no window and no carryover. With `link="log"` it also needs a `date` column (a date of the model): `delta_y` is the lift per period at that date, because the same change in spend moves the response more in a strong week than in a weak one. In a funnel model it is the right format only for channels whose spend no `mu_effect` reads; for the others use the [test-window format](#test-window-format).
 
 ### Geo-Level Lift Tests
 
@@ -169,11 +169,11 @@ The model's spend is the spend that ran. A scale-up test that ran in a modeled c
 Points to check before using a window table:
 
 - The likelihood is `Normal` (default) or `StudentT`. `Gamma` is refused, because the difference of two runs of the model has no fixed sign.
-- `central_tendency="mean"` (default) is the scale of an experiment, the change in the expected response; under the log link it multiplies the median-scale change by `exp(sigma**2 / 2)`. It is ignored for the `x`/`delta_x` table.
-- The window table works under both links. The `x`/`delta_x` table needs the identity link.
+- `central_tendency="mean"` (default) is the scale of an experiment, the change in the expected response; under the log link it multiplies the median-scale change by `exp(sigma**2 / 2)`. It is ignored for the `x`/`delta_x` table under the identity link.
+- Both tables work under both links. Under the log link, a test in either table also informs the baseline at its dates, because a level lift scales with it. In a funnel model with `link="log"`, an `x`/`delta_x` table with a test on a channel that a `mu_effect` reads raises unless `paths="direct"` is passed.
 - A table with both `x` and `start_date` raises a `ValueError`, as does a window table with `paths="direct"`. An `x`/`delta_x` table that only had a spare `start_date` column was accepted before; drop or rename that column.
 - Each row changes one channel in one cell and is its own counterfactual. A test that moved several channels or cells at once is not the sum of such rows when an effect pools their spend. `delta_x` is one number per test, so a flighted counterfactual plan is described only by its mean per period.
-- The window refers to the model's dates by position: `fit` refuses `X` with other dates or dimension labels while a window table is present (call `build_model` with the new data and add the tests again), and the model-implied lift describes the fitted dates only, not a `sample_posterior_predictive` call on new dates.
+- The window refers to the model's dates by position: `fit` refuses `X` with other dates or dimension labels while a window table, or a dated one under `link="log"` or `time_varying_media=True`, is present (call `build_model` with the new data and add the tests again), and the model-implied lift describes the fitted data only, so `sample_posterior_predictive` keeps its posterior draws.
 - A random variable on a path from spend to `mu` (a mediator written as `Normal(f(spend), sigma)`) raises `NotImplementedError`; `paths="direct"` still works there. An effect that keeps its own copy of spend in a `pm.Data` is not moved by the counterfactual (`Incrementality` has the same blind spot).
 - Each test adds one more evaluation of the model at every gradient step. On two years of weekly data with 8 channels and one mediator, 20 lift tests made a gradient about 9 times slower than none.
 

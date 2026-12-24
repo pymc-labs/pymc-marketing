@@ -1059,17 +1059,6 @@ def test_run_requires_explicit_likelihood_for_mixed_template():
         cv.run(X, y, mmm=template, df_lift_test=pd.DataFrame({"date": dates}))
 
 
-def test_run_rejects_log_link_lift_before_first_fold():
-    dates = pd.date_range("2025-01-01", periods=4, freq="D")
-    X = pd.DataFrame({"date": dates})
-    y = pd.Series(np.arange(len(dates)))
-    template = _RecordingFoldModel()
-    template.link = "log"
-    cv = TimeSliceCrossValidator(n_init=1, forecast_horizon=1, date_column="date")
-    with pytest.raises(NotImplementedError, match="link='log'"):
-        cv.run(X, y, mmm=template, df_lift_test=pd.DataFrame({"date": dates}))
-
-
 @pytest.mark.parametrize("date_column", ["measurement_end", "end_date", "start_date"])
 def test_run_filters_window_lift_tests_by_their_measured_dates(date_column):
     """A window test enters a fold once its measured dates are in it.
@@ -1551,7 +1540,20 @@ def test_run_provides_original_scale_predictive_draws(
             )
 
 
-def test_run_with_window_lift_tests_keeps_the_templates_options(mock_pymc_sample):
+@pytest.mark.parametrize(
+    ("columns", "date_column"),
+    [
+        (
+            {"start_date": 1, "end_date": 2, "counterfactual_spend_factor": 0.0},
+            "end_date",
+        ),
+        ({"date": 2, "x": 1.0, "delta_x": 0.5}, "date"),
+    ],
+    ids=["window", "steady-state"],
+)
+def test_run_with_log_link_lift_tests_keeps_the_templates_options(
+    columns, date_column, mock_pymc_sample
+):
     """Each fold predicts on more dates than it was built with.
 
     The folds also take ``paths`` and ``central_tendency`` from the template,
@@ -1563,9 +1565,10 @@ def test_run_with_window_lift_tests_keeps_the_templates_options(mock_pymc_sample
         {
             "channel": ["C1"],
             "country": ["A"],
-            "start_date": [dates[1]],
-            "end_date": [dates[2]],
-            "counterfactual_spend_factor": [0.0],
+            **{
+                name: [dates[value] if name.endswith("date") else value]
+                for name, value in columns.items()
+            },
             "delta_y": [10.0],
             "sigma": [5.0],
         }
@@ -1587,7 +1590,7 @@ def test_run_with_window_lift_tests_keeps_the_templates_options(mock_pymc_sample
         y,
         mmm=mmm,
         df_lift_test=table,
-        lift_test_date_column="end_date",
+        lift_test_date_column=date_column,
         return_models=True,
     )
 

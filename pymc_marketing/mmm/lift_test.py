@@ -406,8 +406,14 @@ class UnalignedValuesError(Exception):
 
         msg = (
             "The following rows of the DataFrame "
-            f"are not aligned: {self.unaligned_rows}"
+            f"are not aligned: {self.unaligned_rows} "
+            f"(columns: {list(unaligned_values)})"
         )
+        if Dim.DATE in unaligned_values:
+            msg += (
+                ". Dates must be dates of the model, as timestamps; "
+                "convert them with pd.to_datetime"
+            )
         super().__init__(msg)
 
 
@@ -556,6 +562,7 @@ def assert_monotonic(delta_x: pd.Series, delta_y: pd.Series) -> None:
 P = ParamSpec("P")
 SaturationFunc = Callable[Concatenate[XTensorVariable, P], XTensorVariable]
 VariableMapping = dict[str, str]
+LiftFunction = Callable[[XTensorVariable, XTensorVariable], XTensorVariable]
 
 
 def add_saturation_observations(
@@ -568,6 +575,7 @@ def add_saturation_observations(
     get_indices: Callable[[pd.DataFrame, pm.Model], Indices] = exact_row_indices,
     *,
     dist: type[pmd.DimDistribution] | None = None,
+    lift_function: LiftFunction | None = None,
 ) -> None:
     """Add saturation observations to the likelihood of the model.
 
@@ -611,6 +619,11 @@ def add_saturation_observations(
     get_indices : Callable[[pd.DataFrame, pm.Model], Indices], optional
         Function to get the indices of the DataFrame in the model, by default exact_row_indices
         which assumes that the columns map exactly to the model coordinates.
+    lift_function : Callable, optional
+        Takes the saturation response at ``x`` and at ``x + delta_x``, one entry
+        per row, and returns the model-implied lift of each row. By default the
+        difference between the two. The lift must have the sign of that
+        difference, which is what a ``Gamma`` likelihood is checked on.
 
     Examples
     --------
@@ -786,11 +799,16 @@ def add_saturation_observations(
             },
         )
 
-    model_estimated_lift = saturation_curve(x_after) - saturation_curve(x_before)
+    response_before = saturation_curve(x_before)
+    response_after = saturation_curve(x_after)
+    difference = response_after - response_before
 
     _add_lift_likelihood(
         current_model,
-        model_estimated_lift,
+        difference
+        if lift_function is None
+        else lift_function(response_before, response_after),
+        signed_as=difference,
         delta_y=df_lift_test["delta_y"].to_numpy(),
         sigma=df_lift_test["sigma"].to_numpy(),
         likelihood=likelihood,
@@ -806,6 +824,7 @@ def _add_lift_likelihood(
     sigma: npt.NDArray,
     likelihood: Prior,
     name: str,
+    signed_as: XTensorVariable | None = None,
 ) -> None:
     """Condition a model-implied lift on the observed lift of each test.
 
@@ -829,11 +848,19 @@ def _add_lift_likelihood(
         The validated likelihood; *sigma* is supplied as its ``sigma``.
     name : str
         Name of the observed variable.
+    signed_as : XTensorVariable, optional
+        A tensor with the sign of the lift, on which a ``Gamma`` likelihood is
+        checked in its place. For a lift that is positive but depends on
+        variables that can be negative, which the check refuses.
     """
     lift_dim = lift_test_dim_name(name)
     with model:
         model.add_coord(lift_dim, length=len(delta_y))
-        _validate_positive_model_lift(model, model_estimated_lift, likelihood)
+        _validate_positive_model_lift(
+            model,
+            model_estimated_lift if signed_as is None else signed_as,
+            likelihood,
+        )
         model_estimated_lift = pmd.Deterministic(
             f"{name}_model_estimated_lift", model_estimated_lift
         )
@@ -1056,6 +1083,7 @@ def add_lift_measurements_to_likelihood_from_saturation(
     get_indices: Callable[[pd.DataFrame, pm.Model], Indices] = exact_row_indices,
     *,
     dist: type[pmd.DimDistribution] | None = None,
+    lift_function: LiftFunction | None = None,
 ) -> None:
     """
     Add lift measurements to the likelihood from a saturation transformation.
@@ -1091,6 +1119,9 @@ def add_lift_measurements_to_likelihood_from_saturation(
     get_indices : Callable[[pd.DataFrame, pm.Model], Indices], optional
         Function to get the indices of the DataFrame in the model, by default exact_row_indices
         which assumes that the columns map exactly to the model coordinates.
+    lift_function : Callable, optional
+        How the two saturation responses of a row become its model-implied lift.
+        See :func:`add_saturation_observations`.
 
     """
     if time_varying_var_name:
@@ -1113,6 +1144,7 @@ def add_lift_measurements_to_likelihood_from_saturation(
         name=name,
         model=model,
         get_indices=get_indices,
+        lift_function=lift_function,
     )
 
 

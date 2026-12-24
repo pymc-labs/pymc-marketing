@@ -452,6 +452,40 @@ class TestLinkSpec:
             values[0, 0, 0], scale[0] * np.exp(mu[0, 0]) * 1e-12, rtol=1e-9
         )
 
+    # The first row is a change so small that exp(after) - exp(before) loses it.
+    _LIFT_INPUTS = (
+        np.array([0.0, 0.3, 0.8]),
+        np.array([1e-12, 0.5, 0.2]),
+        np.array([0.4, -1.0, 0.1]),
+    )
+
+    def test_identity_steady_state_lift_is_response_difference(self):
+        from pytensor.xtensor import as_xtensor
+
+        before, after, _ = self._LIFT_INPUTS
+        out = IdentityLinkSpec().steady_state_lift(
+            as_xtensor(before, dims=("row",)), as_xtensor(after, dims=("row",)), None
+        )
+        np.testing.assert_allclose(out.eval(), after - before)
+        assert not IdentityLinkSpec.lift_needs_baseline
+
+    def test_log_steady_state_lift_is_counterfactual_level_change(self):
+        """exp(b + after) - exp(b + before), accurate where the change is tiny."""
+        from pytensor.xtensor import as_xtensor
+
+        before, after, baseline = self._LIFT_INPUTS
+        values = (
+            LogLinkSpec()
+            .steady_state_lift(
+                *(as_xtensor(v, dims=("row",)) for v in (before, after, baseline))
+            )
+            .eval()
+        )
+        expected = np.exp(baseline + after) - np.exp(baseline + before)
+        np.testing.assert_allclose(values[1:], expected[1:], rtol=1e-12)
+        np.testing.assert_allclose(values[0], np.exp(baseline[0]) * 1e-12, rtol=1e-9)
+        assert LogLinkSpec.lift_needs_baseline
+
     def test_mean_ratio_tensor_is_lognormal_factor_with_sigma_dims(self):
         """Identity: no factor. Log: exp(sigma**2 / 2) carrying y_sigma's dims."""
         with pm.Model(coords={"geo": ["a", "b"]}) as model:

@@ -196,6 +196,7 @@ import pytensor.xtensor as ptx
 import xarray as xr
 from pydantic import ConfigDict, Field, InstanceOf, StrictBool, validate_call
 from pymc.model.transform.optimization import freeze_dims_and_data
+from pymc.sampling.forward import observed_dependent_deterministics
 from pymc.util import RandomState
 from pymc_extras.deserialize import DeserializableError
 from pymc_extras.prior import Prior
@@ -2851,9 +2852,9 @@ class MMM(RegressionModelBuilder):
         Raises
         ------
         ValueError
-            If the model carries cost-per-target calibration or lift tests
-            over windows and ``X`` has dates or dimension labels other than
-            those the model was built with; the built model is reused, and its
+            If the model carries cost-per-target calibration, or lift tests
+            over windows or under time-varying media or the log link, and ``X``
+            has dates or dimension labels other than those the model was built with; the built model is reused, and its
             calibration covers only those.
 
         Notes
@@ -4208,6 +4209,115 @@ class MMM(RegressionModelBuilder):
             "is not supported."
         )
 
+    def _lift_tests_on_fitted_dates(self) -> list[dict[str, Any]]:
+        """Return the records of lift tests that read the graph at fitted-date positions."""
+        return [
+            record
+            for record in self._lift_test_calibrations
+            if self.time_varying_media
+            or self._link_spec.lift_needs_baseline
+            or Calibration.START_DATE in record["dtypes"]
+        ]
+
+    def _keep_fitted_lifts(self, dataset: xr.Dataset, kwargs: dict[str, Any]) -> None:
+        """Make a posterior predictive call take the lifts of the fitted dates from the posterior.
+
+        A lift test over a window, or under time-varying media or the log link,
+        reads the graph at the positions of its dates. Its model-implied lift describes the fitted
+        data, so it keeps its posterior draws whatever *dataset* holds. A test
+        added or changed after the fit has none. Its lift can only be computed
+        while the dates of *dataset* start with the fitted ones; on other dates
+        it is left out of a call that does not name it.
+
+        Parameters
+        ----------
+        dataset : xr.Dataset
+            The data to predict on, as the model will receive it.
+        kwargs : dict
+            The arguments of ``pm.sample_posterior_predictive``, updated in place.
+
+        Raises
+        ------
+        ValueError
+            If the call names a lift that has no posterior draws, and the dates of
+            *dataset* do not start with the fitted ones.
+        """
+        records = self._lift_tests_on_fitted_dates()
+        if not records or self.idata is None or "posterior" not in self.idata:
+            return
+
+        def as_list(names: str | Sequence[str] | None) -> list[str]:
+            return [names] if isinstance(names, str) else list(names or ())
+
+        sample_vars = as_list(kwargs.get("sample_vars"))
+        fitted_records = {
+            record["name"]: record
+            for record in _canonical_calibration_records(
+                json.loads(self.idata.attrs.get(Attr.LIFT_TEST_CALIBRATIONS, "[]"))
+            )
+        }
+        lifts, unfitted = [], []
+        for record in _canonical_calibration_records(records):
+            name = record["name"]
+            lift = f"{name}_model_estimated_lift"
+            if (
+                lift in self.idata.posterior
+                and fitted_records.get(name, record) == record
+            ):
+                lifts.append(lift)
+            else:
+                unfitted.append(name)
+
+        if lifts:
+            kwargs["freeze_vars"] = list(
+                dict.fromkeys(
+                    [
+                        *as_list(kwargs.get("freeze_vars")),
+                        *(lift for lift in lifts if lift not in sample_vars),
+                    ]
+                )
+            )
+
+        fitted_dates = safe_to_datetime(self.model_coords[Dim.DATE], Dim.DATE)
+        dates = safe_to_datetime(dataset.coords[Dim.DATE].values, Dim.DATE)
+        if not unfitted or dates[: len(fitted_dates)].equals(fitted_dates):
+            return
+
+        reason = (
+            f"The lift tests {unfitted} were added or changed after the fit, so "
+            "their model-implied lift has no posterior draws, and it cannot be "
+            "computed on dates other than the fitted ones."
+        )
+        unavailable = {
+            variable
+            for name in unfitted
+            for variable in (
+                name,
+                f"{name}_raw",
+                f"{name}_model_estimated_lift",
+                original_scale_name(f"{name}_model_estimated_lift"),
+            )
+        }
+        # PyMC returns var_names, or sample_vars without them, or else every
+        # observed variable and the deterministics that depend on one.
+        requested = as_list(kwargs.get("var_names")) or sample_vars
+        if named := sorted(unavailable.intersection(requested)):
+            raise ValueError(f"{reason} Fit again, or do not ask for {named}.")
+        if not requested:
+            kwargs["var_names"] = [
+                variable.name
+                for variable in (
+                    *self.model.observed_RVs,
+                    *observed_dependent_deterministics(self.model),
+                )
+                if variable.name not in unavailable
+            ]
+            warnings.warn(
+                f"{reason} They are left out of these draws; fit again to include them.",
+                UserWarning,
+                stacklevel=3,
+            )
+
     def sample_posterior_predictive(
         self,
         X: pd.DataFrame | xr.Dataset | None = None,  # type: ignore
@@ -4250,10 +4360,20 @@ class MMM(RegressionModelBuilder):
         ------
         ValueError
             If ``X`` is ``None``, or has custom-dim labels the model was not fit on.
+            Also if ``X`` does not start with the fitted dates and ``var_names`` or
+            ``sample_vars`` names a lift test over a window, or under time-varying
+            media or the log link, that was added or changed after the fit.
         NotImplementedError
             If ``X`` is not on the dates the MMM was fitted on and a mu effect takes
             only those dates (``supports_new_dates=False``). With
             ``include_last_observations=True`` the dates always differ.
+
+        Notes
+        -----
+        The model-implied lift of a test over a window, or under time-varying
+        media or the log link, describes the fitted data, so it keeps its
+        posterior draws whatever ``X`` is. A test added or changed after the fit has no draws to keep: when
+        ``X`` does not start with the fitted dates, it is left out with a warning.
         """
         # Update model data with xarray
         if X is None:
@@ -4263,6 +4383,7 @@ class MMM(RegressionModelBuilder):
             include_last_observations=include_last_observations,
         )
         self._validate_mu_effects_support_dates(dataset_xarray)
+        self._keep_fitted_lifts(dataset_xarray, sample_posterior_predictive_kwargs)
         if names := self.frozen_deterministics:
             # This always clone
             model = deterministics_to_flat(self.model, names=names)
@@ -4851,6 +4972,24 @@ class MMM(RegressionModelBuilder):
             empirical_lift = delta_y
             likelihood(model_estimated_lift, sigma=sigma, observed=empirical_lift)
 
+        Under ``link="log"`` that difference is a change in the log of the
+        response, while ``delta_y`` is a change in the response. The model lift
+        is then the change in the response at the row's ``date``, with every
+        other term of ``mu`` held fixed:
+
+        .. code-block:: python
+
+            baseline = mu[date] - channel_contribution[date, channel]
+            model_estimated_lift = exp(baseline + saturation_curve(x + delta_x)) - exp(
+                baseline + saturation_curve(x)
+            )
+            model_estimated_lift *= exp(sigma[date] ** 2 / 2)  # central_tendency="mean"
+
+        The same change in spend moves the response more in a strong week than
+        in a weak one, so each row needs its date. The lift scales with the
+        baseline, so these tests also inform the intercept, the seasonality, the
+        controls and the other channels at their dates.
+
         A lift test on a channel whose spend also feeds a ``mu_effect`` (a
         funnel mediator, for example) measures the direct and the mediated
         path together, while the saturation curve is the direct path alone.
@@ -4887,22 +5026,18 @@ class MMM(RegressionModelBuilder):
         what ``paths="direct"`` calibrates.
 
         The model has to be built before adding the lift tests.
-        The ``x``/``delta_x`` table requires the identity link: with
-        ``link='log'``, the saturation difference is on the log-median scale
-        and cannot be compared directly with an observed level change. A
-        window table works under both links, because its lift is a change in
-        the response.
         Lift tests can be added after a fit, but they only affect posterior
         inference after the model is fit again. Posterior metadata is refreshed
         by fitting, so adding measurements without refitting leaves the existing
         posterior unchanged.
 
-        A window table refers to the model's dates by position. :meth:`fit`
-        reuses a built model, so it refuses ``X`` with other dates while such
-        a table is present; to fit new data, call :meth:`build_model` with it
-        and add the tests again. For the same reason the model-implied lift
-        describes the tests only on the fitted dates, not in a
-        :meth:`sample_posterior_predictive` call on new ones.
+        A window table, and any table under ``link="log"`` or time-varying media,
+        refers to the model's dates by position. :meth:`fit` reuses a built
+        model, so it refuses ``X`` with other dates while such a table is
+        present; to fit new data, call :meth:`build_model` with it and add the
+        tests again. For the same reason the model-implied lift
+        describes the tests only on the fitted data, and
+        :meth:`sample_posterior_predictive` keeps its posterior draws.
 
         Parameters
         ----------
@@ -4920,7 +5055,12 @@ class MMM(RegressionModelBuilder):
             ``cost_per_unit``; ``delta_y`` and ``sigma`` are in original
             target units.
 
-            The optional ``date`` column is used for time-varying media.
+            The ``date`` column is required under ``link="log"`` and for
+            time-varying media, and must hold dates of the model. ``delta_y`` is
+            then the lift in one period at that date, with the spend at steady
+            state. The total of a test that ran for several weeks is not that
+            lift, and its mean per week includes the weeks in which carryover
+            was still building up. Describe such a test by its window, below.
             Other columns are ignored when saving calibration metadata.
 
             A table of tests over windows replaces ``x`` and ``delta_x`` with:
@@ -4988,17 +5128,17 @@ class MMM(RegressionModelBuilder):
             saturation curve whatever the model. With ``paths`` unset, an
             ``x``/``delta_x`` table with a test on a channel whose spend a
             ``mu_effect`` reads still does, and emits a ``FutureWarning``; a
-            future release will refuse it, as ``paths="total"`` does now. The
-            name follows the ``paths`` argument of
+            future release will refuse it, as ``paths="total"`` and
+            ``link="log"`` do now. The name follows the ``paths`` argument of
             :class:`~pymc_marketing.mmm.incrementality.Incrementality`.
         central_tendency : {"median", "mean"}, default ``"mean"``
-            Scale of a window table's ``delta_y``. ``"mean"`` is the scale of
+            Scale of ``delta_y``. ``"mean"`` is the scale of
             an experiment, the change in the expected response; under the log
             link it multiplies the median-scale change by ``exp(sigma**2 /
             2)``, as :meth:`add_cost_per_target_calibration` does, and it
             needs the likelihood ``sigma`` to be a model variable. A wrapped
             likelihood (``Censored``) is refused under ``"mean"``. Ignored for
-            the ``x``/``delta_x`` table.
+            the ``x``/``delta_x`` table under the identity link.
 
         Raises
         ------
@@ -5006,9 +5146,14 @@ class MMM(RegressionModelBuilder):
             If the model has not been built yet.
         KeyError
             If the 'channel' column or any of the model dimensions is not present
-            in df_lift_test, or a window table lacks a required column.
+            in df_lift_test, a window table lacks a required column, or the
+            ``x``/``delta_x`` table has no ``date`` under ``link="log"``.
+        UnalignedValuesError
+            If a channel, a dimension label or, where it is used, a ``date`` of
+            the ``x``/``delta_x`` table is not in the model.
         ValueError
-            If ``paths`` is neither ``"total"`` nor ``"direct"``; if the table
+            If the model already has a variable called ``name``; if ``paths`` is
+            neither ``"total"`` nor ``"direct"``; if the table
             has both ``x`` and ``start_date``; if a window table is given with
             ``paths="direct"``; if the ``x``/``delta_x`` table is given with
             ``paths="total"`` and has a test on a channel whose spend a
@@ -5019,9 +5164,8 @@ class MMM(RegressionModelBuilder):
             ``central_tendency="mean"`` cannot be built for the model's
             likelihood.
         NotImplementedError
-            If ``link='log'`` with the ``x``/``delta_x`` table, or if a window
-            table is given and a random variable lies on a path from spend to
-            ``mu``.
+            If a window table is given and a random variable lies on a path from
+            spend to ``mu``.
 
         Examples
         --------
@@ -5074,6 +5218,14 @@ class MMM(RegressionModelBuilder):
 
             model.add_lift_test_measurements(df_lift_test)
 
+        A model with ``link="log"`` also needs the date each row refers to:
+
+        .. code-block:: python
+
+            log_link_model.add_lift_test_measurements(
+                df_lift_test.assign(date=pd.Timestamp("2025-03-02"))
+            )
+
         In a funnel model, where a ``mu_effect`` reads ``x1``'s spend, give
         each test its window and the spend it is compared with. Here a holdout
         study measured what four weeks of ``x1``'s spend in FIN earned,
@@ -5115,15 +5267,6 @@ class MMM(RegressionModelBuilder):
                 "rename the columns of the format you do not mean: 'x' for a "
                 "table of test windows, 'start_date' for a steady-state table."
             )
-        if self.link == LinkFunction.LOG and not windowed:
-            raise NotImplementedError(
-                "Lift-test calibration with the 'x'/'delta_x' table is not "
-                "supported with link='log': the saturation difference is on the "
-                "log-median scale, while delta_y is a level change. Describe the "
-                "tests by their windows ('start_date', 'end_date'), whose lift "
-                "the model computes as a level change."
-            )
-
         if "channel" not in df_lift_test.columns:
             raise KeyError(
                 "The 'channel' column is required to map the lift measurements to the model."
@@ -5134,6 +5277,20 @@ class MMM(RegressionModelBuilder):
                 raise KeyError(
                     f"The {dim} column is required to map the lift measurements to the model."
                 )
+
+        if name in self.model.named_vars:
+            raise ValueError(
+                f"The model already has a variable {name!r}. Pass another `name` to "
+                "add more lift tests."
+            )
+
+        needs_baseline = not windowed and self._link_spec.lift_needs_baseline
+        if needs_baseline and Dim.DATE not in df_lift_test.columns:
+            raise KeyError(
+                "The 'date' column is required to map the lift measurements to a "
+                f"model with link={self.link.value!r}: the same change in spend "
+                "moves the response by a different amount on each date."
+            )
 
         default_paths = paths is None
         if paths is None:
@@ -5166,7 +5323,9 @@ class MMM(RegressionModelBuilder):
                 "('delta_x' per period or 'counterfactual_spend_factor'), so the "
                 "model computes the total effect"
             )
-            if not default_paths:
+            # Earlier releases took no such table where the lift needs a baseline,
+            # so there is no fit to keep working.
+            if not default_paths or needs_baseline:
                 raise ValueError(
                     f"{reason} {advice}, or pass paths='direct' to calibrate "
                     "the direct path only."
@@ -5184,6 +5343,7 @@ class MMM(RegressionModelBuilder):
         likelihood = _resolve_likelihood(likelihood, dist)
 
         mean_ratio = None
+        rows: dict[str, XTensorVariable] = {}
         if windowed:
             df_lift_test, spend_change = self._validate_window_lift_tests(
                 df_lift_test, likelihood
@@ -5215,6 +5375,23 @@ class MMM(RegressionModelBuilder):
                 "sigma",
                 *(["date"] if "date" in df_lift_test.columns else []),
             ]
+            if needs_baseline:
+                # Tables of weekly tests put together can repeat index labels.
+                df_lift_test = df_lift_test.reset_index(drop=True).assign(
+                    date=lambda df: pd.to_datetime(df[Dim.DATE])
+                )
+                # Both refuse the call, so they come before the graph changes: a
+                # label that is not in the model, a model without a mean scale.
+                rows = {
+                    dim: as_xtensor(index, dims=(lift_test_dim_name(name),))
+                    for dim, index in exact_row_indices(
+                        df_lift_test[[Dim.DATE, *self.dims, Dim.CHANNEL]], self.model
+                    ).items()
+                }
+                if central_tendency == "mean":
+                    mean_ratio = self._link_spec.mean_ratio_tensor(
+                        self.model, self.model_config["likelihood"], self.output_var
+                    )
 
         # Validate persistence before changing the PyMC graph. Only columns
         # consumed by lift calibration belong in the saved model.
@@ -5222,7 +5399,11 @@ class MMM(RegressionModelBuilder):
         calibration = {
             "format_version": 2 if windowed else 1,
             Calibration.PATHS: paths,
-            **({Calibration.CENTRAL_TENDENCY: central_tendency} if windowed else {}),
+            **(
+                {Calibration.CENTRAL_TENDENCY: central_tendency}
+                if windowed or needs_baseline
+                else {}
+            ),
             **_calibration_frame_to_record(df_lift_test.loc[:, columns]),
             "likelihood": serialization.serialize_model_config(
                 {"likelihood": likelihood}
@@ -5274,6 +5455,23 @@ class MMM(RegressionModelBuilder):
             time_varying_var_name = (
                 "media_temporal_latent_multiplier" if self.time_varying_media else None
             )
+
+            def steady_state_lift(
+                response_before: XTensorVariable, response_after: XTensorVariable
+            ) -> XTensorVariable:
+                baseline = (
+                    self.model[Var.MU].isel(rows, missing_dims="ignore")
+                    - self.model[Var.CHANNEL_CONTRIBUTION].isel(rows)
+                    if needs_baseline
+                    else None
+                )
+                lift = self._link_spec.steady_state_lift(
+                    response_before, response_after, baseline
+                )
+                if mean_ratio is None:
+                    return lift
+                return lift * mean_ratio.isel(rows, missing_dims="ignore")
+
             add_lift_measurements_to_likelihood_from_saturation(
                 df_lift_test=df_lift_test_scaled,
                 saturation=self.saturation,
@@ -5281,6 +5479,7 @@ class MMM(RegressionModelBuilder):
                 model=self.model,
                 likelihood=likelihood,
                 name=name,
+                lift_function=steady_state_lift,
             )
 
         with self.model:
@@ -6314,23 +6513,22 @@ class MMM(RegressionModelBuilder):
 
         :meth:`fit` reuses a built model. The cost-per-target spend of that
         model covers the dates and dimension labels it was built with, and a
-        lift test over a window refers to its dates. The fit data is what
-        :meth:`build_from_idata` rebuilds the model from on load, where neither
-        could be replayed for other labels, so such data is refused before
-        sampling.
+        lift test over a window, or under time-varying media or the log link,
+        refers to its dates. The fit data is what :meth:`build_from_idata`
+        rebuilds the model from on load, where neither could be replayed for
+        other labels, so such data is refused before sampling.
 
         Raises
         ------
         ValueError
-            If the model carries cost-per-target calibration or lift tests
-            over windows and the fit data has dates or dimension labels other
-            than the model's.
+            If the model carries cost-per-target calibration, or lift tests
+            over windows or under time-varying media or the log link, and the
+            fit data has dates or dimension labels other than the model's.
         """
         super()._prepare_fit(data)
         fit_data = self.create_fit_data_group()
-        tied_to_labels = self._cost_per_target_calibrations or any(
-            Calibration.START_DATE in record["dtypes"]
-            for record in self._lift_test_calibrations
+        tied_to_labels = (
+            self._cost_per_target_calibrations or self._lift_tests_on_fitted_dates()
         )
         if not tied_to_labels or fit_data is None:
             return
@@ -6338,9 +6536,10 @@ class MMM(RegressionModelBuilder):
             fit_labels = pd.Index(fit_data[coord].values)
             if _label_indexer(fit_labels, pd.Index(self.model.coords[dim])) is None:
                 raise ValueError(
-                    f"X has {dim!r} labels other than those the model was built "
-                    "with. fit reuses the built model, whose cost-per-target "
-                    "spend and lift-test windows cover its labels only, so a "
+                    f"X has {dim!r} labels other than those the model holds, from "
+                    "`build_model` or a prediction with `clone_model=False`. fit "
+                    "reuses the built model, whose cost-per-target spend and "
+                    "lift-test dates cover the labels it was built with only, so a "
                     "model saved from this fit could not be loaded. Call "
                     "`build_model(X, y)`, re-add the calibration for X, then fit."
                 )
