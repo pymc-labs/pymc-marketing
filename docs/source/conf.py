@@ -171,13 +171,6 @@ mathjax3_config = {
 
 # numpydoc and autodoc typehints config
 numpydoc_show_class_members = False
-
-# Generated API pages document each module's declared public API:
-# modules with ``__all__`` include their re-exported members, e.g.
-# ``pymc_marketing.terms`` re-exports ``Bart``/``Data``/``Equation``/
-# ``Observed`` from private submodules. Sphinx ignores ``__all__``
-# when scanning module members by default.
-autosummary_ignore_module_all = False
 numpydoc_xref_param_type = True
 # fmt: off
 numpydoc_xref_ignore = {
