@@ -17,7 +17,7 @@
 import contextlib
 import warnings
 from collections import Counter, OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple, cast, overload
 
 import arviz as az
@@ -43,6 +43,8 @@ from pytensor.graph.rewriting import rewrite_graph
 from pytensor.graph.traversal import ancestors, toposort
 from pytensor.tensor.random.op import RNGConsumerOp
 from pytensor.xtensor import xtensor_constant
+from pytensor.xtensor.basic import XTensorFromTensor
+from pytensor.xtensor.indexing import Index
 from pytensor.xtensor.type import XTensorVariable, as_xtensor
 from pytensor.xtensor.vectorization import vectorize_graph
 
@@ -841,6 +843,82 @@ def blocked_between(
         if not downstream.isdisjoint(node.inputs):
             downstream.update(node.outputs)
     return [var for var in held if var in upstream and var in downstream]
+
+
+def _constant_integers(index: Variable) -> np.ndarray | None:
+    """Return the value of an indexer that is a constant of integers, else ``None``."""
+    if index.owner is not None and isinstance(index.owner.op, XTensorFromTensor):
+        (index,) = index.owner.inputs
+    if isinstance(index, Constant):
+        values = np.asarray(index.data)
+        if values.dtype.kind in "iu":
+            return values
+    return None
+
+
+def _positions_read(
+    outputs: Sequence[Variable],
+    source: Variable,
+    views: Collection[Variable],
+    dim: str,
+    length: int,
+) -> frozenset[int]:
+    """Return the positions on ``dim`` of ``source`` that ``outputs`` can depend on.
+
+    The answer is exact for a read that selects positions by integer from
+    ``source`` or from one of ``views``, as ``view.isel({dim: [0, 2]})`` does:
+    such a read reaches those positions only.  Any other read, a reduction over
+    ``dim``, a slice or a selection made after a transformation, counts as
+    every position, which errs on the side of more.
+
+    Parameters
+    ----------
+    outputs : sequence of Variable
+        The variables whose dependence is asked for.
+    source : Variable
+        The xtensor variable that is read, with ``dim`` among its dims.
+    views : collection of Variable
+        Variables computed from ``source`` position by position along ``dim``,
+        so that position ``i`` of a view depends on position ``i`` of
+        ``source`` only.
+    dim : str
+        The dim the positions are on.
+    length : int
+        The length of ``dim``.
+
+    Returns
+    -------
+    frozenset of int
+        The positions, none when ``outputs`` do not depend on ``source``.
+    """
+    selected: dict[Variable, np.ndarray] = {}
+    indexers: list[Variable] = []
+    for var in ancestors(outputs):
+        node = var.owner
+        if node is None or not isinstance(node.op, Index):
+            continue
+        indexed, *node_indexers = node.inputs
+        if indexed is not source and not any(indexed is view for view in views):
+            continue
+        axis = cast(XTensorVariable, indexed).type.dims.index(dim)
+        positions = (
+            _constant_integers(node_indexers[axis])
+            if axis < len(node_indexers)
+            else None
+        )
+        if positions is not None:
+            selected[var] = positions
+            indexers.extend(node_indexers)
+    # The walk stops at a selection, so what its indexers depend on is walked
+    # as well: a date picked from every position reads every position.
+    reached = ancestors([*outputs, *indexers], blockers=set(selected))
+    if any(var is source for var in reached):
+        return frozenset(range(length))
+    return frozenset(
+        int(position) % length
+        for positions in selected.values()
+        for position in positions.ravel()
+    )
 
 
 def reorder_to_model_coords(
