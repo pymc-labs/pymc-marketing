@@ -14,6 +14,7 @@
 """Multinomial Logit for Product Preference Analysis."""
 
 import json
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Self
@@ -242,6 +243,49 @@ class MNLogit(ChoiceDataMixin, ModelBuilder):
         }
 
         return result
+
+    @classmethod
+    def load_from_idata(cls, idata: xr.DataTree, check: bool = True) -> "MNLogit":
+        """Create the model from a DataTree, migrating the legacy ``betas_fixed`` key.
+
+        Releases before 1.3.0 saved the ``betas_fixed_`` prior under the key
+        ``betas_fixed``, and the saved model ``id`` hashes that key. Such a file
+        loads with the prior under ``betas_fixed_``, and its ``id`` is computed
+        again from the migrated configuration.
+
+        Parameters
+        ----------
+        idata : xr.DataTree
+            The DataTree to load the model from. The attrs of a legacy file are
+            updated in place.
+        check : bool, optional
+            Whether to check that the model id matches the id in the DataTree.
+            Defaults to True.
+
+        Returns
+        -------
+        MNLogit
+            The loaded model.
+
+        Warns
+        -----
+        DeprecationWarning
+            If the saved ``model_config`` uses the legacy key ``betas_fixed``.
+        """
+        model_config = json.loads(idata.attrs[Attr.MODEL_CONFIG])
+        if "betas_fixed" in model_config and "betas_fixed_" not in model_config:
+            warnings.warn(
+                "The saved model_config uses the legacy key 'betas_fixed'. "
+                "It is loaded as 'betas_fixed_'. "
+                "Save the model again to update the file.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            model_config["betas_fixed_"] = model_config.pop("betas_fixed")
+            idata.attrs[Attr.MODEL_CONFIG] = json.dumps(model_config)
+            # The saved id hashes the legacy key, so compute it again.
+            idata.attrs[Attr.ID] = cls(**cls.idata_to_init_kwargs(idata)).id
+        return super().load_from_idata(idata, check=check)  # type: ignore[return-value]
 
     def parse_formula(
         self, df: pd.DataFrame, formula: str, depvar: str
