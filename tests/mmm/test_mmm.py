@@ -5872,6 +5872,7 @@ def _mmm_for_calibration(
     model_config: dict | None = None,
     link: str = "log",
     mu_effects: tuple[MuEffect, ...] = (),
+    **mmm_kwargs,
 ) -> tuple[MMM, pd.DataFrame, pd.Series]:
     rng = np.random.default_rng(3128)
     n = 12
@@ -5899,6 +5900,7 @@ def _mmm_for_calibration(
         saturation=LogisticSaturation(),
         link=link,
         model_config=model_config,
+        **mmm_kwargs,
     )
     for effect in mu_effects:
         mmm.add_mu_effect(effect)
@@ -5917,22 +5919,270 @@ def _roas_rows() -> pd.DataFrame:
     )
 
 
-def test_log_link_rejects_lift_test_before_graph_changes() -> None:
-    mmm, _, _ = _mmm_for_calibration()
-    calibration = pd.DataFrame(
+def _steady_state_rows(**columns) -> pd.DataFrame:
+    """Lift tests at dates past the ``l_max=2`` warm-up of ``_mmm_for_calibration``."""
+    dates = pd.date_range("2025-01-05", periods=12, freq="W")
+    return pd.DataFrame(
         {
-            "channel": ["C1"],
-            "geo": ["a"],
-            "x": [1.0],
-            "delta_x": [1.0],
-            "delta_y": [1.0],
-            "sigma": [0.5],
+            "channel": ["C1", "C2", "C1", "C2"],
+            "geo": ["a", "b", "b", "a"],
+            "date": dates[[3, 5, 6, 11]],
+            "x": [100.0, 40.0, 80.0, 50.0],
+            "delta_x": [50.0, 20.0, -30.0, 10.0],
+            "delta_y": [30.0, 10.0, -15.0, 5.0],
+            "sigma": [10.0, 5.0, 8.0, 5.0],
+            **columns,
         }
     )
+
+
+def _lognormal(sigma_dims=("geo",)) -> Prior:
+    return Prior(
+        "LogNormal",
+        sigma=Prior("HalfNormal", sigma=0.5, dims=sigma_dims),
+        dims=("date", "geo"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("central_tendency", "sigma_dims", "mmm_kwargs"),
+    [
+        pytest.param("median", ("geo",), {}, id="median"),
+        pytest.param("mean", ("geo",), {}, id="mean"),
+        pytest.param("mean", ("date", "geo"), {}, id="mean-date-varying-sigma"),
+        pytest.param(
+            "mean", ("geo",), {"time_varying_media": True}, id="time-varying-media"
+        ),
+        pytest.param(
+            "mean",
+            ("geo",),
+            {"scaling": {"target": {"method": "max", "dims": ()}}},
+            id="target-scale-per-geo",
+        ),
+    ],
+)
+def test_log_link_lift_matches_spend_counterfactual(
+    central_tendency, sigma_dims, mmm_kwargs
+) -> None:
+    """The lift is the change in the response when the spend is held at x + delta_x, not x."""
+    mmm, _, _ = _mmm_for_calibration(
+        model_config={"likelihood": _lognormal(sigma_dims)}, **mmm_kwargs
+    )
+    rows = _steady_state_rows()
+    mmm.add_lift_test_measurements(rows, central_tendency=central_tendency)
+    # Different on every date and cell, so that a value read at another one shows.
+    rng = np.random.default_rng(5)
+    point = {
+        name: np.asarray(value) + rng.uniform(0.05, 0.4, np.shape(value))
+        for name, value in mmm.model.initial_point().items()
+    }
+    lift, lift_original = _compile(
+        mmm,
+        "lift_measurements_model_estimated_lift",
+        "lift_measurements_model_estimated_lift_original_scale",
+    )(point)
+
+    spend = _channel_spend(mmm)
+    response = _response_under(mmm, point)
+    ratio = _mean_scale_ratio(mmm, point, central_tendency)
+    expected = []
+    for row in rows.itertuples():
+        before, after = spend.copy(), spend.copy()
+        cell = {"channel": row.channel, "geo": row.geo}
+        before.loc[cell] = row.x
+        after.loc[cell] = row.x + row.delta_x
+        change = (response(after) - response(before)) * ratio
+        expected.append(float(change.sel(date=row.date, geo=row.geo)))
+
+    np.testing.assert_allclose(lift, expected, rtol=1e-8)
+    scale = mmm.scalers._target
+    np.testing.assert_allclose(
+        lift_original,
+        [
+            value * float(scale.sel(geo=geo) if "geo" in scale.dims else scale)
+            for value, geo in zip(expected, rows["geo"], strict=True)
+        ],
+        rtol=1e-8,
+    )
+
+
+@pytest.mark.parametrize(
+    ("likelihood", "change", "kwargs", "error", "match"),
+    [
+        pytest.param(
+            _lognormal(),
+            lambda rows: rows.drop(columns="date"),
+            {},
+            KeyError,
+            "'date' column is required",
+            id="no-date",
+        ),
+        pytest.param(
+            _lognormal(),
+            lambda rows: rows.assign(date=rows["date"] + pd.Timedelta(weeks=52)),
+            {},
+            UnalignedValuesError,
+            r"columns: \['date'\]",
+            id="date-outside-the-model",
+        ),
+        pytest.param(
+            Censored(_lognormal(), lower=1e-6),
+            lambda rows: rows,
+            {},
+            ValueError,
+            "wrapped likelihood",
+            id="wrapped-likelihood",
+        ),
+        pytest.param(
+            Prior("LogNormal", sigma=0.2, dims=("date", "geo")),
+            lambda rows: rows,
+            {},
+            ValueError,
+            "Give sigma a prior",
+            id="fixed-sigma",
+        ),
+        pytest.param(
+            _lognormal(),
+            lambda rows: rows,
+            {"central_tendency": "mode"},
+            ValueError,
+            "central_tendency must be",
+            id="unknown-central-tendency",
+        ),
+    ],
+)
+def test_log_link_lift_refusals_leave_the_graph_unchanged(
+    likelihood, change, kwargs, error, match
+) -> None:
+    mmm, _, _ = _mmm_for_calibration(model_config={"likelihood": likelihood})
     initial_vars = set(mmm.model.named_vars)
-    with pytest.raises(NotImplementedError, match="link='log'"):
-        mmm.add_lift_test_measurements(calibration)
+    initial_coords = set(mmm.model.coords)
+
+    with pytest.raises(error, match=match):
+        mmm.add_lift_test_measurements(change(_steady_state_rows()), **kwargs)
+
     assert set(mmm.model.named_vars) == initial_vars
+    assert set(mmm.model.coords) == initial_coords
+    assert mmm._lift_test_calibrations == []
+
+
+@pytest.mark.parametrize(
+    "likelihood",
+    [
+        Censored(_lognormal(), lower=1e-6),
+        Prior("LogNormal", sigma=0.2, dims=("date", "geo")),
+    ],
+    ids=["wrapped-likelihood", "fixed-sigma"],
+)
+def test_log_link_median_lift_needs_no_mean_scale(likelihood) -> None:
+    mmm, _, _ = _mmm_for_calibration(model_config={"likelihood": likelihood})
+    mmm.add_lift_test_measurements(_steady_state_rows(), central_tendency="median")
+    assert "lift_measurements" in mmm.model.named_vars
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda rows: rows.assign(date=rows["date"].dt.strftime("%Y-%m-%d")),
+        lambda rows: rows.assign(date=rows["date"].dt.date),
+        lambda rows: rows.set_axis([0, 0, 1, 1]),
+    ],
+    ids=["string", "datetime.date", "repeated-index"],
+)
+def test_log_link_lift_accepts_dates_from_a_file(change) -> None:
+    rows = _steady_state_rows()
+    mmm, _, _ = _mmm_for_calibration()
+    mmm.add_lift_test_measurements(rows, name="expected")
+    mmm.add_lift_test_measurements(change(rows), name="given")
+    expected, given = _compile(
+        mmm, "expected_model_estimated_lift", "given_model_estimated_lift"
+    )(_shifted_point(mmm))
+    np.testing.assert_array_equal(given, expected)
+    first, second = mmm._lift_test_calibrations
+    assert first["data"] == second["data"]
+
+
+def test_lift_test_name_in_use_leaves_the_graph_unchanged() -> None:
+    mmm, _, _ = _mmm_for_calibration()
+    mmm.add_lift_test_measurements(_steady_state_rows())
+    initial = [v.name for v in mmm.model.deterministics]
+    with pytest.raises(ValueError, match="already has a variable 'lift_measurements'"):
+        mmm.add_lift_test_measurements(_steady_state_rows())
+    assert [v.name for v in mmm.model.deterministics] == initial
+    assert len(mmm._lift_test_calibrations) == 1
+
+
+def test_log_link_lift_accepts_gamma_likelihood() -> None:
+    """The lift depends on the Normal intercept, and is positive all the same."""
+    mmm, _, _ = _mmm_for_calibration()
+    mmm.add_lift_test_measurements(
+        _steady_state_rows(
+            delta_x=[50.0, 20.0, 30.0, 10.0], delta_y=[30.0, 10.0, 15.0, 5.0]
+        ),
+        likelihood=Prior("Gamma"),
+    )
+    assert np.isfinite(mmm.model.compile_logp()(mmm.model.initial_point()))
+
+
+@pytest.mark.parametrize("central_tendency", ["mean", "median"])
+def test_identity_lift_ignores_central_tendency(central_tendency) -> None:
+    """Also where the mean scale has no factor, under a wrapped likelihood."""
+    likelihood = Censored(
+        Prior("Normal", sigma=Prior("HalfNormal", sigma=2), dims=("date", "geo")),
+        lower=0,
+    )
+    mmm, _, _ = _mmm_for_calibration(
+        link="identity", model_config={"likelihood": likelihood}
+    )
+    rows = _steady_state_rows().drop(columns="date")
+    mmm.add_lift_test_measurements(rows, central_tendency=central_tendency)
+
+    point = _shifted_point(mmm)
+    lift, lam, beta = _compile(
+        mmm,
+        "lift_measurements_model_estimated_lift",
+        "saturation_lam",
+        "saturation_beta",
+    )(point)
+    cell = {dim: xr.DataArray(rows[dim], dims="row") for dim in ("channel", "geo")}
+
+    def of_each_row(values: xr.DataArray) -> np.ndarray:
+        return values.sel({d: c for d, c in cell.items() if d in values.dims}).values
+
+    lam, beta = (
+        of_each_row(_labelled(mmm, value, mmm.model.named_vars_to_dims[name]))
+        for name, value in (("saturation_lam", lam), ("saturation_beta", beta))
+    )
+    scale = of_each_row(mmm.scalers._channel)
+
+    def curve(x):
+        return beta * np.tanh(lam * x / scale / 2)
+
+    np.testing.assert_allclose(
+        lift, curve(rows["x"] + rows["delta_x"]) - curve(rows["x"]), rtol=1e-10
+    )
+    assert "central_tendency" not in mmm._lift_test_calibrations[0]
+
+
+def test_log_link_lift_round_trips(mock_pymc_sample, tmp_path) -> None:
+    mmm, X, y = _mmm_for_calibration()
+    mmm.add_lift_test_measurements(_steady_state_rows(), central_tendency="median")
+    mmm.fit(X, y)
+    path = str(tmp_path / "log_lift.nc")
+    mmm.save(path)
+
+    loaded = MMM.load(path)
+
+    assert loaded._lift_test_calibrations == mmm._lift_test_calibrations
+    assert loaded._lift_test_calibrations[0]["central_tendency"] == "median"
+    point = _shifted_point(mmm)
+    name = "lift_measurements_model_estimated_lift"
+    np.testing.assert_allclose(
+        _compile(loaded, name)(point)[0], _compile(mmm, name)(point)[0]
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*calibration.*")
+        loaded.save(str(tmp_path / "again.nc"))
 
 
 @pytest.mark.parametrize(
@@ -12204,6 +12454,26 @@ def test_total_effect_refuses_random_spend_path(funnel_mmm_data, method):
     )
 
 
+def test_log_link_steady_state_table_on_mediated_channel(funnel_mmm_data):
+    """No earlier release fitted it, so it is refused where the identity link warns."""
+    mmm = _funnel_calibration_mmm(funnel_mmm_data, [_funnel_effect()], link="log")
+    rows = pd.DataFrame(
+        {
+            "channel": _FUNNEL_CHANNELS[:1],
+            **{dim: list(mmm.model.coords[dim])[:1] for dim in mmm.dims},
+            "date": pd.DatetimeIndex(mmm.model.coords["date"])[[5]],
+            "x": [1.0],
+            "delta_x": [0.5],
+            "delta_y": [0.2],
+            "sigma": [0.1],
+        }
+    )
+    with pytest.raises(ValueError, match="or pass paths='direct'"):
+        mmm.add_lift_test_measurements(rows)
+    mmm.add_lift_test_measurements(rows, paths="direct")
+    assert "lift_measurements" in mmm.model.named_vars
+
+
 def test_total_effect_calibrations_round_trip(mock_pymc_sample, tmp_path):
     mmm, X, y = _mediated_mmm()
     mmm.add_lift_test_measurements(
@@ -12293,7 +12563,8 @@ def _mmm_with_lift_on_fitted_dates(
     """Fit an MMM whose lift test reads the graph at positions of the fitted dates.
 
     ``one_date`` and ``three_dates`` are steady-state tables under time-varying
-    media; ``window`` is a table of tests over windows.
+    media, ``log_link`` one under the log link; ``window`` is a table of tests
+    over windows.
     """
     if table == "window":
         mmm, X, y = _mediated_mmm()
@@ -12306,7 +12577,8 @@ def _mmm_with_lift_on_fitted_dates(
             target_column="y",
             adstock=GeometricAdstock(l_max=3),
             saturation=LogisticSaturation(),
-            time_varying_media=True,
+            time_varying_media=table != "log_link",
+            link="log" if table == "log_link" else "identity",
         )
         mmm.build_model(X, y)
         # One date is a slice of the date axis; three unevenly spaced ones are not.
@@ -12334,7 +12606,7 @@ def _later_dates(X: pd.DataFrame, n: int = 4) -> pd.DataFrame:
     return X.iloc[:n].assign(date=X["date"].iloc[:n] + pd.Timedelta(weeks=len(X)))
 
 
-@pytest.mark.parametrize("table", ["three_dates", "window"])
+@pytest.mark.parametrize("table", ["three_dates", "log_link", "window"])
 def test_fit_refuses_new_dates_with_lift_on_fitted_dates(table, mock_pymc_sample):
     """A model saved from this fit could not replay the tests on load."""
     mmm, X, _ = _mmm_with_lift_on_fitted_dates(table)
@@ -12350,6 +12622,7 @@ def test_fit_refuses_new_dates_with_lift_on_fitted_dates(table, mock_pymc_sample
         ("one_date", False),
         ("three_dates", False),
         ("three_dates", True),
+        ("log_link", False),
         ("window", False),
     ],
 )
@@ -12380,7 +12653,7 @@ def test_posterior_predictive_on_other_dates_keeps_fitted_lift(
         )
 
 
-@pytest.mark.parametrize("table", ["three_dates", "window"])
+@pytest.mark.parametrize("table", ["three_dates", "log_link", "window"])
 def test_posterior_predictive_on_other_spend_keeps_fitted_lift(table, mock_pymc_sample):
     """The lift describes the fitted data, also when only the spend of ``X`` differs."""
     mmm, X, lift = _mmm_with_lift_on_fitted_dates(table)
@@ -12396,7 +12669,7 @@ def test_posterior_predictive_on_other_spend_keeps_fitted_lift(table, mock_pymc_
         )
 
 
-@pytest.mark.parametrize("table", ["three_dates", "window"])
+@pytest.mark.parametrize("table", ["three_dates", "log_link", "window"])
 def test_posterior_predictive_of_a_loaded_model_keeps_fitted_lift(
     table, mock_pymc_sample, tmp_path
 ):
@@ -12428,7 +12701,7 @@ def test_posterior_predictive_on_other_dates_keeps_user_freeze_vars(mock_pymc_sa
     assert spy.call_args.kwargs["freeze_vars"] == ["intercept_contribution", lift]
 
 
-@pytest.mark.parametrize("table", ["one_date", "window"])
+@pytest.mark.parametrize("table", ["one_date", "log_link", "window"])
 def test_posterior_predictive_on_other_dates_with_lift_added_after_fit(
     table, mock_pymc_sample
 ):
