@@ -507,6 +507,12 @@ class GeometricAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
         Either ``"alpha"`` or ``"halflife"``. When left unset it is inferred
         from the priors, defaulting to ``"alpha"``. Passing a prior for the
         parameter of the other parametrisation raises a ``ValueError``.
+    fused : bool, optional
+        If ``True``, evaluate via the Numba-lowered
+        :class:`~pymc_marketing.mmm.fused_ops.FusedGeometricAdstockOp`. Helps
+        most with multi-geo models under Numba. Numba and C backends only (not
+        JAX samplers); second-order derivatives with respect to ``alpha`` are
+        not implemented. By default ``False``.
 
     Examples
     --------
@@ -539,6 +545,42 @@ class GeometricAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
 
     """
 
+    def __init__(
+        self,
+        l_max: int,
+        normalize: bool = True,
+        mode: ConvMode = ConvMode.After,
+        priors: dict[str, SupportedPrior] | None = None,
+        prefix: str | None = None,
+        parametrization: Literal["alpha", "halflife"] | None = None,
+        fused: bool = False,
+    ) -> None:
+        if not isinstance(fused, bool):
+            raise TypeError(f"fused must be a bool, got {type(fused).__name__}")
+        self.fused = fused
+        super().__init__(
+            l_max=l_max,
+            normalize=normalize,
+            mode=mode,
+            priors=priors,
+            prefix=prefix,
+            parametrization=parametrization,
+        )
+
+    def __repr__(self) -> str:
+        """Representation of the geometric adstock transformation."""
+        base = super().__repr__()
+        if self.fused:
+            return f"{base[:-1]}, fused=True)"
+        return base
+
+    def to_dict(self) -> dict:
+        """Convert the geometric adstock transformation to a dictionary."""
+        data = super().to_dict()
+        if self.fused:
+            data["fused"] = True
+        return data
+
     @staticmethod
     def _alpha_from_halflife(halflife):
         """Map a half-life onto the retention rate of the decay."""
@@ -553,6 +595,7 @@ class GeometricAdstock(_AlphaHalfLifeParametrization, AdstockTransformation):
             normalize=self.normalize,
             mode=self.mode,
             dim=dim,
+            fused=self.fused,
         )
 
     default_priors = {"alpha": Prior("Beta", alpha=1, beta=3)}
