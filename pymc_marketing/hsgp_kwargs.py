@@ -14,7 +14,7 @@
 """Class to store and validate keyword argument for the Hilbert Space Gaussian Process (HSGP) components."""
 
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -67,6 +67,12 @@ class HSGPKwargs(BaseModel):
     cov_func : CovFunc, optional
         Covariance function enum. Supported values: ``ExpQuad``, ``Matern52``, ``Matern32``.
         By default it is None (resolved to ``Matern52`` at model-build time).
+    mode : {"multiplicative", "additive"}, optional
+        How the latent HSGP process is constructed and combined with the baseline
+        parameter. ``"multiplicative"`` (default) uses :class:`SoftPlusHSGP` as a
+        positive, mean-1 multiplier. ``"additive"`` uses a linear :class:`HSGP`
+        with ``demeaned_basis=True`` added to the baseline (supported for
+        ``time_varying_intercept``).
     """  # noqa E501
 
     m: int = 200
@@ -75,6 +81,7 @@ class HSGPKwargs(BaseModel):
     ls_mu: float = Field(5.0, gt=0)
     ls_sigma: float = Field(5.0, gt=0)
     cov_func: CovFunc | None = None
+    mode: Literal["multiplicative", "additive"] = "multiplicative"
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a dict. ``__type__`` is injected by the registry wrapper."""
