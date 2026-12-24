@@ -273,3 +273,45 @@ def test_nest_probs_match_closed_form(nstL, sample_df, lam):
         expected[:, idx] = p_nest[:, [k]] * within / within.sum(axis=1, keepdims=True)
 
     np.testing.assert_allclose(p, expected, rtol=1e-6)
+
+
+class _SampleCalled(Exception):
+    """Raised by the patched ``pm.sample`` once it has recorded its arguments."""
+
+
+def test_sample_keeps_user_nuts_sampler(
+    monkeypatch,
+    fake_numpyro,
+    sample_df,
+    utility_eqs,
+    nesting_structure_1,
+):
+    """``sample()`` passes the ``nuts_sampler`` from ``sampler_config`` to ``pm.sample``.
+
+    It also keeps the ``log_likelihood`` group that ``sample()`` asks for on ``main``.
+    """
+    fake_numpyro(True)
+    sampled_with = {}
+
+    def fake_sample(**kwargs):
+        sampled_with.update(kwargs)
+        raise _SampleCalled
+
+    monkeypatch.setattr(
+        NestedLogit, "sample_prior_predictive", lambda self, **kwargs: None
+    )
+    monkeypatch.setattr(pm, "sample", fake_sample)
+    model = NestedLogit(
+        choice_df=sample_df,
+        utility_equations=utility_eqs,
+        depvar="choice",
+        covariates=["X1", "X2"],
+        nesting_structure=nesting_structure_1,
+        sampler_config={"nuts_sampler": "blackjax"},
+    )
+
+    with pytest.raises(_SampleCalled):
+        model.sample()
+
+    assert sampled_with["nuts_sampler"] == "blackjax"
+    assert sampled_with["idata_kwargs"] == {"log_likelihood": True}
