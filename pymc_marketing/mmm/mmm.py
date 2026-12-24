@@ -226,6 +226,7 @@ from pymc_marketing.mmm.components.saturation import SaturationTransformation
 from pymc_marketing.mmm.constraints import Constraint
 from pymc_marketing.mmm.data_conversion import (
     _to_mmm_target,
+    _validate_unique_rows,
     has_embedded_target,
     to_mmm_dataset,
 )
@@ -5665,6 +5666,7 @@ class MMM(RegressionModelBuilder):
         ------
         ValueError
             - If ``self.date_column`` is missing in ``X``.
+            - If two rows of a DataFrame ``X`` share the date and every dim.
             - If ``y`` is ``None`` and ``X`` does not carry the target.
             - If ``y`` is a ``np.ndarray`` and its length does not match ``X``.
             - If ``y`` has ``date`` labels and dims other than ``date`` and the
@@ -5729,6 +5731,12 @@ class MMM(RegressionModelBuilder):
 
         if self.date_column not in X_df.columns:
             raise ValueError(f"'{self.date_column}' not in X columns")
+        # fit on a model built earlier skips to_mmm_dataset, which checks this.
+        _validate_unique_rows(
+            X_df.assign(**{self.date_column: pd.to_datetime(X_df[self.date_column])}),
+            self.date_column,
+            self.dims,
+        )
 
         # --- Coerce y to Series ---
         if y is None:
@@ -5834,7 +5842,8 @@ class MMM(RegressionModelBuilder):
         ------
         ValueError
             If the labels of a custom dimension in ``fit_data`` differ from those
-            of the posterior.
+            of the posterior, or if ``fit_data`` repeats a date, as files saved
+            from repeated rows by older versions can (#1753).
 
         Notes
         -----
@@ -5888,6 +5897,15 @@ class MMM(RegressionModelBuilder):
         fit_data = fit_data.assign_coords(
             {Dim.DATE: pd.to_datetime(fit_data.indexes[Dim.DATE])}
         )
+        if not fit_data.indexes[Dim.DATE].is_unique:
+            # fit used to keep the first row per date and dims but store every
+            # row in fit_data (#1753). Which row it kept cannot be told apart.
+            raise ValueError(
+                "fit_data repeats dates. The file was saved by a version that "
+                "dropped repeated rows at fit time, and the fitted rows cannot be "
+                "recovered from it. Refit the model on data with one row per date "
+                "and dims."
+            )
         controls = list(self.control_columns or [])
         data = {
             DatasetVar.CHANNEL: fit_data[self.channel_columns].to_dataarray(

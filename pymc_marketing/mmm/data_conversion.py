@@ -159,11 +159,15 @@ def to_mmm_dataset(
         labelled ``control`` coordinate when *control_columns* is set; if *y*
         is passed and *X* already has a ``target`` / ``_target`` data variable;
         or if *y* has no ``date`` coordinate for a panel ``xr.Dataset`` or
-        ``xr.DataArray`` *X*.
+        ``xr.DataArray`` *X*. Also if two rows of a ``pd.DataFrame`` *X* share
+        the date and every column of *dims*, for example a ``brand`` column
+        missing from *dims*, or if an ``xr.Dataset`` or ``xr.DataArray`` *X*
+        repeats a label of ``date`` or of a dim in *dims*.
     """
     # 1. Coerce date column to datetime for DataFrame inputs.
     if isinstance(X, pd.DataFrame) and date_column in X.columns:
         X = X.assign(**{date_column: pd.to_datetime(X[date_column])})
+        _validate_unique_rows(X, date_column, dims)
 
     # 2. Normalise X.
     ds = _to_mmm_xarray(
@@ -174,6 +178,8 @@ def to_mmm_dataset(
         control_columns=control_columns,
         extra_vars=extra_vars,
     )
+    if not isinstance(X, pd.DataFrame):
+        _validate_unique_labels(ds, dims)
 
     # 3. Normalise y and merge into the dataset.
     if y is not None:
@@ -211,6 +217,44 @@ def to_mmm_dataset(
             ds[DatasetVar.TARGET] = y_da
 
     return _to_canonical_layout(ds, dims)
+
+
+def _validate_unique_rows(
+    X: pd.DataFrame, date_column: str, dims: tuple[str, ...]
+) -> None:
+    # Rows that share a date and dims would otherwise be dropped silently,
+    # e.g. a brand column the model does not list in dims (#1753).
+    keys = [date_column, *(dim for dim in dims if dim in X.columns)]
+    repeated = X.duplicated(subset=keys)
+    if repeated.any():
+        count = int(repeated.sum())
+        examples = X.loc[repeated, keys].drop_duplicates().head(3).astype(str)
+        missing = [dim for dim in dims if dim not in X.columns]
+        hint = (
+            "add the column that tells these rows apart to dims, drop exact "
+            "copies with drop_duplicates(), or combine the rows first"
+        )
+        if missing:
+            hint = f"dims {missing} have no column in the data. Otherwise, {hint}"
+        raise ValueError(
+            f"{count} {'row repeats' if count == 1 else 'rows repeat'} a "
+            f"{tuple(keys)!r} combination of an earlier row, e.g. "
+            f"{examples.to_dict('records')}. Each combination must appear "
+            f"once: {hint}."
+        )
+
+
+def _validate_unique_labels(ds: xr.Dataset, dims: tuple[str, ...]) -> None:
+    # A repeated label would make the model treat one date (or dim label) as
+    # two, e.g. fit_data saved from rows the old code deduplicated (#1753).
+    for dim in (Dim.DATE, *dims):
+        if dim in ds.indexes and not ds.indexes[dim].is_unique:
+            index = ds.indexes[dim]
+            repeated = index[index.duplicated()].unique()[:3].astype(str).tolist()
+            raise ValueError(
+                f"The {dim!r} coordinate repeats labels, e.g. {repeated}. "
+                "Each label must appear once."
+            )
 
 
 def _dataset_has_target(ds: xr.Dataset) -> bool:
@@ -360,12 +404,6 @@ def _reshape_flat_target(
     Uses pandas MultiIndex + sort_index to ensure correct alignment with
     xarray's sorted coordinate order.  The date column is normalised to
     the canonical name ``"date"`` to match ``_to_mmm_xarray``.
-
-    When *X* contains extra columns that are not included in *dims*
-    (e.g. a ``market`` column when only ``date`` is used), duplicate
-    dates may appear.  We deduplicate by keeping the first occurrence so
-    the resulting date coordinate aligns with the channel dataset, which
-    also deduplicates during the melt step.
     """
     dim_cols = [d for d in dims if d in X.columns]
     idx_cols = [date_column, *dim_cols]
@@ -374,7 +412,6 @@ def _reshape_flat_target(
     )
     y_df = y_df.rename(columns={date_column: Dim.DATE})
     index_cols = [Dim.DATE, *dim_cols]
-    y_df = y_df.drop_duplicates(subset=index_cols, keep="first")
     return y_df.set_index(index_cols).sort_index().to_xarray()[DatasetVar.TARGET]
 
 
@@ -538,9 +575,8 @@ def _pandas_columns_to_dataarrays(
     index_cols = [Dim.DATE, *dim_cols]
     result: dict[str, xr.DataArray] = {}
     for name in column_names:
-        pivot = data[[date_column, *dim_cols, name]].drop_duplicates(
-            subset=[date_column, *dim_cols], keep="first"
+        pivot = data[[date_column, *dim_cols, name]].rename(
+            columns={date_column: Dim.DATE}
         )
-        pivot = pivot.rename(columns={date_column: Dim.DATE})
         result[name] = pivot.set_index(index_cols).sort_index()[name].to_xarray()
     return result
