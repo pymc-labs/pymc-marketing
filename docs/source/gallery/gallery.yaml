@@ -150,6 +150,8 @@ sections:
         notebook: clv/mbg_nbd
       - title: Pareto/NBD Model
         notebook: clv/pareto_nbd
+      - title: Pareto/GGG Model
+        notebook: clv/pareto_ggg
       - title: Gamma-Gamma Model
         notebook: clv/gamma_gamma
       - title: Shifted BG Model for Cohorts
