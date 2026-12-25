@@ -42,6 +42,7 @@ class Dependencies:
         self, roots: tuple[Equation, ...], bindings: Mapping[int, Binding]
     ) -> None:
         self._terms = _inspection.terms(roots, bindings)
+        self.artifacts: dict[str, ModelTerm] = {}
         self._data: dict[str, Data] = {}
         for node in walk(roots):
             if isinstance(node, Data):
@@ -54,8 +55,11 @@ class Dependencies:
         return declared if declared is not None else self._data.get(ref.name)
 
     def _edges(self, node: Any) -> tuple[Any, ...]:
-        if isinstance(node, Ref) and (target := self.target(node)) is not None:
-            return (target,)
+        if isinstance(node, Ref):
+            target = self.target(node)
+            if target is None:
+                target = self.artifacts.get(node.name)
+            return () if target is None else (target,)
         return _children(node)
 
     def children(self, node: Any) -> Iterable[Any]:

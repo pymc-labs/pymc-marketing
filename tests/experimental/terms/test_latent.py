@@ -479,6 +479,19 @@ def test_optimizer_runs_on_terms_that_do_not_touch_the_latent(data, fitted_with_
     assert "z" in problem.evaluate(plan)
 
 
+def test_selection_stops_before_marginalized_equations(data, fitted_with_latent):
+    scm, _, _ = fitted_with_latent
+    held = data[["a"]].isel(date=slice(-3, None))
+    result = scm.sample_posterior_predictive(
+        held, var_names="a", condition_on=["a"], progressbar=False
+    )
+    xr.testing.assert_allclose(result.a.isel(chain=0, draw=0, drop=True), held.a)
+    with pytest.raises(NotImplementedError, match="end of the fitted data"):
+        scm.validate_prediction(held, var_names="a")
+    with pytest.raises(ValueError, match="fit-only"):
+        scm.validate_prediction(held, var_names="lat_observations")
+
+
 def test_forecasting_a_latent_is_refused(data, fitted_with_latent):
     scm, lat, _ = fitted_with_latent
     with pytest.raises(NotImplementedError, match="end of the fitted data"):

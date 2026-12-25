@@ -109,6 +109,12 @@ References to declared equations, named expressions, parameters and `Data` input
 Equation references preserve held observations and measured history.
 For generated PyMC names, such as a `Dot` coefficient, build the producing term first: the name identifies the registered variable rather than the whole expression.
 
+`var_names` selects what to simulate, not just what to return.
+For example, `scm.sample_posterior_predictive(future, var_names="mean_response")` needs only the inputs for that mean.
+An unrelated time series, calibration equation or marginalized state does not impose its data requirements on the selection.
+An observed equation listed in `condition_on` uses the supplied observations instead of generating them. This does not update the posterior.
+If a forecast would both generate an observation and read it through `Data`, hold that equation with `condition_on` or use the equation itself (or `Ref`) to propagate the generated values.
+
 ```{eval-rst}
 .. currentmodule:: pymc_marketing.experimental.terms
 .. autosummary::
