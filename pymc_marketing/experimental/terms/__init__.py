@@ -86,6 +86,8 @@ while allocations contain only decided rows.
 
 import warnings
 
+from pymc_marketing.experimental.terms._diagnostic_stats import DiagnosticReport
+from pymc_marketing.experimental.terms._diagnostics import Diagnostics
 from pymc_marketing.experimental.terms._evaluation import Evaluator
 from pymc_marketing.experimental.terms._latent import (
     LatentState,
@@ -117,6 +119,8 @@ def __getattr__(name: str):
 __all__ = [
     "SCM",
     "Data",
+    "DiagnosticReport",
+    "Diagnostics",
     "Equation",
     "Evaluator",
     "LatentState",
