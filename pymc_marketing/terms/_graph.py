@@ -32,6 +32,7 @@ import pymc.dims as pmd
 import xarray as xr
 from pymc_extras.prior import Prior, VariableFactory
 from pytensor.graph.basic import Variable
+from xarray.indexes import PandasIndex
 
 from pymc_marketing.mmm.components.base import Transformation
 from pymc_marketing.mmm.fourier import FourierBase
@@ -1045,13 +1046,17 @@ class BuildContext:
             self._building.remove(key)
 
 
-def specification_key(*objects: Any) -> Any:
+def specification_key(
+    *objects: Any, derived_fields: Mapping[type, set[str]] | None = None
+) -> Any:
     """Fingerprint semantic configuration and symbolic sharing topology.
 
     Parameters
     ----------
     *objects : object
         Equation graphs and their configuration objects.
+    derived_fields : mapping, optional
+        Validated memoized values on private copies, by type. The underlying settings remain part of the key.
 
     Returns
     -------
@@ -1065,6 +1070,33 @@ def specification_key(*objects: Any) -> Any:
     """
     seen: dict[int, int] = {}
     retained: list[Any] = []
+
+    def declared(value: Any, state: Any) -> Any:
+        if (
+            derived_fields
+            and isinstance(state, dict)
+            and (memoized := derived_fields.get(type(value)))
+        ):
+            return {name: item for name, item in state.items() if name not in memoized}
+        return state
+
+    def column(value: pd.Index | pd.Series) -> Any:
+        if isinstance(value.dtype, pd.CategoricalDtype):
+            return (
+                "category",
+                value.dtype.ordered,
+                freeze(value.dtype.categories),
+                freeze(value.array.codes),
+            )
+        if isinstance(value.dtype, pd.api.extensions.ExtensionDtype):
+            # Keep the validity mask separate from the values. NumPy conversion
+            # alone can conflate a valid NaN with NA, or round an integer.
+            if pd.api.types.is_integer_dtype(value.dtype):
+                data = value.to_numpy(dtype=object)
+            else:
+                data = value.to_numpy(copy=False)
+            return repr(value.dtype), freeze(data), freeze(value.array.isna())
+        return str(value.dtype), freeze(value.to_numpy(copy=False))
 
     def freeze(value: Any) -> Any:
         if value is None or isinstance(value, (str, bytes, bool, int, float, complex)):
@@ -1102,19 +1134,54 @@ def specification_key(*objects: Any) -> Any:
                 freeze(value.parameters),
             )
         if isinstance(value, GraphTerm):
-            return (kind, freeze(value._specification_state()))
+            return (kind, freeze(declared(value, value._specification_state())))
+        # Lookup and copying change pandas' private managers and index caches,
+        # not the labeled values that configure a term.
+        if isinstance(value, pd.RangeIndex):
+            return (kind, value.name, value.start, value.stop, value.step)
+        if isinstance(value, pd.MultiIndex):
+            return (
+                kind,
+                tuple(value.names),
+                getattr(value, "sortorder", None),
+                tuple(freeze(level) for level in value.levels),
+                tuple(freeze(code) for code in value.codes),
+            )
+        if isinstance(value, pd.Index):
+            return (kind, value.name, getattr(value, "freq", None), column(value))
+        if isinstance(value, pd.Series):
+            return (
+                kind,
+                value.name,
+                freeze(value.index),
+                column(value),
+                value.flags.allows_duplicate_labels,
+                freeze(value.attrs),
+            )
+        if isinstance(value, pd.DataFrame):
+            return (
+                kind,
+                freeze(value.index),
+                freeze(value.columns),
+                tuple(column(series) for _, series in value.items()),
+                value.flags.allows_duplicate_labels,
+                freeze(value.attrs),
+            )
         if isinstance(value, xr.Dataset):
             return (kind, freeze(dict(value.data_vars)), freeze(dict(value.coords)))
         if isinstance(value, xr.DataArray):
-            return (
-                kind,
-                value.dims,
-                freeze(value.values),
-                tuple(
-                    (str(name), freeze(coord.values))
-                    for name, coord in value.coords.items()
-                ),
-            )
+            indexes = value.xindexes
+            coords = []
+            for name, coord in value.coords.items():
+                index = indexes.get(name)
+                # The label values alone lose category definitions, order and frequency.
+                labels = (
+                    index.to_pandas_index()
+                    if isinstance(index, PandasIndex)
+                    else coord.values
+                )
+                coords.append((name, coord.dims, freeze(labels)))
+            return (kind, value.dims, freeze(value.values), tuple(coords))
         if isinstance(value, np.ndarray):
             payload = (
                 freeze(value.tolist()) if value.dtype.hasobject else value.tobytes()
@@ -1129,7 +1196,7 @@ def specification_key(*objects: Any) -> Any:
             return (kind, tuple(freeze(item) for item in value))
         if isinstance(value, (set, frozenset)):
             return (kind, tuple(sorted((freeze(item) for item in value), key=repr)))
-        state = _attributes(value)
+        state = declared(value, _attributes(value))
         if state:
             return (
                 kind,

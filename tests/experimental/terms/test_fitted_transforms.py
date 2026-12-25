@@ -13,25 +13,34 @@
 #   limitations under the License.
 """Fitted SCM transforms replay their original symbolic behavior on new rows."""
 
-from functools import partial
+from abc import ABC, abstractmethod
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from functools import cached_property, lru_cache, partial, partialmethod, wraps
 from pathlib import Path
 from types import ModuleType
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import numpy as np
 import pandas as pd
 import pytensor.tensor as pt
 import pytest
 import xarray as xr
+from numpy import square
+from numpy.random import default_rng
 from numpy.typing import NDArray
+from pydantic import BaseModel, ConfigDict, PrivateAttr
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pymc_extras.prior import CUSTOM_TRANSFORMS, Prior, register_tensor_transform
 from pytensor import scan, shared
 from pytensor.xtensor import as_xtensor
+from pytensor.xtensor.math import exp
 from pytensor.xtensor.type import XTensorVariable
 from scipy.special import softmax
 
 from pymc_marketing.experimental.terms import SCM
 from pymc_marketing.serialization import SerializationError
-from pymc_marketing.terms import Data, Equation, Parameter, Ref, Transform
+from pymc_marketing.terms import Data, Equation, Parameter, Ref, Transform, build_param
 from pymc_marketing.terms._graph import BuildContext, GraphTerm
 
 _SAMPLE_KWARGS = {
@@ -267,6 +276,547 @@ def test_custom_term_cannot_rebuild_using_external_settings() -> None:
             source.fit_result(
                 xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
             )
+
+
+def test_snapshot_refuses_external_namespaces_in_custom_builders() -> None:
+    lookup = globals
+
+    class LocalImport(GraphTerm):
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            def precision() -> int:
+                from numpy import get_printoptions
+
+                return get_printoptions()["precision"]
+
+            return context.data("dose") + precision()
+
+    class ModuleProperty(GraphTerm):
+        @property
+        def precision(self) -> int:
+            return np.get_printoptions()["precision"]
+
+    class Inherited(ModuleProperty):
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") + self.precision
+
+    class Dynamic(GraphTerm):
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") + lookup()["_GLOBAL_OFFSET"][0]
+
+    class RandomHelper(GraphTerm):
+        @staticmethod
+        def offset() -> float:
+            return default_rng().normal()
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") + self.offset()
+
+    class ModuleDefault(GraphTerm):
+        def _build(
+            self, context: BuildContext, namespace: ModuleType = np
+        ) -> XTensorVariable:
+            return context.data("dose") + namespace.random.random()
+
+    for term in (
+        LocalImport(),
+        Inherited(),
+        Dynamic(),
+        RandomHelper(),
+        ModuleDefault(),
+    ):
+        model = SCM(Equation(observed="reading", mu=term + Parameter("bias")))
+        with pytest.raises(ValueError, match=r"external setting .*term instance"):
+            model.fit_result(
+                xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
+            )
+
+
+def test_snapshot_rejects_live_settings_through_composed_objects() -> None:
+    class Curve:
+        @property
+        def gain(self) -> float:
+            return float(_GLOBAL_OFFSET[0])
+
+    class Extra(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+        @property
+        def gain(self) -> float:
+            return self.curve.gain
+
+    class Settings:
+        gain = 2.0
+
+    class ClassSettings:
+        __settings__ = {"scale": 2.0}
+
+        @property
+        def gain(self) -> float:
+            return self.__settings__["scale"]
+
+    class Fallback(dict[str, float]):
+        def __missing__(self, key: str) -> float:
+            return float(_GLOBAL_OFFSET[0])
+
+    class Shift(GraphTerm):
+        def __init__(
+            self, curve: Curve | Extra | ClassSettings | type[Settings]
+        ) -> None:
+            self.curve = curve
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") * self.curve.gain
+
+    class Lookup(GraphTerm):
+        def __init__(self) -> None:
+            self.settings = Fallback()
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") * self.settings["gain"]
+
+    class Calibration:
+        def __eq__(self, value: object) -> bool:
+            return bool(_GLOBAL_OFFSET[0] == value)
+
+    class Conditional(GraphTerm):
+        def __init__(self) -> None:
+            self.calibration = Calibration()
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") * (1 if self.calibration == 0 else 2)
+
+    class Record(GraphTerm):
+        calibration = np.array([(1.5,)], dtype=[("gain", "f8")])[0]
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") * self.calibration["gain"]
+
+    class Switch:
+        @staticmethod
+        def __bool__() -> bool:
+            return bool(_GLOBAL_OFFSET[0])
+
+    class Switched(GraphTerm):
+        def __init__(self) -> None:
+            self.switch = Switch()
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") * (1 if self.switch else 2)
+
+    class Collection(GraphTerm):
+        def __init__(self, curves) -> None:
+            self.curves = curves
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") * self.curves[0].gain
+
+    for curves in (
+        deque([Curve()]),
+        np.array([Curve()], dtype=object),
+        pd.Index([Curve()]),
+        pd.Series([Curve()]),
+        xr.DataArray(np.array([Curve()], dtype=object)),
+    ):
+        model = SCM(
+            Equation(observed="reading", mu=Collection(curves) + Parameter("bias"))
+        )
+        with pytest.raises(
+            ValueError, match=r"(external setting|Python object).*term instance"
+        ):
+            model.fit_result(
+                xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
+            )
+
+    for term in (
+        Shift(Curve()),
+        Shift(Settings),
+        Shift(Extra(curve=Curve())),
+        Shift(ClassSettings()),
+        Lookup(),
+        Conditional(),
+        Record(),
+        Switched(),
+    ):
+        model = SCM(Equation(observed="reading", mu=term + Parameter("bias")))
+        with pytest.raises(
+            ValueError, match=r"(external setting|class namespace).*term instance"
+        ):
+            model.fit_result(
+                xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
+            )
+
+
+def test_builder_rejects_indirect_callbacks_with_live_state() -> None:
+    settings = {"rate": 2.0}
+
+    @wraps(exp)
+    def scaled(value: XTensorVariable) -> XTensorVariable:
+        return exp(value) * settings["rate"]
+
+    class Wrapped(GraphTerm):
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return scaled(context.data("dose"))
+
+    class Fallback(GraphTerm):
+        def __init__(self) -> None:
+            self.rates = defaultdict(lambda: settings["rate"])
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") * self.rates["default"]
+
+    class Linked(GraphTerm):
+        link = staticmethod(scaled)
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return self.link(context.data("dose"))
+
+    cached = lru_cache(scaled)
+
+    class Cached(GraphTerm):
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return cached(context.data("dose"))
+
+    class Coefficient:
+        __float__ = partialmethod(lambda self: settings["rate"])
+
+    class Indirect(GraphTerm):
+        def __init__(self) -> None:
+            self.coefficient = Coefficient()
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return float(self.coefficient) * context.data("dose")
+
+    class Key:
+        def __repr__(self) -> str:
+            return "high" if settings["rate"] > 1 else "low"
+
+    class Calibrated(GraphTerm):
+        def __init__(self) -> None:
+            self.key = Key()
+            self.rates = {"high": 2.0, "low": 1.0}
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") * self.rates[str(self.key)]
+
+    class Registry(GraphTerm):
+        def __init__(self) -> None:
+            self.transform = "exp"
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            prior = Prior("Normal", transform=self.transform)
+            return context.data("dose") * build_param(prior, name="weight")
+
+    for term, reason in [
+        (Registry(), "external setting 'Prior'"),
+        (Calibrated(), r"Key\.__repr__: external setting 'settings'"),
+        (Indirect(), "external setting"),
+        (Wrapped(), "external setting"),
+        (Linked(), "external setting"),
+        (Cached(), "external setting"),
+        (Fallback(), "callback"),
+    ]:
+        model = SCM(Equation(observed="reading", mu=term + Parameter("bias")))
+        with pytest.raises(ValueError, match=reason):
+            model.fit_result(
+                xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS
+            )
+
+
+def test_builder_rejects_live_random_generator_in_instance_state() -> None:
+    class Noisy(GraphTerm):
+        def __init__(self) -> None:
+            self.generator = default_rng(3)
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") + self.generator.normal()
+
+    model = SCM(Equation(observed="reading", mu=Noisy() + Parameter("bias")))
+    with pytest.raises(ValueError, match="random generator"):
+        model.fit_result(xr.Dataset({"dose": 0.5, "reading": 3.5}), **_SAMPLE_KWARGS)
+
+
+def test_custom_builder_replays_composite_labels_and_private_settings() -> None:
+    class Config(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        _weight: float = PrivateAttr(default=2.0)
+
+    @pydantic_dataclass
+    class Location:
+        name: str
+
+        @cached_property
+        def identifier(self) -> str:
+            return self.name.lower()
+
+    class Calibration(GraphTerm):
+        data_vars = ("dose",)
+
+        def __init__(self) -> None:
+            self.config = Config()
+            self.location = Location("A")
+            key = ("a", pd.Timestamp("2026-01-01"))
+            self.rates = pd.Series([1.5], index=pd.MultiIndex.from_tuples([key]))
+            self.labels = self.rates.index.to_numpy()
+
+        @cached_property
+        def factor(self) -> float:
+            key = (self.location.identifier, self.labels[0][1])
+            return self.config._weight * self.rates.loc[key]
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return context.data("dose") * (self.factor if context.prediction else 3.0)
+
+    term = Calibration()
+    mean = (term + Parameter("bias")).named("expected")
+    fit = SCM(Equation(observed="reading", mu=mean)).fit_result(
+        xr.Dataset({"dose": 1.0, "reading": 3.2}), **_SAMPLE_KWARGS
+    )
+    term.config._weight = 10.0
+    term.rates.iloc[0] = 100.0
+    for dose in (2.0, 3.0):
+        draws = fit.sample_posterior_predictive(
+            xr.Dataset({"dose": dose}), var_names="expected", progressbar=False
+        )
+        xr.testing.assert_allclose(
+            draws.expected, fit.idata.posterior.bias + 3.0 * dose
+        )
+
+
+def test_builder_copies_record_settings_and_detects_rebound_operations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Config(BaseModel):
+        rate: float
+
+    class Settings(NamedTuple):
+        config: Config
+
+    link = square
+
+    class Base(GraphTerm):
+        data_vars = ("dose",)
+        scale = 2.0
+
+    class Calibration(Base):
+        def __init__(self, settings: Settings) -> None:
+            self.settings = settings
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            rate = round(self.settings.config.rate, 1)
+            return context.data("dose") * self.scale * link(rate)
+
+    settings = Settings(Config(rate=1.5))
+    mean = (Calibration(settings) + Parameter("bias")).named("expected")
+    model = SCM(
+        Equation(observed="reading", mu=mean, likelihood=Prior("Normal", sigma=0.1))
+    )
+    fit = model.fit_result(xr.Dataset({"dose": 1.0, "reading": 5.0}), **_SAMPLE_KWARGS)
+    plan = xr.Dataset({"dose": 2.0})
+    settings.config.rate = 100.0
+    draws = fit.sample_posterior_predictive(
+        plan, var_names="expected", progressbar=False
+    )
+    xr.testing.assert_allclose(draws.expected, fit.idata.posterior.bias + 9.0)
+
+    with monkeypatch.context() as patch:
+        patch.setitem(globals(), "round", np.maximum)
+        with pytest.raises(RuntimeError, match="binding 'round' changed"):
+            fit.validate_prediction(plan, var_names="expected")
+    link = np.sqrt
+    with pytest.raises(RuntimeError, match="binding 'link' changed"):
+        fit.validate_prediction(plan, var_names="expected")
+    del link
+    with pytest.raises(RuntimeError, match="binding 'link' changed"):
+        fit.validate_prediction(plan, var_names="expected")
+    link = square
+    with monkeypatch.context() as patch:
+        patch.setattr(Calibration, "scale", 5.0)
+        with pytest.raises(RuntimeError, match="binding 'scale' changed"):
+            fit.sample_posterior_predictive(
+                plan, var_names="expected", progressbar=False
+            )
+    Base.data_vars = ("other",)
+    with pytest.raises(RuntimeError, match="binding 'data_vars' changed"):
+        _ = fit.inputs
+
+
+def test_table_axis_metadata_is_owned_even_when_the_model_is_undated() -> None:
+    class Lookup(GraphTerm):
+        data_vars = ("dose",)
+
+        def __init__(self) -> None:
+            rows = pd.date_range("2026-01-01", periods=2)
+            columns = pd.timedelta_range("1 day", periods=2)
+            self.weights = pd.Series([1.5, 2.0], index=rows)
+            self.table = pd.DataFrame(
+                [[2.0, 3.0], [4.0, 5.0]], index=rows, columns=columns
+            )
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            row = 0 if self.weights.index.freq else 1
+            col = 0 if self.table.columns.freq else 1
+            return (
+                context.data("dose")
+                * self.weights.iloc[row]
+                * self.table.iloc[row, col]
+            )
+
+    lookup = Lookup()
+    mean = (lookup + Parameter("bias")).named("expected")
+    fit = SCM(Equation(observed="reading", mu=mean)).fit_result(
+        xr.Dataset({"dose": 1.0, "reading": 3.2}), **_SAMPLE_KWARGS
+    )
+    lookup.weights.index.freq = None
+    lookup.table.columns.freq = None
+    draws = fit.sample_posterior_predictive(
+        xr.Dataset({"dose": 2.0}), var_names="expected", progressbar=False
+    )
+    xr.testing.assert_allclose(draws.expected, fit.idata.posterior.bias + 6.0)
+
+
+def test_categorical_lookup_settings_own_all_label_metadata() -> None:
+    class Lookup(GraphTerm):
+        data_vars = ("dose",)
+
+        def __init__(self) -> None:
+            labels = pd.date_range("2026-01-01", periods=2)
+            self.groups = pd.Series(
+                pd.Categorical.from_codes([0, 1], categories=labels)
+            )
+            self.table = self.groups.to_frame("group")
+            self.table.attrs["labels"] = pd.CategoricalIndex(labels)
+            self.weights = pd.Series([2, 1])
+            self.weights.attrs["labels"] = pd.CategoricalIndex(labels)
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            active = (
+                self.groups.cat.categories.freq
+                and self.table["group"].cat.categories.freq
+                and self.table.attrs["labels"].categories.freq
+                and self.weights.attrs["labels"].categories.freq
+            )
+            return context.data("dose") * self.weights.iloc[0 if active else 1]
+
+    lookup = Lookup()
+    mean = (lookup + Parameter("bias")).named("expected")
+    fit = SCM(Equation(observed="reading", mu=mean)).fit_result(
+        xr.Dataset({"dose": 1.0, "reading": 2.2}), **_SAMPLE_KWARGS
+    )
+    lookup.groups.cat.categories.freq = None
+    lookup.table["group"].cat.categories.freq = None
+    lookup.table.attrs["labels"].categories.freq = None
+    lookup.weights.attrs["labels"].categories.freq = None
+    draws = fit.sample_posterior_predictive(
+        xr.Dataset({"dose": 2.0}), var_names="expected", progressbar=False
+    )
+    xr.testing.assert_allclose(draws.expected, fit.idata.posterior.bias + 4.0)
+
+
+@pytest.mark.parametrize("rename", [False, True])
+def test_custom_builder_owns_categorical_xarray_coordinates(rename: bool) -> None:
+    class Calibration(GraphTerm):
+        data_vars = ("dose",)
+
+        def __init__(self) -> None:
+            labels = pd.CategoricalIndex(pd.date_range("2026", periods=2), name="cell")
+            self.rates = xr.DataArray([2.0, 1.0], coords={"cell": labels})
+            pairs = pd.MultiIndex.from_product(
+                [labels, ["a", "b"]], names=["cell", "group"]
+            )
+            coords = xr.Coordinates.from_pandas_multiindex(pairs, "pair")
+            self.scales = xr.Dataset(
+                {"scale": ("pair", [3.0, 2.0, 1.0, 0.0])}, coords=coords
+            )
+            self.scales.pair.attrs["units"] = "count"
+            if rename:
+                self.scales = self.scales.rename_dims({"pair": "row"})
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            i = 0 if self.rates.indexes["cell"].categories.freq else 1
+            active = (
+                self.scales.indexes["pair"].levels[0].categories.freq
+                and self.scales.pair.attrs["units"] == "count"
+                and self.scales.pair.dims == self.scales.scale.dims
+            )
+            j = 0 if active else 1
+            return (
+                context.data("dose")
+                * self.rates.values[i]
+                * self.scales.scale.values[j]
+            )
+
+    calibration = Calibration()
+    mean = (calibration + Parameter("bias")).named("expected")
+    fit = SCM(Equation(observed="reading", mu=mean)).fit_result(
+        xr.Dataset({"dose": 1.0, "reading": 6.2}), **_SAMPLE_KWARGS
+    )
+    calibration.rates.indexes["cell"].categories.freq = None
+    calibration.scales.indexes["pair"].levels[0].categories.freq = None
+    plan = xr.Dataset({"dose": 2.0})
+    draws = fit.sample_posterior_predictive(
+        plan, var_names="expected", progressbar=False
+    )
+    xr.testing.assert_allclose(draws.expected, fit.idata.posterior.bias + 12.0)
+
+
+def test_custom_builder_explicit_operations_work_on_undated_labels() -> None:
+    @runtime_checkable
+    class ResponseCurve(Protocol):
+        def apply(self, dose: XTensorVariable) -> XTensorVariable: ...
+
+    @dataclass(slots=True)
+    class Curve(ResponseCurve):
+        gains: list[float]
+
+        def __post_init__(self) -> None:
+            self.gains = np.asarray(self.gains, dtype=float).tolist()
+
+        def apply(self, dose: XTensorVariable) -> XTensorVariable:
+            def saturate(x: XTensorVariable) -> XTensorVariable:
+                return 1 - exp(-x)
+
+            rate = sum(square(g) for g in self.gains)
+            return saturate(as_xtensor(dose.values * rate, dims=dose.dims))
+
+    class Base(GraphTerm, ABC):
+        @property
+        @abstractmethod
+        def data_vars(self) -> tuple[str, ...]:
+            """Declare the predictors consumed by the response."""
+
+    class Response(Base):
+        def __init__(self, gains: list[float]) -> None:
+            self.curve = Curve(gains)
+
+        @property
+        def data_vars(self) -> tuple[str, ...]:
+            return ("dose",)
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            return self.curve.apply(context.data("dose"))
+
+    response = Response([0.5, 1.5])
+    expected = (response + Parameter("bias")).named("expected")
+    model = SCM(
+        Equation(observed="reading", mu=expected, likelihood=Prior("Normal", sigma=0.2))
+    )
+    train = xr.Dataset(
+        {"dose": ("cell", [0.2, 0.4]), "reading": ("cell", [0.6, 1.0])},
+        coords={"cell": ["b", "a"]},
+    )
+    first = model.fit_result(train, **_SAMPLE_KWARGS)
+    response.curve.gains[:] = [1.0]
+    second = model.fit_result(train, **_SAMPLE_KWARGS)
+    response.curve.gains[:] = [0.0]
+    plan = train[["dose"]] * 2
+    for fit, rate in ((first, 2.5), (second, 1.0)):
+        prediction = fit.sample_posterior_predictive(
+            plan, var_names="expected", progressbar=False
+        ).expected
+        oracle = fit.idata.posterior.bias + (1 - np.exp(-rate * plan.dose))
+        xr.testing.assert_allclose(prediction, oracle.transpose(*prediction.dims))
+        score = fit.compile(expected).evaluate(plan).term.unstack("sample")
+        xr.testing.assert_allclose(score, oracle.transpose(*score.dims))
 
 
 def test_fitted_transform_rejects_external_shared_tensor_before_sampling() -> None:

@@ -15,13 +15,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
 from copy import copy, deepcopy
-from dis import get_instructions
-from inspect import isdatadescriptor, isfunction, isroutine
-from itertools import chain
-from types import CodeType, ModuleType
-from typing import Any
+from datetime import date, datetime, time, timedelta
+from random import Random
+from types import ModuleType
+from typing import Any, cast
 from weakref import ReferenceType, ref
 
 import numpy as np
@@ -29,7 +29,14 @@ import pandas as pd
 import xarray as xr
 from pymc_extras.prior import CUSTOM_TRANSFORMS, Prior, VariableFactory
 from pytensor.graph.basic import Variable
+from xarray.indexes import PandasIndex, PandasMultiIndex
 
+from pymc_marketing.experimental.terms._builder_state import (
+    BuilderBindings,
+    _constant,
+    library_class,
+    operation,
+)
 from pymc_marketing.experimental.terms._frozen_transform import FrozenTransform
 from pymc_marketing.experimental.terms._latent import LatentStateSpace
 from pymc_marketing.mmm.components.base import Transformation
@@ -41,101 +48,190 @@ type _Node = ModelTerm | Product | Sum
 type Aliases = dict[int, tuple[ReferenceType[_Node], _Node]]
 
 
-def _library_symbol(value: Any) -> bool:
-    """Distinguish imported numerical operations from external configuration."""
-    if isinstance(value, ModuleType):
-        module = value.__name__
-    elif isinstance(value, type) or isroutine(value):
-        module = getattr(value, "__module__", None) or ""
-    else:
-        return isinstance(value, np.ufunc)
-    return module.partition(".")[0] in {
-        "builtins",
-        "math",
-        "numpy",
-        "pandas",
-        "pymc",
-        "pymc_extras",
-        "pymc_marketing",
-        "pytensor",
-        "scipy",
-        "xarray",
-    }
-
-
-def _constant(value: Any) -> bool:
-    if isinstance(value, tuple | frozenset):
-        return all(_constant(item) for item in value)
-    return value is None or isinstance(
-        value, (str, bytes, int, float, complex, np.generic)
+def _data_label(item: Any) -> bool:
+    if type(item) in (tuple, frozenset):
+        return all(_data_label(part) for part in item)
+    return (
+        _constant(item)
+        or item is pd.NA
+        or item is pd.NaT
+        or type(item) in (date, datetime, time, timedelta, pd.Timestamp, pd.Timedelta)
     )
 
 
-def _global_reads(code: CodeType) -> Iterator[str]:
-    """Include nested functions and generators, but not same-named instance attributes."""
-    for instruction in get_instructions(code):
-        if instruction.opname in {"LOAD_GLOBAL", "LOAD_NAME"}:
-            yield instruction.argval
-    for item in code.co_consts:
-        if isinstance(item, CodeType):
-            yield from _global_reads(item)
+def _check_array(values: np.ndarray) -> None:
+    """Object arrays and pandas indexes can keep Python objects even after a deep copy."""
+    if not values.dtype.hasobject:
+        return
+    for item in values.flat:
+        if isinstance(item, np.void):
+            item = item.item()
+        if not _data_label(item):
+            raise ValueError(
+                "Cannot snapshot a Python object stored in an array. "
+                "Store scalar data in arrays and put helpers on the term instance."
+            )
 
 
-def _external_setting(method: Any) -> str | None:
-    if isinstance(method, property):
-        method = method.fget
-    elif isinstance(method, (staticmethod, classmethod)):
-        method = method.__func__
-    if not isfunction(method):
-        if not (
-            isdatadescriptor(method) or _constant(method) or _library_symbol(method)
-        ):
-            return "mutable class attribute"
-        return None
-
-    code = method.__code__
-    for key in _global_reads(code):
-        if key in {"globals", "eval", "exec", "__import__"} or (
-            key in method.__globals__ and not _library_symbol(method.__globals__[key])
-        ):
-            return key
-    for key, cell in zip(code.co_freevars, method.__closure__ or (), strict=True):
-        if key != "__class__" and not _library_symbol(cell.cell_contents):
-            return key
-    defaults = chain(method.__defaults__ or (), (method.__kwdefaults__ or {}).values())
-    if any(not (_constant(value) or _library_symbol(value)) for value in defaults):
-        return "mutable method default"
-    return None
+def _check_column(column: pd.Index | pd.Series) -> None:
+    """Check object labels without materializing numeric data or repeated categories."""
+    if isinstance(column, pd.MultiIndex):
+        for level in column.levels:
+            _check_column(level)
+    elif isinstance(column.dtype, pd.CategoricalDtype):
+        _check_column(column.dtype.categories)
+    elif pd.api.types.is_object_dtype(column.dtype):
+        _check_array(column.to_numpy(copy=False))
 
 
-def _check_extension(cls: type, fields: Mapping[str, Any]) -> None:
-    """Reject external settings on custom builders, which run again at prediction."""
-    for base in cls.__mro__:
-        if _library_symbol(base):
+def _copy_index(index: pd.Index, memo: dict[int, Any]) -> pd.Index:
+    """Detach labels, including any category dictionaries shared by pandas."""
+    key = id(index)
+    if key in memo:
+        return memo[key]
+    owned: pd.Index
+    if isinstance(index, pd.CategoricalIndex):
+        labels = _copy_index(index.categories, memo)
+        owned = index.rename_categories(cast(Sequence[Any], labels))
+    elif isinstance(index, pd.MultiIndex):
+        multi = index.copy(deep=True)
+        for position, level in enumerate(index.levels):
+            if isinstance(level, pd.CategoricalIndex):
+                labels = _copy_index(level, memo)
+                # A list would discard the categorical dtype; pandas accepts
+                # the index directly although its stub only allows sequences.
+                multi = multi.set_levels(cast(Any, labels), level=position)
+        owned = multi
+    else:
+        owned = index.copy(deep=True)
+    memo[key] = owned
+    return owned
+
+
+def _copy_labeled(
+    value: xr.DataArray | xr.Dataset, memo: dict[int, Any]
+) -> xr.DataArray | xr.Dataset:
+    """Own values and rebuild pandas-backed indexes with independent category metadata."""
+    owned = value.copy(deep=True).load()
+    for index, group in value.xindexes.group_by_index():
+        if not isinstance(index, PandasIndex):
             continue
-        for name, member in vars(base).items():
-            if name.startswith("__") or name in fields:
-                continue
-            setting = _external_setting(member)
-            if setting is not None:
-                raise ValueError(
-                    f"Cannot snapshot {cls.__name__}.{name}: external setting {setting!r}. "
-                    "Store settings on the term instance or use a symbolic Transform."
-                )
+        labels = index.to_pandas_index()
+        _check_column(labels)
+        replacement: PandasIndex
+        if isinstance(index, PandasMultiIndex):
+            replacement = PandasMultiIndex(
+                _copy_index(labels, memo), index.dim, dict(index.level_coords_dtype)
+            )
+        elif isinstance(labels, pd.CategoricalIndex):
+            replacement = PandasIndex(
+                _copy_index(labels, memo), index.dim, index.coord_dtype
+            )
+        else:
+            continue
+        variables = dict(replacement.create_variables(owned.coords.variables))
+        if isinstance(index, PandasMultiIndex) and index.dim not in group:
+            # create_variables calls the primary coordinate after the dimension,
+            # even if rename_dims kept its original name.
+            (primary,) = group.keys() - variables.keys()
+            coord = variables.pop(index.dim)
+            coord.attrs = owned.coords[primary].attrs
+            coord.encoding = owned.coords[primary].encoding
+            variables[primary] = coord
+        coords = xr.Coordinates(
+            variables, indexes=dict.fromkeys(variables, replacement)
+        )
+        owned = owned.drop_indexes(list(variables)).assign_coords(coords)
+    return owned
 
 
-def _prepare(value: Any, memo: dict[int, Any], seen: set[int]) -> None:
+def _prepare(
+    value: Any, memo: dict[int, Any], seen: set[int], bindings: BuilderBindings
+) -> None:
     """Seed one deepcopy memo with the exceptions to ordinary Python copying."""
-    if value is None or isinstance(value, (str, bytes, int, float, np.generic, type)):
+    if (
+        value is None
+        or type(value) in (str, bytes, bool, int, float, complex)
+        or (isinstance(value, np.generic) and not value.dtype.hasobject)
+    ):
+        return
+    if isinstance(value, type):
+        if value is Prior or not library_class(value):
+            raise ValueError(
+                "Cannot snapshot a class namespace. Store its settings on the term instance."
+            )
         return
     key = id(value)
     if key in seen:
         return
     seen.add(key)
+    state = None if library_class(type(value)) else bindings.fields(value)
     if isinstance(value, (xr.Dataset, xr.DataArray)):
-        memo[key] = value.copy(deep=True).load()
-    elif isinstance(value, (np.ndarray, pd.Index)):
-        return
+        owned = _copy_labeled(value, memo)
+        memo[key] = owned
+        arrays = (
+            owned.variables.values()
+            if isinstance(owned, xr.Dataset)
+            else (owned, *owned.coords.values())
+        )
+        for array in arrays:
+            if pd.api.types.is_object_dtype(array.dtype) or getattr(
+                array.dtype, "hasobject", False
+            ):
+                _check_array(array.values)
+            if array.attrs:
+                _prepare(array.attrs, memo, seen, bindings)
+                array.attrs = deepcopy(array.attrs, memo)
+        if isinstance(owned, xr.Dataset) and owned.attrs:
+            _prepare(owned.attrs, memo, seen, bindings)
+            owned.attrs = deepcopy(owned.attrs, memo)
+    elif isinstance(value, (np.ndarray, np.void)):
+        _check_array(np.asarray(value))
+    elif isinstance(value, pd.Index):
+        _check_column(value)
+        _copy_index(value, memo)
+    elif isinstance(value, (pd.Series, pd.DataFrame)):
+        _check_column(value.index)
+        _prepare(value.attrs, memo, seen, bindings)
+        # pandas copies the codes but can share both the table axes and the
+        # category labels stored inside a dtype, including mutable metadata.
+        table: pd.DataFrame | pd.Series
+        if isinstance(value, pd.DataFrame):
+            _check_column(value.columns)
+            table = value.copy(deep=True)
+            table.columns = _copy_index(value.columns, memo)
+            for position, (_, column) in enumerate(value.items()):
+                _check_column(column)
+                if isinstance(column.dtype, pd.CategoricalDtype):
+                    labels = _copy_index(column.dtype.categories, memo)
+                    table.isetitem(position, column.array.rename_categories(labels))
+        else:
+            _check_column(value)
+            if isinstance(value.dtype, pd.CategoricalDtype):
+                labels = _copy_index(value.dtype.categories, memo)
+                table = value.cat.rename_categories(cast(Sequence[Any], labels))
+                table = table.set_flags(
+                    allows_duplicate_labels=cast(
+                        pd.Series, value
+                    ).flags.allows_duplicate_labels
+                )
+            else:
+                table = value.copy(deep=True)
+        memo[key] = table
+        table.index = _copy_index(value.index, memo)
+        if value.attrs:
+            table.attrs = deepcopy(value.attrs, memo)
+    elif isinstance(
+        value,
+        (Random, np.random.Generator, np.random.RandomState, np.random.BitGenerator),
+    ):
+        raise ValueError(
+            "Cannot snapshot a random generator. Store realized values on the term instance."
+        )
+    elif isinstance(value, ModuleType):
+        raise ValueError(
+            "Cannot snapshot a module namespace. Store its settings on the term instance."
+        )
     elif isinstance(value, Variable):
         raise ValueError(
             "Cannot snapshot external PyTensor variables. Use a Data term or a labeled constant."
@@ -148,28 +244,33 @@ def _prepare(value: Any, memo: dict[int, Any], seen: set[int]) -> None:
             )
         # Prior.__deepcopy__ loses core_dims. The recipe copier also leaves out
         # runtime dim handlers from any previous build.
-        _prepare(value.parameters, memo, seen)
+        _prepare(value.parameters, memo, seen, bindings)
         memo[key] = copy_prior(value)
     elif isinstance(value, Mapping):
-        for item in value.values():
-            _prepare(item, memo, seen)
-    elif isinstance(value, (tuple, list, set, frozenset)):
+        if isinstance(value, defaultdict):
+            _prepare(value.default_factory, memo, seen, bindings)
+        for name, item in value.items():
+            _prepare(name, memo, seen, bindings)
+            _prepare(item, memo, seen, bindings)
+    elif isinstance(value, (tuple, list, deque, set, frozenset)):
         for item in value:
-            _prepare(item, memo, seen)
-    elif callable(value) and not isinstance(
-        value, (ModelTerm, Transformation, FourierBase, VariableFactory)
+            _prepare(item, memo, seen, bindings)
+    elif (
+        state is None
+        and callable(value)
+        and not isinstance(
+            value, (ModelTerm, Transformation, FourierBase, VariableFactory)
+        )
     ):
-        if not _library_symbol(value):
+        if not operation(value):
             raise ValueError(
                 "Cannot snapshot a callback outside Transform. "
-                "Use a symbolic Transform or store its evaluated values in a labeled input."
+                "Use SCM.fit for callbacks such as a state-space prior function. "
+                "For a pure expression, use a symbolic Transform or store its evaluated values in a labeled input."
             )
     else:
-        state = _attributes(value)
-        if isinstance(
-            value, (ModelTerm, Transformation, FourierBase, VariableFactory)
-        ) and not _library_symbol(type(value)):
-            _check_extension(type(value), state)
+        if state is None:
+            state = _attributes(value)
         if isinstance(value, Transform):
             # One graph per Transform: a single callable can be used on two
             # different dimension layouts. Never copy or retain its Python scope.
@@ -178,24 +279,29 @@ def _prepare(value: Any, memo: dict[int, Any], seen: set[int]) -> None:
             memo[key] = clone
             clone.func = FrozenTransform(value.func)
             for name, item in state.items():
-                _prepare(item, memo, seen)
+                _prepare(item, memo, seen, bindings)
                 object.__setattr__(clone, name, deepcopy(item, memo))
             return
         if isinstance(value, LatentStateSpace):
             # Reconstruct the system matrices from their declaration, not from
             # the training graph or its random generators.
             system = state.pop("_statespace")
-            memo[id(system)] = value.model(
+            factory = state.pop("model")
+            memo[id(system)] = factory(
                 **{"verbose": False, **deepcopy(value.model_kwargs)}
             )
+    if state:
         for item in state.values():
-            _prepare(item, memo, seen)
+            _prepare(item, memo, seen, bindings)
 
 
-def snapshot(roots: tuple[Equation, ...]) -> tuple[tuple[Equation, ...], Aliases]:
+def snapshot(
+    roots: tuple[Equation, ...],
+) -> tuple[tuple[Equation, ...], Aliases, BuilderBindings]:
     """Preserve sharing and remember source identities without keeping the caller's graph alive."""
     memo: dict[int, Any] = {}
-    _prepare(roots, memo, set())
+    bindings = BuilderBindings()
+    _prepare(roots, memo, set(), bindings)
     owned = deepcopy(roots, memo)
     aliases: Aliases = {}
     for node in walk(roots):
@@ -203,4 +309,4 @@ def snapshot(roots: tuple[Equation, ...]) -> tuple[tuple[Equation, ...], Aliases
         if clone is None or clone is node:
             raise ValueError(f"Cannot snapshot {type(node).__name__} independently.")
         aliases[id(node)] = ref(node), clone
-    return owned, aliases
+    return owned, aliases, bindings

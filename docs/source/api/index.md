@@ -118,7 +118,21 @@ The original expression objects still select their fitted counterparts. `first.t
 Custom `Transform` functions must build pure symbolic expressions of their inputs and constants.
 The fit captures those expressions once. Do not rely on external shared tensors, mutable callbacks or changes to Python globals to update them.
 The snapshot rejects opaque operations and custom derivative callbacks it cannot isolate.
-Custom term builders run again on new inputs, so store their configuration on the instance, not in globals, closures, mutable class attributes or method defaults.
+Custom term builders run again on new inputs. For `fit_result`, store configuration on the instance, not in globals, closures, mutable class attributes or mutable method defaults.
+Use the build context, ordinary arithmetic and explicitly imported operations such as `from pytensor.xtensor.math import exp`.
+For NumPy, use numerical ufuncs such as `from numpy import square`, or `where`, not arbitrary helpers such as `asarray` or `sum`.
+Keep arrays for scalar data and labels. Store helper objects directly on the instance or in ordinary lists, tuples or dictionaries, not inside opaque containers.
+Store `Prior` recipes on the instance rather than constructing them in a build method, so the snapshot can check any registered transforms.
+The snapshot checks build methods and properties on custom builders, their base classes and helper objects, including methods not used in the current fit.
+Construct helpers once before fitting. Do not construct new helpers while rebuilding the graph: initialization hooks are not checked for replay.
+It rejects imports inside those methods, module or class settings namespaces, direct dynamic namespace lookups and random generators.
+These checks cannot inspect arbitrary code or expressions inside strings. Do not read external settings indirectly, for example through a pandas `query` or `eval` string with a global `@name`.
+On Python 3.12 and 3.13, use `from __future__ import annotations` for nested helpers. Otherwise the snapshot can reject annotations that refer to unsupported globals, including modules or user types.
+Store realized random values instead. Rebinding an imported operation or a constant class declaration after fitting invalidates replay rather than silently changing the prediction.
+For more complex numerical helpers, use a symbolic `Transform` so the result captures the expression once.
+Use `scm.fit` instead for builders that need live Python settings or direct module access, such as a custom `ModelTerm` or `VariableFactory` that calls `pm.modelcontext`.
+This also applies to custom `Transformation` subclasses that declare a mutable `default_priors` dictionary on the class.
+Use `scm.fit` for `LatentStateSpace` prior functions, for example when learning a covariance matrix from per-state scales.
 For persistence, use registered functions that still produce the same graph.
 
 Use `scm.diagnostics.summary()` for an ArviZ posterior summary and `scm.diagnostics.check()` for sampler statistics.

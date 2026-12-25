@@ -201,7 +201,10 @@ def test_prior_function_returns_the_requested_dim_order(data):
         )
 
     lat = latent(ar_params=ar_params)
-    model = SCM(*equations(lat)).build_model(data)
+    scm = SCM(*equations(lat))
+    with pytest.raises(ValueError, match=r"SCM\.fit.*state-space prior function"):
+        scm.fit_result(data)
+    model = scm.build_model(data)
     # A laid out along the prior's own dims: [source, lag, target]
     point = {"lat_ar_raw": A.T[:, None, :]}
     np.testing.assert_allclose(
@@ -371,6 +374,41 @@ def test_prior_predictive_shock_uses_the_previous_dates_variance(data):
     # As in the filter, the step from date 0 to date 1 uses date 0's variance (0.01),
     # not date 1's (100)
     assert draws[:, 1, 0].var() < 1
+
+
+def test_independent_fit_rebuilds_a_custom_state_space_declaration(data):
+    initial = np.zeros(1)
+    lat = LatentStateSpace(
+        "lat",
+        _TimeVaryingShocks,
+        priors={"x0": initial, "P0": np.eye(1) * 1e-6},
+        exog={"v": Data("v")},
+    )
+    source = SCM(
+        Equation(
+            observed="c",
+            mu=lat["y"],
+            likelihood=Prior("Normal", sigma=Prior("HalfNormal", sigma=1)),
+        )
+    )
+    training = data.assign(v=("date", np.full(N, 0.01)))
+    fit = source.fit_result(
+        training,
+        draws=6,
+        tune=10,
+        chains=1,
+        cores=1,
+        random_seed=42,
+        progressbar=False,
+        compute_convergence_checks=False,
+    )
+    # Request identical outputs so PyMC assigns the same streams to the random variables.
+    expected = source.sample_prior_predictive(
+        training, draws=5, var_names=["c"], random_seed=17
+    )
+    initial[0] = 100.0
+    replayed = fit.diagnostics.prior_predictive("c", draws=5, random_seed=17)
+    xr.testing.assert_allclose(replayed.c, expected.prior_predictive.c)
 
 
 def test_time_varying_design_matches_numpy_filter(data):
