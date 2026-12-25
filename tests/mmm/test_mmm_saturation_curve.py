@@ -262,10 +262,25 @@ def test_sample_saturation_curve_x_coords_scaled_when_original_scale_false(
 def test_sample_saturation_curve_original_scale_attaches_original_scale_index(
     fitted_mmm, request
 ):
-    """Test that original_scale=True attaches an OriginalScaleIndex to the curve."""
+    """Test that original_scale_index=True attaches an OriginalScaleIndex to the curve."""
+    mmm = request.getfixturevalue(fitted_mmm)
+    curve = mmm.sample_saturation_curve(original_scale=True, original_scale_index=True)
+    assert isinstance(curve.xindexes["channel"], OriginalScaleIndex)
+
+
+@pytest.mark.parametrize(
+    "fitted_mmm", ["simple_fitted_mmm", "geo_channel_scale_fitted_mmm"]
+)
+def test_sample_saturation_curve_default_keeps_shared_scaled_grid(fitted_mmm, request):
+    """Without original_scale_index the default call keeps the pre-PR shared grid."""
     mmm = request.getfixturevalue(fitted_mmm)
     curve = mmm.sample_saturation_curve(original_scale=True)
-    assert isinstance(curve.xindexes["channel"], OriginalScaleIndex)
+    assert not isinstance(curve.xindexes.get("channel"), OriginalScaleIndex)
+    # One shared scaled x grid: every channel selection shows the same coordinate.
+    np.testing.assert_allclose(
+        curve.sel(channel=curve.coords["channel"].values[0]).coords["x"].values,
+        curve.coords["x"].values,
+    )
 
 
 @pytest.mark.parametrize("fitted_mmm", ["simple_fitted_mmm", "panel_fitted_mmm"])
@@ -274,7 +289,7 @@ def test_sample_saturation_curve_sel_channel_gives_original_domain_x(
 ):
     """Test that sel(channel=...) returns x in original domain after original_scale=True."""
     mmm = request.getfixturevalue(fitted_mmm)
-    curve = mmm.sample_saturation_curve(original_scale=True)
+    curve = mmm.sample_saturation_curve(original_scale=True, original_scale_index=True)
     channel_scale = mmm.data.get_channel_scale()
     for ch in curve.coords["channel"].values:
         ch_curve = curve.sel(channel=ch)
@@ -296,7 +311,7 @@ def test_sample_saturation_curve_geo_channel_scale_multi_dim(
     ``x[-1]`` must equal the per-(country, channel) scale for every pair.
     """
     mmm = geo_channel_scale_fitted_mmm
-    curve = mmm.sample_saturation_curve(original_scale=True)
+    curve = mmm.sample_saturation_curve(original_scale=True, original_scale_index=True)
     channel_scale = mmm.data.get_channel_scale()
 
     assert channel_scale.dims == ("country", "channel")
@@ -317,7 +332,7 @@ def test_sample_saturation_curve_hdi_sel_channel_gives_original_domain_x(
     import arviz as az
 
     mmm = request.getfixturevalue(fitted_mmm)
-    curve = mmm.sample_saturation_curve(original_scale=True)
+    curve = mmm.sample_saturation_curve(original_scale=True, original_scale_index=True)
     hdi = az.hdi(curve)
     channel_scale = mmm.data.get_channel_scale()
     for ch in curve.coords["channel"].values:

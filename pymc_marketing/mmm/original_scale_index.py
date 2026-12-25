@@ -48,7 +48,8 @@ def restore_pandas_indexes(data: xr.DataArray) -> xr.DataArray:
     ----------
     data : xr.DataArray
         Data that may carry an ``OriginalScaleIndex``, e.g. the return value
-        of ``MMM.sample_saturation_curve(original_scale=True)``.
+        of ``MMM.sample_saturation_curve(original_scale=True,
+        original_scale_index=True)``.
 
     Returns
     -------

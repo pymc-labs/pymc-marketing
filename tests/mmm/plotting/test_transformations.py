@@ -509,13 +509,15 @@ class TestSaturationCurvesDims:
     ):
         """The rendered x axis is spend: its max is channel_scale per (country, channel).
 
-        The curves carry scaled x (0 to 1); the visuals multiply by
+        The curves carry an OriginalScaleIndex (as returned by
+        ``sample_saturation_curve(original_scale_index=True)``) with scaled x
+        (0 to 1); the plot drops the index and the visuals multiply by
         channel_scale, so a regression to x scaled twice (or not at all)
         shows up here.
         """
         channel_scale = panel_data.get_channel_scale()
         _, axes = panel_plots.saturation_curves(
-            curves=panel_curve,
+            curves=_attach_original_scale_index(panel_curve, channel_scale),
             dims={"country": "US"},
             n_samples=0,
             apply_cost_per_unit=False,
