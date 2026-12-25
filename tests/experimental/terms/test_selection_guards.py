@@ -13,6 +13,8 @@
 #   limitations under the License.
 """Guardrails for predicting selected outputs of a fitted SCM."""
 
+from pathlib import Path
+
 import numpy as np
 import pymc.dims as pmd
 import pytest
@@ -21,6 +23,7 @@ from pymc_extras.prior import Prior
 from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.experimental.terms import SCM
+from pymc_marketing.serialization import SerializationError
 from pymc_marketing.terms import Data, Equation, ModelTerm, Parameter, Ref
 
 SAMPLE_KWARGS = {
@@ -97,7 +100,9 @@ class _ResampledNormal(ModelTerm):
         return pmd.Normal("component_draw", mu=0, sigma=1)
 
 
-def test_sample_vars_under_named_term_only_rejects_reachable_prediction() -> None:
+def test_sample_vars_under_named_term_only_rejects_reachable_prediction(
+    tmp_path: Path,
+) -> None:
     unsupported_mean = _ResampledNormal().named("unsupported_mean")
     unsupported = Equation(
         observed="unsupported", mu=unsupported_mean, likelihood=Prior("Normal", sigma=1)
@@ -110,6 +115,13 @@ def test_sample_vars_under_named_term_only_rejects_reachable_prediction() -> Non
     scm.fit(
         xr.Dataset({"unsupported": 0.5, "other": 2.0, "dose": 1.0}), **SAMPLE_KWARGS
     )
+
+    path = tmp_path / "unsupported.zarr.zip"
+    with pytest.raises(SerializationError, match="sample_vars"):
+        scm.check_serializable()
+    with pytest.raises(SerializationError, match="sample_vars"):
+        scm.save(path)
+    assert not path.exists()
 
     with pytest.raises(NotImplementedError, match="sample_vars"):
         scm.sample_posterior_predictive(
