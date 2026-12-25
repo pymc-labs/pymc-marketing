@@ -417,9 +417,9 @@ def test_restored_model_keeps_every_variable_kind(bundle_path):
     two graphs is not, so it is the strongest thing available past cloudpickle.
     """
     from pymc.model.fgraph import (
+        ModelData,
         ModelDeterministic,
         ModelFreeRV,
-        ModelNamed,
         ModelObservedRV,
         ModelPotential,
     )
@@ -428,7 +428,7 @@ def test_restored_model_keeps_every_variable_kind(bundle_path):
     _, memo = fgraph_from_model(restored)
 
     for name, cls in [
-        ("x", ModelNamed),
+        ("x", ModelData),
         ("b", ModelFreeRV),
         ("s", ModelFreeRV),
         ("y", ModelObservedRV),

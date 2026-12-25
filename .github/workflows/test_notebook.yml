@@ -8,7 +8,7 @@ on:
      - "tests/**.py"
      - "pymc_marketing/**"
      - ".github/workflows/test_notebook.yml"
-     - "scripts/run_notebooks/**.py"
+     - "scripts/run_notebooks/**"
      - "docs/source/notebooks/**.ipynb"
      - "docs/source/notebooks/**.nc"
      - ".gitattributes"
@@ -21,7 +21,7 @@ on:
      - "tests/**.py"
      - "pymc_marketing/**"
      - ".github/workflows/test_notebook.yml"
-     - "scripts/run_notebooks/**.py"
+     - "scripts/run_notebooks/**"
      - "docs/source/notebooks/**.ipynb"
      - "docs/source/notebooks/**.nc"
      - ".gitattributes"
@@ -36,8 +36,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Classify the PR's changed files and pick the matrix:
+  # - full: any environment-affecting change (package code, tests, dependency
+  #   files, this workflow, LFS assets) runs the whole matrix. Pushes to main
+  #   always run the full matrix.
+  # - selective: a PR that only touches website notebooks runs just those
+  #   notebooks, in a single job.
+  # - skip: a PR that only deletes notebooks has nothing to run.
+  changes:
+    name: classify changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+      matrix: ${{ steps.classify.outputs.matrix }}
+    steps:
+    - uses: actions/checkout@v7.0.1
+      with:
+        persist-credentials: false
+        # Depth 2: on pull_request, HEAD is GitHub's merge commit and HEAD^1
+        # is the tip of the base branch, which is all the diff in
+        # ci_changes.py needs. Pushes run the full matrix and never diff.
+        fetch-depth: 2
+
+    - name: Compute notebook matrix
+      id: classify
+      run: python3 scripts/run_notebooks/ci_changes.py
+
   notebooks:
     name: notebooks (${{ matrix.split }})
+    needs: changes
+    if: needs.changes.outputs.mode != 'skip'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # actions: write: the cache-reservation backend only grants a cache
@@ -48,23 +79,10 @@ jobs:
       actions: write
     strategy:
       fail-fast: false
-      matrix:
-        # `lfs: true` marks splits that run notebooks loading files stored in
-        # Git LFS. All three MMM splits set it because the index ranges shift
-        # as notebooks are added.
-        include:
-          # MMM runs in three splits to stay under the 60 min timeout (#3179)
-          - split: "--notebooks mmm --end-idx 10"
-            lfs: true
-          - split: "--notebooks mmm --start-idx 10 --end-idx 30"
-            lfs: true
-          - split: "--notebooks mmm --start-idx 30"
-            lfs: true
-          - split: "--notebooks clv"
-          - split: "--notebooks bass"
-          - split: "--notebooks customer_choice"
-          - split: "--notebooks general"
-          - split: "--exclude-dirs mmm clv bass customer_choice general"
+      # From `scripts/run_notebooks/ci_matrix.json` via the `changes` job,
+      # which swaps in a single-job matrix of the changed notebooks for
+      # notebook-only PRs.
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     steps:
     - uses: actions/checkout@v7.0.1
       with:
@@ -115,13 +133,37 @@ jobs:
         uv pip list
 
     - name: Run notebooks
-      run: uv run scripts/run_notebooks/runner.py ${{ matrix.split }}
+      # The split goes through an env var and word splitting instead of
+      # template expansion: matrix values come from the `changes` job, so
+      # expanding ${{ matrix.split }} directly would be a template-injection
+      # vector (zizmor). Notebook paths in this repo contain no whitespace.
+      # --jobs 4 matches the 4 vCPUs of ubuntu-latest runners; each job
+      # runs up to 4 notebook kernels concurrently instead of sequentially.
+      # Thread caps keep 4 kernels from oversubscribing BLAS threads.
+      env:
+        NOTEBOOK_SPLIT: ${{ matrix.split }}
+        OMP_NUM_THREADS: "1"
+        OPENBLAS_NUM_THREADS: "1"
+        MKL_NUM_THREADS: "1"
+      run: |
+        read -r -a split_args <<< "$NOTEBOOK_SPLIT"
+        uv run scripts/run_notebooks/runner.py "${split_args[@]}" --jobs 4 --durations-file notebook-durations.json
+
+    - name: Upload notebook durations
+      if: always()
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: notebook-durations-${{ strategy.job-index }}
+        path: notebook-durations.json
+        if-no-files-found: ignore
+        overwrite: true
+        retention-days: 14
 
   # The matrix splits notebooks by directory and index ranges, so nothing in
   # the matrix itself guarantees every website notebook is run somewhere.
-  # This job parses the matrix above, unions the splits, and fails if any
-  # notebook on the website (everything under docs/source/notebooks plus the
-  # guide notebooks, minus dev drafts and BLACKLIST) is not covered.
+  # This job parses the matrix, unions the splits, and fails if any notebook
+  # on the website (everything under docs/source/notebooks plus the guide
+  # notebooks, minus dev drafts and BLACKLIST) is not covered.
   coverage:
     name: notebook coverage check
     runs-on: ubuntu-latest
