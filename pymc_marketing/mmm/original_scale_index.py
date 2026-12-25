@@ -33,6 +33,44 @@ def _is_scalar_label(label: Any) -> bool:
     return not isinstance(label, slice) and np.ndim(label) == 0
 
 
+def restore_pandas_indexes(data: xr.DataArray) -> xr.DataArray:
+    """Drop :class:`OriginalScaleIndex` entries and restore a plain pandas index per coordinate.
+
+    An ``OriginalScaleIndex`` spans several coordinates at once (``"x"`` plus
+    the scale dimensions) and cannot be cast to a ``pandas.Index``, so pandas
+    exports of the data (``to_dataframe``, ``to_series``, ...) raise while it
+    is attached. This drops the custom indexes and re-attaches a default
+    :class:`~xarray.indexes.PandasIndex` on each coordinate it managed, which
+    keeps the coordinate labels and stops them leaking into the exported
+    frame as extra columns.
+
+    Parameters
+    ----------
+    data : xr.DataArray
+        Data that may carry an ``OriginalScaleIndex``, e.g. the return value
+        of ``MMM.sample_saturation_curve(original_scale=True,
+        original_scale_index=True)``.
+
+    Returns
+    -------
+    xr.DataArray
+        The same data with plain pandas indexes on the previously managed
+        coordinates. Data without an ``OriginalScaleIndex`` is returned
+        unchanged.
+    """
+    managed = [
+        name
+        for name, idx in data.xindexes.items()
+        if isinstance(idx, OriginalScaleIndex)
+    ]
+    if not managed:
+        return data
+    data = data.drop_indexes(managed)
+    for name in managed:
+        data = data.set_xindex(name, PandasIndex)
+    return data
+
+
 class OriginalScaleIndex(Index):
     """Custom xarray Index that maps scaled x coordinates to original domain on selection.
 
@@ -358,8 +396,17 @@ class OriginalScaleIndex(Index):
             )
         return self
 
-    def equals(self, other: object) -> bool:
-        """Check equality with another index."""
+    def equals(self, other: object, *, exclude: Any = None) -> bool:
+        """Check equality with another index.
+
+        Parameters
+        ----------
+        other : object
+            The other index.
+        exclude : object, optional
+            Unused; accepted for compatibility with the xarray ``Index.equals``
+            signature.
+        """
         return isinstance(other, OriginalScaleIndex) and self.x_original.equals(
             other.x_original
         )
