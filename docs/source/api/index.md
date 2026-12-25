@@ -216,9 +216,14 @@ For example, `SoftPlusHSGPTerm` keeps each draw's training normalization, so pre
 Custom terms can declare `frozen_deterministics` for quantities that must come from the fitted posterior; other expressions recompute on new inputs.
 
 Save the fit with `scm.save("analysis.zarr.zip", metadata={"units": "mg"})`.
+Use a new or empty destination unless you intend to replace an entire supported SCM artifact.
+Keep unrelated files outside its directory. If your filesystem locks open ZIP files, use a different destination while reading.
+New destinations use normal filesystem defaults. Replacing a writable store preserves the access bits of the ZIP file or top-level directory, not individual files or custom access rules.
 Use `with SCM.load("analysis.zarr.zip") as restored:` to read `restored.metadata` and work with the lazy posterior before closing the archive.
 A `.zarr` directory is loaded into memory, so replacing it cannot change the results of a previous read.
 Both formats check the posterior against the fitted variables and coordinates, then compare the joint log density and each observed likelihood at selected draws.
+Older SCM/1 artifacts without per-likelihood records use the joint numerical check only.
+Use compatible versions of any registered transformations when loading. These checks do not verify arbitrary changes to user code.
 `check=False` skips only the numerical comparison. A shared state-space likelihood is one joint factor.
 
 ```{eval-rst}

@@ -15,16 +15,21 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 import tempfile
+import warnings
 import zipfile
+import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import xarray as xr
 
 from pymc_marketing.data.idata.io import require_zarr
+from pymc_marketing.experimental.terms._serialize import is_scm_spec
+from pymc_marketing.names.mmm import SCMKey
 
 if TYPE_CHECKING:
     from contextlib import ExitStack
@@ -42,42 +47,66 @@ def store_path(path: str | Path) -> tuple[Path, bool]:
     raise ValueError("Use a '.zarr' directory or a '.zarr.zip' file.")
 
 
-def _store_exists(path: Path, zipped: bool) -> bool:
+def _store_stat(path: Path, zipped: bool) -> os.stat_result | None:
     try:
-        mode = path.lstat().st_mode
+        info = path.lstat()
     except FileNotFoundError:
-        return False
+        return None
+    mode = info.st_mode
     if stat.S_ISLNK(mode):
         raise ValueError(f"Refusing a symbolic link as a store path: {path!s}")
     if not (stat.S_ISREG(mode) if zipped else stat.S_ISDIR(mode)):
         expected = "file" if zipped else "directory"
         raise ValueError(f"Expected a Zarr {expected} at {path!s}.")
-    return True
+    return info
 
 
-def _check_existing_store(path: Path, zipped: bool) -> bool:
+def check_destination(path: Path, zipped: bool) -> int | None:
+    """Check replacement eligibility and retain the existing store's access bits."""
     import zarr
 
-    if not _store_exists(path, zipped):
-        return False
+    info = _store_stat(path, zipped)
+    if info is None:
+        return None
+    mode = info.st_mode & 0o777
+    if not mode & 0o222 or not os.access(path, os.W_OK):
+        raise PermissionError(f"Refusing to replace a read-only store at {path!s}.")
     # Callers may reserve a unique destination with mkstemp or mkdtemp.
-    empty = path.stat().st_size == 0 if zipped else not any(path.iterdir())
+    empty = info.st_size == 0 if zipped else not any(path.iterdir())
     if empty:
-        return True
+        return mode
+    # A linked v3 or v2 manifest says nothing about the directory we would remove.
+    if not zipped and any(
+        (path / name).is_symlink() for name in ("zarr.json", ".zgroup", ".zattrs")
+    ):
+        raise ValueError(f"Refusing to replace {path!s} with linked Zarr metadata.")
     try:
-        if zipped:
-            with zarr.storage.ZipStore(path, mode="r") as store:
-                zarr.open_group(store, mode="r", use_consolidated=False)
-        else:
-            group = zarr.open_group(path, mode="r", use_consolidated=False)
-            group.store.close()
-    except (FileNotFoundError, ValueError, KeyError, zipfile.BadZipFile) as err:
+        with (
+            zarr.storage.ZipStore(path, mode="r")
+            if zipped
+            else zarr.storage.LocalStore(path, read_only=True)
+        ) as store:
+            group = zarr.open_group(store, mode="r", use_consolidated=False)
+            spec = group.attrs.get(SCMKey.SPEC)
+    except (
+        FileNotFoundError,
+        ValueError,
+        TypeError,
+        KeyError,
+        zipfile.BadZipFile,
+        zlib.error,
+    ) as err:
         raise ValueError(f"Refusing to replace a non-Zarr store at {path!s}.") from err
-    return True
+    if not is_scm_spec(spec):
+        raise ValueError(
+            f"Refusing to replace {path!s}: not a supported SCM artifact. "
+            "Choose a new destination."
+        )
+    return mode
 
 
 def _replace_directory(staged: Path, path: Path) -> None:
-    backup_dir = Path(tempfile.mkdtemp(dir=path.parent, prefix=f".{path.name}.backup-"))
+    backup_dir = Path(tempfile.mkdtemp(dir=path.parent, prefix=".scm-backup-"))
     backup = backup_dir / path.name
     try:
         path.rename(backup)
@@ -96,16 +125,20 @@ def _replace_directory(staged: Path, path: Path) -> None:
             raise rollback_err from err
         raise
     else:
-        shutil.rmtree(backup_dir)
+        try:
+            shutil.rmtree(backup_dir)
+        except OSError as err:
+            warnings.warn(
+                f"Saved {path!s}, but could not remove the backup at {backup_dir!s}: {err}",
+                RuntimeWarning,
+                skip_file_prefixes=(os.path.dirname(__file__),),
+            )
 
 
 def write_store(tree: xr.DataTree, path: Path, zipped: bool) -> None:
     """Stage a complete store on the destination filesystem before publishing it."""
-    _store_exists(path, zipped)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        dir=path.parent, prefix=f".{path.name}.stage-"
-    ) as work:
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".scm-stage-") as work:
         staged = Path(work) / "store.zarr"
         tree.to_zarr(staged, mode="w", consolidated=False)
         if zipped:
@@ -116,9 +149,15 @@ def write_store(tree: xr.DataTree, path: Path, zipped: bool) -> None:
                 for file in staged.rglob("*"):
                     if file.is_file():
                         archive.write(file, file.relative_to(staged).as_posix())
-            _check_existing_store(path, zipped)
-            archive_path.replace(path)
-        elif _check_existing_store(path, zipped):
+            staged = archive_path
+        # The destination may have changed since preflight. Never publish over
+        # a foreign store or widen access to a privately reserved destination.
+        mode = check_destination(path, zipped)
+        if mode is not None:
+            staged.chmod(mode)
+        if zipped:
+            staged.replace(path)
+        elif mode is not None:
             _replace_directory(staged, path)
         else:
             staged.rename(path)
@@ -137,7 +176,7 @@ def open_store(path: str | Path | ZipStore, stack: ExitStack) -> xr.DataTree:
         path, zipped = store_path(path)
         # A stable alias is safe for reading; never redirect a write through one.
         path = path.resolve(strict=True)
-        if not _store_exists(path, zipped):
+        if _store_stat(path, zipped) is None:
             raise FileNotFoundError(path)
         if not zipped:
             with xr.open_datatree(path, engine="zarr", consolidated=False) as tree:
