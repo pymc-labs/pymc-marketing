@@ -1609,6 +1609,28 @@ class TestDatasetInput:
         with pytest.raises(ValueError, match="missing the 'purchase_covariate'"):
             model.build_model(data=ds)
 
+    def test_dataset_edited_after_build_stays_out_of_model(self, modeling_dataset):
+        """Later edits to the caller's Dataset stay out of the built model.
+
+        In-place Dataset ops mutate shared backing arrays, so a shallow
+        copy would corrupt the built model and make create_fit_data_group
+        (which fit() calls after sampling) fail to merge.
+        """
+        # A writable buffer so the in-place edit below actually writes.
+        modeling_dataset["T"] = ("customer_id", modeling_dataset["T"].values.copy())
+        model = BetaGeoModel(model_config=_recipe_config())
+        model.build_model(data=modeling_dataset)
+        original_t = np.asarray(model._modeling_data["T"]).copy()
+
+        # Bypass xarray copy-on-write: edit the caller's backing array.
+        modeling_dataset["T"].values[:] += 1.0
+
+        np.testing.assert_array_equal(np.asarray(model.data["T"]), original_t)
+        np.testing.assert_array_equal(np.asarray(model._modeling_data["T"]), original_t)
+        np.testing.assert_array_equal(
+            np.asarray(model.create_fit_data_group()["T"]), original_t
+        )
+
 
 def _alpha_config(spec: str) -> dict:
     """Recipe config for the ``alpha`` parameter, by combination-matrix value."""
