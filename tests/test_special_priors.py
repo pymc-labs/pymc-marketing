@@ -676,6 +676,36 @@ def test_masked_prior_create_likelihood_active_branch_suffix_and_broadcast(
         assert np.any(eval_y[mask_vals] != 0.0)
 
 
+def test_masked_prior_observed_dataarray_is_aligned_by_label():
+    """An observed DataArray laid out in another label order is aligned by label.
+
+    Arithmetic against ``zeros_like(self.mask)`` would keep the observed
+    value's label order (and drop labels neither side shares), so a mask
+    whose labels are laid out differently would observe the wrong cells:
+    with geo orders ``[A, B]`` (mask) and ``[B, A]`` (observed), cell A must
+    see A's value, not B's.
+    """
+    coords = {"date": ["d1", "d2"], "geo": ["A", "B"]}
+    mask_vals = np.array([[True, False], [True, True]])
+    mask = xr.DataArray(mask_vals, dims=("date", "geo"), coords=coords)
+
+    like = Prior("Normal", sigma=Prior("HalfNormal", sigma=1), dims=("date", "geo"))
+    observed = xr.DataArray(
+        np.array([[20.0, 10.0], [40.0, 30.0]]),
+        dims=("date", "geo"),
+        coords={"date": ["d1", "d2"], "geo": ["B", "A"]},
+    )
+
+    with pm.Model(coords=coords) as model:
+        masked_prior = MaskedPrior(like, mask)
+        masked_prior.create_likelihood_variable("y", mu=0.0, observed=observed)
+        # The value variable of the observed RV holds the data it sees.
+        active = model.rvs_to_values[model["y_active"]].eval()
+
+    # Active cells in mask order: (d1, A), (d2, A), (d2, B).
+    np.testing.assert_allclose(active, [10.0, 30.0, 40.0])
+
+
 def test_masked_prior_create_likelihood_xtensor_xdist():
     """An xtensor mu in a different dim order is laid out over the mask dims.
 

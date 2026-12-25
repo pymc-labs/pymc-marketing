@@ -1719,6 +1719,42 @@ class TestMeanScaleFactor:
                 Censored(Prior("LogNormal", sigma=1), upper=1.0),
             )
 
+    @staticmethod
+    def _masked(likelihood: Prior) -> MaskedPrior:
+        mask = xr.DataArray(
+            [[True, False]], dims=("date", "geo"), coords={"geo": ["A", "B"]}
+        )
+        return MaskedPrior(likelihood, mask)
+
+    def test_masked_lognormal_refuses_with_a_clear_message(self):
+        # The scale lives on the active cells as y_active_sigma, so the
+        # full-grid lookup would fail claiming sigma is fixed or missing.
+        with pytest.raises(ValueError, match="not supported for a masked likelihood"):
+            LogLinkSpec().mean_scale_factor(
+                self._posterior(),
+                self._masked(
+                    Prior(
+                        "LogNormal",
+                        sigma=Prior("HalfNormal", sigma=1),
+                        dims=("date", "geo"),
+                    )
+                ),
+            )
+
+    def test_masked_truncated_normal_refuses_with_a_clear_message(self):
+        with pytest.raises(ValueError, match="not supported for a masked likelihood"):
+            IdentityLinkSpec().mean_scale_factor(
+                self._posterior(),
+                self._masked(
+                    Prior(
+                        "TruncatedNormal",
+                        lower=0,
+                        sigma=Prior("HalfNormal", sigma=1),
+                        dims=("date", "geo"),
+                    )
+                ),
+            )
+
     def test_studentt_at_or_below_one_refuses(self):
         with pytest.raises(ValueError, match="no mean when nu <= 1"):
             IdentityLinkSpec().mean_scale_factor(

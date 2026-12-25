@@ -11604,6 +11604,84 @@ def test_mask_with_float_dtype_is_rejected():
         mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
 
 
+def test_mask_all_false_raises():
+    """A mask with no active cell would build a model with no observations."""
+    df = _masked_panel_frame()
+    mask = xr.DataArray(np.zeros((4, 2), dtype=bool), dims=("date", "geo"))
+    mmm = _masked_panel_mmm(mask)
+    with pytest.raises(ValueError, match="no observations"):
+        mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
+def test_masked_likelihood_must_wrap_a_plain_prior():
+    """A wrapper cannot be laid out over the active cells.
+
+    ``LogNormalPrior`` and ``Censored`` have no ``deepcopy`` for the remap
+    inside ``create_likelihood_variable``, so they are refused at alignment
+    with a clear message instead of crashing deep inside the build.
+    """
+    df = _masked_panel_frame()
+    mask = _masked_panel_mask()
+    for wrapped in (
+        LogNormalPrior(std=Prior("HalfNormal", sigma=0.5), dims=("date", "geo")),
+        Censored(
+            Prior("Normal", sigma=1, dims=("date", "geo")),
+            lower=0.0,
+        ),
+    ):
+        mmm = _masked_panel_mmm(mask)
+        mmm.model_config["likelihood"] = MaskedPrior(wrapped, mask)
+        with pytest.raises(NotImplementedError, match="must wrap a plain Prior"):
+            mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+
+def test_masked_likelihood_rebuild_on_wider_window_uses_original_mask():
+    """Every build aligns the mask the user passed, not the narrowed copy."""
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    first_three = df[df["date"].isin(MASKED_DATES[:3])]
+    mmm.build_model(first_three.drop(columns="y"), first_three["y"].rename("y"))
+
+    # The second build narrowed the mask stored in ``model_config`` to three
+    # dates; this rebuild must still align the original four-week mask.
+    mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+    active_coord = next(
+        name for name in mmm.model.coords if name.startswith("non_null_dims:")
+    )
+    assert len(mmm.model.coords[active_coord]) == int(MASKED_MASK_VALS.sum())
+
+
+def test_save_load_labels_the_mask_for_later_rebuilds(tmp_path):
+    """A saved mask is stored label-free, so a loaded model labels it with the
+    data it rebuilds on; a later build on other dates then aligns by label."""
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    path = tmp_path / "masked_mmm.nc"
+    mmm.save(path)
+    loaded = MMM.load(path)
+
+    # A shifted window is refused instead of silently masking the wrong
+    # weeks positionally.
+    shifted = df.copy()
+    shifted["date"] = shifted["date"] + pd.Timedelta(weeks=4)
+    with pytest.raises(ValueError, match="do not match the data labels"):
+        loaded.build_model(shifted.drop(columns="y"), shifted["y"].rename("y"))
+
+    # A shorter window is cut down by label, not by position.
+    first_three = df[df["date"].isin(MASKED_DATES[:3])]
+    loaded.build_model(first_three.drop(columns="y"), first_three["y"].rename("y"))
+    mask = loaded._likelihood_mask()
+    np.testing.assert_array_equal(
+        np.asarray(mask.values, dtype=bool), MASKED_MASK_VALS[:3]
+    )
+
+
 def test_new_brand_panel_builds_with_staggered_entry():
     dates = MASKED_DATES[:3]
     geos = ["A", "B"]
@@ -11723,6 +11801,7 @@ def test_masked_likelihood_prior_predictive_without_extending_idata():
     mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
     idata = mmm.idata
     group_before = idata["/prior_predictive"].to_dataset()
+    prior_before = idata["/prior"].to_dataset()
 
     samples = mmm.sample_prior_predictive(
         X=df.drop(columns="y"), y=df["y"].rename("y"), extend_idata=False
@@ -11731,6 +11810,26 @@ def test_masked_likelihood_prior_predictive_without_extending_idata():
     assert "y" in samples
     assert mmm.idata is idata
     xr.testing.assert_equal(idata["/prior_predictive"].to_dataset(), group_before)
+    xr.testing.assert_equal(idata["/prior"].to_dataset(), prior_before)
+
+    # A second, smaller run on a tree that already holds a larger one must
+    # not overwrite the stored prior draws: the detached tree absorbs the
+    # new run and the caller's tree keeps both its groups.
+    first = mmm.sample_prior_predictive(
+        X=df.drop(columns="y"), y=df["y"].rename("y"), samples=7
+    )
+    assert first["y"].sizes["sample"] == 7
+    prior_after_first = idata["/prior"].to_dataset()
+    pp_after_first = idata["/prior_predictive"].to_dataset()
+    samples = mmm.sample_prior_predictive(
+        X=df.drop(columns="y"),
+        y=df["y"].rename("y"),
+        samples=3,
+        extend_idata=False,
+    )
+    assert samples["y"].sizes["sample"] == 3
+    xr.testing.assert_equal(idata["/prior"].to_dataset(), prior_after_first)
+    xr.testing.assert_equal(idata["/prior_predictive"].to_dataset(), pp_after_first)
 
     # A caller whose tree has no prior_predictive group must not gain one.
     del idata["prior_predictive"]
@@ -11746,6 +11845,81 @@ def test_masked_likelihood_prior_predictive_without_extending_idata():
     )
     assert "y" in samples
     assert fresh.idata is None
+
+
+def test_masked_likelihood_prior_predictive_with_var_names_y():
+    """``var_names=['y']`` works with a mask too.
+
+    The observed RV is ``y_active``, so ``y_active`` is added to the request
+    and the returned samples still carry the full-grid ``y``.
+    """
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    samples = mmm.sample_prior_predictive(
+        X=df.drop(columns="y"),
+        y=df["y"].rename("y"),
+        var_names=["y"],
+        samples=3,
+        extend_idata=False,
+    )
+    assert "y" in samples
+    assert samples["y"].sizes["sample"] == 3
+
+
+def test_masked_likelihood_uses_the_active_cells():
+    """The likelihood observes exactly the active cells, laid out by label."""
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    observed = mmm.model.rvs_to_values[mmm.model["y_active"]].eval()
+    target = mmm.xarray_dataset["_target"].transpose("date", "geo").values
+    np.testing.assert_allclose(
+        observed, target[MASKED_MASK_VALS] / mmm.scalers["_target"].item()
+    )
+
+    # With almost no noise, ``y`` must equal ``mu`` in every active cell.
+    model = pm.do(mmm.model, {"y_active_sigma": 1e-9})
+    mu, y = pm.draw([model["mu"].transpose("date", "geo"), model["y"]], random_seed=1)
+    np.testing.assert_allclose(y, np.where(MASKED_MASK_VALS, mu, 0), atol=1e-6)
+
+
+def test_masked_likelihood_supports_one_sigma_per_geo():
+    """A nested parameter over a strict subset of the mask dims builds.
+
+    One sigma per geo is the usual choice when geos differ in size; its prior
+    is created over its own dims and its active cells gathered after the dim
+    remap, instead of failing the shape check against the mask dims.
+    """
+    df = _masked_panel_frame()
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        dims=("geo",),
+        model_config={
+            "likelihood": MaskedPrior(
+                Prior(
+                    "Normal",
+                    sigma=Prior("HalfNormal", sigma=2, dims="geo"),
+                    dims=("date", "geo"),
+                ),
+                _masked_panel_mask(),
+            )
+        },
+    )
+    mmm.build_model(df.drop(columns="y"), df["y"].rename("y"))
+
+    assert "y_active_sigma" in mmm.model.named_vars
+    logp = float(
+        np.asarray(mmm.model.compile_logp()(mmm.model.initial_point())).ravel()[0]
+    )
+    assert np.isfinite(logp)
 
 
 def test_masked_likelihood_predicts_other_dates():
