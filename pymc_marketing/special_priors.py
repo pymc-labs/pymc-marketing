@@ -1041,15 +1041,30 @@ class MaskedPrior:
         """Return *value* as a plain tensor laid out over ``self.dims``.
 
         ``XTensorVariable`` and ``xr.DataArray`` inputs carry their dims by
-        name, so they are transposed (and broadcast, when they carry a subset
-        of the mask dims) into the mask's layout first; the ravel-based
-        subsetting in :meth:`create_likelihood_variable` is positional and
-        would silently misalign any other layout.  Plain tensors and scalars
-        keep the existing positional broadcasting behaviour.
+        name, so they are aligned to the mask's labels (a DataArray is
+        selected by label first, so its label order does not matter),
+        broadcast when they carry a subset of the mask dims, and transposed
+        into the mask's layout first; the ravel-based subsetting in
+        :meth:`create_likelihood_variable` is positional and would silently
+        misalign any other layout.  Plain tensors and scalars keep the
+        existing positional broadcasting behaviour.
         """
         if isinstance(value, xr.DataArray):
-            aligned = value + xr.zeros_like(self.mask)
-            return pt.as_tensor_variable(aligned.transpose(*self.dims).values)
+            # Select by the mask's labels before broadcasting: arithmetic with
+            # ``zeros_like(self.mask)`` aligns on the intersection and keeps
+            # the value's label order, so a mask whose labels are laid out
+            # differently would observe the wrong cells. A label the mask
+            # lacks raises a ``KeyError``.
+            indexers = {
+                dim: self.mask[dim].values
+                for dim in value.dims
+                if dim in value.indexes and dim in self.mask.indexes
+            }
+            if indexers:
+                value = value.sel(indexers)
+            return pt.as_tensor_variable(
+                value.broadcast_like(self.mask).transpose(*self.dims).values
+            )
         if isinstance(value, XTensorVariable):
             dims = tuple(value.dims or ())
             if set(dims) == set(self.dims):

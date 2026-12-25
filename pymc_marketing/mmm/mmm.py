@@ -255,7 +255,6 @@ from pymc_marketing.mmm.link import (
     BASELINE_PART,
     LinkFunction,
     LinkSpec,
-    _unwrap_masked,
     get_link_spec,
 )
 from pymc_marketing.mmm.optimization_variables import reject_unknown_coords
@@ -678,7 +677,7 @@ class MMM(RegressionModelBuilder):
         from the likelihood by wrapping it in
         :class:`~pymc_marketing.special_priors.MaskedPrior` with a boolean
         mask over ``("date", *dims)``; the grid stays rectangular, but only
-        the active cells are observed or enter the scaling statistics.
+        the active cells are observed or enter the target scaling statistics.
     scaling : Scaling or dict or None
         Scaling methods for the target variable and the marketing channels.
         Defaults to ``DataDerivedScaling(method="max")`` for both, a signed
@@ -967,6 +966,9 @@ class MMM(RegressionModelBuilder):
         # Label order of custom dims that `build_from_idata` imposes on the
         # rebuilt data, so that the model matches the loaded posterior by label.
         self._custom_dim_order: dict[str, pd.Index] = {}
+        # The masked likelihood the user passed, kept so every build aligns
+        # the original mask again; see `_align_masked_likelihood`.
+        self._masked_likelihood_original: MaskedPrior | None = None
 
         super().__init__(model_config=model_config, sampler_config=sampler_config)
 
@@ -2364,11 +2366,33 @@ class MMM(RegressionModelBuilder):
         must be laid out ``("date", *dims)`` and its shape must match the
         data grid.  Masks carrying coordinates are selected by label (so
         their label order does not matter); a mask without coordinates for
-        a dim is taken positionally, as deserialized masks are.
+        a dim is taken positionally, as deserialized masks are, and is
+        labelled with the data it was matched to so a later build on other
+        data aligns by label too. A mask whose labels already cover a dim
+        is aligned from the likelihood the user passed on every build, so a
+        narrowed mask in ``model_config`` never refuses a wider rebuild.
         """
         likelihood = self.model_config.get("likelihood")
         if not isinstance(likelihood, MaskedPrior):
             return
+
+        # Only the inner prior decides the distribution, support and scale;
+        # anything else (LogNormalPrior, Censored, ...) cannot be deep-copied
+        # and laid out over the active cells, so refuse it here instead of
+        # crashing inside ``create_likelihood_variable``.
+        if not isinstance(likelihood.prior, Prior):
+            raise NotImplementedError(
+                "A masked likelihood in MMM must wrap a plain Prior, got "
+                f"{type(likelihood.prior).__name__}."
+            )
+
+        # Alignment writes the narrowed mask back into ``model_config``, so
+        # align the likelihood the user passed on every build: re-aligning
+        # the written-back copy would refuse a later build on a wider grid.
+        # The write-back itself stays: ``save`` serializes ``model_config``.
+        if self._masked_likelihood_original is None:
+            self._masked_likelihood_original = likelihood
+        likelihood = self._masked_likelihood_original
 
         expected_dims = (Dim.DATE, *self.dims)
         if tuple(likelihood.mask.dims) != expected_dims:
@@ -2414,6 +2438,28 @@ class MMM(RegressionModelBuilder):
                 f"{expected_shape}. A mask without coordinates is aligned "
                 "positionally, so its shape must match the data grid."
             )
+
+        if not mask.any():
+            raise ValueError(
+                "The masked likelihood's mask is False in every cell of the "
+                "data, so the model would have no observations. Active cells "
+                "must be True."
+            )
+
+        # Label a coordinate-free mask (as deserialized masks are) with the data
+        # it was just matched to, so a later build on other data aligns by label.
+        # The labeled mask becomes the one of record: a coordinate-free mask
+        # has no labels to re-align from, and its positional match is pinned
+        # to the data it was matched to.
+        unlabeled = [dim for dim in expected_dims if dim not in mask.indexes]
+        if unlabeled:
+            mask = mask.assign_coords(
+                {dim: self.xarray_dataset.coords[dim].values for dim in unlabeled}
+            )
+            self._masked_likelihood_original = MaskedPrior(
+                likelihood.prior, mask, active_dim=likelihood.active_dim
+            )
+            likelihood = self._masked_likelihood_original
 
         if mask is not likelihood.mask:
             self.model_config["likelihood"] = MaskedPrior(
@@ -3105,18 +3151,18 @@ class MMM(RegressionModelBuilder):
             target_values = self.xarray_dataset[DatasetVar.TARGET].values
             likelihood_mask = self._likelihood_mask()
             if likelihood_mask is not None:
-                target_values = target_values.ravel()[
-                    np.asarray(likelihood_mask.values, dtype=bool).ravel()
-                ]
+                # The mask was validated to be boolean during alignment.
+                target_values = target_values.ravel()[likelihood_mask.values.ravel()]
             # Link-independent: every link and likelihood would fit an
             # infinite target as 0 after the clamp below.
             _reject_infinite_target(target_values)
             self._link_spec.validate_target(target_values)
             # LogNormalPrior observes the raw target on the strictly positive
             # support, which the link-level validate_target cannot know about.
-            inner_likelihood = _unwrap_masked(likelihood)
-            if isinstance(inner_likelihood, LogNormalPrior):
-                inner_likelihood.validate_observed(target_values)
+            # A masked likelihood that wraps one is refused in
+            # `_align_masked_likelihood`, so no unwrapping is needed here.
+            if isinstance(likelihood, LogNormalPrior):
+                likelihood.validate_observed(target_values)
         LinkSpec.validate_likelihood_compatibility(self.link, likelihood)
 
         if self.link == LinkFunction.LOG and self.mu_effects:
@@ -4211,9 +4257,7 @@ class MMM(RegressionModelBuilder):
         elif (
             y is None
             and not hasattr(self, "model")
-            and isinstance(
-                _unwrap_masked(self.model_config["likelihood"]), LogNormalPrior
-            )
+            and isinstance(self.model_config["likelihood"], LogNormalPrior)
         ):
             # The base class only builds when no model exists, so the
             # placeholder is needed only then. Observed values enter prior
@@ -4239,18 +4283,22 @@ class MMM(RegressionModelBuilder):
                 UserWarning,
                 stacklevel=2,
             )
+        masked = self._likelihood_mask() is not None
         # With a mask the observed RV is ``y_active``, so PyMC stores the
         # draws under ``prior_predictive['y_active']`` and the full-grid
         # ``y`` Deterministic under ``prior``.  The summary and plotting
         # paths read ``prior_predictive['y']``, so the tree is extended
-        # temporarily (even when the caller asked not to) and ``y`` is
-        # copied into the ``prior_predictive`` group and the returned
-        # samples.
-        masked = self._likelihood_mask() is not None
-        idata_before = self.idata if masked else None
-        prior_predictive_before = None
-        if masked and idata_before is not None and "prior_predictive" in idata_before:
-            prior_predictive_before = idata_before["/prior_predictive"].to_dataset()
+        # (even when the caller asked not to) and ``y`` is copied into the
+        # ``prior_predictive`` group and the returned samples.  With
+        # ``extend_idata=False`` the extension lands on a detached tree so
+        # the caller's stored results never absorb a run they did not ask
+        # for; the caller's tree is put back afterwards.
+        caller_idata = self.idata if masked else None
+        if masked and not extend_idata:
+            self.idata = None
+        var_names = kwargs.get("var_names")
+        if masked and var_names is not None and self.output_var in var_names:
+            kwargs["var_names"] = [*var_names, f"{self.output_var}_active"]
         prior_predictive_samples = super().sample_prior_predictive(
             X,
             y=y,
@@ -4264,29 +4312,21 @@ class MMM(RegressionModelBuilder):
             # call, resets the flag.
             self._target_is_placeholder = True
         if masked and self.idata is not None:
-            prior_group = self.idata["/prior"].to_dataset()
-            pp_group = self.idata["/prior_predictive"].to_dataset()
+            fresh = self.idata
+            prior_group = fresh["/prior"].to_dataset()
+            pp_group = fresh["/prior_predictive"].to_dataset()
             if self.output_var in prior_group and self.output_var not in pp_group:
                 pp_group[self.output_var] = prior_group[self.output_var]
-                self.idata["/prior_predictive"] = pp_group
+                fresh["/prior_predictive"] = pp_group
             if self.output_var not in prior_predictive_samples:
                 prior_predictive_samples[self.output_var] = az.extract(
-                    self.idata,
+                    fresh,
                     "prior_predictive",
                     combined=combined,
                     keep_dataset=True,
                 )[self.output_var]
             if not extend_idata:
-                # The temporary extend above mutated the caller's tree in
-                # place, so undo it: put the caller's group back, drop the
-                # merged group when the caller had none, and reset a tree
-                # the base class created.
-                if idata_before is None:
-                    self.idata = None
-                elif prior_predictive_before is None:
-                    del self.idata["prior_predictive"]
-                else:
-                    self.idata["/prior_predictive"] = prior_predictive_before
+                self.idata = caller_idata
         self._warn_on_degenerate_lognormal_draws(
             prior_predictive_samples, group_label="prior-predictive"
         )

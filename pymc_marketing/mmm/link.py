@@ -210,7 +210,9 @@ def _unwrap_masked(likelihood: Prior | MaskedPrior) -> Prior:
     distribution it wraps still decides the scale of ``mu``, its support and
     its mean correction, so those checks dispatch on the inner prior.
     """
-    while isinstance(likelihood, MaskedPrior):
+    # MaskedPrior cannot wrap another MaskedPrior (it holds no ``deepcopy``
+    # for a nested wrap to survive), so one level is enough.
+    if isinstance(likelihood, MaskedPrior):
         likelihood = likelihood.prior
     return likelihood
 
@@ -310,6 +312,20 @@ def _reject_wrapped_likelihood(likelihood: Prior, *, calibration: bool = False) 
     # A masked likelihood observes a subset of cells but does not move the
     # mean off ``mu`` (the inner prior decides that), so it is not a wrapper
     # for this check: dispatch on the prior it wraps.
+    if isinstance(likelihood, MaskedPrior) and _distribution_name(likelihood) in {
+        "LogNormal",
+        "TruncatedNormal",
+    }:
+        # Their mean corrections need the likelihood scale on the full grid,
+        # but a masked likelihood stores it over the active cells only
+        # (``f"{output_var}_active_sigma"``), so the lookups below would
+        # fail with a message about a missing or fixed sigma that is untrue.
+        raise ValueError(
+            f"Mean-scale correction is not supported for a masked likelihood "
+            f"('{_distribution_name(likelihood)}'): its scale is stored over "
+            "the active cells, so the full-grid correction cannot read it. "
+            "Use central_tendency='median'."
+        )
     likelihood = _unwrap_masked(likelihood)
     if not (
         isinstance(likelihood, WRAPPER_LIKELIHOODS)
