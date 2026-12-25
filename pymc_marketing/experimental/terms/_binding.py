@@ -703,6 +703,16 @@ class _BoundTerms:
         self._numeric: Callable[..., list[np.ndarray]] | None = None
 
     def __call__(self, u: Mapping[str, XTensorVariable]) -> dict[str, XTensorVariable]:
+        """Expose full-window expressions to the optimizer's date-axis proof."""
+        outputs = self._substitute(u)
+        self._full_date_sources.update(
+            value for value in outputs.values() if Dim.DATE in value.dims
+        )
+        return outputs
+
+    def _substitute(
+        self, u: Mapping[str, XTensorVariable]
+    ) -> dict[str, XTensorVariable]:
         """Substitute decided inputs once, surrounding them with fixed history and tail."""
         missing = set(self.containers).difference(u)
         extra = set(u).difference(self.containers)
@@ -729,7 +739,7 @@ class _BoundTerms:
         values = clone_replace(
             list(self.outputs.values()), replace=replacements, rebuild_strict=False
         )
-        outputs = {
+        return {
             name: as_xtensor(
                 pt.specify_shape(
                     value.values,
@@ -741,10 +751,6 @@ class _BoundTerms:
                 self.outputs, cast(list[XTensorVariable], values), strict=True
             )
         }
-        self._full_date_sources.update(
-            value for value in outputs.values() if Dim.DATE in value.dims
-        )
-        return outputs
 
     def constant(self, value: xr.DataArray) -> XTensorVariable:
         """Align a labeled original-unit constant to the evaluator's coordinates.
@@ -812,10 +818,8 @@ class _BoundTerms:
             )
         return value.isel(date=slice(0, len(self.coords[Dim.DATE])))
 
-    def validate_plan(
-        self, plan: xr.Dataset | Mapping[str, xr.DataArray]
-    ) -> dict[str, np.ndarray]:
-        """Require exactly the decided inputs and labels, returning canonical numeric arrays."""
+    def check_inputs(self, plan: xr.Dataset | Mapping[str, xr.DataArray]) -> None:
+        """Require exactly the varying inputs, independently of their batch layout."""
         if not isinstance(plan, (xr.Dataset, Mapping)):
             raise TypeError(
                 "An evaluation plan must be an xarray.Dataset or a mapping of DataArrays."
@@ -828,37 +832,45 @@ class _BoundTerms:
                 f"An evaluation plan requires exactly {sorted(self.templates)}; "
                 f"missing {sorted(missing)}, extra {sorted(extra)}."
             )
-        arrays = {}
-        for name, template in self.templates.items():
-            value = plan[name]
-            if not isinstance(value, xr.DataArray):
-                raise TypeError(
-                    f"Plan input {name!r} must be a labeled xarray.DataArray."
-                )
-            if set(value.dims) != set(template.dims):
-                raise ValueError(
-                    f"Input {name!r} must have dimensions {template.dims}, got {value.dims}."
-                )
-            for dim in value.dims:
-                if dim not in value.coords or value.coords[dim].dims != (dim,):
-                    raise ValueError(
-                        f"Plan input {name!r} dimension {dim!r} must label its own dimension."
-                    )
-            value = _align_labels(value, template).transpose(*template.dims)
-            value = validate_dataset(value.to_dataset(name=name))[name]
-            value = BuildContext._canonical_input(value, name)
-            arrays[name] = value.values
-        return arrays
 
-    def compile(self) -> None:
-        """Compile numeric evaluation once without evaluating any placeholder plan."""
-        if self._numeric is not None:
-            return
+    def plan_array(
+        self, name: str, value: xr.DataArray, batch_dim: str | None = None
+    ) -> np.ndarray:
+        """Align one shared input or one bounded chunk, preserving scenario order."""
+        template = self.templates[name]
+        if not isinstance(value, xr.DataArray):
+            raise TypeError(f"Plan input {name!r} must be a labeled xarray.DataArray.")
+        dims = template.dims if batch_dim is None else (batch_dim, *template.dims)
+        if set(value.dims) != set(dims) or value.ndim != len(dims):
+            raise ValueError(
+                f"Input {name!r} must have dimensions {dims}, got {value.dims}."
+            )
+        for dim in value.dims:
+            if dim not in value.coords or value.coords[dim].dims != (dim,):
+                raise ValueError(
+                    f"Plan input {name!r} dimension {dim!r} must label its own dimension."
+                )
+        value = _align_labels(value, template, dims=template.dims).transpose(*dims)
+        if batch_dim is None:
+            value = validate_dataset(value.to_dataset(name=name))[name]
+        return BuildContext._canonical_input(value, name).values
+
+    def validate_plan(
+        self, plan: xr.Dataset | Mapping[str, xr.DataArray]
+    ) -> dict[str, np.ndarray]:
+        """Require exactly the decided inputs and labels, returning canonical numeric arrays."""
+        self.check_inputs(plan)
+        return {name: self.plan_array(name, plan[name]) for name in self.templates}
+
+    def numeric_graph(
+        self,
+    ) -> tuple[dict[str, pt.TensorVariable], dict[str, pt.TensorVariable]]:
+        """Lower the conditioned expressions, including all fixed window rows."""
         tensors = {
             name: pt.tensor(name=name, dtype="float64", shape=template.shape)
             for name, template in self.templates.items()
         }
-        values = self(
+        values = self._substitute(
             {
                 name: as_xtensor(tensors[name], dims=template.dims)
                 for name, template in self.templates.items()
@@ -867,10 +879,40 @@ class _BoundTerms:
         outputs = rewrite_graph(
             [value.values for value in values.values()], include=_LOWER
         )
+        return tensors, dict(zip(values, outputs, strict=True))
+
+    def compile(self) -> None:
+        """Compile numeric evaluation once without evaluating any placeholder plan."""
+        if self._numeric is not None:
+            return
+        tensors, outputs = self.numeric_graph()
         self._numeric = pytensor.function(
-            list(tensors.values()),
-            outputs,
-            on_unused_input="ignore",
+            list(tensors.values()), list(outputs.values()), on_unused_input="ignore"
+        )
+
+    def dataset(
+        self,
+        values: Mapping[str, np.ndarray],
+        *,
+        batch: tuple[str, pd.Index] | None = None,
+    ) -> xr.Dataset:
+        """Restore named dimensions and the original joint draw coordinates."""
+        coords = {
+            dim: self.output_coords[dim]
+            for output in self.outputs.values()
+            for dim in output.dims
+        }
+        leading: tuple[str, ...] = ()
+        if batch is not None:
+            dim, index = batch
+            coords[dim] = index
+            leading = (dim,)
+        return xr.Dataset(
+            {
+                name: ((*leading, *output.dims), values[name])
+                for name, output in self.outputs.items()
+            },
+            coords=_coordinates(coords),
         )
 
     def evaluate(self, plan: xr.Dataset | Mapping[str, xr.DataArray]) -> xr.Dataset:
@@ -890,20 +932,7 @@ class _BoundTerms:
         arrays = self.validate_plan(plan)
         self.compile()
         numeric = cast(Callable[..., list[np.ndarray]], self._numeric)(*arrays.values())
-        return xr.Dataset(
-            {
-                name: xr.DataArray(
-                    value,
-                    dims=output.dims,
-                    coords=_coordinates(
-                        {dim: self.output_coords[dim] for dim in output.dims}
-                    ),
-                )
-                for (name, output), value in zip(
-                    self.outputs.items(), numeric, strict=True
-                )
-            }
-        )
+        return self.dataset(dict(zip(self.outputs, numeric, strict=True)))
 
 
 def _bind_terms(

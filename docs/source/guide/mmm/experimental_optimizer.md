@@ -88,6 +88,20 @@ Only outputs that use posterior draws acquire a `sample` dimension.
 Pass `history=` for measured preceding rows and `continuation=` for fixed subsequent rows; neither is added automatically.
 Historical rows are excluded from the result, and continuation rows are included.
 
+To score several plans at once, label the alternatives and keep shared inputs outside the extra dimension.
+Each plan uses the same posterior draws and its entire time window, if any.
+
+```python
+import xarray as xr
+
+levels = xr.DataArray([1.0, 1.1], dims="scenario", coords={"scenario": ["base", "higher"]})
+plans = initial[["spend"]] * levels
+scores = scorer.evaluate_many(plans, batch_size=2)
+change = scores.sel(scenario="higher") - scores.sel(scenario="base")
+```
+
+`batch_size` limits how many plans are evaluated together, not the size of the returned Dataset.
+
 Use `Scenario` to share an explicit window across prediction, scoring and solving.
 The following example holds any other inputs fixed and does not infer a warm-up period from training:
 

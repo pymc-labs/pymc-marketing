@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from pymc_marketing.experimental.terms._batch import BatchEvaluator
 from pymc_marketing.experimental.terms._binding import (
     _bind_terms,
     _BoundTerms,
@@ -113,6 +114,7 @@ class Evaluator:
     def __init__(self, bound: _BoundTerms) -> None:
         self._bound = bound
         bound.compile()
+        self._batch = BatchEvaluator(bound)
 
     @property
     def inputs(self) -> xr.Dataset:
@@ -141,6 +143,29 @@ class Evaluator:
             Selected outputs, excluding any explicit history and including any fixed continuation.
         """
         return self._bound.evaluate({} if plan is None else plan)
+
+    def evaluate_many(
+        self, plans: xr.Dataset, *, dim: str = "scenario", batch_size: int = 32
+    ) -> xr.Dataset:
+        """Score labeled plans in groups using the same fitted draws and fixed window.
+
+        Parameters
+        ----------
+        plans : xarray.Dataset
+            The inputs of :meth:`evaluate`, with an extra labeled dimension on any inputs
+            that differ across plans. Inputs without that dimension are shared.
+        dim : str, default "scenario"
+            Dimension with unique, nonmissing plan labels. Its order is preserved.
+        batch_size : int, default 32
+            Maximum number of plans to evaluate together. Never splits an input's own axes.
+
+        Returns
+        -------
+        xarray.Dataset
+            One result per plan, with ``dim`` first. Outputs shared by every plan are broadcast.
+            Batching bounds intermediate work, not the size of the returned results.
+        """
+        return self._batch(plans, dim, batch_size)
 
 
 def bind_evaluation(
