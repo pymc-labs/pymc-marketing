@@ -10,34 +10,40 @@
 
 ## Setup
 
-Budget optimization uses `BudgetOptimizerWrapper`, which wraps a fitted MMM and optimizes spend allocation over a future date range:
+Budget optimization goes through `mmm.budget_optimizer(...)`, which builds the optimization model from a fitted MMM over a future date range and returns a configured `BudgetOptimizer` (`BudgetOptimizerWrapper` is deprecated -- use `mmm.budget_optimizer` instead):
 
 ```python
 import pandas as pd
-from pymc_marketing.mmm.mmm import BudgetOptimizerWrapper
 
 # Define optimization window (typically future periods)
 last_date = pd.Timestamp(X[date_column].max())
 start_date = last_date + pd.Timedelta(weeks=1)
 end_date = start_date + pd.Timedelta(weeks=12)
 
-optimizable_model = BudgetOptimizerWrapper(
-    model=mmm,
-    start_date=str(start_date),
-    end_date=str(end_date),
+# Original-scale channel contributions must be in the graph before the
+# optimization model is built
+mmm.add_original_scale_contribution_variable(["channel_contribution"])
+
+optimizer = mmm.budget_optimizer(
+    start_date=start_date,
+    end_date=end_date,
 )
 ```
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `model` | `MMM` | Fitted MMM instance |
-| `start_date` | `str` | Start of optimization window (ISO format) |
-| `end_date` | `str` | End of optimization window (ISO format) |
-| `compile_kwargs` | `dict \| None` | Optional compilation arguments |
+| `start_date` | `str \| pd.Timestamp` | First date of the optimization window (inclusive) |
+| `end_date` | `str \| pd.Timestamp` | Last date of the optimization window (inclusive) |
+| `budgets_to_optimize` | `xr.DataArray \| None` | Boolean mask of the budget cells to optimize (see [Advanced Patterns](#advanced-patterns)) |
+| `cost_per_unit` | `pd.DataFrame \| xr.DataArray \| None` | Cost-per-unit conversion factors for non-monetary channels |
+| `control_data` | `pd.DataFrame \| xr.DataArray \| None` | Planned control values on the window dates |
+| `compile_kwargs` | `dict \| None` | Extra keyword arguments for PyTensor's `function()` |
+
+Additional keyword arguments are forwarded to `BudgetOptimizer` itself, e.g. `constraints` and `budget_distribution_over_period`.
 
 ## Budget Bounds
 
-Budget bounds constrain per-channel (and optionally per-geo) allocation. They are specified as `xr.DataArray` objects:
+Budget bounds constrain per-channel (and optionally per-geo) allocation. They are specified as `xr.DataArray` objects and passed to `allocate_budget`:
 
 ### Single-Geo Bounds
 
@@ -99,66 +105,63 @@ budget_bounds = optimizer_xarray_builder(
 ## Running Optimization
 
 ```python
-allocation, result = optimizable_model.optimize_budget(
-    budget=budget_per_period,
+result = optimizer.allocate_budget(
+    total_budget=budget_per_period,
     budget_bounds=budget_bounds,
     minimize_kwargs={
         "method": "SLSQP",
         "options": {"ftol": 1e-4, "maxiter": 10_000},
     },
 )
+allocation = result.budgets
 ```
 
 | Parameter | Description |
 |-----------|-------------|
-| `budget` | Total budget per period to allocate |
+| `total_budget` | Total budget per period to allocate |
 | `budget_bounds` | `xr.DataArray` with lower/upper bounds |
 | `minimize_kwargs` | Arguments passed to `scipy.optimize.minimize` |
 
-The `allocation` is an `xr.DataArray` with the optimal spend per channel (and per geo if multidimensional).
+The result is a `BudgetOptimizationResult` whose `budgets` attribute is an `xr.DataArray` with the optimal spend per channel (and per geo if multidimensional); `scipy_result` holds the raw scipy optimization result, and the result also unpacks as `allocation, opt_result = optimizer.allocate_budget(...)`.
 
 ## Response Sampling
 
-After optimization, sample the posterior predictive response under the optimal allocation:
+Evaluate the posterior response under the optimal allocation with `evaluate_response_distribution`. It returns the deterministic posterior response at the plan (the posterior's chain and draw stacked into a `sample` dimension), not fresh predictive noise:
 
 ```python
-response = optimizable_model.sample_response_distribution(
-    allocation_strategy=allocation,
-    additional_var_names=[
-        "channel_contribution_original_scale",
-        "intercept_contribution_original_scale",
-    ],
-    include_last_observations=True,
-    include_carryover=True,
-    noise_level=0.05,
+name = "channel_contribution_original_scale"
+response = optimizer.evaluate_response_distribution(allocation, name)
+baseline = optimizer.evaluate_response_distribution(allocation * 0, name)
+increment = (response - baseline).sel(date=slice(start_date, None))
+samples = increment.to_dataset(name=name).assign(
+    allocation=allocation,
+    total_allocation=allocation * optimizer.num_periods,
 )
 ```
 
-| Parameter | Description |
-|-----------|-------------|
-| `allocation_strategy` | Output from `optimize_budget()` |
-| `additional_var_names` | Extra variables to include in the response |
-| `include_last_observations` | Include adstock carryover from historical data |
-| `include_carryover` | Include inter-period carryover in the optimization window |
-| `noise_level` | Scale of observation noise (0 = deterministic) |
+| Input | Description |
+|-------|-------------|
+| `plan` | The optimized allocation (a labelled `xr.DataArray`) |
+| `response_variable` | Model variable to evaluate; defaults to the optimizer's objective |
+
+Subtracting the response to the zero plan keeps only the contribution the plan causes, and the date slice drops the carry-in dates before `start_date`. Summarize with `az.hdi(response, dim=["sample"])`.
 
 ## Plotting Results
 
 ### Contribution by Channel Over Time
 
 ```python
-mmm.plot.allocated_contribution_by_channel_over_time(response)
+fig, ax = mmm.plot.allocated_contribution_by_channel_over_time(samples)
 ```
 
 ### Budget Allocation Summary
 
 ```python
-optimizable_model.plot.budget_allocation(samples=response)
+fig, axes = mmm.plot.budget_allocation(samples=samples)
 ```
 
-This produces a multi-panel summary showing:
+This produces a bar chart comparing allocated spend and channel contributions per channel:
 - Optimal allocation per channel
-- Expected response distribution
 - Channel-level contribution breakdown
 
 ## Advanced Patterns
@@ -174,17 +177,21 @@ budgets_to_optimize = xr.DataArray(
     coords={"channel": channel_columns},
 )
 
-allocation, result = optimizable_model.optimize_budget(
-    budget=budget_per_period,
-    budget_bounds=budget_bounds,
+optimizer = mmm.budget_optimizer(
+    start_date=start_date,
+    end_date=end_date,
     budgets_to_optimize=budgets_to_optimize,
+)
+result = optimizer.allocate_budget(
+    total_budget=budget_per_period,
+    budget_bounds=budget_bounds,
     minimize_kwargs={"method": "SLSQP", "options": {"ftol": 1e-4, "maxiter": 10_000}},
 )
 ```
 
 ### Custom Budget Distribution Over Time
 
-By default, the budget is distributed equally across periods. Use `budget_distribution_over_period` for custom temporal patterns (flighting):
+By default, the budget is distributed equally across periods. Use `budget_distribution_over_period` (passed to `BudgetOptimizer`) for custom temporal patterns (flighting):
 
 ```python
 import xarray as xr
@@ -200,26 +207,23 @@ budget_distribution = xr.DataArray(
     coords={"channel": channel_columns},
 )
 
-allocation, result = optimizable_model.optimize_budget(
-    budget=budget_per_period,
-    budget_bounds=budget_bounds,
+optimizer = mmm.budget_optimizer(
+    start_date=start_date,
+    end_date=end_date,
     budget_distribution_over_period=budget_distribution,
-    minimize_kwargs={"method": "SLSQP", "options": {"ftol": 1e-4, "maxiter": 10_000}},
 )
-
-# Also pass to sample_response_distribution for consistency
-response = optimizable_model.sample_response_distribution(
-    allocation_strategy=allocation,
-    budget_distribution_over_period=budget_distribution,
-    include_carryover=True,
+result = optimizer.allocate_budget(
+    total_budget=budget_per_period,
+    budget_bounds=budget_bounds,
+    minimize_kwargs={"method": "SLSQP", "options": {"ftol": 1e-4, "maxiter": 10_000}},
 )
 ```
 
-Values along the `date` dimension must sum to 1 for each combination of other dimensions.
+Values along the `date` dimension must sum to 1 for each combination of other dimensions. Because the distribution is fixed on the optimizer, both the optimization objective and `evaluate_response_distribution` see the same temporal pattern.
 
 ### Budget Sweep
 
-Evaluate how optimal response changes across different total budgets:
+Evaluate how optimal response changes across different total budgets by re-running `allocate_budget` on the same optimizer:
 
 ```python
 import numpy as np
@@ -228,23 +232,27 @@ budget_levels = np.linspace(50_000, 500_000, 10)
 sweep_results = []
 
 for budget in budget_levels:
-    alloc, res = optimizable_model.optimize_budget(
-        budget=budget,
+    result = optimizer.allocate_budget(
+        total_budget=budget,
         budget_bounds=budget_bounds,
         minimize_kwargs={"method": "SLSQP", "options": {"ftol": 1e-4, "maxiter": 10_000}},
     )
-    sweep_results.append({"budget": budget, "allocation": alloc, "result": res})
+    response = optimizer.evaluate_response_distribution(result.budgets)
+    sweep_results.append({
+        "budget": budget,
+        "allocation": result.budgets,
+        "expected_response": float(response.mean()),
+    })
 ```
 
 Plot the efficient frontier (budget vs. expected response) to identify the point of diminishing returns.
 
 ### Custom Constraints
 
-For constraints beyond simple bounds (e.g., minimum spend ratios between channels), pass `Constraint` objects to `optimize_budget`:
+For constraints beyond simple bounds (e.g., minimum spend ratios between channels), pass `Constraint` objects to `BudgetOptimizer` via `mmm.budget_optimizer(...)`:
 
 ```python
-import pytensor.tensor as pt
-from pymc_marketing.mmm.constraints import Constraint
+from pymc_marketing.mmm.constraints import Constraint, build_default_sum_constraint
 
 # tv must be at least 2x radio: tv - 2*radio >= 0
 def tv_ge_2x_radio(budgets_sym, total_budget_sym, optimizer):
@@ -258,13 +266,19 @@ constraint = Constraint(
     constraint_fun=tv_ge_2x_radio,
 )
 
-allocation, result = optimizable_model.optimize_budget(
-    budget=budget_per_period,
+optimizer = mmm.budget_optimizer(
+    start_date=start_date,
+    end_date=end_date,
+    constraints=[constraint, build_default_sum_constraint()],
+)
+result = optimizer.allocate_budget(
+    total_budget=budget_per_period,
     budget_bounds=budget_bounds,
-    constraints=[constraint],
     minimize_kwargs={"method": "SLSQP", "options": {"ftol": 1e-4, "maxiter": 10_000}},
 )
 ```
+
+When `constraints` is non-empty, the default sum-equals-total-budget constraint is not added automatically; pass `build_default_sum_constraint()` explicitly to keep it.
 
 ### In-Sample Uplift Estimation
 
