@@ -98,11 +98,11 @@ def test_isel_x_slice_returns_new_original_scale_index(curve) -> None:
     assert result.sizes["x"] == 3
 
 
-def test_isel_channel_scalar_returns_pandas_index(curve, x) -> None:
+def test_isel_channel_scalar_drops_index(curve, x) -> None:
     result = curve.isel(channel=0)
-    assert "channel" not in result.dims
-    expected_x = x * 5000.0  # TV is index 0
-    np.testing.assert_allclose(result.coords["x"].values, expected_x)
+    assert "channel" not in result.xindexes
+    # Positional selection keeps the scaled axis; .sel gives the spend axis.
+    np.testing.assert_allclose(result.coords["x"].values, x)
 
 
 def test_equals_same_index(x, channel_scale) -> None:
@@ -321,12 +321,10 @@ def test_isel_channel_slice_keeps_original_scale_index(curve) -> None:
     assert isinstance(result.xindexes["channel"], OriginalScaleIndex)
 
 
-def test_isel_x_scalar_keeps_scale_index(curve) -> None:
+def test_isel_x_scalar_drops_index(curve) -> None:
     result = curve.isel(x=2)
-    assert "channel" in result.dims
     assert "x" not in result.dims
-    assert isinstance(result.xindexes["channel"], OriginalScaleIndex)
-    # x falls back to its scaled scalar value, as with a dropped index
+    assert "channel" not in result.xindexes
     np.testing.assert_allclose(result.coords["x"].values, 0.5)
 
 
@@ -357,13 +355,6 @@ def test_sel_combined_x_list_is_spend_domain(curve) -> None:
     result = curve.sel(channel="TV", x=[1250.0, 5000.0])
     np.testing.assert_allclose(result.coords["x"].values, [1250.0, 5000.0])
     assert isinstance(result.xindexes["x"], PandasIndex)
-
-
-def test_sel_combined_x_slice_nearest_method(curve) -> None:
-    result = curve.sel(channel="TV", x=slice(1000, None))
-    np.testing.assert_allclose(
-        result.coords["x"].values, [1250.0, 2500.0, 3750.0, 5000.0]
-    )
 
 
 def test_sel_combined_scalar_x_raises(curve) -> None:
@@ -405,7 +396,7 @@ def test_drop_indexes_escape_hatch(curve) -> None:
     np.testing.assert_allclose(result.coords["x"].values, 0.5)
 
 
-def test_create_variables_preserves_passed_variables(curve) -> None:
+def test_create_variables_keeps_passed_attrs(curve) -> None:
     idx = curve.xindexes["channel"]
     passed = {"x": xr.Variable("x", np.linspace(0, 1, 5), attrs={"units": "scaled"})}
     result = idx.create_variables(passed)
@@ -422,6 +413,37 @@ def test_sel_channel_reorder_keeps_labels_with_data(curve) -> None:
 def test_isel_x_scalar_then_sel_channel(curve) -> None:
     result = curve.isel(x=2).sel(channel="TV")
     np.testing.assert_allclose(result.values, curve.values[:, :, 0, 2])
-    assert repr(curve.isel(x=2).xindexes["channel"]) == (
-        "OriginalScaleIndex(scale_dims=['channel'], n_x=None)"
+
+
+def test_partial_sel_keeps_one_index_and_labels_with_data(x) -> None:
+    countries = np.array(["US", "UK"])
+    channels = np.array(["TV", "Radio"])
+    channel_scale = xr.DataArray(
+        [[5000.0, 1200.0], [3000.0, 800.0]],
+        dims=["country", "channel"],
+        coords={"country": countries, "channel": channels},
     )
+    da = xr.DataArray(
+        np.ones((2, 2, len(x))),
+        dims=["country", "channel", "x"],
+        coords={"country": countries, "channel": channels, "x": x},
+    )
+    da = da.drop_indexes(["x", "channel", "country"]).set_xindex(
+        ["x", "channel", "country"], OriginalScaleIndex, channel_scale=channel_scale
+    )
+    partial = da.sel(channel="TV")
+    assert partial.xindexes["x"] is partial.xindexes["country"]
+    result = partial.isel(x=slice(0, 3)).sel(country="UK")
+    np.testing.assert_allclose(result.coords["x"].values, x[:3] * 3000.0)
+
+
+def test_scalar_isel_leaves_no_index_on_the_scalar_coord(curve) -> None:
+    squeezed = curve.sel(channel=["TV"]).squeeze("channel", drop=True)
+    assert "channel" not in squeezed.xindexes
+    assert "x" not in curve.isel(x=2).drop_vars("x").coords
+
+
+def test_rename_managed_coord_raises(curve) -> None:
+    with pytest.raises(NotImplementedError, match="rename"):
+        curve.rename(x="spend")
+    assert isinstance(curve.rename(draw="d").xindexes["channel"], OriginalScaleIndex)

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Hashable, Mapping
 from typing import Any
 
 import numpy as np
@@ -68,8 +69,10 @@ class OriginalScaleIndex(Index):
     A **scalar** ``"x"`` label cannot be combined with scale labels in one call
     (the result would silently fall back to a scaled-domain coordinate), and no
     ``"x"`` label can be used while any scale dimension is unresolved — both
-    raise :class:`NotImplementedError` with guidance. Positional ``.isel`` is
-    unaffected. Scale dimension labels accept scalars, lists and slices and are
+    raise :class:`NotImplementedError` with guidance. A positional ``.isel`` that
+    reduces ``"x"`` or a scale dimension to a scalar drops the index, so ``x``
+    keeps its scaled values; use ``.sel`` for the spend axis. Scale dimension
+    labels accept scalars, lists and slices and are
     resolved through a :class:`~xarray.indexes.PandasIndex` per dimension.
 
     Known limitations
@@ -210,11 +213,7 @@ class OriginalScaleIndex(Index):
         dict[str, xr.Variable]
         """
         result: dict[str, xr.Variable] = {}
-        if "x" in self.x_original.coords:
-            names = ["x", *self._scale_dims]
-        else:
-            names = list(self._scale_dims)
-        for name in names:
+        for name in ["x", *self._scale_dims]:
             old = (variables or {}).get(name)
             result[name] = xr.Variable(
                 name,
@@ -260,18 +259,14 @@ class OriginalScaleIndex(Index):
         IndexSelResult
         """
         scale_labels = {k: v for k, v in labels.items() if k in self._scale_indexes}
-        x_labels = {k: v for k, v in labels.items() if k == "x"}
+        x_label = labels.get("x")
         unknown = set(labels) - set(scale_labels) - {"x"}
         if unknown:
             raise NotImplementedError(
                 f"OriginalScaleIndex does not support labels: {sorted(unknown)}"
             )
 
-        if (
-            x_labels
-            and scale_labels
-            and any(_is_scalar_label(val) for val in x_labels.values())
-        ):
+        if x_label is not None and scale_labels and _is_scalar_label(x_label):
             # A scalar 'x' label would reduce every managed dimension in one
             # call; xarray then drops the index and the original-domain x
             # coordinate cannot be carried over (it would silently fall back
@@ -293,7 +288,7 @@ class OriginalScaleIndex(Index):
         selected = self.x_original.isel(dim_indexers)
         remaining = [d for d in self._scale_dims if d in selected.dims]
         if remaining:
-            if x_labels:
+            if x_label is not None:
                 raise NotImplementedError(
                     "OriginalScaleIndex cannot resolve an 'x' label while the scale "
                     f"dimensions {remaining} are unresolved: 'x' labels are in the "
@@ -302,42 +297,30 @@ class OriginalScaleIndex(Index):
                 )
             return IndexSelResult(
                 dim_indexers=dim_indexers,
-                indexes={
-                    "x": OriginalScaleIndex(selected),
-                    **{d: OriginalScaleIndex(selected) for d in remaining},
-                },
+                indexes=dict.fromkeys(["x", *remaining], OriginalScaleIndex(selected)),
             )
 
         # All scale dims resolved: selected is 1-D over the original-domain axis
-        if "x" not in selected.dims:
-            return IndexSelResult(dim_indexers=dim_indexers)
-
         spend = np.asarray(selected.values)
         spend_index = PandasIndex(pd.Index(spend), "x")
 
-        if x_labels:
-            x_res = spend_index.sel(x_labels, method=method, tolerance=tolerance)
+        if x_label is not None:
+            x_res = spend_index.sel({"x": x_label}, method=method, tolerance=tolerance)
             x_pos = x_res.dim_indexers["x"]
             dim_indexers["x"] = x_pos
             return IndexSelResult(
                 dim_indexers=dim_indexers,
                 variables={"x": xr.Variable("x", spend[x_pos])},
                 indexes={"x": PandasIndex(pd.Index(spend[x_pos]), "x")},
-                # The scale dims are gone; tell xarray to drop their index entry
-                # instead of leaving it attached to the surviving coordinate.
-                drop_indexes=list(self._scale_dims),
             )
 
         return IndexSelResult(
             dim_indexers=dim_indexers,
             variables={"x": xr.Variable("x", spend)},
             indexes={"x": spend_index},
-            # See the scalar-x branch above: without this, xarray keeps the old
-            # multi-dim index registered on the scale-dim coordinates.
-            drop_indexes=list(self._scale_dims),
         )
 
-    def isel(self, indexers: dict) -> OriginalScaleIndex | PandasIndex | None:
+    def isel(self, indexers: dict) -> OriginalScaleIndex | None:
         """Handle integer-based selection.
 
         Parameters
@@ -347,37 +330,33 @@ class OriginalScaleIndex(Index):
 
         Returns
         -------
-        OriginalScaleIndex | PandasIndex | None
-            Returns a ``PandasIndex`` on original-domain x values once all scale
-            dimensions are reduced; otherwise returns a new ``OriginalScaleIndex``.
-            Returns ``None`` when every managed dimension is reduced to a scalar,
-            matching :meth:`~xarray.indexes.PandasIndex.isel` semantics for
-            scalar selection.
+        OriginalScaleIndex | None
+            A new ``OriginalScaleIndex`` when every managed dimension survives the
+            selection. ``None`` when an indexer is a scalar or adds dimensions,
+            matching :meth:`~xarray.indexes.PandasIndex.isel`: xarray registers the
+            returned index under every coordinate this index manages, so it cannot
+            keep managing a coordinate the selection turned into a scalar.
         """
         x_idx = indexers.get("x", slice(None))
         scale_indexers = {d: indexers[d] for d in self._scale_dims if d in indexers}
         all_indexers = {"x": x_idx, **scale_indexers}
-        if "x" not in self.x_original.dims:
-            all_indexers.pop("x")
-
         for dim, idx in all_indexers.items():
-            if isinstance(idx, xr.Variable) and idx.dims != (dim,):
-                # An indexer introducing new dimensions prevents preserving the
-                # index, matching PandasIndex behaviour.
+            if _is_scalar_label(idx) or (
+                isinstance(idx, xr.Variable) and idx.dims != (dim,)
+            ):
                 return None
+        return OriginalScaleIndex(self.x_original.isel(all_indexers))
 
-        selected = self.x_original.isel(all_indexers)
-
-        remaining = [d for d in self._scale_dims if d in selected.dims]
-        if not remaining:
-            if "x" in selected.dims:
-                return PandasIndex(pd.Index(selected.values), "x")
-            return None
-        if _is_scalar_label(x_idx):
-            # 'x' reduced to a scalar position: keep managing only the scale
-            # dims; the scalar x coordinate is carried by positional indexing.
-            selected = selected.drop_vars("x")
-        return OriginalScaleIndex(selected)
+    def rename(
+        self, name_dict: Mapping[Any, Hashable], dims_dict: Mapping[Any, Hashable]
+    ) -> OriginalScaleIndex:
+        """Refuse to rename the managed coordinates; ``"x"`` is hard-coded."""
+        if {"x", *self._scale_dims} & (set(name_dict) | set(dims_dict)):
+            raise NotImplementedError(
+                "OriginalScaleIndex cannot rename the coordinates it manages. "
+                "Drop it first, e.g. curve.drop_indexes(['channel', 'x'])."
+            )
+        return self
 
     def equals(self, other: object) -> bool:
         """Check equality with another index."""
@@ -388,5 +367,5 @@ class OriginalScaleIndex(Index):
     def __repr__(self) -> str:  # noqa: D105
         return (
             f"OriginalScaleIndex(scale_dims={list(self._scale_dims)}, "
-            f"n_x={self.x_original.sizes.get('x')})"
+            f"n_x={self.x_original.sizes['x']})"
         )
