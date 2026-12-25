@@ -22,6 +22,10 @@
      block registers a stub page per attribute (#3024) they added 136
      pages to the build for nothing. model_config stays: it is a real,
      documented attribute of every ModelBuilder subclass.
+   - type: a local ``*.type`` attribute captures ``type`` in docstring
+     type fields (e.g. ``TypeRegistry.lookup``'s return type) before
+     intersphinx can, and two of them make the reference ambiguous, which
+     fails ``-W`` (#3040).
 
    The list is matched by name against the Methods and Attributes of every
    documented class, not only the base classes that motivated each entry: a
@@ -37,6 +41,7 @@
     "model_json_schema", "model_post_init", "model_rebuild",
     "model_fields", "model_fields_set", "model_extra", "model_computed_fields",
     "predict_stream", "load_context",
+    "type",
 ] %}
 {#- The name-constant classes in the ``pymc_marketing.names`` package hold only
     ``Final`` string attributes. They are listed on the class page instead of

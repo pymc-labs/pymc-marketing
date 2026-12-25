@@ -164,6 +164,10 @@ The skill is stored once in `.agents/skills/`, which Codex and Cursor discover d
 Update the canonical skill when changing this policy so all three agents use the same instructions.
 Existing unrelated skills keep their current locations.
 
+## Dependency drift
+
+A dependency can remove an API at any time, breaking every released version whose ranges admit it, with nothing in the repo's own CI to notice: the test suite runs in the locked environment. [`.github/workflows/dependency-drift.yml`](.github/workflows/dependency-drift.yml) reproduces the user scenario on a daily schedule: a fresh venv installs the latest PyPI release with dependencies resolved against today's index and imports it. A failure opens (or comments on) the drift issue; the fix lands on main, then ships in the next release. Keep dependency ranges loose and react with narrow exclusions (`!=`) only once a broken version is known.
+
 ## Releasing
 
 Release cuts are maintainer work. The PyPI publish is fully automated from the GitHub release; the manual parts are the version bump and making sure the generated release notes classify each merged pull request correctly.
@@ -213,6 +217,8 @@ gh release create 1.6.0 \
 ```
 
 Diff the created release body against the dry run (`gh release view 1.6.0 --json body`) to confirm they match. Publishing the release triggers [`.github/workflows/pypi.yml`](.github/workflows/pypi.yml): it builds the source distribution and wheel, checks that both install and import with the tag's version number, uploads to test PyPI, verifies the install from there, and then publishes to PyPI from the `release` environment. Watch that workflow run to completion and confirm the new version on [PyPI](https://pypi.org/project/pymc-marketing/).
+
+The final `upload release to PyPI` job always pauses in `waiting` until a manual approval: the `release` environment lists a set of required reviewers (currently williambdean, ricardoV94, twiecki, maresb and juanitorduz; self-review allowed), and any one of them approving the deployment lets the upload proceed. In the run page the approval appears under the job as a review-deployments prompt; from the CLI it is a `POST /repos/pymc-labs/pymc-marketing/actions/runs/<run-id>/pending_deployments` call with the environment id and `state=approved`. The run is not stuck when you see `waiting` there; it is the documented gate.
 
 ### Conda-forge packages
 
