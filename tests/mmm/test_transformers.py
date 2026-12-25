@@ -502,8 +502,10 @@ class TestSaturationTransformers:
     def test_logistic_saturation_lam_one(self):
         x = DataArray(np.ones(shape=(100)), dims="t")
         y = logistic_saturation(x=x, lam=1.0)
-        np.testing.assert_array_equal(
-            actual=((1 - np.e ** (-1)) / (1 + np.e ** (-1))) * x, desired=y.eval()
+        np.testing.assert_allclose(
+            actual=y.eval(),
+            desired=((1 - np.exp(-1)) / (1 + np.exp(-1))) * x,
+            rtol=1e-14,
         )
 
     @pytest.mark.parametrize(
