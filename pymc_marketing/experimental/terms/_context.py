@@ -104,6 +104,7 @@ class SCMContext(BuildContext):
         self.registration_inputs: dict[int, tuple[str, ...]] = {}
         self.registration_symbols: dict[int, dict[str, Variable]] = {}
         self.registration_terms: dict[int, dict[Variable, ModelTerm]] = {}
+        self.registration_reads: dict[int, dict[Variable, int]] = {}
         self._registration_operands: dict[int, dict[int, Variable]] = {}
         self.bind_registration_value: Callable[[int, Variable], Variable] | None = None
         self._active_builders: Mapping[int, Any] = {}
@@ -325,6 +326,13 @@ class SCMContext(BuildContext):
             owner = self.producers.get(name)
             if owner is not None and id(owner) != key:
                 self.registration_terms.setdefault(key, {})[symbol] = owner
+                if self._registering == key:
+                    # At a Ref read, this is the position of the next
+                    # publication. A name lookup discovered on callback
+                    # exit has no such timing evidence.
+                    self.registration_reads.setdefault(key, {}).setdefault(
+                        symbol, len(self.model.named_vars)
+                    )
         else:
             self.registration_symbols.setdefault(key, {})[name] = symbol
 
@@ -447,6 +455,36 @@ class SCMContext(BuildContext):
                 if variable.name not in self.data_variables:
                     self.data_registrations.setdefault(str(variable.name), term)
 
+    def _build_reference(self, target: ModelTerm) -> Any:
+        """Track a referenced expression as a unit, not as nested registration calls."""
+        if (
+            self._registering is None
+            or isinstance(target, Data)
+            or id(target) in self.variables
+        ):
+            return self.build(target)
+        # A first lookup can build an entire producer. Its own registrations
+        # belong to that producer, not to the callback retaining its result.
+        parent, reads = self._registering, self._registry.reads
+        before = len(self.model.data_vars)
+        self._registering = self._registry.reads = None
+        try:
+            result = self.build(target)
+        finally:
+            self._registering, self._registry.reads = parent, reads
+        # First use still occurred *inside* the callback. Keep this ordering
+        # separate from whether replay actually needs the reference's inputs.
+        if reads is not None:
+            for variable in islice(self.model.data_vars, before, None):
+                name = str(variable.name)
+                if name in self.data_variables or name in self.data_registrations:
+                    self._first_inputs.setdefault(name, parent)
+                # The trace was paused, but registration order still follows
+                # callback entry, not publication, for jointly selected data.
+                if name in self.data_registrations:
+                    self._nested_registration = True
+        return result
+
     def build(self, expression: Any, name: str = "param") -> Any:
         """Reuse a declared term's effective value, including any measured prefix."""
         if self._registering is not None and (
@@ -495,7 +533,7 @@ class SCMContext(BuildContext):
             elif target is not None:
                 # model[ref.name] would return the unspliced random variable instead.
                 self.variables[id(expression)] = expression._validate_variable(
-                    self.build(target)
+                    self._build_reference(target)
                 )
             elif expression.name not in self.model.named_vars:
                 producer = self.producers.get(expression.name)
@@ -529,18 +567,40 @@ class SCMContext(BuildContext):
             # Cached builds bypass name lookup. An eager conversion in
             # register_data can also erase the symbolic edge to this input.
             if isinstance(result, Variable) and result in self.model.data_vars:
-                outer_reads.setdefault(str(result.name), True)
-                if (
-                    isinstance(expression, Data)
-                    and len(self.model.data_vars) > before_inputs
-                ):
-                    # Keep first-use inputs in this callback, not as prerequisites
-                    # to create before it runs or children of create_variable.
+                name = str(result.name)
+                outer_reads.setdefault(name, True)
+                # A shared Ref can be cached inside an earlier symbolic
+                # expression. Its explicit raw read still belongs here.
+                source = (
+                    self.dependencies.target(expression)
+                    if isinstance(expression, Ref)
+                    and name not in self.data_registrations
+                    else expression
+                )
+                if isinstance(expression, (Data, Ref)):
+                    self.registration_reads.setdefault(
+                        self._registering, {}
+                    ).setdefault(result, len(self.model.named_vars))
+                if isinstance(source, Data):
                     children = self.registration_children.setdefault(
                         self._registering, {}
                     )
-                    children[id(expression)] = expression
-                    self._first_inputs[expression.var_name] = self._registering
+                    children[id(source)] = source
+                    if len(self.model.data_vars) > before_inputs:
+                        self._first_inputs[source.var_name] = self._registering
+                elif (
+                    isinstance(expression, Ref)
+                    and (producer := self.data_registrations.get(name)) is not None
+                    and id(producer) != self._registering
+                ):
+                    # A retained reference may have created this container
+                    # after callback entry. Its explicit use still needs the
+                    # registration, not the entire retained expression.
+                    children = self.registration_children.setdefault(
+                        self._registering, {}
+                    )
+                    children[id(producer)] = producer
+                    children.update(self.registration_children.get(id(producer), {}))
             elif isinstance(expression, Ref) and isinstance(result, Variable):
                 self._remember_symbol(self._registering, expression.name, result)
         elif self.prediction:

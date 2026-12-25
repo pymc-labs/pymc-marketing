@@ -25,6 +25,7 @@ from pymc_extras.prior import Prior
 from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.experimental.terms import SCM, Scenario
+from pymc_marketing.mmm import GeometricAdstock
 from pymc_marketing.serialization import SerializationError
 from pymc_marketing.terms import (
     Data,
@@ -36,6 +37,8 @@ from pymc_marketing.terms import (
     Transform,
     build_param,
 )
+from pymc_marketing.terms._graph import BuildContext, GraphTerm
+from pymc_marketing.terms._media import MediaTransform
 
 SAMPLE_KWARGS = {
     "draws": 12,
@@ -642,6 +645,344 @@ def test_raw_column_is_independent_of_an_earlier_container_with_the_same_name() 
     np.testing.assert_array_equal(score.term, 17.5)
 
 
+def test_dimension_labels_can_feed_a_fixed_score_but_cannot_be_a_decision() -> None:
+    class Levels(ModelTerm):
+        data_vars = ("level",)
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            self.value = pmd.Data("levels", ds.level)
+
+        def create_variable(self) -> XTensorVariable:
+            return self.value
+
+    model = SCM(Equation(observed="y", mu=Levels() + Parameter("bias")))
+    plan = xr.Dataset(coords={"level": [3.0, 7.0]})
+    model.fit(plan.assign(y=("level", [4.0, 8.0])), **SAMPLE_KWARGS)
+    with pytest.raises(ValueError, match=r"Dimension coordinates.*level.*cannot vary"):
+        model.compile(Ref("levels"), plan)
+    fixed = model.compile(Ref("levels"), plan, vary=()).evaluate()
+    xr.testing.assert_equal(fixed.term, plan.level)
+
+
+def test_registration_receives_transposed_auxiliary_in_fitted_order() -> None:
+    class FirstRow(ModelTerm):
+        data_vars = ("signal",)
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            self.value = pmd.Data(
+                "first", xr.DataArray(ds.coords["signal"].values[0, 1])
+            )
+
+        def create_variable(self) -> XTensorVariable:
+            return self.value
+
+    model = SCM(Equation(observed="y", mu=FirstRow() + Parameter("bias")))
+    train = xr.Dataset(
+        {"signal": (("site", "probe"), [[1.0, 2.0], [3.0, 4.0]]), "y": 2.0},
+        coords={"site": ["east", "west"], "probe": ["a", "b"]},
+    )
+    model.fit(train.set_coords("signal"), **SAMPLE_KWARGS)
+    future = (train[["signal"]] * 10).set_coords("signal").transpose("probe", "site")
+    prediction = model.sample_posterior_predictive(
+        future, var_names="first", **PREDICT_KWARGS
+    )
+    score = model.compile(Ref("first"), future, vary=()).evaluate().term
+    np.testing.assert_array_equal(prediction["first"], 20.0)
+    assert score.item() == 20.0
+    assert model.compile(FirstRow(), future, vary=()).evaluate().term.item() == 20.0
+    assert future.coords["signal"].dims == ("probe", "site")
+
+
+def test_auxiliary_roles_reach_fresh_and_fitted_split_window_callbacks() -> None:
+    class Reading(ModelTerm):
+        data_vars = ("signal",)
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            self.value = pmd.Data("raw_signal", ds.coords["signal"])
+
+        def create_variable(self) -> XTensorVariable:
+            return self.value
+
+    class Double(ModelTerm):
+        def __init__(self, source: str, name: str) -> None:
+            self.source = Ref(source)
+            self.name = name
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            values = 2 * build_param(self.source).get_value()
+            self.value = pmd.Data(self.name, xr.DataArray(values, dims="date"))
+
+        def create_variable(self) -> XTensorVariable:
+            return self.value
+
+    class Fresh(ModelTerm):
+        data_vars = ("signal",)
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            factor = 2 if "signal" in ds.coords else 1
+            self.value = pmd.Data("fresh_signal", factor * ds.signal)
+
+        def create_variable(self) -> XTensorVariable:
+            return self.value
+
+    dates = pd.date_range("2026-03-01", periods=4)
+    train = xr.Dataset(
+        {"y": ("date", [1.0, 2.0, 3.0, 4.0])},
+        coords={"date": dates, "signal": ("date", [1.0, 2.0, 3.0, 4.0])},
+    )
+    mean = Reading() + Double("raw_signal", "doubled") + Parameter("bias")
+    model = SCM(Equation(observed="y", mu=mean))
+    model.fit(train, **SAMPLE_KWARGS)
+    raw = train.reset_coords("signal")[["signal"]] * 10
+    plan = Scenario(
+        raw.isel(date=slice(2, None)), history=raw.isel(date=slice(2)), vary=()
+    )
+    scores = model.compile(
+        {
+            "fitted": Ref("raw_signal"),
+            "fresh": Fresh(),
+            "double": Double("raw_signal", "direct"),
+        },
+        plan,
+    ).evaluate()
+    np.testing.assert_array_equal(scores.fitted, [30.0, 40.0])
+    xr.testing.assert_equal(scores.fresh, scores.fitted)
+    np.testing.assert_array_equal(scores.double, [60.0, 80.0])
+    # No raw_signal root: the fitted coordinate is needed two registrations back.
+    nested = model.compile(Double("doubled", "nested"), plan).evaluate()
+    np.testing.assert_array_equal(nested.term, [120.0, 160.0])
+
+
+def test_typed_flags_survive_implicit_history_and_explicit_windows() -> None:
+    class Flag(GraphTerm):
+        bits = Data("bits")
+        data_vars = ("scale",)
+
+        def dependencies(self) -> tuple[Data, ...]:
+            return (self.bits,)
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            ds = context.ds
+            value = context.build(ds.bits & 1 if "bits" in ds.coords else 2 * ds.bits)
+            pmd.Deterministic("twice", 2 * ds.scale.item() * value)
+            return value.astype("float64")
+
+    dates = pd.date_range("2026-03-01", periods=6)
+    inputs = xr.Dataset(
+        {"driver": ("date", [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]), "scale": 1.0},
+        coords={"date": dates, "bits": ("date", [6, 3, 3, 1, 4, 5])},
+    )
+    lag = Data("driver") >> GeometricAdstock(
+        l_max=2, normalize=False, priors={"alpha": 0.5}
+    )
+    flag = Flag()
+    filtered = flag >> GeometricAdstock(
+        l_max=2, normalize=False, priors={"alpha": 0.5}, prefix="bits"
+    )
+    published = MediaTransform(
+        Ref("twice"),
+        GeometricAdstock(
+            l_max=2, normalize=False, priors={"alpha": 0.5}, prefix="reported"
+        ),
+    )
+    model = SCM(
+        Equation(
+            observed="y",
+            mu=(lag + flag).named("reading")
+            + filtered.named("filtered")
+            + published.named("via_ref"),
+        )
+    )
+    model.fit(
+        inputs.isel(date=slice(3)).assign(y=("date", [0.0, 3.0, 5.0])), **SAMPLE_KWARGS
+    )
+    plan = inputs.isel(date=slice(3, 5))
+    scenario = Scenario(
+        plan,
+        history=inputs.isel(date=slice(2, 3)),
+        continuation=inputs.isel(date=slice(5, None)),
+    )
+    # The published calculation uses a static value with no tensor edge.
+    with pytest.raises(ValueError, match=r"Static inputs.*scale.*history"):
+        model.validate_prediction(plan.assign(scale=2.0), var_names="via_ref")
+    # Only the two lagged flags depend on the role of the *fitted* flag.
+    relabeled = plan.reset_coords("bits")
+    for output, values in (("filtered", [1.5, 0.5]), ("via_ref", [3.0, 1.0])):
+        with pytest.raises(ValueError, match=r"Input roles.*bits.*history"):
+            model.validate_prediction(relabeled, var_names=output)
+        warm = model.sample_posterior_predictive(
+            plan, var_names=output, **PREDICT_KWARGS
+        )[output]
+        np.testing.assert_array_equal(warm, np.broadcast_to(values, warm.shape))
+    cold = Scenario(plan, continuation=inputs.isel(date=slice(5, None)))
+    for data, expected in (
+        (plan, [9.0, 11.0]),
+        (relabeled, [10.0, 19.0]),
+        (scenario, [9.0, 11.0, 15.0]),
+        (cold, [7.0, 11.0, 15.0]),
+    ):
+        draws = model.sample_posterior_predictive(
+            data, var_names="reading", **PREDICT_KWARGS
+        )
+        np.testing.assert_array_equal(
+            draws.reading, np.broadcast_to(expected, draws.reading.shape)
+        )
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["data_vars", "Data"])
+def test_fixed_latent_preserves_native_input_roles(registered: bool) -> None:
+    class Level(GraphTerm):
+        signal = Data("signal")
+        data_vars = () if registered else ("signal",)
+
+        def dependencies(self) -> tuple[Data, ...]:
+            return (self.signal,) if registered else ()
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            value = (
+                context.data("signal")
+                if registered
+                else context.build(context.ds.signal.item())
+            )
+            return value + int("signal" in context.ds.coords)
+
+    level = Equation(name="level", mu=Level(), likelihood=Prior("Normal", sigma=1))
+    model = SCM(Equation(observed="y", mu=level))
+    train = xr.Dataset({"signal": 1.0, "y": 2.0})
+    model.fit(train, **SAMPLE_KWARGS)
+    model.validate_prediction(train, var_names="level")
+    plan = Scenario(xr.Dataset(coords={"signal": 1.0}))
+    with pytest.raises(ValueError, match=r"latent equation 'level'.*input 'signal'"):
+        model.validate_prediction(plan, var_names="level")
+
+
+def test_prediction_restores_active_lookup_index_after_alignment() -> None:
+    class Lookup(GraphTerm):
+        signal = Data("signal")
+        weight = Data("weight")
+        position = Data("position")
+
+        def dependencies(self) -> tuple[Data, ...]:
+            return self.signal, self.weight, self.position
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            ds = context.ds
+            chosen = ds.sel(signal=5)
+            offset = ds.weight.isel(station=ds.position.item())
+            return pmd.as_xtensor(chosen.weight * (chosen.signal & 1) + 2 * offset)
+
+    train = xr.Dataset(
+        {"weight": ("station", [1.0, 3.0]), "y": 2.0},
+        coords={
+            "station": ["east", "west"],
+            "signal": ("station", [5, 8]),
+            "position": 1,
+        },
+    ).set_xindex("signal")
+    model = SCM(
+        Equation(observed="y", mu=Lookup().named("reading") + Parameter("bias"))
+    )
+    model.fit(train, **SAMPLE_KWARGS)
+    template = model.prediction_template(var_names="reading")
+    assert set(template.data_vars) == {"weight"}
+    assert "signal" in template.xindexes and template.signal.isnull().all()
+    assert "position" in template.coords and template.position.isnull()
+    template.coords["position"] = 1
+    assert template.position.dtype == train.position.dtype
+    plan = xr.Dataset(
+        {"weight": ("station", [20.0, 60.0])},
+        coords={
+            "station": ["west", "east"],
+            "signal": ("station", [5, 9]),
+            "position": 0,
+        },
+    ).set_xindex("signal")
+    result = model.sample_posterior_predictive(
+        plan, var_names="reading", **PREDICT_KWARGS
+    )
+    # The signal selects west, while position zero selects east after alignment.
+    np.testing.assert_array_equal(result.reading, 20.0 + 2 * 60.0)
+    assert plan.sel(signal=5).station.item() == "west"
+
+
+@pytest.mark.parametrize("auxiliary", [False, True])
+def test_prediction_preserves_supplied_coordinate_roles(auxiliary: bool) -> None:
+    class Reading(ModelTerm):
+        data_vars = ("signal",)
+
+        def __init__(self, name: str = "adjusted") -> None:
+            self.name = name
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            factor = ds.signal.attrs.get("factor", 2 if "signal" in ds.coords else 1)
+            self.value = pmd.Data(self.name, factor * ds.signal)
+
+        def create_variable(self) -> XTensorVariable:
+            return self.value
+
+    level = Equation(name="level", mu=Reading(), likelihood=Prior("Normal", sigma=1))
+    model = SCM(Equation(observed="y", mu=level + Parameter("bias")))
+    train = xr.Dataset({"signal": 1.0, "y": 1.0})
+    future = xr.Dataset({"signal": 7.0})
+    if auxiliary:
+        future = future.set_coords("signal")
+    else:
+        train = train.set_coords("signal")
+    model.fit(train, **SAMPLE_KWARGS)
+    result = model.sample_posterior_predictive(
+        future, var_names="adjusted", **PREDICT_KWARGS
+    )
+    expected = 14.0 if auxiliary else 7.0
+    np.testing.assert_array_equal(result.adjusted, expected)
+    scores = model.compile(
+        {"fitted": Ref("adjusted"), "fresh": Reading("new")}, future, vary=()
+    ).evaluate()
+    assert scores.fresh.item() == expected
+    assert scores.fitted.item() == (7.0 if auxiliary else 14.0)
+    template = model.prediction_template(var_names="level")
+    assert template.signal.isnull()
+    assert ("signal" in template.coords) == ("signal" in train.coords)
+    template["signal"] = 1.0
+    model.validate_prediction(template, var_names="level")
+    changed = xr.Dataset({"signal": 1.0})
+    if auxiliary:
+        changed = changed.set_coords("signal")
+    with pytest.raises(ValueError, match=r"latent equation 'level'.*input 'signal'"):
+        model.validate_prediction(Scenario(changed), var_names="level")
+    calibrated = train.copy(deep=True)
+    calibrated.signal.attrs["factor"] = 3
+    with pytest.raises(ValueError, match=r"latent equation 'level'.*input 'adjusted'"):
+        model.validate_prediction(calibrated, var_names="level")
+
+
+def test_fixed_latent_refuses_a_retyped_registration_with_equal_values() -> None:
+    class Reading(ModelTerm):
+        data_vars = ("signal",)
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            self.offset = int("signal" in ds.coords)
+            self.value = pmd.Data(
+                "meter", ds.signal.astype(ds.signal.attrs.get("unit_dtype", "int32"))
+            )
+
+        def create_variable(self) -> XTensorVariable:
+            return self.value + self.offset + int(self.value.dtype == "int32")
+
+    level = Equation(name="level", mu=Reading(), likelihood=Prior("Normal", sigma=1))
+    model = SCM(Equation(observed="y", mu=level))
+    train = xr.Dataset({"signal": 1.0, "y": 2.0})
+    model.fit(train, **SAMPLE_KWARGS)
+    model.validate_prediction(train, var_names="level")
+    with pytest.raises(ValueError, match=r"latent equation 'level'.*input 'signal'"):
+        model.validate_prediction(
+            Scenario(train.set_coords("signal")), var_names="level"
+        )
+    retyped = train.copy(deep=True)
+    retyped.signal.attrs["unit_dtype"] = "float64"
+    with pytest.raises(ValueError, match=r"latent equation 'level'.*input 'meter'"):
+        model.validate_prediction(retyped, var_names="level")
+
+
 def test_typed_fixed_registration_preserves_the_eager_cast() -> None:
     class IntegerReading(ModelTerm):
         @property
@@ -729,6 +1070,30 @@ def test_named_registration_cannot_hide_a_second_varying_column() -> None:
     np.testing.assert_array_equal(score.term, 17.5)
 
 
+def test_eager_and_direct_scores_use_the_same_float_input_for_integer_coordinates() -> (
+    None
+):
+    class Capture(ModelTerm):
+        source = Ref("square")
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            value = build_param(self.source).values.eval()
+            self.copy = pmd.Data("captured", xr.DataArray(value))
+
+        def create_variable(self) -> XTensorVariable:
+            return self.copy
+
+    square = (Data("x") * Data("x")).named("square")
+    model = SCM(Equation(observed="y", mu=square + Parameter("bias")))
+    model.fit(xr.Dataset({"y": 4.0, "x": 2.0}), **SAMPLE_KWARGS)
+    plan = xr.Dataset(coords={"x": np.int64(2**32)})
+    scores = model.compile(
+        {"direct": Ref("square"), "eager": Capture()}, plan, vary=()
+    ).evaluate()
+    assert scores.direct.item() == scores.eager.item() == 2**64
+    assert plan.x.dtype == np.dtype("int64")
+
+
 def test_eager_deterministic_registration_reads_the_current_input() -> None:
     class Scale(ModelTerm):
         raw = Data("x")
@@ -750,10 +1115,40 @@ def test_eager_deterministic_registration_reads_the_current_input() -> None:
         def create_variable(self) -> XTensorVariable:
             return self.copy
 
-    model = SCM(Equation(observed="y", mu=Scale().named("scaled") + Capture()))
-    model.fit(xr.Dataset({"x": 2.0, "y": 8.0}), **SAMPLE_KWARGS)
+    class DualUseCapture(Capture):
+        def register_data(self, ds: xr.Dataset) -> None:
+            value = build_param(self.source).values.eval()
+            self.copy = pmd.Data("copy", xr.DataArray(value))
+
+        def create_variable(self) -> XTensorVariable:
+            return self.copy + build_param(self.source)
+
+    class Fixed(Capture):
+        def register_data(self, ds: xr.Dataset) -> None:
+            self.operand = build_param(self.source)
+            self.fixed = pmd.Data("fixed", xr.DataArray(3.0))
+
+        def create_variable(self) -> XTensorVariable:
+            return self.fixed + self.operand
+
+    model = SCM(
+        Equation(
+            observed="y",
+            mu=Scale().named("scaled")
+            + Capture()
+            + DualUseCapture().named("both")
+            + Fixed(),
+        )
+    )
+    model.fit(xr.Dataset({"x": 2.0, "y": 23.0}), **SAMPLE_KWARGS)
+    assert not model.prediction_template(var_names="fixed").variables
+    model.validate_prediction(xr.Dataset(), var_names="fixed")
+    assert (
+        model.compile(Ref("fixed"), xr.Dataset(), vary=()).evaluate().term.item() == 3.0
+    )
     future = xr.Dataset({"x": 7.0})
-    for name in ("scaled", "captured"):
+    assert set(model.prediction_template(var_names="copy").data_vars) == {"x"}
+    for name in ("scaled", "captured", "copy"):
         forecast = model.sample_posterior_predictive(
             future, var_names=name, **PREDICT_KWARGS
         )
@@ -762,9 +1157,132 @@ def test_eager_deterministic_registration_reads_the_current_input() -> None:
         {"fitted": Ref("captured"), "fresh": Capture()}, future, vary=()
     ).evaluate()
     assert scores.fitted.item() == scores.fresh.item() == 14.0
+    assert model.compile(Ref("copy"), future, vary=()).evaluate().term.item() == 14.0
+    both = model.compile(
+        {"fitted": Ref("both"), "fresh": DualUseCapture()}, future, vary=()
+    ).evaluate()
+    assert both.fitted.item() == both.fresh.item() == 28.0
     for term in (Capture(), Ref("captured")):
         with pytest.raises(ValueError, match=r"captured.*raw alias"):
             model.compile(term, future, vary=["x"])
+
+
+@pytest.mark.parametrize(
+    "source", [None, Data("x"), Ref("scaled")], ids=["constant", "raw", "deterministic"]
+)
+def test_eager_registration_does_not_depend_on_a_separate_symbolic_lag(
+    source: Data | Ref | None,
+) -> None:
+    class Previous(ModelTerm):
+        driver = Data("driver")
+        required_history = 1
+
+        def create_variable(self) -> XTensorVariable:
+            x = build_param(self.driver)
+            return pmd.concat(
+                [0 * x.isel(date=slice(1)), x.isel(date=slice(-1))], dim="date"
+            )
+
+    class Capture(ModelTerm):
+        temporal = Ref("lagged")
+
+        def __init__(self) -> None:
+            self.source = source
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            self.lag = build_param(self.temporal)
+            if source is None:
+                value = 3.0
+            elif isinstance(source, Data):
+                value = 2 * build_param(self.source).get_value()
+            else:
+                value = build_param(self.source).values.eval()
+            self.saved = pmd.Data("captured", xr.DataArray(value))
+
+        def create_variable(self) -> XTensorVariable:
+            return self.saved + self.lag
+
+    model = SCM(
+        Equation(
+            observed="y",
+            mu=(2 * Data("x")).named("scaled") + Previous().named("lagged") + Capture(),
+        )
+    )
+    train = xr.Dataset(
+        {
+            "x": 2.0,
+            "driver": ("date", [1.0, 2.0, 3.0]),
+            "y": ("date", [8.0, 10.0, 12.0]),
+        },
+        coords={"date": pd.date_range("2026-03-01", periods=3)},
+    )
+    model.fit(train, **SAMPLE_KWARGS)
+    future = xr.Dataset() if source is None else xr.Dataset({"x": 7.0})
+    expected = 3.0 if source is None else 14.0
+    assert set(model.prediction_template(var_names="captured").data_vars) == set(
+        future.data_vars
+    )
+    score = model.compile(Ref("captured"), future, vary=()).evaluate().term
+    assert score.item() == expected
+    forecast = model.sample_posterior_predictive(
+        future, var_names="captured", **PREDICT_KWARGS
+    )
+    np.testing.assert_array_equal(forecast.captured, expected)
+
+
+@pytest.mark.parametrize("source", ["direct", "shared", "registered", "equation"])
+def test_raw_read_after_a_retained_reference_created_the_input(source: str) -> None:
+    class Calibration(ModelTerm):
+        data_vars = ("x",)
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            self.value = pmd.Data("calibrated", 3 * ds.x)
+
+        def create_variable(self) -> XTensorVariable:
+            return self.value
+
+    registered = source in ("registered", "equation")
+    x = Calibration() if registered else Data("x")
+    input_name = "calibrated" if registered else "x"
+    shared = Ref(input_name)
+
+    class Capture(ModelTerm):
+        report = Ref("report")
+        raw = x if source == "direct" else shared
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            factor = 1 if input_name in pm.modelcontext(None) else 2
+            self.operand = build_param(self.report)
+            value = build_param(self.raw).get_value()
+            self.copy = pmd.Data("copy", xr.DataArray(factor * value))
+
+        def create_variable(self) -> XTensorVariable:
+            return self.operand + self.copy
+
+    train = xr.Dataset({"x": 2.0, "y": 8.0})
+    if source == "equation":
+        model = SCM(
+            Equation(observed="y", mu=Capture()), Equation(observed="report", mu=x)
+        )
+        train["report"] = 6.0
+    else:
+        report = (x + shared) if source == "shared" else x
+        model = SCM(Equation(observed="y", mu=Capture() + report.named("report")))
+    model.fit(train, **SAMPLE_KWARGS)
+    assert set(model.prediction_template(var_names="copy").data_vars) == {"x"}
+    plan = Scenario(xr.Dataset({"x": 7.0}), vary=())
+    expected = 42.0 if registered else 14.0
+    for names in (["copy"], [input_name, "copy"], ["copy", input_name]):
+        forecast = model.sample_posterior_predictive(
+            plan, var_names=names, **PREDICT_KWARGS
+        )
+        np.testing.assert_array_equal(forecast["copy"], expected)
+        if len(names) == 1:
+            assert model.compile(Ref("copy"), plan).evaluate().term.item() == expected
+        else:
+            scores = model.compile({name: Ref(name) for name in names}, plan).evaluate()
+            assert scores["copy"].item() == expected
+            assert scores[input_name].item() == expected / 2
 
 
 def test_nested_registration_resolves_dependencies_at_the_point_of_use() -> None:
@@ -1199,7 +1717,8 @@ def test_lag_preserves_calibration_of_an_eagerly_registered_signal() -> None:
 
         def register_data(self, ds: xr.Dataset) -> None:
             self.gain = pm.modelcontext(None)["gain"]
-            self.x = pmd.Data("calibrated", ds.signal * self.gain.get_value())
+            factor = 2 if "signal" in ds.coords else 1
+            self.x = pmd.Data("calibrated", factor * ds.signal * self.gain.get_value())
 
         def create_variable(self) -> XTensorVariable:
             return self.x
@@ -1236,6 +1755,18 @@ def test_lag_preserves_calibration_of_an_eagerly_registered_signal() -> None:
     )
     with pytest.raises(ValueError, match=r"Static inputs.*scale"):
         model.validate_prediction(future, var_names="previous")
+    relabeled = future.assign(scale=1.0).set_coords("signal")
+    with pytest.raises(ValueError, match=r"Input roles.*signal.*history"):
+        model.validate_prediction(relabeled, var_names="previous")
+    cold = model.sample_posterior_predictive(
+        relabeled,
+        var_names="previous",
+        include_last_observations=False,
+        **PREDICT_KWARGS,
+    )
+    np.testing.assert_array_equal(
+        cold.previous, np.broadcast_to([0.0, 20.0], cold.previous.shape)
+    )
     for use_history, scale, expected in (
         (True, 1.0, [18.0, 10.0]),
         (False, 3.0, [0.0, 30.0]),
@@ -1255,6 +1786,56 @@ def test_lag_preserves_calibration_of_an_eagerly_registered_signal() -> None:
         np.testing.assert_array_equal(score.term, expected)
     with pytest.raises(ValueError, match=r"calibrated.*raw alias"):
         model.compile(Ref("previous"), future, vary=["scale"])
+
+
+@pytest.mark.parametrize("as_term", [False, True], ids=["data_vars", "Data"])
+def test_implicit_history_protects_inputs_of_a_published_callback_series(
+    as_term: bool,
+) -> None:
+    class Calibration(ModelTerm):
+        required_history = 1
+        data_vars = () if as_term else ("flag",)
+        flag_input = Data("flag") if as_term else None
+        source = Data("driver")
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            self.flag = pmd.Data("registered", ds.flag)
+            self.scale = 2 if "flag" in ds.coords else 1
+
+        def create_variable(self) -> XTensorVariable:
+            series = self.scale * build_param(self.source)
+            pmd.Deterministic("scaled", series)
+            previous = pmd.concat(
+                [0 * series.isel(date=slice(1)), series.isel(date=slice(-1))],
+                dim="date",
+            )
+            pmd.Deterministic("previous", previous)
+            return self.flag
+
+    lag = MediaTransform(
+        Ref("scaled"), GeometricAdstock(l_max=2, normalize=False, priors={"alpha": 0.5})
+    )
+    model = SCM(Equation(observed="y", mu=Calibration() + lag.named("lagged")))
+    data = xr.Dataset(
+        {"driver": ("date", [1.0, 2.0, 3.0, 4.0])},
+        coords={
+            "date": pd.date_range("2026-03-01", periods=4),
+            "flag": ("date", [1.0, 0.0, 1.0, 0.0]),
+        },
+    )
+    model.fit(
+        data.isel(date=slice(3)).assign(y=("date", [3.0, 5.0, 9.0])), **SAMPLE_KWARGS
+    )
+    future = data.isel(date=slice(3, None))
+    # Check both a lag applied by a separate term and one published by
+    # the callback itself. Neither calculation reads the flag tensor.
+    for name, expected in (("lagged", 11.0), ("previous", 6.0)):
+        result = model.sample_posterior_predictive(
+            future, var_names=name, **PREDICT_KWARGS
+        )
+        np.testing.assert_array_equal(result[name], expected)
+        with pytest.raises(ValueError, match=r"Input roles.*flag.*history"):
+            model.validate_prediction(future.reset_coords("flag"), var_names=name)
 
 
 def test_scoring_replays_registered_lag_without_erasing_its_calibration() -> None:

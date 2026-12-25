@@ -273,7 +273,8 @@ For temporal terms, decided dates must follow the fitted cadence even when no hi
 For these terms, any supplied history must immediately precede the decided dates and any tail must immediately follow them.
 For ordinary dated expressions, explicit windows must be ordered and disjoint but need not be regularly spaced.
 
-Integer `carryover=N` appends `N` fixed zero rows to every dated input at the fitted cadence.
+Integer `carryover=N` appends `N` fixed zero rows to dated predictors at the fitted cadence.
+If the selected model uses a separate dated Gaussian process time reference, pass a Dataset with its actual tail values as `carryover` instead of an integer.
 Those rows contribute to evaluated outputs and the objective, but never appear in `u`, `problem.decisions` or `result.allocation`.
 Static decision inputs are not padded.
 No tail is added by default.
@@ -296,7 +297,11 @@ fixed_tail = xr.Dataset(
 # Pass carryover=fixed_tail when constructing that model's Problem.
 ```
 
-The Dataset must supply exactly the dated decision inputs, their fitted nondate labels and the consecutive tail dates.
+For `carryover`, supply exactly the active dated inputs, including fixed predictors and time references, with their fitted nondate labels.
+To hold an observation fixed, pass `data=Scenario(base, condition_on=["reading"], continuation=tail)` to `Problem` instead.
+In that example, `base` and `tail` must both include the measured `reading` values and all other active dated inputs.
+Do not pass `carryover` alongside a `Scenario`.
+Use consecutive tail dates for temporal terms; other models need only ordered dates after the decision window.
 These values are fixed snapshots, not extra decisions.
 The optimizer does not infer a special media or price policy from an input's name.
 

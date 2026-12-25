@@ -48,7 +48,7 @@ from pymc_marketing.experimental.terms._dependencies import (
 from pymc_marketing.experimental.terms._history import _check_data_windows
 from pymc_marketing.experimental.terms._interventions import Intervention
 from pymc_marketing.experimental.terms._replay import frozen_names, gp_index, gp_indexes
-from pymc_marketing.experimental.terms._scenario import active_data
+from pymc_marketing.experimental.terms._scenario import active_data, callback_data
 from pymc_marketing.experimental.terms._selection import (
     bind_producers,
     check_replayable,
@@ -335,7 +335,7 @@ def _registered_replacements(
     coords = {dim: combined.coords[dim].values for dim in combined.dims}
     with pm.Model(model=None, coords=coords):
         replay = SCMContext(
-            combined,
+            callback_data(combined, fitted.ds),
             selection.dependencies,
             bindings=fitted._bindings,
             prediction=True,
@@ -367,7 +367,9 @@ def _scenario_data(
     if not isinstance(data, xr.Dataset):
         raise TypeError("Scenario data must be an xarray.Dataset.")
     required = selected.required
-    if missing := required.difference(data.data_vars):
+    # Match Data and prediction: a fixed predictor can be an auxiliary
+    # coordinate. active_data promotes it after fitted label alignment.
+    if missing := required.difference(data.variables):
         raise ValueError(f"Required scenario data are missing: {sorted(missing)}.")
     if missing_clocks := clocks.difference(data.variables):
         raise ValueError(
@@ -753,7 +755,7 @@ def _freeze_posterior_shapes(
     replacements: dict[Variable, Variable] = {
         original: as_xtensor(context._input_array(raw))
         for original, raw in inputs.items()
-        if original in shape_nodes and raw in context.ds.data_vars
+        if original in shape_nodes and raw in context.ds.variables
     }
     # These are value-free shape stand-ins, never substitute posterior values or priors.
     for value in shape_nodes.intersection(leaves | fourier | gp_sources):
@@ -1191,6 +1193,11 @@ def _bind_terms(
             "Keep the GP index fixed by excluding these names from vary."
         )
     scenario, templates = _scenario_data(scm, selection, data, clocks)
+    if labels := varying.intersection(scenario.dims):
+        raise ValueError(
+            f"Dimension coordinates {sorted(labels)} cannot vary. "
+            "Keep them fixed or use a separate data variable for the decision."
+        )
     combined, history_length = combine_windows(
         fitted.ds,
         scenario,
@@ -1214,12 +1221,14 @@ def _bind_terms(
         for name in varying:
             if Dim.DATE not in templates[name].dims:
                 continue
+            # Callbacks see the supplied dtype. The evaluator's fixed rows
+            # must match its floating decision tensor, including wide floats.
             if history_length:
-                fixed[name] = as_xtensor(
-                    combined[name].isel(date=slice(0, history_length))
-                )
+                prefix = combined[name].isel(date=slice(0, history_length))
+                fixed[name] = as_xtensor(BuildContext._canonical_input(prefix, name))
             if end < combined.sizes[Dim.DATE]:
-                tail[name] = as_xtensor(combined[name].isel(date=slice(end, None)))
+                suffix = combined[name].isel(date=slice(end, None))
+                tail[name] = as_xtensor(BuildContext._canonical_input(suffix, name))
     for node in admitted:
         if isinstance(node, (Parameter, Dot)) and id(node) not in fitted.variables:
             raise ValueError(
@@ -1241,7 +1250,7 @@ def _bind_terms(
         },
     ) as model:
         context = SCMContext(
-            combined,
+            callback_data(combined, data),
             Dependencies((), {}),
             bindings=scm._bindings,
             prediction=True,
@@ -1303,7 +1312,9 @@ def _bind_terms(
                 if node in leaves and node not in inputs and raw in combined:
                     # Restore just the raw leaves for a retained expression,
                     # not a fitted graph that would reopen equation cuts.
-                    inputs[node] = as_xtensor(combined[raw])
+                    inputs[node] = as_xtensor(
+                        BuildContext._canonical_input(combined[raw], raw)
+                    )
                     context._registered_inputs[inputs[node]] = raw
                     registered[inputs[node]] = node
             if not inputs:
@@ -1370,7 +1381,7 @@ def _bind_terms(
                 context, value, value, combined, names, varying, registered
             )
         if history_length:
-            _check_data_windows(context, selected, cuts)
+            _check_data_windows(context, selected, cuts, fitted_data=fitted.ds)
     # Fixed registered values retain the callback's dtype. Only raw
     # substitutions require a compatible canonical graph input.
     legacy_inputs = sorted(

@@ -72,6 +72,7 @@ EXPECTED = {
         "MEMBERS": "members",
         "LOGP": "logp",
         "METADATA": "analysis_metadata",
+        "FREQUENCY": "index_frequency",
     },
     (mmm, "Dim"): {
         "DATE": "date",

@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from pymc_marketing.experimental.terms._interventions import _check_integer_promotion
 from pymc_marketing.experimental.terms._temporal import check_cadence, fitted_cadence
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms._data import _align_labels, validate_dataset
@@ -37,9 +38,8 @@ def _window_dataset(
     observations: set[str],
 ) -> xr.Dataset:
     """Validate the dates and variables of one supplied window."""
-    window_clocks = required & clocks
-    missing = (required - window_clocks).difference(data.data_vars)
-    missing.update(window_clocks.difference(data.variables))
+    # Auxiliary coordinates can supply fixed values, as in the base window.
+    missing = required.difference(data.variables)
     static = set()
     kind = "History" if prefix else "Continuation"
     if prefix or project:
@@ -104,6 +104,10 @@ def _window_input(
         if dim != Dim.DATE and not value.get_index(dim).equals(template.get_index(dim))
     ]
     if reorder:
+        # Only dimension labels govern alignment. Auxiliary lookup indexes
+        # are rebuilt on the completed window from its ordered values.
+        if extra := value.xindexes.keys() - set(value.dims):
+            value = value.drop_indexes(sorted(extra))
         value = _align_labels(value, template, dims=reorder)
     if value.dims != template.dims:
         value = value.transpose(*template.dims)
@@ -113,7 +117,9 @@ def _window_input(
         if value.dtype.kind != "M" or np.isnat(value.values).any():
             raise ValueError(f"Time reference {name!r} needs finite datetime values.")
     else:
-        value = BuildContext._canonical_input(value, name)
+        # Validate before concatenating. Keep the builder's typed coordinate
+        # separate from the floating view a numeric Data node will register.
+        BuildContext._canonical_input(value, name)
     return value
 
 
@@ -152,7 +158,7 @@ def _zero_continuation(
                         count if dim == Dim.DATE else base.sizes[dim]
                         for dim in base[name].dims
                     ),
-                    dtype="float64",
+                    dtype=base[name].dtype,
                 ),
             )
             for name in sorted(dated)
@@ -293,6 +299,8 @@ def combine_windows(
             # integer array before concatenation can promote it to a float.
             for piece in pieces:
                 BuildContext._canonical_input(xr.DataArray(piece), name)
+        elif name in observations:
+            _check_integer_promotion(pieces, f"Held observation {name!r}")
         arrays[name] = xr.Variable.concat(pieces, dim=Dim.DATE)
     if prefix is not None:
         for name in sorted(measured_only):

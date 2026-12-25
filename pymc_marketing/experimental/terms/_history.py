@@ -31,23 +31,30 @@ from pytensor.xtensor.type import XTensorVariable
 from pymc_marketing.experimental.terms import _inspection
 from pymc_marketing.experimental.terms._context import SCMContext
 from pymc_marketing.experimental.terms._date_axis import _date_axis_proof
-from pymc_marketing.experimental.terms._scenario import Scenario, active_data
+from pymc_marketing.experimental.terms._dependencies import _RegisteredInput
+from pymc_marketing.experimental.terms._scenario import (
+    Scenario,
+    active_data,
+    callback_data,
+    input_role_changed,
+)
 from pymc_marketing.experimental.terms._selection import Selection
 from pymc_marketing.experimental.terms._temporal import check_cadence, fitted_cadence
 from pymc_marketing.experimental.terms._windows import combine_windows
 from pymc_marketing.names.mmm import Dim
-from pymc_marketing.terms import Dot, Equation, Ref
+from pymc_marketing.terms import Data, Dot, Equation, Ref
+from pymc_marketing.terms._graph import GraphTerm
 from pymc_marketing.terms._media import MediaTransform
 from pymc_marketing.terms.gp import GPDataTerm
 
 
 def _lag_inputs(
     fitted: SCMContext, selection: Selection, temporal: list[tuple[Any, Variable]]
-) -> tuple[set[str], list[Equation]]:
-    """Trace only the inputs that can affect a selected historical prefix."""
+) -> tuple[set[str], set[str], list[Equation]]:
+    """Trace upstream values, opaque input roles and measured equation boundaries."""
     lagged = [(node, source) for node, source in temporal if node.required_history]
     if not lagged:
-        return set(), []
+        return set(), set(), []
     # A measured equation contributes observations, not the new upstream
     # mechanism. A custom builder may use other inputs *after* publishing a lag.
     blocked = selection.cut_points(fitted)
@@ -69,23 +76,59 @@ def _lag_inputs(
         for node in selection.nodes
         if isinstance(node, Equation) and fitted.variables[id(node)] in active
     ]
+    # The symbolic graph identifies upstream *values*. A callback can
+    # additionally use an input's role without reading its tensor. Check
+    # the declarations of reached publishers, including the lag itself,
+    # without freezing a numerical adjustment used only after the lag.
+    publishers = {
+        id(owner)
+        for value in fitted.model.deterministics
+        if value in active
+        and (owner := fitted.producers.get(str(value.name))) is not None
+    }
+    parents = [
+        node
+        for node in selection.nodes
+        if not selection.stopped(node)
+        and (fitted.variables.get(id(node)) in active or id(node) in publishers)
+    ]
+    # Declared inputs of a pre-lag publisher can determine an eager
+    # calibration with no tensor edge. Only the lag builder itself can
+    # have a separate, post-lag return at this boundary.
+    lag_owners = {id(node) for node, _ in lagged}
     names = set(
         _inspection._input_names(
             node
-            for node in selection.nodes
-            if not selection.stopped(node) and fitted.variables.get(id(node)) in active
+            for node in parents
+            if id(node) not in lag_owners or fitted.variables.get(id(node)) in active
         )
     )
+    roles = set(_inspection._input_names(parents))
+    for node in parents:
+        if isinstance(node, Equation):
+            continue
+        for child in selection.dependencies.children(node):
+            if isinstance(child, Data):
+                roles.add(child.var_name)
+                # Builders can use dataset values directly.
+                if id(child) not in fitted.variables and (
+                    isinstance(node, GraphTerm) or id(node) not in lag_owners
+                ):
+                    names.add(child.var_name)
     names.update(name for name in fitted.data_variables if fitted.model[name] in active)
     names.update(_inspection._input_names(registered))
-    return names, equations
+    return names, roles, equations
 
 
 def _measured_history(
-    fitted: SCMContext, selection: Selection, temporal: list[tuple[Any, Variable]]
-) -> tuple[set[str], set[str], set[str]]:
-    """Identify static inputs, observations and splices for the selected lags only."""
-    names, equations = _lag_inputs(fitted, selection, temporal)
+    fitted: SCMContext,
+    selection: Selection,
+    temporal: list[tuple[Any, Variable]],
+    *,
+    forecast: xr.Dataset | None = None,
+) -> tuple[set[str], set[str]]:
+    """Identify measured observations and splices, protecting any implicit prefix."""
+    names, roles, equations = _lag_inputs(fitted, selection, temporal)
     measured: set[str] = set()
     splice: set[str] = set()
     for node in equations:
@@ -111,7 +154,19 @@ def _measured_history(
             )
         measured.add(binding.observed)
         splice.add(binding.name)
-    return names, measured, splice
+    if forecast is not None:
+        _check_static_inputs(fitted.ds, forecast, names)
+        roles.update(names)
+        changed = sorted(
+            name for name in roles if input_role_changed(fitted.ds, forecast, name)
+        )
+        if changed:
+            raise ValueError(
+                f"Input roles {changed} would change measured history. "
+                "Preserve the fitted coordinate roles, indexes and coordinate dtypes, "
+                "or use include_last_observations=False for an independent scenario."
+            )
+    return measured, splice
 
 
 def _check_static_inputs(
@@ -189,28 +244,31 @@ def prediction_window(
             "With temporal history, prediction dates must immediately follow training at the fitted cadence. "
             "Use include_last_observations=False for independent or in-sample scenarios."
         )
-    names, measured, splice = _measured_history(fitted, selection, temporal)
-    _check_static_inputs(training, data, names)
+    measured, splice = _measured_history(fitted, selection, temporal, forecast=data)
     # Keep only values used by this forecast. Never read a generated observation
     # from the scenario; its historical values are used solely for downstream splices.
-    inputs = set(selection.inputs).union(selection.time_references)
-    inputs.update(cast(str, binding.observed) for binding in selection.observations)
-    dated = sorted(
+    held = {cast(str, binding.observed) for binding in selection.observations}
+    clocks = set(selection.time_references)
+    predictors = set(selection.inputs)
+    dated = {
         name
-        for name in inputs | measured
+        for name in predictors | held | clocks | measured
         if name != Dim.DATE and Dim.DATE in training[name].dims
+    }
+    # Reuse the explicit-window binder so a fitted integer prefix is never
+    # padded with NaNs or rounded by a float-valued forecast (or vice versa).
+    combined, count = combine_windows(
+        training,
+        active_data(data, predictors | held, clocks),
+        history=active_data(training.isel(date=slice(-count, None)), dated, set()),
+        continuation=None,
+        clocks=clocks,
+        observations=held,
+        measured=measured,
+        predictors=predictors,
+        project=True,
     )
-    history = training[[Dim.DATE, *dated]].isel(date=slice(-count, None))
-    forecast = data.drop_vars(set(data.data_vars) - inputs)
-    combined = xr.concat(
-        [history, forecast],
-        dim=Dim.DATE,
-        data_vars="minimal",
-        coords="minimal",
-        compat="override",
-        join="exact",
-    )
-    return combined, count, splice
+    return callback_data(combined, data), count, splice
 
 
 def explicit_window(
@@ -227,7 +285,7 @@ def explicit_window(
     splice: set[str] = set()
     temporal = _temporal_nodes(fitted, selection)
     if scenario._history is not None:
-        _, measured, splice = _measured_history(fitted, selection, temporal)
+        measured, splice = _measured_history(fitted, selection, temporal)
     combined, count = combine_windows(
         fitted.ds,
         base,
@@ -248,6 +306,8 @@ def _check_data_windows(
     context: SCMContext,
     active: Collection[Variable],
     cuts: dict[Variable, Variable] | None = None,
+    *,
+    fitted_data: xr.Dataset | None = None,
 ) -> None:
     """Check that opaque, eager registrations do not mix the two windows."""
     # Unlike a symbolic transformation, preprocessing inside register_data
@@ -262,6 +322,20 @@ def _check_data_windows(
     ]
     if not selected:
         return
+    imported: tuple[_RegisteredInput, ...] = ()
+    if fitted_data is not None and context.registration_values:
+        # A fresh consumer may borrow only the last output of a chain.
+        # Its fitted producers need their own view on both window halves.
+        # Keep the actual imported objects: the fresh dependency index has
+        # distinct proxies for the same fitted names.
+        roots = tuple(target for target, _ in context.registration_values.values())
+        imported = tuple(
+            node
+            for node in context.dependencies.walk(
+                roots, stop=lambda node: isinstance(node, Equation)
+            )
+            if isinstance(node, _RegisteredInput)
+        )
     # Check the report and the measured prefix independently: the latter
     # can feed a lag and must not incorporate future values either.
     split = context.history_length
@@ -283,6 +357,11 @@ def _check_data_windows(
                         effective.isel(date=window)
                         if Dim.DATE in getattr(effective, "dims", ())
                         else effective
+                    )
+            if fitted_data is not None:
+                for registration in imported:
+                    replay._registration_datasets[id(registration)] = callback_data(
+                        replay._registration_dataset(registration), fitted_data
                     )
             for value in selected:
                 name = str(value.name)

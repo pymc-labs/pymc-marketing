@@ -657,9 +657,10 @@ class Problem:
         Optional ``scale`` is a positive scalar or labeled DataArray divisor.
     carryover : int or xarray.Dataset, default 0
         Fixed rows appended after the decided dates.
-        An integer appends that many zero rows at the fitted cadence to every dated input, not to static inputs.
-        To preserve nonzero controls, supply a Dataset containing exactly all dated
-        inputs and ordered tail dates, consecutive with the scenario when a term requires cadence.
+        An integer appends zero rows at the fitted cadence to dated predictors, not to static inputs.
+        For nonzero controls or a separate dated GP clock, supply a Dataset with exactly the active dated inputs.
+        Tail dates must be ordered and consecutive with the scenario when a term requires cadence.
+        For held observations use ``Scenario(continuation=...)`` instead of ``carryover``.
         Tail values are snapshotted, never optimized, and excluded from allocations.
     history : xarray.Dataset, optional
         Explicit measured, fixed history immediately preceding the decided dates.

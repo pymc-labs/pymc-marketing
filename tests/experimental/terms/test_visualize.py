@@ -26,7 +26,16 @@ from pymc_extras.prior import Prior
 from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.experimental.terms import SCM
-from pymc_marketing.terms import Data, Dot, Equation, Parameter, Ref, Transform
+from pymc_marketing.terms import (
+    Data,
+    Dot,
+    Equation,
+    ModelTerm,
+    Parameter,
+    Ref,
+    Transform,
+    build_param,
+)
 from pymc_marketing.terms._graph import BuildContext, GraphTerm
 
 
@@ -217,6 +226,251 @@ def test_resolved_reference_keeps_one_equation_and_its_conditioning_cut() -> Non
     labels, edges = _contents(scm.graph(condition_on=["voltage"]))
     assert edges == {("reading", "result")}
     assert any(label.startswith(r"reading\nheld") for label in labels)
+
+
+def test_generated_reference_connects_to_its_nested_publisher_after_build() -> None:
+    class Filtered(GraphTerm):
+        def __init__(self) -> None:
+            self.signal = Data("signal")
+            self.offset = Data("offset")
+            self.reference = Ref("filtered")
+
+        def dependencies(self) -> tuple[Data, Data, Ref]:
+            return self.signal, self.offset, self.reference
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            pmd.Deterministic(self.reference.name, 2 * context.build(self.signal))
+            value: XTensorVariable = context.build(self.reference)
+            return value + context.build(self.offset)
+
+    publisher = Filtered()
+    scm = SCM(
+        Equation(
+            name="reading",
+            observed="voltage",
+            mu=publisher.named("local_filter"),
+        ),
+        Equation(observed="result", mu=publisher.reference),
+    )
+    labels, declared = _contents(scm.graph())
+    assert r"filtered\nreference" in labels
+    assert {source for source, target in declared if target == "result"} == {"filtered"}
+    assert scm.model is None
+
+    scm.build_model(
+        xr.Dataset({"signal": 1.0, "offset": 1.0, "voltage": 4.0, "result": 2.0})
+    )
+
+    labels, edges = _contents(scm.graph())
+    assert r"filtered\nreference" not in labels
+    assert edges == {("signal", "reading"), ("offset", "reading"), ("signal", "result")}
+
+    _, term_edges = _contents(scm.graph("term"))
+    assert term_edges == {
+        ("signal", "Filtered"),
+        ("signal", "filtered"),
+        ("filtered", "Filtered"),
+        ("offset", "Filtered"),
+        ("Filtered", "local_filter"),
+        ("local_filter", "reading"),
+        ("filtered", "result"),
+    }
+
+    _, held_edges = _contents(scm.graph(condition_on=("voltage",)))
+    assert held_edges == {("signal", "result")}
+    _, held_term_edges = _contents(scm.graph("term", condition_on=("voltage",)))
+    assert held_term_edges == {("signal", "filtered"), ("filtered", "result")}
+
+
+@pytest.mark.parametrize("input_name", ["driver", "calibrated"])
+def test_eager_callback_does_not_inherit_the_publishers_return_only_inputs(
+    input_name: str,
+) -> None:
+    class Calibration(ModelTerm):
+        data_vars = ("driver",)
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            self.calibrated = pmd.Data("calibrated", 3 * ds.driver)
+
+        def create_variable(self) -> XTensorVariable:
+            return self.calibrated
+
+    class Publisher(ModelTerm):
+        driver = Data("driver")
+        offset = Data("offset")
+
+        def create_variable(self) -> XTensorVariable:
+            exported = pmd.Deterministic("exported", 2 * build_param(self.driver))
+            return exported + build_param(self.offset)
+
+    class Capture(ModelTerm):
+        source = Ref("exported")
+        raw = Ref(input_name)
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            pmd.Data("first", xr.DataArray(1.0))
+            value = build_param(self.source).values.eval()
+            self.saved = pmd.Data("saved", xr.DataArray(value))
+            pmd.Data("copy", xr.DataArray(build_param(self.raw).get_value()))
+
+        def create_variable(self) -> XTensorVariable:
+            return self.saved
+
+    scm = SCM(
+        Equation(observed="local", mu=Publisher()),
+        Equation(observed="adjustment", mu=Calibration()),
+        Equation(observed="remote", mu=Capture()),
+        Equation(observed="initial", mu=Ref("first")),
+        Equation(observed="final", mu=Ref("saved")),
+        Equation(observed="copied", mu=Ref("copy")),
+    )
+    scm.build_model(
+        xr.Dataset(
+            {
+                "driver": 3.0,
+                "offset": 40.0,
+                "local": 46.0,
+                "adjustment": 9.0,
+                "remote": 6.0,
+                "initial": 1.0,
+                "final": 6.0,
+                "copied": 3.0 if input_name == "driver" else 9.0,
+            }
+        )
+    )
+    _, edges = _contents(scm.graph())
+    assert edges == {
+        ("driver", "local"),
+        ("driver", "adjustment"),
+        ("offset", "local"),
+        ("driver", "remote"),
+        ("driver", "final"),
+        ("driver", "copied"),
+    }
+    _, expanded = _contents(scm.graph("term"))
+    assert {
+        ("driver", "exported"),
+        ("exported", "Capture"),
+        ("Capture", "remote"),
+        ("first", "initial"),
+        ("exported", "saved"),
+        (input_name, "copy"),
+    } <= expanded
+    assert ("Publisher", "Capture") not in expanded
+    assert ("exported", "first") not in expanded
+    for target in ("first", "saved"):
+        assert ("driver", target) not in expanded
+        assert ("calibrated", target) not in expanded
+
+
+def test_generated_dot_coefficient_reference_has_no_predictor_dependency() -> None:
+    class Projection(GraphTerm):
+        def __init__(self) -> None:
+            self.dot = Dot(
+                var_name="features",
+                name="weights",
+                prior=Prior("Normal", dims="feature", transform="exp"),
+            )
+
+            self.weights = Ref("weights")
+            self.offset = Data("offset")
+
+        def dependencies(self) -> tuple[Dot, Ref, Data]:
+            return self.dot, self.weights, self.offset
+
+        def _build(self, context: BuildContext) -> XTensorVariable:
+            value = context.build(self.dot)
+            pmd.Deterministic(
+                "adjusted", context.build(self.weights) + context.build(self.offset)
+            )
+            return pmd.Deterministic("projected", 1 + value)
+
+    scm = SCM(
+        Equation(observed="score", mu=Projection()),
+        Equation(observed="calibration", mu=Ref("weights")),
+        Equation(observed="outcome", mu=Ref("projected")),
+        Equation(observed="adjustment", mu=Ref("adjusted")),
+    )
+    scm.build_model(
+        xr.Dataset(
+            {
+                "features": ("feature", [1.0, 2.0]),
+                "score": 1.0,
+                "calibration": ("feature", [1.0, 2.0]),
+                "outcome": 1.0,
+                "offset": 1.0,
+                "adjustment": ("feature", [2.0, 3.0]),
+            },
+            coords={"feature": ["width", "height"]},
+        )
+    )
+
+    _, edges = _contents(scm.graph())
+    assert edges == {
+        ("features", "score"),
+        ("weights", "score"),
+        ("weights", "calibration"),
+        ("features", "outcome"),
+        ("weights", "outcome"),
+        ("offset", "score"),
+        ("offset", "adjustment"),
+        ("weights", "adjustment"),
+    }
+    _, term_edges = _contents(scm.graph("term"))
+    assert term_edges == {
+        ("features", "Dot"),
+        ("weights", "Dot"),
+        ("Dot", "Projection"),
+        ("Projection", "score"),
+        ("weights", "calibration"),
+        ("Dot", "projected"),
+        ("projected", "outcome"),
+        ("weights", "Projection"),
+        ("offset", "Projection"),
+        ("offset", "adjusted"),
+        ("weights", "adjusted"),
+        ("adjusted", "adjustment"),
+    }
+
+
+@pytest.mark.parametrize("separate_return", [False, True])
+def test_sequential_registration_does_not_depend_on_its_later_publication(
+    separate_return: bool,
+) -> None:
+    class Publish(ModelTerm):
+        raw = Data("raw")
+        first = Ref("first")
+
+        def create_variable(self) -> XTensorVariable:
+            pmd.Deterministic("adjusted", build_param(self.first))
+            return build_param(self.raw)
+
+    class Sequential(ModelTerm):
+        data_vars = ("raw",)
+        adjusted = Publish() if separate_return else Ref("first").named("adjusted")
+        source = Ref("adjusted")
+
+        def register_data(self, ds: xr.Dataset) -> None:
+            pmd.Data("first", ds.raw)
+            if separate_return:
+                build_param(self.adjusted)
+            value = build_param(self.source).values.eval()
+            self.second = pmd.Data("second", xr.DataArray(1 + value))
+
+        def create_variable(self) -> XTensorVariable:
+            return self.second
+
+    scm = SCM(
+        Equation(observed="y", mu=Data("raw") + Sequential()),
+        Equation(observed="initial", mu=Ref("first")),
+        Equation(observed="final", mu=Ref("second")),
+    )
+    scm.build_model(xr.Dataset({"raw": 2.0, "y": 3.0, "initial": 2.0, "final": 3.0}))
+    _, edges = _contents(scm.graph("term"))
+    assert {("first", "adjusted"), ("adjusted", "second"), ("second", "final")} <= edges
+    assert ("adjusted", "first") not in edges
+    _, collapsed = _contents(scm.graph())
+    assert {("raw", "initial"), ("raw", "final")} <= collapsed
 
 
 def test_user_names_are_labels_not_dot_ports() -> None:

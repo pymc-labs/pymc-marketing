@@ -174,6 +174,25 @@ def test_preflight_rejects_configuration_lost_by_registered_constructor():
         scm.check_serializable()
 
 
+def test_explicit_array_recipe_preserves_declared_and_absent_frequency():
+    @dataclass
+    class CalendarSetting(ModelTerm):
+        setting: xr.DataArray
+
+        def create_variable(self):
+            return int(self.setting.get_index("step").freq is not None)
+
+    serialization.register("tests.experimental.CalendarSetting", CalendarSetting)
+    setting = xr.DataArray([1, 2, 3], dims="step", coords={"step": DATES[:3]})
+    for labels in (DATES[:3], pd.DatetimeIndex(DATES[:3].values)):
+        term = CalendarSetting(setting.assign_coords(step=labels))
+        scm = SCM(Equation(observed="y", mu=term))
+        scm.check_serializable()
+        (rebuilt,) = spec_from_dict(json.loads(json.dumps(spec_to_dict(scm.equations))))
+        assert rebuilt.mu.setting.get_index("step").freq == labels.freq
+        assert rebuilt.mu.create_variable() == term.create_variable()
+
+
 def test_preflight_distinguishes_bound_callbacks_from_lost_private_state():
     @dataclass
     class Adjusted(ModelTerm):
@@ -184,6 +203,7 @@ def test_preflight_distinguishes_bound_callbacks_from_lost_private_state():
             self.callback = self.adjust
             self._distribution = partial(pm.Normal.dist, mu=self.offset)
             self._index = {self.offset: pd.Index(["left", "right"])}
+            self._calendar = pd.date_range("2025-01-01", periods=3, freq="D")
             self._callbacks = [self.adjust, pm.Normal.dist]
             self._bounds = (self.offset / 2, self.offset * 2)
 
@@ -199,6 +219,11 @@ def test_preflight_distinguishes_bound_callbacks_from_lost_private_state():
     scm.check_serializable()
     term._scale = 3.0
     with pytest.raises(SerializationError, match=r"Adjusted.*_scale"):
+        scm.check_serializable()
+    term._scale = term.offset / 2
+    # The same timestamps need not have the same frequency metadata.
+    term._calendar.freq = None
+    with pytest.raises(SerializationError, match=r"Adjusted.*_calendar"):
         scm.check_serializable()
 
 

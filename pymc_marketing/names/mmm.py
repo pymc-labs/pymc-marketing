@@ -39,6 +39,7 @@ class SCMKey:
     MEMBERS: Final = "members"
     LOGP: Final = "logp"
     METADATA: Final = "analysis_metadata"
+    FREQUENCY: Final = "index_frequency"
 
 
 class Dim:
