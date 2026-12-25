@@ -1,0 +1,36 @@
+{
+  "include": [
+    {
+      "split": "--notebooks mmm --end-idx 10",
+      "lfs": true
+    },
+    {
+      "split": "--notebooks mmm --start-idx 10 --end-idx 30",
+      "lfs": true
+    },
+    {
+      "split": "--notebooks mmm --start-idx 30",
+      "lfs": true
+    },
+    {
+      "split": "--notebooks clv",
+      "lfs": false
+    },
+    {
+      "split": "--notebooks bass",
+      "lfs": false
+    },
+    {
+      "split": "--notebooks customer_choice",
+      "lfs": false
+    },
+    {
+      "split": "--notebooks general",
+      "lfs": false
+    },
+    {
+      "split": "--exclude-dirs mmm clv bass customer_choice general",
+      "lfs": false
+    }
+  ]
+}
