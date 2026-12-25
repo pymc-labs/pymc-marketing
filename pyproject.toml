@@ -26,9 +26,6 @@ classifiers = [
 
 dependencies = [
     "arviz-plots[matplotlib]>=1.2.0,<2.0",
-    # clv.plotting imports arviz_stats.ecdf_utils directly, so declare it rather than relying on
-    # the arviz meta-package to pull it in.
-    "arviz-stats>=1.2.0,<2.0",
     "arviz>=1.2.0,<2.0",
     # bundle.py imports cloudpickle directly, to serialize a Model; declare it
     # rather than relying on pymc to pull it in.
@@ -49,8 +46,8 @@ dependencies = [
     "patsy",
     "preliz>=0.20.0,<1.0",
     "pydantic>=2.1.0",
-    "pymc-extras>=0.16.0,<0.17.0",
-    "pymc>=6.4.0,<6.5.0",
+    "pymc-extras>=0.18.0,<0.19.0",
+    "pymc>=6.5.1,<6.6.0",
     "pyprojroot",
     "pyyaml",
     "scikit-learn>=1.1.1",

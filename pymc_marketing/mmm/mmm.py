@@ -425,6 +425,22 @@ def _calibrations_by_name(
     }
 
 
+def _scale_target(target: xr.DataArray, target_scale: xr.DataArray) -> xr.DataArray:
+    """Return the target the likelihood observes: ``target / target_scale``.
+
+    NaN (0/0 when a target slice is all zero) and +/-inf (a non-zero value
+    over a zero scale, which per-dim ``DataDerivedScaling`` with heterogeneous
+    slices can produce) are set to 0, so the likelihood receives finite values.
+
+    It runs in NumPy rather than in the model graph so that the likelihood
+    observes data, not an expression of ``target_data`` and ``target_scale``:
+    pymc >= 6.5 records no ancestor of an observed value in ``constant_data``,
+    and both inputs have to stay there.
+    """
+    scaled = target / target_scale
+    return scaled.where(np.isfinite(scaled), 0.0).transpose(*target.dims)
+
+
 def _reject_infinite_target(target: npt.NDArray) -> None:
     """Raise if the canonical ``_target`` holds an infinite value.
 
@@ -3022,9 +3038,9 @@ class MMM(RegressionModelBuilder):
 
             _channel_data = pmd.Data(Var.CHANNEL_DATA, self.xarray_dataset._channel)
 
-            _target = pmd.Data(Var.TARGET_DATA, self.xarray_dataset._target)
+            pmd.Data(Var.TARGET_DATA, self.xarray_dataset._target)
 
-            # Scale `channel_data` and `target`. The switches guard against
+            # Scale `channel_data`. The switches guard against
             # NaN (0/0 when a channel/target is all-zero) and against +/-inf
             # (non-zero numerator over a zero scale, which can arise under
             # per-dim ``DataDerivedScaling`` with heterogeneous slices).
@@ -3041,22 +3057,22 @@ class MMM(RegressionModelBuilder):
             ## TODO: Find a better way to save it or access it in the pytensor graph.
             self.channel_data_scaled = channel_data_
 
-            target_data_scaled = _target / _target_scale
-            target_data_scaled = pmd.math.switch(
-                pmd.math.logical_or(
-                    pmd.math.isnan(target_data_scaled),
-                    pmd.math.isinf(target_data_scaled),
-                ),
-                0.0,
-                target_data_scaled,
+            # The likelihood observes the scaled target as data of its own,
+            # with the same guards as above applied by `_scale_target`. An
+            # expression of `target_data` and `target_scale` would make them
+            # ancestors of the observed value, which pymc >= 6.5 keeps out of
+            # `constant_data`. `_set_xarray_data` updates both containers, so
+            # set a new target through the MMM, not with `pm.set_data`.
+            target_data_scaled = pmd.Data(
+                Var.TARGET_SCALED,
+                _scale_target(self.xarray_dataset._target, self.scalers._target),
             )
-            target_data_scaled.name = "target_scaled"
             ## TODO: Find a better way to save it or access it in the pytensor graph.
             self.target_data_scaled = target_data_scaled
 
             # The likelihood observes this, not `_target`, so the support check
             # has to run here rather than next to `validate_target` above: the
-            # scale can be negative and the switch above rewrites NaN/inf to
+            # scale can be negative and `_scale_target` rewrites NaN/inf to
             # zero, so the raw target's values are not the ones being fitted.
             # `validate_likelihood_support` evaluates the variable only if the
             # likelihood has a support to check, so the default `Normal` pays
@@ -3497,6 +3513,11 @@ class MMM(RegressionModelBuilder):
                 data[Var.TARGET_DATA] = target_values.astype(original_dtype)
             else:
                 data[Var.TARGET_DATA] = target_values
+            if Var.TARGET_SCALED in model.named_vars:
+                scaled_dtype = model.named_vars[Var.TARGET_SCALED].type.dtype
+                data[Var.TARGET_SCALED] = _scale_target(
+                    target_values, self.scalers._target
+                ).astype(scaled_dtype)
 
         pm.set_data(data, coords=coords, model=model)
 

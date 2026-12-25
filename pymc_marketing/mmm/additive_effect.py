@@ -218,7 +218,7 @@ coefficients.
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from typing import Annotated, Any, Literal, Protocol, Self, get_args
+from typing import Annotated, Any, Literal, Protocol, Self, cast, get_args
 
 import numpy as np
 import numpy.typing as npt
@@ -1167,7 +1167,7 @@ class ControlMuEffect(DataVarMuEffect):
                 xdist=True,
             )
             contributions.append(data * coef)
-        total = sum(contributions)
+        total = cast(XTensorVariable, sum(contributions))
         # Sum over any dims not in {"date", *mmm.dims} (e.g. "control")
         extra_dims = [d for d in set(total.dims) if d not in {Dim.DATE, *mmm.dims}]
         if extra_dims:
