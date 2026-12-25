@@ -18,8 +18,9 @@ from functools import cache
 from typing import Any, cast
 
 import numpy as np
+from pytensor.compile.builders import SymbolicOp
 from pytensor.compile.ops import DeepCopyOp, ViewOp
-from pytensor.graph.basic import Constant, Variable
+from pytensor.graph.basic import Apply, Constant, Variable
 from pytensor.tensor.basic import Nonzero
 from pytensor.tensor.elemwise import CAReduce, DimShuffle, Elemwise
 from pytensor.tensor.shape import Shape, Shape_i, SpecifyShape
@@ -173,7 +174,15 @@ def _date_axis_proof(
         return any(depends_on_dates(item) for item in owner.inputs)
 
     @cache
+    def expanded(node: Apply) -> list[Variable]:
+        # Prove order on the actual inner expression, not just its output shape.
+        # This lets normalizations preserve a window but never excuses a reversal.
+        return cast(SymbolicOp, node.op).fgraph.bind(node.inputs)
+
+    @cache
     def tensor_date_axis(value: Variable) -> int | None:
+        if value.owner is not None and isinstance(value.owner.op, SymbolicOp):
+            return tensor_date_axis(expanded(value.owner)[cast(int, value.index)])
         return _tensor_date_axis(value, tensor_date_axis)
 
     @cache
@@ -182,6 +191,8 @@ def _date_axis_proof(
             return False
         owner = value.owner
         op = owner.op
+        if isinstance(op, SymbolicOp):
+            return tensor_preserves_dates(expanded(owner)[cast(int, value.index)], axis)
         if isinstance(op, TensorFromXTensor):
             return preserves_dates(owner.inputs[0])
         if isinstance(op, (DimShuffle, CAReduce, SpecifyShape, ViewOp, DeepCopyOp)):

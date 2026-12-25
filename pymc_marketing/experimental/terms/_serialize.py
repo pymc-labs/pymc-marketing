@@ -39,6 +39,7 @@ import pandas as pd
 import xarray as xr
 from pymc_extras.prior import Prior, VariableFactory
 
+from pymc_marketing.experimental.terms._frozen_transform import FrozenTransform
 from pymc_marketing.experimental.terms._latent import LatentState, LatentStateSpace
 from pymc_marketing.mmm.components.base import Transformation
 from pymc_marketing.mmm.fourier import FourierBase
@@ -238,6 +239,8 @@ class _Writer:
                     f"Save statespace models exported by {_STATESPACE_MODULE}; got {value!r}."
                 )
             return {"$statespace": value.__name__}
+        if isinstance(value, FrozenTransform):
+            return {"$func": value.registered_name()}
         if callable(value) and not isinstance(value, type):
             return {"$func": _func_name(value)}
         raise SerializationError(f"Cannot save a value of type {type(value).__name__}.")

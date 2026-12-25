@@ -81,6 +81,8 @@ if TYPE_CHECKING:
     from graphviz import Digraph
     from zarr.storage import ZipStore
 
+    from pymc_marketing.experimental.terms._fitted import FittedSCM
+
 
 @dataclass(frozen=True)
 class _Prediction:
@@ -536,6 +538,33 @@ class SCM:
         idata = pm.sample(model=model, **kwargs)
         self.idata, self._fitted_key = idata, key
         return idata
+
+    def fit_result(self, data: xr.Dataset, **kwargs: Any) -> FittedSCM:
+        """Fit an independent snapshot without building or replacing this SCM's model.
+
+        Parameters
+        ----------
+        data : xarray.Dataset
+            Labeled observations and inputs for all equations.
+        **kwargs : Any
+            Arguments forwarded to :func:`pymc.sample` as in :meth:`fit`.
+
+        Returns
+        -------
+        FittedSCM
+            A read-only fit with its own training data, posterior and prediction state.
+            Use :meth:`fit` instead to update this instance and return an inference tree.
+
+        Notes
+        -----
+        A ``Transform`` must be a pure symbolic expression of its argument and constants.
+        Its graph is captured while building the snapshot, including values read from Python closures.
+        External shared tensors and callbacks that cannot be isolated are unsupported.
+        Saving still requires a registered, reproducible recipe.
+        """
+        from pymc_marketing.experimental.terms._fitted import FittedSCM
+
+        return FittedSCM(self, data, **kwargs)
 
     def compile(
         self,
