@@ -13,14 +13,21 @@
 #   limitations under the License.
 """Beta-Geometric Negative Binomial Distribution (BG/NBD) model for a non-contractual customer population across continuous time."""  # noqa: E501
 
+from __future__ import annotations
+
+import copy
+import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pymc as pm
+import pytensor.xtensor as ptx
 import xarray
 from pymc.util import RandomState
-from pymc_extras.prior import Prior
+from pymc_extras.prior import Prior, VariableFactory
 from scipy.special import betaln, expit, hyp2f1
 
 from pymc_marketing.clv.distributions import BetaGeoNBD
@@ -28,6 +35,425 @@ from pymc_marketing.clv.models.basic import CLVModel
 from pymc_marketing.clv.utils import to_xarray
 from pymc_marketing.model_config import ModelConfig
 from pymc_marketing.names.clv import NEW_CUSTOMER_VARS, Col, Dim, NewCustomerVar, Var
+from pymc_marketing.serialization import serialization
+from pymc_marketing.terms import (
+    Dot,
+    ModelTerm,
+    Named,
+    Parameter,
+    Product,
+    Ref,
+    Sum,
+    Transform,
+    _as_plain_tensor,
+    _deserialize_child,
+    build_param,
+    collect_coords,
+    collect_terms,
+    data_vars,
+    register_data,
+)
+
+
+@serialization.register
+@dataclass
+class _Covariates(Named):
+    """A covariate recipe carrying the DataFrame columns it consumes."""
+
+    cols: Sequence[str] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the named recipe with its columns."""
+        return {**super().to_dict(), "cols": list(self.cols)}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> _Covariates:
+        """Reconstruct a covariate recipe from its serialized form."""
+        return cls(
+            name=data["name"],
+            expr=_deserialize_child(data["expr"]),
+            dims=data.get("dims"),
+            cols=data.get("cols", ()),
+        )
+
+
+def _covariate_dataset(
+    data: pd.DataFrame,
+    *,
+    purchase_cols: Sequence[str],
+    dropout_cols: Sequence[str],
+) -> xarray.Dataset:
+    """Build the single dataset all covariate terms share."""
+    # dtype=float with na_value: mixed float/bool frames (e.g. pd.get_dummies
+    # output) and nullable pandas dtypes would otherwise become object arrays
+    # PyMC cannot consume ("Unsupported dtype for TensorType: object").
+    # Missing values become NaN and are rejected in ``build_model``.
+    data_vars = {}
+    if purchase_cols:
+        data_vars["purchase_data"] = (
+            (Dim.CUSTOMER_ID, Dim.PURCHASE_COVARIATE),
+            data[purchase_cols].to_numpy(dtype=float, na_value=np.nan),
+        )
+    if dropout_cols:
+        data_vars["dropout_data"] = (
+            (Dim.CUSTOMER_ID, Dim.DROPOUT_COVARIATE),
+            data[dropout_cols].to_numpy(dtype=float, na_value=np.nan),
+        )
+    return xarray.Dataset(
+        data_vars,
+        coords={
+            Dim.CUSTOMER_ID: data[Col.CUSTOMER_ID].to_numpy(),
+            Dim.PURCHASE_COVARIATE: list(purchase_cols),
+            Dim.DROPOUT_COVARIATE: list(dropout_cols),
+        },
+    )
+
+
+def create_purchase_covariates(
+    purchase_covariate_cols: Sequence[str],
+    *,
+    scale_prior: VariableFactory | None = None,
+    coefficient_prior: VariableFactory | None = None,
+) -> _Covariates:
+    """Create the standard BG/NBD purchase-rate covariate recipe.
+
+    Composes ``alpha = alpha_scale * exp(-X @ beta)`` outside the model.
+    The columns become part of the returned term, so passing this recipe
+    replaces the deprecated ``purchase_covariate_cols`` config key.
+
+    Parameters
+    ----------
+    purchase_covariate_cols : sequence of str
+        DataFrame columns for the covariates.
+    scale_prior : VariableFactory, optional
+        Prior for ``alpha_scale``. Defaults to ``Prior("Weibull", alpha=2, beta=10)``.
+    coefficient_prior : VariableFactory, optional
+        Prior for the coefficients. Defaults to ``Prior("Normal", mu=0, sigma=1)``
+        with ``dims="purchase_covariate"``.
+
+    Returns
+    -------
+    _Covariates
+        The ``alpha`` recipe with the columns embedded.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        from pymc_marketing.clv.models.beta_geo import create_purchase_covariates
+
+        alpha = create_purchase_covariates(["income", "age"])
+        model = BetaGeoModel(model_config={"alpha": alpha})
+    """
+    cols = list(purchase_covariate_cols)
+    scale = scale_prior or Prior("Weibull", alpha=2, beta=10)
+    # copy.deepcopy works for any VariableFactory (LaplacePrior, Scaled),
+    # not just pymc_extras.Prior
+    coefficient = copy.deepcopy(coefficient_prior or Prior("Normal", mu=0, sigma=1))
+    if hasattr(coefficient, "dims"):
+        coefficient.dims = Dim.PURCHASE_COVARIATE
+    expr = Parameter(Var.ALPHA_SCALE, prior=scale) * Transform(
+        -Dot(
+            var_name="purchase_data",
+            name=Var.PURCHASE_COEFFICIENT_ALPHA,
+            prior=coefficient,
+        ),
+        func=ptx.math.exp,
+    )
+    return _Covariates("alpha", expr, dims=Dim.CUSTOMER_ID, cols=cols)
+
+
+def create_dropout_covariates(
+    dropout_covariate_cols: Sequence[str],
+    *,
+    a_prior: VariableFactory | None = None,
+    b_prior: VariableFactory | None = None,
+    phi_prior: VariableFactory | None = None,
+    kappa_prior: VariableFactory | None = None,
+    coefficient_prior: VariableFactory | None = None,
+) -> tuple[ModelTerm, ModelTerm]:
+    """Create the standard BG/NBD dropout covariate recipes.
+
+    By default the recipes reproduce the pooled structure of the deprecated
+    ``dropout_covariate_cols`` config key: ``phi_dropout`` and
+    ``kappa_dropout`` are free variables, ``a_scale = phi_dropout *
+    kappa_dropout`` and ``b_scale = (1 - phi_dropout) * kappa_dropout`` are
+    deterministics, and ``a = a_scale * exp(X @ beta_a)`` / ``b = b_scale *
+    exp(X @ beta_b)``. The columns become part of the returned terms, so
+    passing these recipes replaces the deprecated ``dropout_covariate_cols``
+    config key.
+
+    Pass ``a_prior`` / ``b_prior`` for the nested form instead: independent
+    ``a_scale`` and ``b_scale`` free variables.
+
+    Parameters
+    ----------
+    dropout_covariate_cols : sequence of str
+        DataFrame columns for the covariates.
+    a_prior : VariableFactory, optional
+        Prior for ``a_scale`` in the nested form. Defaults to
+        ``Prior("Beta", alpha=2, beta=3)``.
+    b_prior : VariableFactory, optional
+        Prior for ``b_scale`` in the nested form. Defaults to
+        ``Prior("Beta", alpha=3, beta=2)``.
+    phi_prior : VariableFactory, optional
+        Prior for ``phi_dropout`` in the pooled form. Defaults to
+        ``Prior("Uniform", lower=0, upper=1)``.
+    kappa_prior : VariableFactory, optional
+        Prior for ``kappa_dropout`` in the pooled form. Defaults to
+        ``Prior("Pareto", alpha=1, m=1)``.
+    coefficient_prior : VariableFactory, optional
+        Prior for the coefficients. Defaults to ``Prior("Normal", mu=0, sigma=1)``
+        with ``dims="dropout_covariate"``.
+
+    Returns
+    -------
+    tuple of ModelTerm
+        The ``a`` and ``b`` recipes, in that order: ``_Covariates`` when
+        columns are given (or the nested form is requested), ``Named``
+        parameters otherwise.
+    """
+    cols = list(dropout_covariate_cols)
+    if a_prior is not None or b_prior is not None:
+        # nested form: independent a_scale / b_scale
+        a_scale = a_prior or Prior("Beta", alpha=2, beta=3)
+        b_scale = b_prior or Prior("Beta", alpha=3, beta=2)
+        coefficient = copy.deepcopy(coefficient_prior or Prior("Normal", mu=0, sigma=1))
+        if hasattr(coefficient, "dims"):
+            coefficient.dims = Dim.DROPOUT_COVARIATE
+        a_expr = Parameter(Var.A_SCALE, prior=a_scale) * Transform(
+            Dot(
+                var_name="dropout_data",
+                name=Var.DROPOUT_COEFFICIENT_A,
+                prior=coefficient,
+            ),
+            func=ptx.math.exp,
+        )
+        b_expr = Parameter(Var.B_SCALE, prior=b_scale) * Transform(
+            Dot(
+                var_name="dropout_data",
+                name=Var.DROPOUT_COEFFICIENT_B,
+                prior=coefficient,
+            ),
+            func=ptx.math.exp,
+        )
+        return (
+            _Covariates("a", a_expr, dims=Dim.CUSTOMER_ID, cols=cols),
+            _Covariates("b", b_expr, dims=Dim.CUSTOMER_ID, cols=cols),
+        )
+
+    # pooled form (default): matches the deprecated dropout_covariate_cols path
+    coefficient = copy.deepcopy(coefficient_prior or Prior("Normal", mu=0, sigma=1))
+    if hasattr(coefficient, "dims"):
+        coefficient.dims = Dim.DROPOUT_COVARIATE
+    phi = Parameter(
+        "phi_dropout", prior=phi_prior or Prior("Uniform", lower=0, upper=1)
+    )
+    kappa = Parameter(
+        "kappa_dropout", prior=kappa_prior or Prior("Pareto", alpha=1, m=1)
+    )
+    if cols:
+        a_expr = Named(Var.A_SCALE, phi * kappa) * Transform(
+            Dot(
+                var_name="dropout_data",
+                name=Var.DROPOUT_COEFFICIENT_A,
+                prior=coefficient,
+            ),
+            func=ptx.math.exp,
+        )
+        b_expr = Named(
+            Var.B_SCALE, (1 - Ref("phi_dropout")) * Ref("kappa_dropout")
+        ) * Transform(
+            Dot(
+                var_name="dropout_data",
+                name=Var.DROPOUT_COEFFICIENT_B,
+                prior=coefficient,
+            ),
+            func=ptx.math.exp,
+        )
+        return (
+            _Covariates("a", a_expr, dims=Dim.CUSTOMER_ID, cols=cols),
+            _Covariates("b", b_expr, dims=Dim.CUSTOMER_ID, cols=cols),
+        )
+    return (
+        Named("a", phi * kappa),
+        Named("b", (1 - Ref("phi_dropout")) * Ref("kappa_dropout")),
+    )
+
+
+def _is_recipe(value: Any) -> bool:
+    """Return whether a config value composes terms, so counts as a recipe."""
+    return isinstance(value, (ModelTerm, Sum, Product))
+
+
+def _named_recipe(key: str, value: Any) -> ModelTerm:
+    """Name a recipe so the built variable carries the parameter name.
+
+    ``Parameter`` / ``Named`` values already called ``key`` pass through;
+    everything else is wrapped in ``Named(key, value)`` so predictions find
+    the parameter under its config key (fit_result["alpha"], not
+    fit_result["alpha_scale"]).
+    """
+    if isinstance(value, (Parameter, Named)) and value.name == key:
+        return value
+    return Named(key, value)
+
+
+def _default_purchase_recipe(config: ModelConfig) -> ModelTerm:
+    """Build the default ``alpha`` recipe from the model configuration."""
+    cols = list(config.get("purchase_covariate_cols") or [])
+    if cols:
+        return create_purchase_covariates(
+            cols,
+            scale_prior=config["alpha"],
+            coefficient_prior=config.get(Var.PURCHASE_COEFFICIENT),
+        )
+    return Parameter("alpha", prior=config["alpha"])
+
+
+def _default_nested_dropout_recipes(config: ModelConfig) -> dict[str, ModelTerm]:
+    """Build the default nested (``a``/``b``) dropout recipes from the model configuration."""
+    cols = list(config.get("dropout_covariate_cols") or [])
+    if cols:
+        a, b = create_dropout_covariates(
+            cols,
+            a_prior=config["a"],
+            b_prior=config["b"],
+            coefficient_prior=config.get(Var.DROPOUT_COEFFICIENT),
+        )
+        return {"a": a, "b": b}
+    return {
+        "a": Parameter("a", prior=config["a"]),
+        "b": Parameter("b", prior=config["b"]),
+    }
+
+
+def _default_hierarchical_dropout_recipes(config: ModelConfig) -> dict[str, ModelTerm]:
+    """Build the default hierarchical (``phi``/``kappa``) dropout recipes from the model configuration."""
+    cols = list(config.get("dropout_covariate_cols") or [])
+    a, b = create_dropout_covariates(
+        cols,
+        phi_prior=config["phi_dropout"],
+        kappa_prior=config["kappa_dropout"],
+        coefficient_prior=config.get(Var.DROPOUT_COEFFICIENT),
+    )
+    return {"a": a, "b": b}
+
+
+def _validate_modeling_dataset(
+    ds: xarray.Dataset,
+    *,
+    purchase_cols: Sequence[str],
+    dropout_cols: Sequence[str],
+    data_bound: set[str],
+) -> None:
+    """Check a dataset has the variables the recipes need.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        The modeling dataset.
+    purchase_cols : sequence of str
+        Effective purchase covariate columns.
+    dropout_cols : sequence of str
+        Effective dropout covariate columns.
+    data_bound : set of str
+        Data variable names bound by the recipes (``Dot.var_name`` values).
+
+    Raises
+    ------
+    ValueError
+        If required variables or coordinates are missing, if the dataset
+        provides covariate data no recipe binds, or if the covariate
+        coordinate labels do not match the effective columns.
+    """
+    required = {Col.CUSTOMER_ID, Col.T, Col.RECENCY, Col.FREQUENCY}
+    if purchase_cols:
+        required.add("purchase_data")
+    if dropout_cols:
+        required.add("dropout_data")
+    missing = required - (set(ds.data_vars) | set(ds.coords))
+    if missing:
+        raise ValueError(
+            "The dataset is missing required variables: "
+            f"{sorted(missing)}. 'customer_id' must be a coordinate; "
+            "'T', 'recency', and 'frequency' must be variables with the "
+            "'customer_id' dimension."
+        )
+    if Dim.CUSTOMER_ID not in ds.coords:
+        raise ValueError("The dataset must have 'customer_id' as a coordinate.")
+    if (
+        not purchase_cols
+        and "purchase_data" in ds.data_vars
+        and "purchase_data" not in data_bound
+    ):
+        raise ValueError(
+            "The dataset provides 'purchase_data' but no purchase covariate "
+            "columns are configured. Pass a purchase covariate recipe "
+            "(create_purchase_covariates) or the deprecated "
+            "'purchase_covariate_cols' config key."
+        )
+    if (
+        not dropout_cols
+        and "dropout_data" in ds.data_vars
+        and "dropout_data" not in data_bound
+    ):
+        raise ValueError(
+            "The dataset provides 'dropout_data' but no dropout covariate "
+            "columns are configured. Pass a dropout covariate recipe "
+            "(create_dropout_covariates) or the deprecated "
+            "'dropout_covariate_cols' config key."
+        )
+    for dim, cols in (
+        (Dim.PURCHASE_COVARIATE, purchase_cols),
+        (Dim.DROPOUT_COVARIATE, dropout_cols),
+    ):
+        if not cols:
+            continue
+        if dim not in ds.coords:
+            raise ValueError(
+                f"The dataset is missing the {dim!r} coordinate required by "
+                f"the configured covariate columns {list(cols)}."
+            )
+        if list(ds.coords[dim].values) != list(cols):
+            raise ValueError(
+                f"The dataset's {dim!r} coordinate labels {list(ds.coords[dim].values)} "
+                f"do not match the configured covariate columns {list(cols)}."
+            )
+
+
+def _dataset_to_dataframe(
+    ds: xarray.Dataset,
+    *,
+    purchase_cols: Sequence[str],
+    dropout_cols: Sequence[str],
+) -> pd.DataFrame:
+    """Reconstruct the modeling DataFrame from a modeling dataset.
+
+    Prediction methods and serialization operate on DataFrames; the
+    covariate columns are unwound from the ``purchase_data`` /
+    ``dropout_data`` variables using their covariate coordinates.
+    """
+    data: dict[str, Any] = {
+        Dim.CUSTOMER_ID: np.asarray(ds.coords[Dim.CUSTOMER_ID]),
+        Col.T: np.asarray(ds[Col.T]),
+        Col.RECENCY: np.asarray(ds[Col.RECENCY]),
+        Col.FREQUENCY: np.asarray(ds[Col.FREQUENCY]),
+    }
+    for col, var, dim in [
+        *[(col, "purchase_data", Dim.PURCHASE_COVARIATE) for col in purchase_cols],
+        *[(col, "dropout_data", Dim.DROPOUT_COVARIATE) for col in dropout_cols],
+    ]:
+        data[col] = np.asarray(ds[var].sel({dim: col}))
+    # Carry over remaining customer-level variables (e.g. extra user
+    # columns such as dates) so the round-trip preserves them.
+    for name in map(str, ds.data_vars):
+        if name in data:
+            continue
+        if ds[name].dims != (Dim.CUSTOMER_ID,):
+            continue
+        data[name] = np.asarray(ds[name])
+    return pd.DataFrame(data)
 
 
 class BetaGeoModel(CLVModel):
@@ -55,18 +481,15 @@ class BetaGeoModel(CLVModel):
         * ``recency``: Time between the first and the last purchase
         * ``T``: Time between the first purchase and the end of the observation period
     model_config : dict, optional
-        Dictionary of model prior parameters:
-
-        * ``alpha``: Scale parameter for time between purchases; defaults to ``Prior("Weibull", alpha=2, beta=10)``
-        * ``r``: Shape parameter for time between purchases; defaults to ``Prior("Weibull", alpha=2, beta=1)``
-        * ``a``: Shape parameter of dropout process; defaults to ``phi_purchase * kappa_purchase``
-        * ``b``: Shape parameter of dropout process; defaults to ``(1 - phi_dropout) * kappa_dropout``
-        * ``phi_dropout``: Nested prior for a and b priors; defaults to ``Prior("Uniform", lower=0, upper=1)``
-        * ``kappa_dropout``: Nested prior for a and b priors; defaults to ``Prior("Pareto", alpha=1, m=1)``
-        * ``purchase_covariates``: Coefficients for purchase rate covariates; defaults to ``Normal(0, 1)``
-        * ``dropout_covariates``: Coefficients for dropout covariates; defaults to ``Normal.dist(0, 1)``
-        * ``purchase_covariate_cols``: List containing column names of covariates for customer purchase rates.
-        * ``dropout_covariate_cols``: List containing column names of covariates for customer dropouts.
+        Dictionary of model prior parameters. ``alpha``, ``a``, ``b``, and
+        ``r`` accept term recipes composed with
+        ``create_purchase_covariates`` and ``create_dropout_covariates``
+        (the covariate columns become part of the recipe); the deprecated
+        ``purchase_covariate_cols`` / ``dropout_covariate_cols`` keys and
+        the nested ``phi_dropout`` / ``kappa_dropout`` priors still work.
+        Defaults: ``alpha`` ``Prior("Weibull", alpha=2, beta=10)``, ``r``
+        ``Prior("Weibull", alpha=2, beta=1)``, ``a`` and ``b`` pooled from
+        ``phi_dropout`` * ``kappa_dropout``.
     sampler_config : dict, optional
         Dictionary of sampler parameters. Defaults to *None*.
 
@@ -151,7 +574,14 @@ class BetaGeoModel(CLVModel):
     """  # noqa: E501
 
     _model_type = "BG/NBD"  # Beta-Geometric Negative Binomial Distribution
-    _skipped_config_keys = {"a", "b"}
+    _skipped_config_keys = {
+        "a",
+        "b",
+        "purchase_covariate_cols",
+        "dropout_covariate_cols",
+        Var.PURCHASE_COEFFICIENT,
+        Var.DROPOUT_COEFFICIENT,
+    }
 
     def __init__(
         self,
@@ -163,29 +593,131 @@ class BetaGeoModel(CLVModel):
             model_config=model_config,
             sampler_config=sampler_config,
         )
+        self._warn_deprecated_covariate_config()
+        self._resolve_parameter_recipes()
+
+    _DEPRECATED_CONFIG_KEYS = {
+        "purchase_covariate_cols": (
+            "Pass a term recipe instead, e.g. model_config={'alpha': "
+            "create_purchase_covariates(['cov'])}. The columns become part "
+            "of the term and are serialized with it."
+        ),
+        "dropout_covariate_cols": (
+            "Pass term recipes instead, e.g. model_config={'a': recipe_a, "
+            "'b': recipe_b} from create_dropout_covariates(['cov']). The "
+            "default recipes match this pooled structure. The "
+            "columns become part of the terms and are serialized with them."
+        ),
+        Var.PURCHASE_COEFFICIENT: (
+            "Pass coefficient_prior= to create_purchase_covariates instead; "
+            "the prior becomes part of the serialized recipe."
+        ),
+        Var.DROPOUT_COEFFICIENT: (
+            "Pass coefficient_prior= to create_dropout_covariates instead; "
+            "the prior becomes part of the serialized recipe."
+        ),
+    }
+
+    def _warn_deprecated_covariate_config(self) -> None:
+        """Warn when deprecated covariate configuration keys are in ``model_config``."""
+        for key, guidance in self._DEPRECATED_CONFIG_KEYS.items():
+            if key in self.model_config:
+                warnings.warn(
+                    f"{key!r} in model_config is deprecated and will be removed "
+                    f"in a future release. {guidance}",
+                    DeprecationWarning,
+                    stacklevel=3,
+                )
+
+    def _resolve_parameter_recipes(self) -> dict[str, ModelTerm]:
+        """Resolve the parameter terms from the current ``model_config``.
+
+        Runs on every ``_parameter_spec`` access (and once eagerly in
+        ``__init__`` to surface configuration errors at creation), so config
+        changes after instantiation are honored at build time.
+        """
+        config = self.model_config
+        spec: dict[str, ModelTerm] = {}
+
+        alpha = config["alpha"]
+        if _is_recipe(alpha):
+            if config.get("purchase_covariate_cols"):
+                raise ValueError(
+                    "Pass either an 'alpha' term recipe or "
+                    "'purchase_covariate_cols', not both: the recipe carries "
+                    "its own columns, and the legacy key would be ignored."
+                )
+            spec["alpha"] = _named_recipe("alpha", alpha)
+        else:
+            spec["alpha"] = _default_purchase_recipe(config)
+
+        a, b = config.get("a"), config.get("b")
+        a_is_recipe, b_is_recipe = _is_recipe(a), _is_recipe(b)
+        if a_is_recipe != b_is_recipe:
+            raise ValueError("Provide both 'a' and 'b' term recipes or neither.")
+        if a_is_recipe:
+            if config.get("dropout_covariate_cols"):
+                raise ValueError(
+                    "Pass either 'a'/'b' term recipes or "
+                    "'dropout_covariate_cols', not both: the recipes carry "
+                    "their own columns, and the legacy key would be ignored."
+                )
+            spec["a"] = _named_recipe("a", a)
+            spec["b"] = _named_recipe("b", b)
+            a_cols = getattr(spec["a"], "cols", ())
+            b_cols = getattr(spec["b"], "cols", ())
+            if list(a_cols) != list(b_cols):
+                raise ValueError(
+                    "'a' and 'b' recipes consume different covariate columns "
+                    f"({list(a_cols)} != {list(b_cols)}): the model reads one "
+                    "shared dropout_data variable, so both recipes must use "
+                    "the same columns."
+                )
+        elif "a" in config and "b" in config:
+            spec.update(_default_nested_dropout_recipes(config))
+        else:
+            spec.update(_default_hierarchical_dropout_recipes(config))
+
+        r = config["r"]
+        spec["r"] = _named_recipe("r", r) if _is_recipe(r) else Parameter("r", prior=r)
+        return spec
 
     @property
     def default_model_config(self) -> ModelConfig:
-        """Default model configuration."""
+        """Default model configuration.
+
+        The coefficient priors are part of the parameter recipes (and their
+        serialization); the deprecated ``purchase_coefficient`` /
+        ``dropout_coefficient`` keys still feed the legacy covariate path.
+        """
         return {
             "alpha": Prior("Weibull", alpha=2, beta=10),
             "r": Prior("Weibull", alpha=2, beta=1),
             "phi_dropout": Prior("Uniform", lower=0, upper=1),
             "kappa_dropout": Prior("Pareto", alpha=1, m=1),
-            "purchase_coefficient": Prior("Normal", mu=0, sigma=1),
-            "dropout_coefficient": Prior("Normal", mu=0, sigma=1),
-            "purchase_covariate_cols": [],
-            "dropout_covariate_cols": [],
         }
 
     @property
+    def _parameter_spec(self) -> dict[str, ModelTerm]:
+        """Ordered parameter terms for ``build_model``, from the current config."""
+        return self._resolve_parameter_recipes()
+
+    @property
     def purchase_covariate_cols(self) -> list[str]:
-        """Purchase covariate column names from model_config."""
+        """Purchase covariate column names from the recipe or model_config."""
+        recipe = self._parameter_spec["alpha"]
+        if isinstance(recipe, _Covariates):
+            return list(recipe.cols)
         return list(self.model_config.get("purchase_covariate_cols", []))
 
     @property
     def dropout_covariate_cols(self) -> list[str]:
-        """Dropout covariate column names from model_config."""
+        """Dropout covariate column names from the recipes or model_config."""
+        spec = self._parameter_spec
+        for name in ("a", "b"):
+            recipe = spec[name]
+            if isinstance(recipe, _Covariates) and recipe.cols:
+                return list(recipe.cols)
         return list(self.model_config.get("dropout_covariate_cols", []))
 
     @property
@@ -208,16 +740,79 @@ class BetaGeoModel(CLVModel):
             must_be_unique=[Col.CUSTOMER_ID],
         )
 
-    def build_model(self, data: pd.DataFrame) -> None:  # type: ignore[override]
+    def build_model(self, data: pd.DataFrame | xarray.Dataset) -> None:  # type: ignore[override]
         """Build the model.
+
+        The parameter terms are composed outside the model context (see
+        ``_resolve_parameter_recipes``); this method only registers their
+        data, builds the variables, and attaches the likelihood.
 
         Parameters
         ----------
-        data : pd.DataFrame
+        data : pd.DataFrame or xr.Dataset
             Input data with customer_id, frequency, recency, and T columns.
+            A dataset may be passed instead. It must provide ``T``,
+            ``recency``, and ``frequency`` variables with the
+            ``customer_id`` coordinate, plus ``purchase_data`` /
+            ``dropout_data`` variables when the recipes use covariates
+            (covariate coordinates must match the configured columns). A
+            DataFrame is reconstructed from the dataset, so prediction
+            methods keep working on columns.
+
+        Raises
+        ------
+        ValueError
+            If the dataset is missing required variables, provides
+            covariate data without configured columns, or its covariate
+            coordinates do not match the configured columns.
         """
-        self._validate_data(data)
-        self.data = data
+        spec = self._parameter_spec
+        terms = collect_terms(list(spec.values()))
+        data_bound: set[str] = set()
+        for term in spec.values():
+            data_bound.update(data_vars(term))
+
+        if isinstance(data, xarray.Dataset):
+            # deep copy so later edits to the caller's Dataset stay out of the model
+            ds = data.copy(deep=True)
+            _validate_modeling_dataset(
+                ds,
+                purchase_cols=self.purchase_covariate_cols,
+                dropout_cols=self.dropout_covariate_cols,
+                data_bound=data_bound,
+            )
+            self.data = _dataset_to_dataframe(
+                ds,
+                purchase_cols=self.purchase_covariate_cols,
+                dropout_cols=self.dropout_covariate_cols,
+            )
+            self._validate_data(self.data)
+        else:
+            self._validate_data(data)
+            self.data = data
+            self._check_dataframe_recipe_support(data_bound)
+            ds = _covariate_dataset(
+                self.data,
+                purchase_cols=self.purchase_covariate_cols,
+                dropout_cols=self.dropout_covariate_cols,
+            )
+        # Fail fast on missing values in recipe-bound data: NaNs here would
+        # only surface as "All initialization points failed" deep in the
+        # sampler otherwise.
+        for var_name in sorted(data_bound):
+            if var_name in ds.data_vars and bool(ds[var_name].isnull().any()):
+                raise ValueError(
+                    f"The data variable {var_name!r} bound by a parameter "
+                    "recipe contains missing values (NaN). Fill or drop them "
+                    "before building the model."
+                )
+        # Persist the dataset the recipes actually bound so it survives
+        # serialization (see ``create_fit_data_group``). A DataFrame build
+        # without recipe-bound data keeps the base (old-shape) fit_data, so
+        # plain models round-trip exactly as before this change.
+        self._modeling_data = (
+            ds if data_bound or isinstance(data, xarray.Dataset) else None
+        )
 
         coords = {
             Dim.PURCHASE_COVARIATE: self.purchase_covariate_cols,
@@ -225,144 +820,59 @@ class BetaGeoModel(CLVModel):
             Dim.CUSTOMER_ID: self.data[Col.CUSTOMER_ID],
             Dim.OBS_VAR: [Col.RECENCY, Col.FREQUENCY],
         }
+        coords = {**coords, **collect_coords(*terms, ds=ds)}
+
         with pm.Model(coords=coords) as self.model:
-            # purchase rate priors
-            if self.purchase_covariate_cols:
-                purchase_data = pm.Data(
-                    "purchase_data",
-                    self.data[self.purchase_covariate_cols],
-                    dims=[Dim.CUSTOMER_ID, Dim.PURCHASE_COVARIATE],
-                )
-                self.model_config["purchase_coefficient"].dims = Dim.PURCHASE_COVARIATE
-                purchase_coefficient_alpha = self.model_config[
-                    "purchase_coefficient"
-                ].create_variable(Var.PURCHASE_COEFFICIENT_ALPHA)
+            for term in terms:
+                register_data(term, ds=ds)
 
-                alpha_scale = self.model_config["alpha"].create_variable(
-                    Var.ALPHA_SCALE
-                )
-                alpha = pm.Deterministic(
-                    "alpha",
-                    (
-                        alpha_scale
-                        * pm.math.exp(
-                            -pm.math.dot(purchase_data, purchase_coefficient_alpha)
-                        )
-                    ),
-                    dims=Dim.CUSTOMER_ID,
-                )
-            else:
-                alpha = self.model_config["alpha"].create_variable("alpha")
-
-            # dropout priors
-            if "a" in self.model_config and "b" in self.model_config:
-                if self.dropout_covariate_cols:
-                    dropout_data = pm.Data(
-                        "dropout_data",
-                        self.data[self.dropout_covariate_cols],
-                        dims=[Dim.CUSTOMER_ID, Dim.DROPOUT_COVARIATE],
-                    )
-
-                    self.model_config[
-                        "dropout_coefficient"
-                    ].dims = Dim.DROPOUT_COVARIATE
-                    dropout_coefficient_a = self.model_config[
-                        "dropout_coefficient"
-                    ].create_variable(Var.DROPOUT_COEFFICIENT_A)
-                    dropout_coefficient_b = self.model_config[
-                        "dropout_coefficient"
-                    ].create_variable(Var.DROPOUT_COEFFICIENT_B)
-
-                    a_scale = self.model_config["a"].create_variable(Var.A_SCALE)
-                    b_scale = self.model_config["b"].create_variable(Var.B_SCALE)
-                    a = pm.Deterministic(
-                        "a",
-                        a_scale
-                        * pm.math.exp(pm.math.dot(dropout_data, dropout_coefficient_a)),
-                        dims=Dim.CUSTOMER_ID,
-                    )
-                    b = pm.Deterministic(
-                        "b",
-                        b_scale
-                        * pm.math.exp(pm.math.dot(dropout_data, dropout_coefficient_b)),
-                        dims=Dim.CUSTOMER_ID,
-                    )
-                else:
-                    a = self.model_config["a"].create_variable("a")
-                    b = self.model_config["b"].create_variable("b")
-            else:
-                # hierarchical pooling of dropout rate priors
-                if self.dropout_covariate_cols:
-                    dropout_data = pm.Data(
-                        "dropout_data",
-                        self.data[self.dropout_covariate_cols],
-                        dims=[Dim.CUSTOMER_ID, Dim.DROPOUT_COVARIATE],
-                    )
-
-                    self.model_config[
-                        "dropout_coefficient"
-                    ].dims = Dim.DROPOUT_COVARIATE
-                    dropout_coefficient_a = self.model_config[
-                        "dropout_coefficient"
-                    ].create_variable(Var.DROPOUT_COEFFICIENT_A)
-                    dropout_coefficient_b = self.model_config[
-                        "dropout_coefficient"
-                    ].create_variable(Var.DROPOUT_COEFFICIENT_B)
-
-                    phi_dropout = self.model_config["phi_dropout"].create_variable(
-                        "phi_dropout"
-                    )
-                    kappa_dropout = self.model_config["kappa_dropout"].create_variable(
-                        "kappa_dropout"
-                    )
-
-                    a_scale = pm.Deterministic(
-                        Var.A_SCALE,
-                        phi_dropout * kappa_dropout,
-                    )
-                    b_scale = pm.Deterministic(
-                        Var.B_SCALE,
-                        (1.0 - phi_dropout) * kappa_dropout,
-                    )
-
-                    a = pm.Deterministic(
-                        "a",
-                        a_scale
-                        * pm.math.exp(pm.math.dot(dropout_data, dropout_coefficient_a)),
-                        dims=Dim.CUSTOMER_ID,
-                    )
-                    b = pm.Deterministic(
-                        "b",
-                        b_scale
-                        * pm.math.exp(pm.math.dot(dropout_data, dropout_coefficient_b)),
-                        dims=Dim.CUSTOMER_ID,
-                    )
-
-                else:
-                    phi_dropout = self.model_config["phi_dropout"].create_variable(
-                        "phi_dropout"
-                    )
-                    kappa_dropout = self.model_config["kappa_dropout"].create_variable(
-                        "kappa_dropout"
-                    )
-
-                    a = pm.Deterministic("a", phi_dropout * kappa_dropout)
-                    b = pm.Deterministic("b", (1.0 - phi_dropout) * kappa_dropout)
-
-            # r remains unchanged with or without covariates
-            r = self.model_config["r"].create_variable("r")
+            built = {name: build_param(term) for name, term in spec.items()}
 
             BetaGeoNBD(
                 name=Var.RECENCY_FREQUENCY,
-                a=a,
-                b=b,
-                r=r,
-                alpha=alpha,
+                alpha=_as_plain_tensor(built["alpha"]),
+                a=_as_plain_tensor(built["a"]),
+                b=_as_plain_tensor(built["b"]),
+                r=_as_plain_tensor(built["r"]),
                 T=self.data[Col.T],
                 observed=np.stack(
                     (self.data[Col.RECENCY], self.data[Col.FREQUENCY]), axis=1
                 ),
                 dims=[Dim.CUSTOMER_ID, Dim.OBS_VAR],
+            )
+
+    def _check_dataframe_recipe_support(self, data_bound: set[str]) -> None:
+        """Raise for recipes the DataFrame path cannot data-bind.
+
+        The DataFrame path can construct exactly two data variables: from
+        the purchase covariate columns (``purchase_data``) and the dropout
+        covariate columns (``dropout_data``). Any other recipe-bound
+        variable requires an ``xr.Dataset`` passed to ``build_model``.
+        """
+        can_provide = {
+            "purchase_data": bool(self.purchase_covariate_cols),
+            "dropout_data": bool(self.dropout_covariate_cols),
+        }
+        for var_name in sorted(data_bound):
+            if not can_provide.get(var_name, False):
+                raise ValueError(
+                    f"A recipe binds the data variable {var_name!r} which cannot "
+                    "be constructed from a DataFrame. Pass the covariate columns "
+                    "(create_purchase_covariates / create_dropout_covariates), or "
+                    "an xr.Dataset to build_model."
+                )
+
+    def _check_recipes_predictable(self) -> None:
+        """Raise for parameter recipes without a predictive evaluation."""
+        for name, recipe in self._parameter_spec.items():
+            if isinstance(recipe, (Parameter, _Covariates)):
+                continue
+            if not data_vars(recipe):
+                continue
+            raise NotImplementedError(
+                f"Predictive methods are not implemented for the {name!r} recipe "
+                f"({type(recipe).__name__}). Use the default recipes, "
+                "create_purchase_covariates, or create_dropout_covariates."
             )
 
     def _extract_predictive_variables(
@@ -375,6 +885,7 @@ class BetaGeoModel(CLVModel):
 
         Utility function assigning default customer arguments for predictive methods and converting to xarrays.
         """
+        self._check_recipes_predictable()
         self._validate_cols(
             data,
             required_cols=[

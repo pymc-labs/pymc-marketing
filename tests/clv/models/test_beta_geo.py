@@ -11,16 +11,34 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+import json
+import warnings
+
 import arviz as az
 import numpy as np
 import pandas as pd
 import pymc as pm
+import pytensor.xtensor as _ptx
 import pytest
 import xarray as xr
 from pymc_extras.prior import Prior
 
 from pymc_marketing.clv.distributions import BetaGeoNBD
-from pymc_marketing.clv.models.beta_geo import BetaGeoModel
+from pymc_marketing.clv.models.beta_geo import (
+    BetaGeoModel,
+    _covariate_dataset,
+    create_dropout_covariates,
+    create_purchase_covariates,
+)
+from pymc_marketing.serialization import serialization
+from pymc_marketing.terms import (
+    Dot,
+    Named,
+    Parameter,
+    Product,
+    Transform,
+    collect_terms,
+)
 from tests.clv.conftest import (
     assert_save_load_roundtrip,
     create_mock_fit,
@@ -122,30 +140,35 @@ class TestBetaGeoModel:
             "r": Prior("HalfFlat"),
         }
 
+    @staticmethod
+    def _core_op(rv):
+        """Unwrap the generic XRV op of a dims-native variable."""
+        return getattr(rv.owner.op, "core_op", rv.owner.op)
+
     def test_model(self, model_config, default_model_config):
         for config in (model_config, default_model_config):
             model = BetaGeoModel(model_config=config)
             model.build_model(data=self.data)
             assert isinstance(
-                model.model["a"].owner.op,
+                self._core_op(model.model["a"]),
                 pm.HalfFlat
                 if config["a"].distribution == "HalfFlat"
                 else config["a"].pymc_distribution,
             )
             assert isinstance(
-                model.model["b"].owner.op,
+                self._core_op(model.model["b"]),
                 pm.HalfFlat
                 if config["b"].distribution == "HalfFlat"
                 else config["b"].pymc_distribution,
             )
             assert isinstance(
-                model.model["alpha"].owner.op,
+                self._core_op(model.model["alpha"]),
                 pm.HalfFlat
                 if config["alpha"].distribution == "HalfFlat"
                 else config["alpha"].pymc_distribution,
             )
             assert isinstance(
-                model.model["r"].owner.op,
+                self._core_op(model.model["r"]),
                 pm.HalfFlat
                 if config["r"].distribution == "HalfFlat"
                 else config["r"].pymc_distribution,
@@ -631,7 +654,7 @@ class TestBetaGeoModel:
             "\na~HalfFlat()"
             "\nb~HalfNormal(0,10)"
             "\nr~HalfFlat()"
-            "\nrecency_frequency~BetaGeoNBD(a,b,r,alpha,<constant>)"
+            "\nrecency_frequency~BetaGeoNBD(f(a),f(b),f(r),f(alpha),<constant>)"
         )
 
     def test_distribution_new_customer(self) -> None:
@@ -1077,3 +1100,889 @@ class TestBetaGeoModelWithCovariates:
                     err_msg=f"Tolerance exceeded for variable {var_name}",
                     rtol=0.2,
                 )
+
+
+PURCHASE_COLS = ["purchase_cov1", "purchase_cov2"]
+DROPOUT_COLS = ["dropout_cov"]
+
+
+@pytest.fixture
+def covariate_data():
+    rng = np.random.default_rng(42)
+    n = 10
+    frequency = rng.poisson(2.0, n).astype(float)
+    return pd.DataFrame(
+        {
+            "customer_id": range(n),
+            "frequency": frequency,
+            "recency": np.where(frequency > 0, rng.uniform(0, 20, n), 0.0),
+            "T": rng.uniform(20, 40, n),
+            "purchase_cov1": rng.normal(size=n),
+            "purchase_cov2": rng.normal(size=n),
+            "dropout_cov": rng.normal(size=n),
+        }
+    )
+
+
+def _mock_recipe_fit(model):
+    """Mock a fit for a covariate recipe model (pooled a/b)."""
+    rng = np.random.default_rng(42)
+    chains, draws = 1, 20
+    phi = rng.uniform(0.2, 0.8, size=(chains, draws))
+    kappa = rng.uniform(1.0, 3.0, size=(chains, draws))
+    mock_fit = az.from_dict(
+        {
+            "posterior": {
+                "r": rng.normal(2.0, 1e-2, size=(chains, draws)),
+                "alpha_scale": rng.normal(5.0, 1e-2, size=(chains, draws)),
+                "phi_dropout": phi,
+                "kappa_dropout": kappa,
+                "a_scale": phi * kappa,
+                "b_scale": (1 - phi) * kappa,
+                "purchase_coefficient_alpha": rng.normal(
+                    0.0, 1e-2, size=(chains, draws, len(PURCHASE_COLS))
+                ),
+                "dropout_coefficient_a": rng.normal(
+                    0.0, 1e-2, size=(chains, draws, len(DROPOUT_COLS))
+                ),
+                "dropout_coefficient_b": rng.normal(
+                    0.0, 1e-2, size=(chains, draws, len(DROPOUT_COLS))
+                ),
+            }
+        },
+        dims={
+            "purchase_coefficient_alpha": ["purchase_covariate"],
+            "dropout_coefficient_a": ["dropout_covariate"],
+            "dropout_coefficient_b": ["dropout_covariate"],
+        },
+        coords={
+            "purchase_covariate": PURCHASE_COLS,
+            "dropout_covariate": DROPOUT_COLS,
+        },
+    )
+    set_model_fit(model, mock_fit)
+
+
+def _recipe_config(**overrides):
+    purchase, (a, b) = (
+        create_purchase_covariates(PURCHASE_COLS),
+        create_dropout_covariates(DROPOUT_COLS),
+    )
+    config = {"alpha": purchase, "a": a, "b": b}
+    config.update(overrides)
+    return {k: v for k, v in config.items() if v is not None}
+
+
+@pytest.fixture
+def modeling_dataset(covariate_data):
+    """Full modeling dataset: covariates plus the RFM variables."""
+    ds = _covariate_dataset(
+        covariate_data, purchase_cols=PURCHASE_COLS, dropout_cols=DROPOUT_COLS
+    )
+    ds["T"] = ("customer_id", covariate_data["T"].to_numpy())
+    ds["recency"] = ("customer_id", covariate_data["recency"].to_numpy())
+    ds["frequency"] = ("customer_id", covariate_data["frequency"].to_numpy())
+    return ds
+
+
+class TestParameterRecipes:
+    """Terms passed as parameter recipes through model_config."""
+
+    def test_recipes_build_without_deprecation_warning(self, covariate_data):
+        with pytest.warns(DeprecationWarning):
+            deprecated = BetaGeoModel(
+                model_config={
+                    "purchase_covariate_cols": PURCHASE_COLS,
+                    "dropout_covariate_cols": DROPOUT_COLS,
+                }
+            )
+        assert deprecated.purchase_covariate_cols == PURCHASE_COLS
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            model = BetaGeoModel(model_config=_recipe_config())
+            model.build_model(data=covariate_data)
+
+        assert model.purchase_covariate_cols == PURCHASE_COLS
+        assert model.dropout_covariate_cols == DROPOUT_COLS
+        names = model.model.named_vars
+        for name in (
+            "purchase_data",
+            "dropout_data",
+            "alpha_scale",
+            "a_scale",
+            "b_scale",
+            "purchase_coefficient_alpha",
+            "dropout_coefficient_a",
+            "dropout_coefficient_b",
+            "alpha",
+            "a",
+            "b",
+            "r",
+        ):
+            assert name in names
+
+    def test_load_old_saved_model_does_not_warn(self, covariate_data, tmp_path):
+        """Loading a saved old-format file is silent under -W error.
+
+        ``ModelBuilder.load`` reconstructs via ``cls(**init_kwargs)``
+        outside the suppression in ``build_from_idata``; the merged config
+        in the saved attrs always carries the legacy keys, so that call
+        must suppress them too.
+        """
+        old_config = {
+            "alpha": Prior("Weibull", alpha=2, beta=10),
+            "r": Prior("Weibull", alpha=2, beta=1),
+            "phi_dropout": Prior("Uniform", lower=0, upper=1),
+            "kappa_dropout": Prior("Pareto", alpha=1, m=1),
+            "purchase_covariate_cols": [],
+            "dropout_covariate_cols": [],
+            "purchase_coefficient": Prior("Normal"),
+            "dropout_coefficient": Prior("Normal"),
+        }
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            model = BetaGeoModel(model_config=old_config)
+        model.build_model(data=covariate_data)
+        _mock_recipe_fit(model)
+
+        path = tmp_path / "old_model"
+        model.save(path)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            loaded = BetaGeoModel.load(path)
+        assert loaded.purchase_covariate_cols == []
+
+    def test_deprecated_config_keys_warn(self, covariate_data):
+        with pytest.warns(DeprecationWarning) as record:
+            BetaGeoModel(
+                model_config={
+                    "purchase_covariate_cols": PURCHASE_COLS,
+                    "dropout_covariate_cols": DROPOUT_COLS,
+                    "purchase_coefficient": Prior("Normal"),
+                    "dropout_coefficient": Prior("Normal"),
+                }
+            )
+        messages = [str(w.message) for w in record]
+        for key in (
+            "purchase_covariate_cols",
+            "dropout_covariate_cols",
+            "purchase_coefficient",
+            "dropout_coefficient",
+        ):
+            assert any(key in message for message in messages)
+
+    def test_defaults_do_not_warn(self):
+        """A bare BG/NBD must not warn about keys it does not set itself.
+
+        Regression test: the deprecation check used to test key presence in the
+        *merged* config, so any subclass keeping a deprecated key in its own
+        defaults warned on every instantiation (see the MBG/NBD guard tests
+        in ``tests/clv/models/test_modified_beta_geo.py``).
+        """
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            BetaGeoModel()
+        assert [w for w in record if issubclass(w.category, DeprecationWarning)] == []
+
+    def test_recipe_predictions(self, covariate_data):
+        model = BetaGeoModel(model_config=_recipe_config())
+        model.build_model(data=covariate_data)
+        _mock_recipe_fit(model)
+
+        result = model.expected_purchases_new_customer(t=10)
+        assert result.sizes["customer_id"] == len(covariate_data)
+        assert np.isfinite(result.values).all()
+
+    def test_ab_recipes_require_pair(self, covariate_data):
+        a, _ = create_dropout_covariates(DROPOUT_COLS)
+        with pytest.raises(ValueError, match="both 'a' and 'b'"):
+            BetaGeoModel(model_config={"a": a})
+
+    def test_bare_product_and_renamed_parameter_recipes(self, covariate_data):
+        """Bare Products and renamed Parameters count as recipes and build named.
+
+        A ``Parameter * Transform`` composition is a ``Product``, not a
+        ``ModelTerm``; a ``Parameter("alpha_scale")`` builds the free
+        variable under its own name. Both are wrapped so the built variable
+        carries the config key, or the predictive methods miss it.
+        """
+        config = {
+            "alpha": Parameter("alpha_scale", prior=Prior("Weibull", alpha=2, beta=10)),
+            "r": Parameter("r_scale", prior=Prior("Weibull", alpha=2, beta=1)),
+            "a": Parameter("phi_a", prior=Prior("Uniform", lower=0, upper=1))
+            * Parameter("kappa_a", prior=Prior("Pareto", alpha=1, m=1)),
+            "b": (1 - Parameter("phi_b", prior=Prior("Uniform", lower=0, upper=1)))
+            * Parameter("kappa_b", prior=Prior("Pareto", alpha=1, m=1)),
+        }
+        model = BetaGeoModel(model_config=config)
+        model.build_model(data=covariate_data)
+
+        named = set(model.model.named_vars)
+        assert {"alpha", "a", "b", "r"} <= named
+        free = {rv.name for rv in model.model.free_RVs}
+        assert {
+            "alpha_scale",
+            "r_scale",
+            "phi_a",
+            "kappa_a",
+            "phi_b",
+            "kappa_b",
+        } <= free
+
+    def test_recipe_with_legacy_key_raises(self, covariate_data):
+        """A recipe and the legacy column key for the same parameter conflict."""
+        alpha = create_purchase_covariates(PURCHASE_COLS)
+        a, b = create_dropout_covariates(DROPOUT_COLS)
+
+        with pytest.raises(ValueError, match="purchase_covariate_cols"):
+            BetaGeoModel(
+                model_config={
+                    "alpha": alpha,
+                    "purchase_covariate_cols": PURCHASE_COLS,
+                }
+            )
+        with pytest.raises(ValueError, match="dropout_covariate_cols"):
+            BetaGeoModel(
+                model_config={
+                    "a": a,
+                    "b": b,
+                    "dropout_covariate_cols": DROPOUT_COLS,
+                }
+            )
+
+    def test_recipe_with_empty_legacy_keys_builds(self, covariate_data):
+        """An empty legacy key (present in old saved models) does not block a recipe."""
+        config = {
+            "alpha": create_purchase_covariates(PURCHASE_COLS),
+            "a": create_dropout_covariates(DROPOUT_COLS)[0],
+            "b": create_dropout_covariates(DROPOUT_COLS)[1],
+            "purchase_covariate_cols": [],
+            "dropout_covariate_cols": [],
+        }
+        model = BetaGeoModel(model_config=config)
+        model.build_model(data=covariate_data)
+
+        assert model.purchase_covariate_cols == PURCHASE_COLS
+        assert model.dropout_covariate_cols == DROPOUT_COLS
+
+    def test_ab_recipes_with_different_cols_raise(self, covariate_data):
+        """The model reads one dropout_data variable: columns must agree."""
+        _, b = create_dropout_covariates(["x", "y"])
+        a = create_dropout_covariates(["x"])[0]
+        with pytest.raises(ValueError, match="different covariate columns"):
+            BetaGeoModel(model_config={"a": a, "b": b})
+
+    def test_ab_recipe_with_columns_and_plain_b_raises(self, covariate_data):
+        """An 'a' recipe with columns and a plain 'b' prior is a mismatch.
+
+        Both must use the same columns: the model reads one shared
+        dropout_data variable, and the plain 'b' prior leaves no
+        dropout_coefficient_b to evaluate at prediction time.
+        """
+        a = create_dropout_covariates(DROPOUT_COLS)[0]
+        config = {"a": a, "b": Parameter("b", prior=Prior("Beta", alpha=2, beta=3))}
+        with pytest.raises(ValueError, match="different covariate columns"):
+            BetaGeoModel(model_config=config)
+
+    def test_shared_coefficient_prior(self, covariate_data):
+        """One Prior object passed to both helpers must not cross-contaminate."""
+        shared = Prior("Normal", mu=0, sigma=1)
+        alpha = create_purchase_covariates(PURCHASE_COLS, coefficient_prior=shared)
+        a, b = create_dropout_covariates(DROPOUT_COLS, coefficient_prior=shared)
+
+        model = BetaGeoModel(model_config={"alpha": alpha, "a": a, "b": b})
+        model.build_model(data=covariate_data)
+
+        # each recipe kept the dims the second helper call would have clobbered
+        assert model.model["purchase_coefficient_alpha"].type.dims == (
+            "purchase_covariate",
+        )
+        assert model.model["dropout_coefficient_a"].type.dims == ("dropout_covariate",)
+        # the caller's Prior object is left untouched
+        assert shared.dims is None
+
+    def test_custom_recipe_prediction_not_implemented(self, modeling_dataset):
+        alpha = Named(
+            "alpha",
+            Parameter("alpha_scale", prior=Prior("HalfFlat"))
+            * Transform(
+                Dot(
+                    var_name="purchase_data",
+                    name="purchase_coefficient_alpha",
+                    prior=Prior("Normal", dims="purchase_covariate"),
+                ),
+                func=_ptx.math.exp,
+            ),
+            dims="customer_id",
+        )
+        model = BetaGeoModel(model_config={"alpha": alpha})
+        model.build_model(data=modeling_dataset.drop_vars("dropout_data"))
+        _mock_recipe_fit(model)
+
+        with pytest.raises(NotImplementedError, match="Predictive methods"):
+            model.expected_purchases_new_customer(t=10)
+
+    def test_custom_recipe_on_dataframe_requires_columns(self, covariate_data):
+        alpha = Named(
+            "alpha",
+            Dot(
+                var_name="purchase_data",
+                name="purchase_coefficient_alpha",
+                prior=Prior("Normal", dims="purchase_covariate"),
+            ),
+            dims="customer_id",
+        )
+        model = BetaGeoModel(model_config={"alpha": alpha})
+        with pytest.raises(ValueError, match="purchase_data"):
+            model.build_model(data=covariate_data)
+
+    def test_save_load_recipe_roundtrip(self, covariate_data, tmp_path):
+        model = BetaGeoModel(model_config=_recipe_config())
+        model.build_model(data=covariate_data)
+        _mock_recipe_fit(model)
+
+        path = tmp_path / "recipe_model"
+        model.save(path)
+        loaded = BetaGeoModel.load(path)
+
+        assert loaded.model_config["alpha"] == model.model_config["alpha"]
+        assert loaded.model_config["a"] == model.model_config["a"]
+        assert loaded.model_config["b"] == model.model_config["b"]
+        assert loaded.purchase_covariate_cols == PURCHASE_COLS
+
+        loaded.build_model(data=covariate_data)
+        assert set(loaded.model.named_vars) == set(model.model.named_vars)
+
+    def test_mixed_dtype_covariate_columns_build(self):
+        """Mixed float/bool columns and nullable dtypes convert to float arrays."""
+        data = pd.DataFrame(
+            {
+                "customer_id": range(5),
+                "frequency": [0.0, 1.0, 2.0, 0.0, 1.0],
+                "recency": [0.0, 5.0, 10.0, 0.0, 3.0],
+                "T": [10.0, 20.0, 30.0, 15.0, 25.0],
+                "income": [1.0, 2.0, 3.0, 4.0, 5.0],
+                # bool column, as produced by pd.get_dummies
+                "premium": [True, False, True, False, True],
+                # nullable pandas dtype without missing values
+                "visits": pd.array([1, 2, 3, 4, 5], dtype="Int64"),
+            }
+        )
+        purchase_cols = ["income", "premium"]
+        dropout_cols = ["visits"]
+        config = {
+            "alpha": create_purchase_covariates(purchase_cols),
+            "a": create_dropout_covariates(dropout_cols)[0],
+            "b": create_dropout_covariates(dropout_cols)[1],
+        }
+        model = BetaGeoModel(model_config=config)
+        model.build_model(data=data)
+
+        purchase_data = model.model["purchase_data"].get_value()
+        assert purchase_data.dtype == np.float64
+        np.testing.assert_allclose(
+            purchase_data, data[purchase_cols].to_numpy(dtype=float, na_value=np.nan)
+        )
+        dropout_data = model.model["dropout_data"].get_value()
+        assert dropout_data.dtype == np.float64
+        np.testing.assert_allclose(dropout_data, [[1.0], [2.0], [3.0], [4.0], [5.0]])
+
+    def test_nan_covariate_raises_at_build(self, covariate_data):
+        """NaN covariates fail at build with a clear error, not in the sampler."""
+        data = covariate_data.copy()
+        data.loc[3, "purchase_cov1"] = np.nan
+        model = BetaGeoModel(model_config=_recipe_config())
+
+        with pytest.raises(ValueError, match="missing values"):
+            model.build_model(data=data)
+
+    def test_r_recipe_reading_data_refused_at_prediction(self, covariate_data):
+        """An 'r' recipe that reads data cannot be predicted: refuse loudly.
+
+        Predictions re-compose alpha/a/b from their scale and coefficient
+        draws, but read 'r' straight from the posterior, so a data-bound 'r'
+        recipe would silently ignore new covariate values.
+        """
+        alpha = create_purchase_covariates(PURCHASE_COLS)
+        r = Named(
+            "r",
+            Parameter("r_scale", prior=Prior("Weibull", alpha=2, beta=1))
+            * Transform(
+                Dot(
+                    var_name="purchase_data",
+                    name="purchase_coefficient_r",
+                    prior=Prior("Normal", dims="purchase_covariate"),
+                ),
+                func=_ptx.math.exp,
+            ),
+            dims="customer_id",
+        )
+        model = BetaGeoModel(model_config={"alpha": alpha, "r": r})
+        model.build_model(data=covariate_data)
+        _mock_recipe_fit(model)
+
+        with pytest.raises(NotImplementedError, match="'r'"):
+            model.expected_purchases_new_customer(t=10)
+
+    def test_config_change_after_init_is_honored(self, covariate_data):
+        """Recipes resolve at build time: config edits after init apply."""
+
+        def core_op_name(model):
+            op = model.model["alpha"].owner.op
+            return type(getattr(op, "core_op", op)).__name__
+
+        model = BetaGeoModel()
+        model.model_config["alpha"] = Prior("HalfNormal", sigma=2)
+        model.build_model(data=covariate_data)
+        assert core_op_name(model) == "HalfNormalRV"
+
+        reference = BetaGeoModel()
+        reference.build_model(data=covariate_data)
+        assert core_op_name(reference) == "WeibullBetaRV"
+
+    def test_custom_ab_recipes_self_contained(self, covariate_data):
+        recipes = {
+            "a": Named(
+                "a",
+                Parameter("phi_a", prior=Prior("Uniform", lower=0, upper=1))
+                * Parameter("kappa_a", prior=Prior("Pareto", alpha=1, m=1)),
+            ),
+            "b": Named(
+                "b",
+                (1 - Parameter("phi_b", prior=Prior("Uniform", lower=0, upper=1)))
+                * Parameter("kappa_b", prior=Prior("Pareto", alpha=1, m=1)),
+            ),
+        }
+        model = BetaGeoModel(model_config=recipes)
+        model.build_model(data=covariate_data)
+        names = model.model.named_vars
+        for name in ("phi_a", "kappa_a", "phi_b", "kappa_b", "a", "b"):
+            assert name in names
+        free = {rv.name for rv in model.model.free_RVs}
+        assert {"phi_a", "kappa_a", "phi_b", "kappa_b"} <= free
+
+
+class TestDatasetInput:
+    """build_model accepts an xr.Dataset instead of a DataFrame."""
+
+    def test_dataset_builds_equivalent_model(self, covariate_data, modeling_dataset):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            from_df = BetaGeoModel(model_config=_recipe_config())
+            from_ds = BetaGeoModel(model_config=_recipe_config())
+        from_df.build_model(data=covariate_data)
+        from_ds.build_model(data=modeling_dataset)
+
+        assert set(from_ds.model.named_vars) == set(from_df.model.named_vars)
+        logp_df = float(from_df.model.compile_logp()(from_df.model.initial_point()))
+        logp_ds = float(from_ds.model.compile_logp()(from_ds.model.initial_point()))
+        assert logp_df == pytest.approx(logp_ds)
+
+        pd.testing.assert_frame_equal(
+            from_ds.data.reindex(columns=covariate_data.columns),
+            covariate_data,
+            check_names=False,
+        )
+
+    def test_dataset_missing_variable_raises(self, modeling_dataset):
+        model = BetaGeoModel(model_config=_recipe_config())
+        with pytest.raises(ValueError, match="missing required variables"):
+            model.build_model(data=modeling_dataset.drop_vars(["T"]))
+
+    def test_dataset_unconfigured_covariates_raises(self, modeling_dataset):
+        model = BetaGeoModel()
+        with pytest.raises(ValueError, match="purchase_data"):
+            model.build_model(data=modeling_dataset)
+
+    def test_dataset_coordinate_mismatch_raises(self, modeling_dataset):
+        ds = modeling_dataset.assign_coords(purchase_covariate=["x1", "x2"])
+        model = BetaGeoModel(model_config=_recipe_config())
+        with pytest.raises(ValueError, match="do not match"):
+            model.build_model(data=ds)
+
+    def test_dataset_missing_coordinate_raises(self, modeling_dataset):
+        """A missing covariate coordinate is a mismatch, not a bare KeyError."""
+        ds = modeling_dataset.drop_vars("purchase_covariate")
+        model = BetaGeoModel(model_config=_recipe_config())
+        with pytest.raises(ValueError, match="missing the 'purchase_covariate'"):
+            model.build_model(data=ds)
+
+    def test_dataset_edited_after_build_stays_out_of_model(self, modeling_dataset):
+        """Later edits to the caller's Dataset stay out of the built model.
+
+        In-place Dataset ops mutate shared backing arrays, so a shallow
+        copy would corrupt the built model and make create_fit_data_group
+        (which fit() calls after sampling) fail to merge.
+        """
+        # A writable buffer so the in-place edit below actually writes.
+        modeling_dataset["T"] = ("customer_id", modeling_dataset["T"].values.copy())
+        model = BetaGeoModel(model_config=_recipe_config())
+        model.build_model(data=modeling_dataset)
+        original_t = np.asarray(model._modeling_data["T"]).copy()
+
+        # Bypass xarray copy-on-write: edit the caller's backing array.
+        modeling_dataset["T"].values[:] += 1.0
+
+        np.testing.assert_array_equal(np.asarray(model.data["T"]), original_t)
+        np.testing.assert_array_equal(np.asarray(model._modeling_data["T"]), original_t)
+        np.testing.assert_array_equal(
+            np.asarray(model.create_fit_data_group()["T"]), original_t
+        )
+
+
+def _alpha_config(spec: str) -> dict:
+    """Recipe config for the ``alpha`` parameter, by combination-matrix value."""
+    if spec == "default":
+        return {}
+    if spec == "scalar":
+        return {"alpha": Parameter("alpha", prior=Prior("HalfFlat"))}
+    if spec == "helper":
+        return {"alpha": create_purchase_covariates(PURCHASE_COLS)}
+    if spec == "custom-dot":
+        return {
+            "alpha": Named(
+                "alpha",
+                Parameter("alpha_scale", prior=Prior("HalfFlat"))
+                * Transform(
+                    Dot(
+                        var_name="purchase_data",
+                        name="purchase_coefficient_alpha",
+                        prior=Prior("Normal", mu=0, sigma=1, dims="purchase_covariate"),
+                    ),
+                    func=_ptx.math.exp,
+                ),
+                dims="customer_id",
+            )
+        }
+    raise ValueError(spec)
+
+
+def _dropout_config(spec: str) -> dict:
+    """Recipe config for the dropout parameters, by combination-matrix value."""
+    if spec == "hierarchical":
+        return {}
+    if spec == "nested":
+        return {
+            "a": Parameter("a", prior=Prior("Beta", alpha=2, beta=3)),
+            "b": Parameter("b", prior=Prior("Beta", beta=3, alpha=2)),
+        }
+    if spec == "helper":
+        a, b = create_dropout_covariates(DROPOUT_COLS)
+        return {"a": a, "b": b}
+    if spec == "custom":
+        phi_a = Parameter("phi_a", prior=Prior("Uniform", lower=0, upper=1))
+        kappa_a = Parameter("kappa_a", prior=Prior("Pareto", alpha=1, m=1))
+        phi_b = Parameter("phi_b", prior=Prior("Uniform", lower=0, upper=1))
+        kappa_b = Parameter("kappa_b", prior=Prior("Pareto", alpha=1, m=1))
+        return {
+            "a": Named("a", phi_a * kappa_a),
+            "b": Named("b", (1 - phi_b) * kappa_b),
+        }
+    raise ValueError(spec)
+
+
+_EXPECTED_FREE_RVS = {
+    "r": {"r"},
+    "default": {"alpha"},
+    "scalar": {"alpha"},
+    "helper": {"alpha_scale", "purchase_coefficient_alpha"},
+    "custom-dot": {"alpha_scale", "purchase_coefficient_alpha"},
+    "hierarchical": {"phi_dropout", "kappa_dropout"},
+    "nested": {"a", "b"},
+    "dropout-helper": {
+        "phi_dropout",
+        "kappa_dropout",
+        "dropout_coefficient_a",
+        "dropout_coefficient_b",
+    },
+    "custom": {"phi_a", "kappa_a", "phi_b", "kappa_b"},
+}
+
+
+class TestAllCombinations:
+    """Every alpha x dropout x data combination the config contract allows."""
+
+    @pytest.mark.parametrize("data_kind", ["dataframe", "dataset"])
+    @pytest.mark.parametrize(
+        "dropout_spec", ["hierarchical", "nested", "helper", "custom"]
+    )
+    @pytest.mark.parametrize(
+        "alpha_spec", ["default", "scalar", "helper", "custom-dot"]
+    )
+    def test_combination(
+        self, alpha_spec, dropout_spec, data_kind, covariate_data, modeling_dataset
+    ):
+        config = {**_alpha_config(alpha_spec), **_dropout_config(dropout_spec)}
+        expect_error = alpha_spec == "custom-dot" and data_kind == "dataframe"
+        model = BetaGeoModel(model_config=config)
+
+        if expect_error:
+            with pytest.raises(
+                ValueError, match="cannot be constructed from a DataFrame"
+            ):
+                model.build_model(data=covariate_data)
+            return
+
+        if data_kind == "dataframe":
+            data = covariate_data
+        else:
+            data = modeling_dataset
+            if alpha_spec not in ("helper", "custom-dot"):
+                data = data.drop_vars("purchase_data")
+            if dropout_spec != "helper":
+                data = data.drop_vars("dropout_data")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            model.build_model(data=data)
+
+        expected = set(_EXPECTED_FREE_RVS["r"])
+        expected |= _EXPECTED_FREE_RVS[alpha_spec]
+        dropout_key = "dropout-helper" if dropout_spec == "helper" else dropout_spec
+        expected |= _EXPECTED_FREE_RVS[dropout_key]
+        free = {rv.name for rv in model.model.free_RVs}
+        assert expected <= free, f"missing {expected - free}"
+
+    def test_mixed_recipe_and_deprecated_dropout_keys(self, covariate_data):
+        """Partial migration: recipe for alpha, deprecated keys for dropout."""
+        config = {**_alpha_config("helper"), "dropout_covariate_cols": DROPOUT_COLS}
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always", DeprecationWarning)
+            model = BetaGeoModel(model_config=config)
+        deprecations = [
+            str(w.message) for w in record if issubclass(w.category, DeprecationWarning)
+        ]
+        assert len(deprecations) == 1
+        assert "dropout_covariate_cols" in deprecations[0]
+
+        model.build_model(data=covariate_data)
+        free = {rv.name for rv in model.model.free_RVs}
+        assert {
+            "alpha_scale",
+            "purchase_coefficient_alpha",
+            "phi_dropout",
+            "kappa_dropout",
+        } <= free
+
+    def test_mixed_deprecated_purchase_keys_and_ab_recipes(self, covariate_data):
+        """Partial migration: deprecated purchase keys, recipes for dropout."""
+        a, b = create_dropout_covariates(DROPOUT_COLS)
+        config = {"purchase_covariate_cols": PURCHASE_COLS, "a": a, "b": b}
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always", DeprecationWarning)
+            model = BetaGeoModel(model_config=config)
+        deprecations = [
+            str(w.message) for w in record if issubclass(w.category, DeprecationWarning)
+        ]
+        assert len(deprecations) == 1
+        assert "purchase_covariate_cols" in deprecations[0]
+
+        model.build_model(data=covariate_data)
+        free = {rv.name for rv in model.model.free_RVs}
+        assert {
+            "alpha_scale",
+            "purchase_coefficient_alpha",
+            "phi_dropout",
+            "kappa_dropout",
+            "dropout_coefficient_a",
+            "dropout_coefficient_b",
+        } <= free
+
+
+class TestStructureAsData:
+    """Model structure is data: inspect, serialize, tweak, rebuild."""
+
+    def test_term_tree_inspection(self):
+        """Recipes are pure dataclass trees, inspectable without a model."""
+        alpha = create_purchase_covariates(PURCHASE_COLS)
+        terms = collect_terms([alpha.expr])
+        assert [type(term).__name__ for term in terms] == ["Parameter", "Transform"]
+        transform = terms[1]
+        assert isinstance(transform.inner, Product)
+        dot = transform.inner.right
+        assert isinstance(dot, Dot)
+        assert dot.var_name == "purchase_data"
+        assert dot.name == "purchase_coefficient_alpha"
+
+    def test_structure_as_data_roundtrip(self, covariate_data):
+        """Serialize a recipe, tweak a prior in the dict, deserialize, rebuild."""
+        model = BetaGeoModel(model_config=_recipe_config())
+        spec = serialization.serialize(model.model_config["alpha"])
+
+        spec_json = json.loads(json.dumps(spec))
+        dot_spec = spec_json["expr"]["right"]["inner"]["right"]
+        assert dot_spec["__type__"].endswith("Dot")
+        dot_spec["prior"]["kwargs"]["sigma"] = 10.0
+
+        restored = serialization.deserialize(spec_json)
+        tweaked = BetaGeoModel(model_config={"alpha": restored})
+        tweaked.build_model(data=covariate_data)
+
+        assert serialization.serialize(tweaked.model_config["alpha"]) != spec
+        coef_prior = restored.expr.right.inner.right.prior
+        assert coef_prior.parameters["sigma"] == 10.0
+
+
+class TestPersistence:
+    """Recipes and their bound data survive fit/save/load."""
+
+    def _custom_alpha_with_extra_var(self):
+        """An alpha recipe binding a data variable no helper knows about."""
+        return Named(
+            "alpha",
+            Parameter("alpha_scale", prior=Prior("HalfFlat"))
+            * Transform(
+                Dot(
+                    var_name="spend_data",
+                    name="spend_coefficient",
+                    prior=Prior("Normal", mu=0, sigma=1),
+                ),
+                func=_ptx.math.exp,
+            ),
+            dims="customer_id",
+        )
+
+    @pytest.fixture
+    def custom_dataset(self, covariate_data):
+        """Modeling dataset with an extra variable bound by a custom recipe."""
+        extra = np.random.default_rng(7).normal(size=len(covariate_data))
+        ds = xr.Dataset(
+            {"spend_data": ("customer_id", extra)},
+            coords={"customer_id": covariate_data["customer_id"].to_numpy()},
+        )
+        ds["T"] = ("customer_id", covariate_data["T"].to_numpy())
+        ds["recency"] = ("customer_id", covariate_data["recency"].to_numpy())
+        ds["frequency"] = ("customer_id", covariate_data["frequency"].to_numpy())
+        return ds
+
+    def test_custom_bound_data_survives_save_load(self, custom_dataset, tmp_path):
+        model = BetaGeoModel(
+            model_config={"alpha": self._custom_alpha_with_extra_var()}
+        )
+        model.build_model(data=custom_dataset)
+        _mock_recipe_fit(model)
+
+        path = tmp_path / "custom"
+        model.save(path)
+        loaded = BetaGeoModel.load(path)
+
+        assert "spend_data" in loaded.model.named_vars
+        assert "alpha" in loaded.model.named_vars
+        # recipe-bound variables are carried into the customer-level frame
+        assert "spend_data" in loaded.data.columns
+        np.testing.assert_allclose(
+            loaded.model["spend_data"].get_value(),
+            custom_dataset["spend_data"].values,
+        )
+
+    def test_fit_data_group_is_merged(self, covariate_data):
+        model = BetaGeoModel(model_config=_recipe_config())
+        model.build_model(data=covariate_data)
+
+        fit_data = model.create_fit_data_group()
+        assert "customer_id" in fit_data.coords
+        for column in ("T", "recency", "frequency"):
+            assert column in fit_data.data_vars
+        for variable in ("purchase_data", "dropout_data"):
+            assert variable in fit_data.data_vars
+
+    def test_load_old_shape_fit_data(self, covariate_data):
+        """Saved models from before the merge keep loading through the DataFrame path."""
+        model = BetaGeoModel(model_config=_recipe_config())
+        model.build_model(data=covariate_data)
+        _mock_recipe_fit(model)
+
+        old_fit_data = model.data.to_xarray()
+        assert "customer_id" not in old_fit_data.coords
+
+        idata = model.idata.copy()
+        idata = idata.drop_nodes("fit_data")
+        idata["/fit_data"] = old_fit_data
+
+        loaded = BetaGeoModel.build_from_idata(idata)
+        assert set(loaded.model.named_vars) == set(model.model.named_vars)
+
+    def test_refit_with_same_dataset(self, covariate_data, modeling_dataset):
+        model = BetaGeoModel(model_config=_recipe_config())
+        model.build_model(data=modeling_dataset)
+        model._prepare_fit(data=modeling_dataset)  # must not raise
+
+    def test_refit_with_different_dataset_raises(
+        self, covariate_data, modeling_dataset
+    ):
+        model = BetaGeoModel(model_config=_recipe_config())
+        model.build_model(data=modeling_dataset)
+        changed = modeling_dataset.assign(
+            T=("customer_id", modeling_dataset["T"].values + 1.0)
+        )
+        with pytest.raises(ValueError, match="built with different data"):
+            model._prepare_fit(data=changed)
+
+    def test_shared_group_referenced_by_multiple_recipes(
+        self, covariate_data, tmp_path
+    ):
+        """Several branches referencing one data variable share a single pmd.Data."""
+        shared = xr.Dataset(
+            {
+                "shared_data": (
+                    ("customer_id", "shared_covariate"),
+                    np.random.default_rng(7).normal(size=(len(covariate_data), 1)),
+                )
+            },
+            coords={
+                "customer_id": covariate_data["customer_id"].to_numpy(),
+                "shared_covariate": ["income"],
+            },
+        )
+        shared["T"] = ("customer_id", covariate_data["T"].to_numpy())
+        shared["recency"] = ("customer_id", covariate_data["recency"].to_numpy())
+        shared["frequency"] = ("customer_id", covariate_data["frequency"].to_numpy())
+
+        def dot(name):
+            return Dot(
+                var_name="shared_data",
+                name=name,
+                prior=Prior("Normal", dims="shared_covariate"),
+            )
+
+        recipes = {
+            "alpha": Named(
+                "alpha",
+                Parameter("alpha_scale", prior=Prior("HalfFlat"))
+                * Transform(-dot("purchase_coefficient_alpha"), func=_ptx.math.exp),
+                dims="customer_id",
+            ),
+            "a": Named(
+                "a",
+                Parameter("a_scale", prior=Prior("Beta", alpha=2, beta=3))
+                * Transform(dot("dropout_coefficient_a"), func=_ptx.math.exp),
+                dims="customer_id",
+            ),
+            "b": Named(
+                "b",
+                Parameter("b_scale", prior=Prior("Beta", beta=3, alpha=2))
+                * Transform(dot("dropout_coefficient_b"), func=_ptx.math.exp),
+                dims="customer_id",
+            ),
+        }
+        model = BetaGeoModel(model_config=recipes)
+        model.build_model(data=shared)
+
+        # guarded registration: one shared variable for all three branches
+        assert [k for k in model.model.named_vars if k == "shared_data"] == [
+            "shared_data"
+        ]
+        fit_data = model.create_fit_data_group()
+        assert "shared_data" in fit_data.data_vars
+
+        _mock_recipe_fit(model)
+        path = tmp_path / "shared_group"
+        model.save(path)
+        loaded = BetaGeoModel.load(path)
+        assert [k for k in loaded.model.named_vars if k == "shared_data"] == [
+            "shared_data"
+        ]
+        # 2-D bound variables persist in the modeling dataset (not the frame)
+        assert "shared_data" in loaded._modeling_data.data_vars

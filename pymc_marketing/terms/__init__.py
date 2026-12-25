@@ -263,9 +263,14 @@ Gotchas
           model.add_coords({self.data_source: unique})
 - Serialization contract: see the "Serialization" section above.
 - ``Named`` builds a ``pmd.Deterministic``, so its expression leaves must
-  be dims-native: ``Parameter`` / ``Prior`` with ``xdist=True`` or
-  ``pytensor.xtensor`` expressions. Plain-tensor leaves (``xdist=False``)
-  will fail when the deterministic is built.
+  be dims-native: ``Parameter`` / ``Prior`` or ``pytensor.xtensor``
+  expressions. Plain-tensor leaves will fail when the deterministic is
+  built.
+- Terms-built expressions are dimensional (``XTensorVariable``). Consumers
+  that require plain pytensor tensors --- custom ``pm.Distribution``
+  subclasses, and the predictive distributions of the CLV models --- need an
+  explicit ``allow_xtensor_conversion`` at the boundary; see
+  ``_as_plain_tensor``.
 """
 
 from __future__ import annotations
@@ -327,6 +332,19 @@ __all__ = [
     "sample_vars",
     "set_data",
 ]
+
+
+def _as_plain_tensor(x: Any) -> pt.TensorVariable:
+    """Adapt a terms-built (xtensor) expression for plain-tensor consumers.
+
+    Built terms produce dimensional (``XTensorVariable``) tensors. Plain
+    pytensor consumers --- custom ``pm.Distribution`` subclasses whose
+    ``logp`` uses plain pytensor ops --- forbid implicit xtensor-to-tensor
+    conversion, so the conversion has to be explicit at the boundary.
+    """
+    return cast(
+        "pt.TensorVariable", pt.as_tensor_variable(x, allow_xtensor_conversion=True)
+    )
 
 
 def _func_name(func: Callable) -> str:
@@ -1003,7 +1021,7 @@ class Named(ModelTerm):
     effects (scales, link outputs) that should appear in the posterior.
 
     The expression leaves must be dims-native: ``Parameter`` / ``Prior``
-    with ``xdist=True`` or ``pytensor.xtensor`` expressions.
+    or ``pytensor.xtensor`` expressions.
 
     Parameters
     ----------
