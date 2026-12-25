@@ -90,8 +90,8 @@ def fitted_selection() -> tuple[SCM, xr.Dataset]:
 
 
 def test_template_follows_the_selected_inputs_not_the_joint_models_clock(
-    fitted_selection,
-):
+    fitted_selection: tuple[SCM, xr.Dataset],
+) -> None:
     scm, posterior = fitted_selection
     template = scm.prediction_template(var_names="spread")
     assert set(template.data_vars) == {"load"}
@@ -101,10 +101,16 @@ def test_template_follows_the_selected_inputs_not_the_joint_models_clock(
     with pytest.raises(ValueError, match="nonfinite"):
         scm.validate_prediction(template, var_names="spread")
     template["load"].values[:] = [1.0, 0.5, 3.0]
+    future = template.isel(station=slice(None, None, -1))
+    scm.validate_prediction(future, var_names="spread")
     prediction = scm.sample_posterior_predictive(
-        template, var_names="spread", **PREDICT_KWARGS
+        future, var_names="spread", **PREDICT_KWARGS
     )
-    xr.testing.assert_allclose(prediction.spread, 2 * posterior.gain * template["load"])
+
+    expected = 2 * posterior.gain * future["load"].sel(station=STATIONS)
+    xr.testing.assert_allclose(prediction, expected.to_dataset(name="spread"))
+    with pytest.raises(ValueError, match=r"\b(driver|features|date)\b"):
+        scm.validate_prediction(future)
     assert scm.prediction_template(var_names="spread")["load"].isnull().all()
     assert not scm.prediction_template(var_names="weights").variables
     with pytest.raises(ValueError, match="do not use dates"):
@@ -214,25 +220,6 @@ def test_coordinate_only_template_and_scalar_predictor_do_not_invent_axes():
     xr.testing.assert_equal(result.date, template.date)
     with pytest.raises(ValueError, match="unique"):
         scm.prediction_template(dates=["2027-01-01", "2027-01-01"])
-
-
-def test_selects_undated_likelihood_scale_without_calibration_inputs(
-    fitted_selection: tuple[SCM, xr.Dataset],
-) -> None:
-    scm, posterior = fitted_selection
-    future = xr.Dataset(
-        {"load": ("station", [2.5, 1.4, 0.8])},
-        coords={"station": STATIONS[::-1]},
-    )
-    scm.validate_prediction(future, var_names="spread")
-    prediction = scm.sample_posterior_predictive(
-        future, var_names="spread", **PREDICT_KWARGS
-    )
-
-    expected = 2 * posterior["gain"] * future["load"].sel(station=STATIONS)
-    xr.testing.assert_allclose(prediction, expected.to_dataset(name="spread"))
-    with pytest.raises(ValueError, match=r"\b(driver|features|date)\b"):
-        scm.validate_prediction(future)
 
 
 @pytest.mark.parametrize(

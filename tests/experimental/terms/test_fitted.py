@@ -99,16 +99,16 @@ def test_fitted_results_survive_source_and_export_mutation(tmp_path: Path) -> No
         template.coords["station"] = range(template.sizes["station"])
         template["signal"].values[:] = 500
 
+        original_signal = original[["signal"]]
         xr.testing.assert_identical(
             fit.prediction_template(var_names="expected"),
-            xr.full_like(original[["signal"]], float("nan")),
+            xr.full_like(original_signal, float("nan")),
         )
         xr.testing.assert_identical(fit.training_data, original)
-        xr.testing.assert_equal(
-            fit.idata["observed_data"]["reading"], original["reading"]
-        )
-        xr.testing.assert_identical(fit.idata["posterior"].to_dataset(), samples)
-        plan = original[["signal"]] + 0.5
+        idata = fit.idata
+        xr.testing.assert_equal(idata["observed_data"]["reading"], original["reading"])
+        xr.testing.assert_identical(idata["posterior"].to_dataset(), samples)
+        plan = original_signal + 0.5
         plans.append(plan)
         forecast = samples["gain"] * (plan["signal"] + 1) + samples["offset"]
         expected.append(forecast)
@@ -125,12 +125,13 @@ def test_fitted_results_survive_source_and_export_mutation(tmp_path: Path) -> No
         first.validate_prediction(plans[1], var_names="expected")
 
     first.terms["expected"].name = "renamed"
+    detached = first.terms
     scores = first.compile(
         {
-            "detached": 2 * first.terms["expected"],
+            "detached": 2 * detached["expected"],
             "explicit": 2 * Ref("expected"),
             "original": (2 * mean).named("new_expected"),
-            "shared": 2 * (gain * signal + first.terms["gain"] + Ref("offset")),
+            "shared": 2 * (gain * signal + detached["gain"] + Ref("offset")),
         }
     ).evaluate(plan)
     for score in scores.data_vars.values():

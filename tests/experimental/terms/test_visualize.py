@@ -14,7 +14,6 @@
 """Structure and conditioning contracts for SCM diagrams."""
 
 import sys
-from typing import Literal
 
 import pydot
 import pymc.dims as pmd
@@ -103,8 +102,12 @@ def test_joint_graph_uses_effective_names_and_all_symbolic_likelihood_parameters
     (latent,) = [label.partition(r"\n")[0] for label in declared if "latent" in label]
     assert ("weights", latent) in declared_edges
     assert scm.model is None
+    with pytest.raises(RuntimeError, match="build_model"):
+        scm.graph(condition_on=("measured_voltage",))
 
     scm.build_model(data)
+    with pytest.raises(ValueError, match="reading_mu"):
+        scm.graph(condition_on=("reading_mu",))
     labels, edges = _contents(scm.graph())
     assert any(
         label.startswith(r"reading_mu\n") and "latent" in label for label in labels
@@ -133,41 +136,26 @@ def test_joint_graph_uses_effective_names_and_all_symbolic_likelihood_parameters
     assert ("weights", "reading_mu") not in term_edges
 
 
-@pytest.mark.parametrize(
-    ("level", "reading_child", "scale_child"),
-    [("equation", "decay_time", "decay_time"), ("term", "Sum", "Product")],
-)
 def test_held_equation_cuts_its_parents_but_not_shared_paths(
     joint_model: tuple[SCM, xr.Dataset],
-    level: Literal["equation", "term"],
-    reading_child: str,
-    scale_child: str,
 ) -> None:
     scm, data = joint_model
     scm.build_model(data)
-    labels, edges = _contents(scm.graph(level, condition_on=("measured_voltage",)))
-
-    assert any(
-        label.startswith(r"reading\n") and "held: measured_voltage" in label
-        for label in labels
-    )
-    assert not any(label.startswith(r"reading_mu\n") for label in labels)
-    assert {"probe:signal", "weights"}.isdisjoint(labels)
-    assert all(target != "reading" for _, target in edges)
-    assert ("reading", reading_child) in edges
-    assert ("scale", scale_child) in edges
-
-
-def test_conditions_require_built_observed_equations(
-    joint_model: tuple[SCM, xr.Dataset],
-) -> None:
-    scm, data = joint_model
-    with pytest.raises(RuntimeError, match="build_model"):
-        scm.graph(condition_on=("measured_voltage",))
-
-    scm.build_model(data)
-    with pytest.raises(ValueError, match="reading_mu"):
-        scm.graph(condition_on=("reading_mu",))
+    held = ("measured_voltage",)
+    for graph, reading_child, scale_child in (
+        (scm.graph(condition_on=held), "decay_time", "decay_time"),
+        (scm.graph("term", condition_on=held), "Sum", "Product"),
+    ):
+        labels, edges = _contents(graph)
+        assert any(
+            label.startswith(r"reading\n") and "held: measured_voltage" in label
+            for label in labels
+        )
+        assert not any(label.startswith(r"reading_mu\n") for label in labels)
+        assert {"probe:signal", "weights"}.isdisjoint(labels)
+        assert all(target != "reading" for _, target in edges)
+        assert ("reading", reading_child) in edges
+        assert ("scale", scale_child) in edges
 
 
 def test_term_graph_expands_lag_and_wrappers_on_an_undated_axis() -> None:

@@ -145,11 +145,13 @@ def test_gp_forecast_replays_training_model(
         xr.testing.assert_identical(scenario, original)
 
     assert float(prediction["curve"].std("draw").max()) > 1e-4
-    before_anchor = single.assign_coords(date=dates[:1] - pd.Timedelta(weeks=1))
-    with pytest.raises(ValueError, match="before the training anchor"):
-        scm.sample_posterior_predictive(
-            before_anchor, var_names="response", **PREDICT_KWARGS
-        )
+    # SoftPlus exercises the inherited HSGP anchor guard; periodic has its own.
+    if term_cls is not HSGPTerm:
+        before_anchor = single.assign_coords(date=dates[:1] - pd.Timedelta(weeks=1))
+        with pytest.raises(ValueError, match="before the training anchor"):
+            scm.sample_posterior_predictive(
+                before_anchor, var_names="response", **PREDICT_KWARGS
+            )
 
     if isinstance(term, SoftPlusHSGPTerm):
         path = tmp_path / "gp.zarr"

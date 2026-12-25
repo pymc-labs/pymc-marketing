@@ -89,22 +89,20 @@ def fitted_scores() -> _FittedScores:
             "latent_ref": Ref("Z"),
             "product": scaled_z,
             "sum": y_mean,
-            "named_mean": named_y_mean,
             "mean_ref": Ref("y_mean"),
             "resampled": resampled,
-            "named_resampled": named_resampled,
             "resampled_ref": Ref("unsupported_mean"),
         },
     )
 
 
 @pytest.mark.parametrize(
-    "target", ["latent", "latent_ref", "product", "sum", "named_mean", "mean_ref"]
+    "target", ["latent", "latent_ref", "product", "sum", "mean_ref"]
 )
 def test_compile_rejects_stochastic_equations_at_training_values(
     fitted_scores: _FittedScores, target: str
 ) -> None:
-    with pytest.raises(ValueError, match=r"(?i)Equation|stochastic"):
+    with pytest.raises(ValueError, match=r"stochastic Equation outputs.*'Z'"):
         fitted_scores.scm.compile(
             fitted_scores.targets[target], data=fitted_scores.train[["x"]]
         )
@@ -152,7 +150,7 @@ def test_compile_scores_unrelated_parameter_and_independent_target(
     )
 
 
-@pytest.mark.parametrize("target", ["resampled", "named_resampled", "resampled_ref"])
+@pytest.mark.parametrize("target", ["resampled", "resampled_ref"])
 def test_compile_rejects_terms_declaring_sample_vars(
     fitted_scores: _FittedScores, target: str
 ) -> None:

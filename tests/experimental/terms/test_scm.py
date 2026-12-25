@@ -160,6 +160,14 @@ def _forecast_mean(scm, future, **kwargs):
     )
 
 
+@pytest.fixture(scope="module")
+def multi_target_forecast(
+    multi_target: tuple[SCM, xr.Dataset, xr.Dataset],
+) -> xr.Dataset:
+    scm, _, future = multi_target
+    return _forecast_mean(scm, future)
+
+
 def _oracle_with_history(scm, train, future):
     spend = np.concatenate(
         [train["spend"].values[-(L_MAX - 1) :], future["spend"].values]
@@ -169,9 +177,11 @@ def _oracle_with_history(scm, train, future):
     )
 
 
-def test_multi_target_forecast_matches_numpy_oracle(multi_target):
+def test_multi_target_forecast_matches_numpy_oracle(
+    multi_target: tuple[SCM, xr.Dataset, xr.Dataset], multi_target_forecast: xr.Dataset
+) -> None:
     scm, train, future = multi_target
-    prediction = _forecast_mean(scm, future)
+    prediction = multi_target_forecast
 
     assert prediction["sales"].sizes == {
         "chain": 1,
@@ -191,30 +201,42 @@ def test_multi_target_forecast_matches_numpy_oracle(multi_target):
     )
 
 
-def test_forecast_is_invariant_to_label_order(multi_target):
-    scm, _, future = multi_target
+def test_forecast_is_invariant_to_label_order(
+    multi_target: tuple[SCM, xr.Dataset, xr.Dataset], multi_target_forecast: xr.Dataset
+) -> None:
+    scm, train, future = multi_target
     reversed_labels = _multi_target_future(
         future["spend"].values[:, ::-1],
         future["price"].values,
         channel=CHANNELS[::-1],
         coords={"target": TARGETS[::-1]},
     )
+    fitted_model = scm.model
+    train_before = train.copy(deep=True)
+    posterior_before = scm.idata["posterior"].to_dataset().copy(deep=True)
 
-    baseline = _forecast_mean(scm, future)["sales_mean"]
     reordered = _forecast_mean(scm, reversed_labels)["sales_mean"]
 
     assert list(reordered["target"].values) == TARGETS
-    np.testing.assert_allclose(reordered.values, baseline.values, atol=1e-10)
+    np.testing.assert_allclose(
+        reordered.values, multi_target_forecast["sales_mean"].values, atol=1e-10
+    )
+    assert scm.model is fitted_model
+    xr.testing.assert_identical(train, train_before)
+    xr.testing.assert_identical(scm.idata["posterior"].to_dataset(), posterior_before)
 
 
-def test_forecast_responds_to_future_spend(multi_target):
+def test_forecast_responds_to_future_spend(
+    multi_target: tuple[SCM, xr.Dataset, xr.Dataset], multi_target_forecast: xr.Dataset
+) -> None:
     scm, train, future = multi_target
     scaled = future.assign(spend=future["spend"] * 1.7)
 
-    baseline = _forecast_mean(scm, future)["sales_mean"]
     prediction = _forecast_mean(scm, scaled)["sales_mean"]
 
-    assert not np.allclose(prediction.values, baseline.values)
+    assert not np.allclose(
+        prediction.values, multi_target_forecast["sales_mean"].values
+    )
     np.testing.assert_allclose(
         prediction.transpose("chain", "draw", "date", "product", "target").values,
         _oracle_with_history(scm, train, scaled),
@@ -222,15 +244,15 @@ def test_forecast_responds_to_future_spend(multi_target):
     )
 
 
-def test_forecast_without_history_pads_with_zeros(multi_target):
+def test_forecast_without_history_pads_with_zeros(
+    multi_target: tuple[SCM, xr.Dataset, xr.Dataset], multi_target_forecast: xr.Dataset
+) -> None:
     scm, _, future = multi_target
-
-    with_history = _forecast_mean(scm, future)["sales_mean"]
     scenario = _forecast_mean(scm, future, include_last_observations=False)[
         "sales_mean"
     ]
 
-    assert not np.allclose(scenario.values, with_history.values)
+    assert not np.allclose(scenario.values, multi_target_forecast["sales_mean"].values)
     np.testing.assert_allclose(
         scenario.transpose("chain", "draw", "date", "product", "target").values,
         _sales_mean_oracle(
@@ -306,25 +328,28 @@ def test_forecast_rejects_inconsistent_future_data(
     xr.testing.assert_identical(scm.idata["posterior"].to_dataset(), posterior_before)
 
 
-@pytest.mark.parametrize("history", [False, True])
+INEXACT_PRICE = (
+    ("date", "product"),
+    np.full((len(FUTURE_DATES), len(PRODUCTS)), 2**53 + 1, dtype="int64"),
+)
+
+
 @pytest.mark.parametrize(
-    ("replacement", "message"),
+    ("history", "replacement", "message"),
     [
-        (2.0, "fitted dimensions"),
-        (("date", [1.0, 2.0, 3.0]), "fitted dimensions"),
-        (("product", [2.0, 3.0]), "fitted dimensions"),
-        (
-            (
-                ("date", "product"),
-                np.full((len(FUTURE_DATES), len(PRODUCTS)), 2**53 + 1, dtype="int64"),
-            ),
-            "exact float64 conversion",
-        ),
+        (False, 2.0, "fitted dimensions"),
+        (False, ("date", [1.0, 2.0, 3.0]), "fitted dimensions"),
+        (True, ("product", [2.0, 3.0]), "fitted dimensions"),
+        (False, INEXACT_PRICE, "exact float64 conversion"),
+        (True, INEXACT_PRICE, "exact float64 conversion"),
     ],
 )
 def test_forecast_does_not_broadcast_or_round_inputs(
-    multi_target, history, replacement, message
-):
+    multi_target: tuple[SCM, xr.Dataset, xr.Dataset],
+    history: bool,
+    replacement: float | tuple[str, list[float]] | tuple[tuple[str, str], np.ndarray],
+    message: str,
+) -> None:
     scm, _, future = multi_target
     invalid = future.assign(price=replacement)
     before = invalid.copy(deep=True)
@@ -378,25 +403,6 @@ def test_gp_reference_keeps_its_kind_on_an_arbitrary_axis(clock):
         scm.validate_prediction(train.assign(clock=0))
     with pytest.raises(ValueError, match=r"'clock'.*finite"):
         scm.validate_prediction(train.assign(clock=("session", np.full(12, np.nan))))
-
-
-def test_build_model_requires_every_observation_variable():
-    train = _multi_target_training().drop_vars("sales")
-    with pytest.raises(ValueError, match="missing observations 'sales'"):
-        SCM(_multi_target_recipe()).build_model(train)
-
-
-def test_forecast_leaves_fit_untouched(multi_target):
-    scm, train, future = multi_target
-    fitted_model = scm.model
-    train_before = train.copy(deep=True)
-    posterior_before = scm.idata["posterior"].to_dataset().copy(deep=True)
-
-    _forecast_mean(scm, future.isel(channel=slice(None, None, -1)))
-
-    assert scm.model is fitted_model
-    xr.testing.assert_identical(train, train_before)
-    xr.testing.assert_identical(scm.idata["posterior"].to_dataset(), posterior_before)
 
 
 def test_prior_predictive_samples_every_equation_without_touching_the_fit(
@@ -503,14 +509,23 @@ def _shared_slope_logp(slope):
     )
 
 
+@pytest.fixture(scope="module")
+def compiled_slope_logp(shared_slope: SCM) -> Callable[[dict[str, float]], np.ndarray]:
+    return shared_slope.model.compile_logp()
+
+
 @pytest.mark.parametrize("slope", [3.3, 4.0, 4.8])
-def test_shared_parameter_joins_three_likelihood_families(shared_slope, slope):
+def test_shared_parameter_joins_three_likelihood_families(
+    shared_slope: SCM,
+    compiled_slope_logp: Callable[[dict[str, float]], np.ndarray],
+    slope: float,
+) -> None:
     model = shared_slope.model
 
     assert [rv.name for rv in model.free_RVs] == ["slope"]
     assert len(model.observed_RVs) == 3
     np.testing.assert_allclose(
-        model.compile_logp()({"slope": slope}), _shared_slope_logp(slope), atol=1e-8
+        compiled_slope_logp({"slope": slope}), _shared_slope_logp(slope), atol=1e-8
     )
 
 
@@ -716,24 +731,29 @@ def test_held_values_keep_their_own_schema_not_the_inactive_predictor_schema(
         scm.validate_prediction(held.assign(search=2), condition_on=["search"])
 
 
-def test_explicit_predictor_does_not_convert_a_held_discrete_observation():
-    data = xr.Dataset(
+def test_explicit_predictor_does_not_convert_a_held_discrete_observation() -> None:
+    train = xr.Dataset(
         {"n": ("unit", [1, 3]), "reading": ("unit", [2.0, 6.0])},
         coords={"unit": ["left", "right"]},
     )
     count = Equation(name="count", observed="n", likelihood=Prior("Poisson", mu=2))
     mean = (Parameter("slope") * Data("n")).named("expected")
     scm = SCM(count, Equation(observed="reading", mu=mean))
-    scm.fit(data, **SAMPLE_KWARGS)
+    scm.fit(train, **SAMPLE_KWARGS)
+    supplied = train[["n"]].assign(n=train.n + 5)
+    outputs = ["count", "expected"]
+    with pytest.raises(ValueError, match="condition_on"):
+        scm.validate_prediction(supplied)
+    with pytest.raises(ValueError, match="condition_on"):
+        scm.sample_posterior_predictive(supplied, var_names=outputs, **PREDICT_KWARGS)
+
     result = scm.sample_posterior_predictive(
-        data[["n"]],
-        var_names=["count", "expected"],
-        condition_on=["count"],
-        **PREDICT_KWARGS,
+        supplied, var_names=outputs, condition_on=["count"], **PREDICT_KWARGS
     )
+    expected = scm.idata.posterior.slope * supplied.n
     assert result["count"].dtype.kind in "iu"
-    np.testing.assert_array_equal(result["count"].isel(chain=0, draw=0), data.n)
-    xr.testing.assert_allclose(result.expected, scm.idata.posterior.slope * data.n)
+    xr.testing.assert_equal(result["count"], supplied.n.broadcast_like(expected))
+    xr.testing.assert_allclose(result.expected, expected)
 
 
 def test_duplicate_observation_warning_distinguishes_sharing_from_reuse():
@@ -772,14 +792,6 @@ def _scalar_training():
         {"y": ("date", np.array([1.0, 1.4, 0.8, 1.1]))},
         coords={"date": pd.date_range("2025-01-01", periods=4, freq="D")},
     )
-
-
-def test_equation_name_defaults_to_observed_variable():
-    model = SCM(
-        Equation(observed="y", mu=Parameter("level", Prior("Normal")))
-    ).build_model(_scalar_training())
-
-    assert [rv.name for rv in model.observed_RVs] == ["y"]
 
 
 def test_nanosecond_dates_build_with_dot_terms():

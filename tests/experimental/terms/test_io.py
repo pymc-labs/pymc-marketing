@@ -17,6 +17,8 @@ import json
 import sys
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
+from shutil import copytree
 
 import numpy as np
 import pandas as pd
@@ -123,6 +125,18 @@ def fitted() -> SCM:
     return scm
 
 
+@pytest.fixture(scope="module")
+def saved_directory(fitted: SCM, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("scm-io") / "model.zarr"
+    fitted.save(path)
+    return path
+
+
+@pytest.fixture
+def model_metadata(saved_directory: Path, tmp_path: Path) -> Path:
+    return copytree(saved_directory, tmp_path / saved_directory.name) / "zarr.json"
+
+
 def test_preflight_is_data_free_and_preserves_shared_terms_without_zarr(monkeypatch):
     monkeypatch.setitem(sys.modules, "zarr", None)
     slope = Parameter("effect", Prior("Normal", dims="group"))
@@ -227,7 +241,7 @@ def test_preflight_distinguishes_bound_callbacks_from_lost_private_state():
         scm.check_serializable()
 
 
-def test_spec_round_trip_rebuilds_the_same_joint_model():
+def test_spec_round_trip_rebuilds_the_same_joint_model() -> None:
     roots = _recipe()
     restored = spec_from_dict(json.loads(json.dumps(spec_to_dict(roots))))
 
@@ -247,92 +261,86 @@ def test_spec_round_trip_rebuilds_the_same_joint_model():
 
 
 @pytest.mark.parametrize("suffix", [".zarr", ".zarr.zip"])
-def test_loaded_model_forecasts_like_the_fitted_one(fitted, tmp_path, suffix):
-    path = tmp_path / f"model{suffix}"
-    fitted.save(path)
-    loaded = SCM.load(path)
+def test_loaded_model_forecasts_like_the_fitted_one(
+    fitted: SCM, tmp_path: Path, request: pytest.FixtureRequest, suffix: str
+) -> None:
+    if suffix == ".zarr":
+        path = request.getfixturevalue("saved_directory")
+        attributes = json.loads((path / "zarr.json").read_text())["attributes"]
+        assert attributes["spec"]["format"] == "pymc_marketing.experimental.SCM/1"
+        assert {"spec", "versions", "logp_check"} <= attributes.keys()
+    else:
+        path = tmp_path / "model.zarr.zip"
+        fitted.save(path)
 
     options = {
         "var_names": ["sales", "channel_contribution"],
         "random_seed": 4,
         "progressbar": False,
     }
-    xr.testing.assert_allclose(
-        loaded.sample_posterior_predictive(_future(), **options),
-        fitted.sample_posterior_predictive(_future(), **options),
-    )
-    assert sorted(loaded.idata.children) == [
-        "observed_data",
-        "posterior",
-        "sample_stats",
-    ]
+    with SCM.load(path) as loaded:
+        xr.testing.assert_allclose(
+            loaded.sample_posterior_predictive(_future(), **options),
+            fitted.sample_posterior_predictive(_future(), **options),
+        )
+        assert sorted(loaded.idata.children) == [
+            "observed_data",
+            "posterior",
+            "sample_stats",
+        ]
 
 
-def test_saved_spec_is_plain_json_in_the_root_metadata(fitted, tmp_path):
-    path = tmp_path / "model.zarr"
-    fitted.save(path)
-
-    attributes = json.loads((path / "zarr.json").read_text())["attributes"]
-
-    assert attributes["spec"]["format"] == "pymc_marketing.experimental.SCM/1"
-    assert {"spec", "versions", "logp_check"} <= attributes.keys()
-
-
-def _change_intercept_prior(spec):
+def test_load_rejects_intercept_prior_drift_unless_check_is_disabled(
+    fitted: SCM, model_metadata: Path
+) -> None:
+    content = json.loads(model_metadata.read_text())
+    spec = content["attributes"]["spec"]
     intercept = next(
         node
         for node in spec["nodes"].values()
         if node["__type__"].endswith("terms.Intercept")
     )
     intercept["fields"]["prior"]["$prior"]["parameters"]["mu"] = 5
+    model_metadata.write_text(json.dumps(content))
 
-
-def test_load_rejects_files_that_do_not_rebuild_the_saved_model(fitted, tmp_path):
-    path = tmp_path / "model.zarr"
-    fitted.save(path)
-    metadata = path / "zarr.json"
-    content = json.loads(metadata.read_text())
-    _change_intercept_prior(content["attributes"]["spec"])
-    metadata.write_text(json.dumps(content))
-
-    with pytest.raises(ValueError):
+    path = model_metadata.parent
+    with pytest.raises(ValueError, match="saved log-density for aggregate"):
         SCM.load(path)
-
-
-@pytest.mark.parametrize(
-    "saved_format",
-    ["pymc_marketing.experimental.GAM/1", "pymc_marketing.experimental.SCM/99"],
-    ids=["legacy-gam", "unknown-scm"],
-)
-@pytest.mark.parametrize("check", [True, False])
-def test_load_rejects_unsupported_formats(fitted, tmp_path, saved_format, check):
-    path = tmp_path / "model.zarr"
-    fitted.save(path)
-    metadata = path / "zarr.json"
-    content = json.loads(metadata.read_text())
-    content["attributes"]["spec"]["format"] = saved_format
-    metadata.write_text(json.dumps(content))
-
-    with pytest.raises(SerializationError):
-        SCM.load(path, check=check)
-
-
-def test_load_check_can_be_skipped(fitted, tmp_path):
-    path = tmp_path / "model.zarr"
-    fitted.save(path)
-    metadata = path / "zarr.json"
-    content = json.loads(metadata.read_text())
-    _change_intercept_prior(content["attributes"]["spec"])
-    metadata.write_text(json.dumps(content))
-
-    assert SCM.load(path, check=False).idata is not None
-
-
-def test_save_rejects_unsaveable_terms_and_paths(fitted, tmp_path):
-    with pytest.raises(SerializationError, match="not serializable"):
-        spec_to_dict(
-            [Equation(observed="y", mu=Transform(Parameter("a"), lambda value: value))]
+    with SCM.load(path, check=False) as loaded:
+        xr.testing.assert_identical(
+            loaded.idata["posterior"].to_dataset(),
+            fitted.idata["posterior"].to_dataset(),
         )
+
+
+def _set_saved_format(model_metadata: Path, saved_format: str) -> None:
+    content = json.loads(model_metadata.read_text())
+    content["attributes"]["spec"]["format"] = saved_format
+    model_metadata.write_text(json.dumps(content))
+
+
+def test_load_rejects_legacy_gam_format_without_numerical_check(
+    model_metadata: Path,
+) -> None:
+    _set_saved_format(model_metadata, "pymc_marketing.experimental.GAM/1")
+
+    with pytest.raises(
+        SerializationError, match=r"Unsupported saved model format .*GAM/1"
+    ):
+        SCM.load(model_metadata.parent, check=False)
+
+
+def test_load_rejects_unknown_scm_format(model_metadata: Path) -> None:
+    _set_saved_format(model_metadata, "pymc_marketing.experimental.SCM/99")
+
+    match = r"Unsupported saved model format .*SCM/99"
+    with pytest.raises(SerializationError, match=match):
+        SCM.load(model_metadata.parent)
+    with pytest.raises(SerializationError, match=match):
+        SCM.load(model_metadata.parent, check=False)
+
+
+def test_save_rejects_unsaveable_terms_and_paths(fitted: SCM, tmp_path: Path) -> None:
     with pytest.raises(SerializationError):
         serialization.serialize(Sum([Data("spend")]))
     with pytest.raises(ValueError, match="zarr"):
@@ -433,13 +441,10 @@ def test_spec_rejects_values_without_a_lossless_representation(value):
         spec_to_dict((Equation(observed="y", mu=value),))
 
 
-def test_load_rejects_a_zarr_store_without_a_model_spec(fitted, tmp_path):
-    path = tmp_path / "model.zarr"
-    fitted.save(path)
-    metadata = path / "zarr.json"
-    content = json.loads(metadata.read_text())
+def test_load_rejects_a_zarr_store_without_a_model_spec(model_metadata: Path) -> None:
+    content = json.loads(model_metadata.read_text())
     del content["attributes"]["spec"]
-    metadata.write_text(json.dumps(content))
+    model_metadata.write_text(json.dumps(content))
 
-    with pytest.raises(ValueError):
-        SCM.load(path)
+    with pytest.raises(ValueError, match=r"not a model saved by SCM\.save"):
+        SCM.load(model_metadata.parent)

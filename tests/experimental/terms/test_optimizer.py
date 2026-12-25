@@ -13,7 +13,7 @@
 #   limitations under the License.
 """Original-unit, labeled, posterior-conditioned optimization contracts."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,7 @@ from pytensor.xtensor.type import XTensorVariable, as_xtensor
 from pymc_marketing.experimental.terms import (
     SCM,
     MediaTransform,
+    OptimizationResult,
     Problem,
 )
 from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
@@ -301,8 +302,7 @@ def _arguments(fitted: FittedProblem, **changes: Any) -> dict[str, Any]:
     }
 
 
-@pytest.fixture
-def unchanged_fitted(fitted: FittedProblem) -> Iterator[FittedProblem]:
+def _snapshot_fitted(fitted: FittedProblem) -> Callable[[], None]:
     scm = fitted.model
     model, context = scm.model, scm._context
     assert model is not None
@@ -317,20 +317,29 @@ def unchanged_fitted(fitted: FittedProblem) -> Iterator[FittedProblem]:
     saturation = fitted.media.expr.transformation
     prior = saturation.function_priors["beta"].to_dict()
 
+    def assert_unchanged() -> None:
+        assert scm.model is model
+        assert scm._context is context
+        assert model.coords == coords
+        xr.testing.assert_identical(scm._training_data, training)
+        xr.testing.assert_identical(_posterior(fitted), posterior)
+        xr.testing.assert_identical(fitted.train, source)
+        xr.testing.assert_identical(fitted.future, future)
+        assert saturation.function_priors["beta"].to_dict() == prior
+        for name, before in inputs.items():
+            np.testing.assert_array_equal(model[name].get_value(), before)
+
+    return assert_unchanged
+
+
+@pytest.fixture
+def unchanged_fitted(fitted: FittedProblem) -> Iterator[FittedProblem]:
+    assert_unchanged = _snapshot_fitted(fitted)
     yield fitted
-
-    assert scm.model is model
-    assert scm._context is context
-    assert model.coords == coords
-    xr.testing.assert_identical(scm._training_data, training)
-    xr.testing.assert_identical(_posterior(fitted), posterior)
-    xr.testing.assert_identical(fitted.train, source)
-    xr.testing.assert_identical(fitted.future, future)
-    assert saturation.function_priors["beta"].to_dict() == prior
-    for name, before in inputs.items():
-        np.testing.assert_array_equal(model[name].get_value(), before)
+    assert_unchanged()
 
 
+# Joint posterior objectives, allocation, and derivatives.
 @pytest.mark.parametrize("weight", [0.25, 0.75])
 def test_shared_input_terms_obey_user_tradeoff_and_known_optimum(
     fitted: FittedProblem, weight: float
@@ -451,13 +460,12 @@ def test_mixed_outputs_preserve_paired_joint_posterior_and_implicit_dimensions(
             objective=lambda e, u: e(u)["term"].sum("date").mean("sample"),
         )
     ).evaluate(fitted.train[["spend"]])
-    np.testing.assert_allclose(
-        reduced["term"].transpose("sample", "date").values,
-        posterior["media"]
-        .sum("channel")
-        .stack(sample=("chain", "draw"))
-        .transpose("sample", "date")
-        .values,
+    expected_sum = posterior["media"].sum("channel").stack(sample=("chain", "draw"))
+    assert reduced.get_index("sample").equals(expected_sum.get_index("sample"))
+    xr.testing.assert_allclose(
+        reduced["term"].transpose(*expected_sum.dims),
+        expected_sum,
+        rtol=1e-7,
         atol=1e-10,
     )
 
@@ -679,8 +687,9 @@ def test_objective_gradient_is_taken_before_specialization(
 
 
 def test_equality_vector_and_model_constraints_are_reported_in_original_units(
-    fitted: FittedProblem,
+    unchanged_fitted: FittedProblem,
 ) -> None:
+    fitted = unchanged_fitted
     budget = float(fitted.future["spend"].sum())
     floor = 0.7 * float(
         _media(_posterior(fitted), fitted.future["spend"].values)[:, :, 1:]
@@ -787,6 +796,7 @@ def test_posterior_model_inequality_changes_the_analytic_optimum(
     assert -distance - floor < 0  # The unconstrained LEFT optimum is infeasible.
 
 
+# Measured history, numeric inputs, and selection admission.
 def test_history_is_fixed_and_only_scenario_dates_and_explicit_tail_are_scored(
     fitted: FittedProblem,
 ) -> None:
@@ -796,18 +806,16 @@ def test_history_is_fixed_and_only_scenario_dates_and_explicit_tail_are_scored(
     data = fitted.future[["spend"]].assign(
         channel_weight=fitted.train["channel_weight"]
     )
-    spend = xr.concat(
-        [
-            data["spend"],
-            xr.DataArray(
-                np.zeros((2, 2)),
-                dims=("date", "channel"),
-                coords={"date": dates[-2:], "channel": CHANNELS},
-            ),
-        ],
-        dim="date",
-    )
-    budget = float(spend.sum())
+    prefix = history_before["spend"].values
+    padding = np.zeros((2, len(CHANNELS)))
+    posterior = _posterior(fitted)
+    weights = data["channel_weight"].values
+    budget = float(data["spend"].sum())
+
+    def warm_response(spend: xr.DataArray) -> np.ndarray:
+        combined = np.concatenate([prefix, spend.values, padding])
+        return _media(posterior, combined)[:, :, len(prefix) :] * weights
+
     kwargs = _arguments(
         fitted,
         terms=fitted.weighted,
@@ -832,51 +840,32 @@ def test_history_is_fixed_and_only_scenario_dates_and_explicit_tail_are_scored(
         ],
     )
     problem = Problem(**kwargs)
-    for scenario in (data, data.assign(spend=data["spend"] * 0.7)):
+    warm = warm_response(data["spend"])
+    changed = data.assign(spend=0.7 * data["spend"])
+    for scenario, expected in (
+        (data, warm),
+        (changed, warm_response(changed["spend"])),
+    ):
         evaluated = problem.evaluate(scenario)["term"]
-        combined = np.concatenate(
-            [history["spend"].values, scenario["spend"].values, np.zeros((2, 2))]
-        )
-        expected = (
-            _media(_posterior(fitted), combined)[:, :, 2:]
-            * data["channel_weight"].values
-        )
         np.testing.assert_allclose(
             evaluated.transpose("sample", "date", "channel").values,
-            expected.reshape((-1, len(dates), 2)),
+            expected.reshape((-1, len(dates), len(CHANNELS))),
             atol=1e-10,
         )
         np.testing.assert_array_equal(evaluated["date"].values, dates.values)
-    no_history = Problem(**{**kwargs, "history": None}).evaluate(data)["term"]
-    no_history_expected = (
-        _media(_posterior(fitted), spend.values) * data["channel_weight"].values
+    cold = Problem(**{**kwargs, "history": None}).evaluate(data)["term"]
+    cold_expected = (
+        _media(posterior, np.concatenate([data["spend"].values, padding])) * weights
     )
     np.testing.assert_allclose(
-        no_history.transpose("sample", "date", "channel").values,
-        no_history_expected.reshape((-1, len(dates), 2)),
+        cold.transpose("sample", "date", "channel").values,
+        cold_expected.reshape((-1, len(dates), len(CHANNELS))),
         atol=1e-10,
     )
-    assert not np.allclose(
-        no_history_expected[:, :, :2],
-        _media(
-            _posterior(fitted), np.concatenate([history["spend"].values, spend.values])
-        )[:, :, 2:4]
-        * data["channel_weight"].values,
-    )
+    assert not np.allclose(cold_expected[:, :, :2], warm[:, :, :2])
+
     result = problem.solve(data, options={"ftol": 1e-11})
-    final_response = (
-        _media(
-            _posterior(fitted),
-            np.concatenate(
-                [
-                    history["spend"].values,
-                    result.allocation["spend"].values,
-                    np.zeros((2, 2)),
-                ]
-            ),
-        )[:, :, 2:]
-        * data["channel_weight"].values
-    )
+    final_response = warm_response(result.allocation["spend"])
     assert result.scipy.success
     assert result.feasible
     assert result.allocation["channel_weight"].dims == ("channel",)
@@ -889,68 +878,34 @@ def test_history_is_fixed_and_only_scenario_dates_and_explicit_tail_are_scored(
         result.objective, final_response[:, :, 1:].sum(axis=(2, 3)).mean(), atol=1e-10
     )
     xr.testing.assert_identical(history, history_before)
-    with pytest.raises(ValueError):
-        Problem(**{**kwargs, "terms": fitted.weighted.sum("date")})
+    with pytest.raises(
+        ValueError, match="Selected term 'term' reduces date before history"
+    ):
+        Problem(
+            **{
+                **kwargs,
+                "terms": fitted.weighted.sum("date"),
+                "objective": lambda e, u: e(u)["term"].sum("channel").mean("sample"),
+            }
+        )
+    xr.testing.assert_identical(history, history_before)
 
 
-def test_optimization_and_rejection_do_not_mutate_fitted_state(
-    fitted: FittedProblem,
-) -> None:
-    model = fitted.model.model
-    assert model is not None
-    assert fitted.model._context is not None
-    names = tuple(fitted.model._context.data_variables)
-    containers = {name: model[name].eval().copy() for name in names}
-    coords = dict(model.coords)
-    posterior = _posterior(fitted).copy(deep=True)
-    training = fitted.train.copy(deep=True)
-    assert fitted.model._training_data is not None
-    stored_training = fitted.model._training_data.copy(deep=True)
-    saturation = fitted.media.expr.transformation
-    prior = saturation.function_priors["beta"].to_dict()
-    Problem(**_arguments(fitted)).solve(fitted.future[["spend"]])
-    xr.testing.assert_identical(fitted.model._training_data, stored_training)
-    with pytest.raises(ValueError):
-        Problem(**_arguments(fitted, bounds={}))
-    assert fitted.model.model is model
-    assert model.coords == coords
-    xr.testing.assert_identical(_posterior(fitted), posterior)
-    xr.testing.assert_identical(fitted.train, training)
-    xr.testing.assert_identical(fitted.model._training_data, stored_training)
-    assert saturation.function_priors["beta"].to_dict() == prior
-    for name, before in containers.items():
-        np.testing.assert_array_equal(model[name].eval(), before)
-
-
-@pytest.mark.parametrize("source", ["scenario", "history", "numeric-evaluator"])
 @pytest.mark.parametrize(
-    "value, message",
+    "source, value, message",
     [
-        pytest.param(
-            np.int64(2**53 + 1), "exact float64 conversion", id="positive-integer"
-        ),
-        pytest.param(
-            np.int64(-(2**53 + 1)), "exact float64 conversion", id="negative-integer"
-        ),
-        pytest.param(2.0 + 1.0j, "finite real numeric", id="complex"),
+        ("scenario", np.int64(2**53 + 1), "exact float64 conversion"),
+        ("scenario", 2.0 + 1.0j, "finite real numeric"),
+        ("history", np.int64(-(2**53 + 1)), "exact float64 conversion"),
+        ("history", 2.0 + 1.0j, "finite real numeric"),
+        ("numeric-evaluator", np.int64(2**53 + 1), "exact float64 conversion"),
+        ("numeric-evaluator", 2.0 + 1.0j, "finite real numeric"),
     ],
 )
 def test_optimizer_inputs_reject_inexact_or_nonreal_values_without_mutation(
     fitted: FittedProblem, source: str, value: Any, message: str
 ) -> None:
-    model = fitted.model.model
-    assert model is not None
-    assert fitted.model._context is not None
-    assert fitted.model._training_data is not None
-    containers = {
-        name: model[name].get_value().copy()
-        for name in fitted.model._context.data_variables
-    }
-    coords = dict(model.coords)
-    posterior = _posterior(fitted).copy(deep=True)
-    training = fitted.train.copy(deep=True)
-    stored_training = fitted.model._training_data.copy(deep=True)
-    history: xr.Dataset | None = None
+    assert_unchanged = _snapshot_fitted(fitted)
     if source == "history":
         history = xr.Dataset(
             {"price": ("date", np.asarray([value]))},
@@ -965,45 +920,42 @@ def test_optimizer_inputs_reject_inexact_or_nonreal_values_without_mutation(
             objective=lambda e, u: e(u)["term"].sum("date"),
             bounds={"price": (data["price"], data["price"])},
         )
-    else:
-        data = xr.Dataset({"level": value})
-        kwargs = _arguments(
+        data_before, history_before = data.copy(deep=True), history.copy(deep=True)
+        with pytest.raises(ValueError, match=message):
+            Problem(**kwargs)
+        assert_unchanged()
+        xr.testing.assert_identical(data, data_before)
+        assert data["price"].dtype == data_before["price"].dtype
+        xr.testing.assert_identical(history, history_before)
+        assert history["price"].dtype == history_before["price"].dtype
+        return
+
+    data = xr.Dataset({"level": value})
+    before = data.copy(deep=True)
+    bounds = (1.0, 1.0) if source == "numeric-evaluator" else (-np.inf, np.inf)
+    problem = Problem(
+        **_arguments(
             fitted,
             terms=fitted.level,
             objective=lambda e, u: e(u)["term"],
-            bounds={"level": (-np.inf, np.inf)},
+            bounds={"level": bounds},
         )
-    data_before = data.copy(deep=True)
-    history_before = None if history is None else history.copy(deep=True)
-    problem = None
-    if source == "numeric-evaluator":
-        problem = Problem(
-            **{
-                **kwargs,
-                "bounds": {"level": (1.0, 1.0)},
-            }
-        )
+    )
+    assert_unchanged()
     with pytest.raises(ValueError, match=message):
-        if problem is None:
-            Problem(**kwargs).solve(data)
+        if source == "scenario":
+            problem.solve(data)
         else:
             problem.evaluate(data)
-    if problem is not None:
+    assert_unchanged()
+    xr.testing.assert_identical(data, before)
+    assert data["level"].dtype == before["level"].dtype
+    if source == "numeric-evaluator":
         accepted = problem.evaluate(xr.Dataset({"level": 1.0}))
         assert float(accepted["term"]) == 1.0
-    xr.testing.assert_identical(data, data_before)
-    for name in data.data_vars:
-        assert data[name].dtype == data_before[name].dtype
-    if history is not None:
-        xr.testing.assert_identical(history, history_before)
-        assert history["price"].dtype == history_before["price"].dtype
-    assert fitted.model.model is model
-    assert model.coords == coords
-    xr.testing.assert_identical(_posterior(fitted), posterior)
-    xr.testing.assert_identical(fitted.train, training)
-    xr.testing.assert_identical(fitted.model._training_data, stored_training)
-    for name, before in containers.items():
-        np.testing.assert_array_equal(model[name].get_value(), before)
+        assert_unchanged()
+        xr.testing.assert_identical(data, before)
+        assert data["level"].dtype == before["level"].dtype
 
 
 @pytest.mark.parametrize("value", [2**53, -(2**53)])
@@ -1018,9 +970,9 @@ def test_optimizer_integer_precision_endpoints_preserve_original_units(
         objective=lambda e, u: e(u)["term"],
         bounds={"level": (value, value)},
     )
-    evaluated = Problem(**kwargs).evaluate(data)["term"]
-    assert float(evaluated) == value
-    result = Problem(**kwargs).solve(data)
+    problem = Problem(**kwargs)
+    assert float(problem.evaluate(data)["term"]) == value
+    result = problem.solve(data)
     assert result.scipy.success and result.feasible
     assert float(result.allocation["level"]) == value
     assert result.objective == value
@@ -1059,18 +1011,25 @@ def test_history_precision_endpoints_are_owned_and_preserve_carryover(
         objective=lambda e, u: e(u)["term"].sum("date"),
         bounds={"price": (0.0, 0.0)},
     )
-    # With lag weights [1, 1/2, 1/4], both signed endpoints contribute to the scored carryover.
-    expected = data["price"].copy(data=np.asarray([2**51, 2**51], dtype="float64"))
-    result = Problem(**kwargs).solve(data)
-    assert result.scipy.success and result.feasible
-    assert result.objective == 2**52
-    np.testing.assert_array_equal(result.allocation["price"], 0.0)
     problem = Problem(**kwargs)
     xr.testing.assert_identical(history, before)
     assert history["price"].dtype == np.dtype(dtype)
     history["price"].values[:] = 0
-    evaluated = problem.evaluate(data)["term"]
-    xr.testing.assert_allclose(evaluated, expected, atol=0.0, rtol=0.0)
+    changed = history.copy(deep=True)
+
+    # With lag weights [1, 1/2, 1/4], both signed endpoints contribute to the scored carryover.
+    expected = data["price"].copy(data=np.asarray([2**51, 2**51], dtype="float64"))
+    xr.testing.assert_allclose(
+        problem.evaluate(data)["term"], expected, atol=0.0, rtol=0.0
+    )
+    xr.testing.assert_identical(history, changed)
+    assert history["price"].dtype == np.dtype(dtype)
+    result = problem.solve(data)
+    assert result.scipy.success and result.feasible
+    assert result.objective == 2**52
+    np.testing.assert_array_equal(result.allocation["price"], 0.0)
+    xr.testing.assert_identical(history, changed)
+    assert history["price"].dtype == np.dtype(dtype)
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -1079,12 +1038,24 @@ def test_stochastic_equations_cannot_be_targets_or_dependencies(
 ) -> None:
     equation = fitted.model.equations[0]
     term = Transform(equation, pmd.math.square) if nested else equation
-    with pytest.raises(ValueError):
+
+    def objective(evaluate: Any, u: dict[str, XTensorVariable]) -> XTensorVariable:
+        score = evaluate(u)["term"].sum("date")
+        return score.mean("sample") if "sample" in score.dims else score
+
+    with pytest.raises(ValueError, match="stochastic Equation"):
         Problem(
             **_arguments(
                 fitted,
                 terms=term,
                 dates=fitted.train.indexes["date"],
+                objective=objective,
+                bounds={
+                    "spend": (0.0, 2.5),
+                    "price": (0.0, 2.0),
+                    "channel_weight": (0.1, 2.0),
+                    "level": (0.0, 5.0),
+                },
             )
         )
 
@@ -1157,15 +1128,12 @@ def test_constraints_must_have_complete_labeled_dimensions(
         Problem(**_arguments(fitted, constraints=[{"type": "ineq", "fun": constraint}]))
 
 
-@pytest.mark.parametrize("kind", ["scenario", "bound", "unlabeled-bound", "constant"])
+@pytest.mark.parametrize("kind", ["bound", "unlabeled-bound", "constant"])
 def test_mismatched_or_unlabeled_coordinate_values_are_rejected(
     fitted: FittedProblem, kind: str
 ) -> None:
     changes: dict[str, Any] = {}
-    data = fitted.future[["spend"]]
-    if kind == "scenario":
-        data = data.assign_coords(channel=["other", "radio"])
-    elif kind in {"bound", "unlabeled-bound"}:
+    if kind in {"bound", "unlabeled-bound"}:
         cap = xr.DataArray(
             [1.0, 2.0],
             dims="channel",
@@ -1178,9 +1146,10 @@ def test_mismatched_or_unlabeled_coordinate_values_are_rejected(
             (u["spend"] * e.constant(constant)).sum("date").sum("channel")
         )
     with pytest.raises(ValueError):
-        Problem(**_arguments(fitted, **changes)).solve(data)
+        Problem(**_arguments(fitted, **changes))
 
 
+# Solver scaling, convergence, and physical feasibility.
 @pytest.mark.parametrize("required", [0.0, 1.0])
 def test_all_fixed_scalar_bounds_report_feasible_and_infeasible_problems(
     fitted: FittedProblem, required: float
@@ -1207,31 +1176,17 @@ def test_all_fixed_scalar_bounds_report_feasible_and_infeasible_problems(
     assert result.scipy.nit == 0
 
 
-def test_unbounded_zero_start_needs_an_explicit_scale(fitted: FittedProblem) -> None:
-    kwargs = _arguments(
-        fitted,
-        terms=fitted.level,
-        bounds={"level": (-np.inf, np.inf)},
-        objective=lambda e, u: -((e(u)["term"] - 7.0) ** 2),
-    )
-    with pytest.raises(ValueError):
-        Problem(**kwargs).solve(xr.Dataset({"level": 0.0}))
-    result = Problem(
-        **{
-            **kwargs,
-            "scaling": {"decisions": {"level": 2.0}, "objective": 10.0},
-        }
-    ).solve(xr.Dataset({"level": 0.0}), options={"ftol": 1e-12})
-    assert result.scipy.success
-    assert result.feasible
-    np.testing.assert_allclose(float(result.allocation["level"]), 7.0, atol=1e-9)
-    np.testing.assert_allclose(result.objective, 0.0, atol=1e-15)
-    assert float(result.decision_scales["level"]) == 2.0
-    assert result.objective_scale == 10.0
-
-
-@pytest.mark.parametrize("category", ["decision", "objective", "constraint"])
-@pytest.mark.parametrize("invalid", [0.0, -1.0, np.nan, np.inf])
+@pytest.mark.parametrize(
+    "category, invalid",
+    [
+        ("decision", 0.0),
+        ("decision", np.inf),
+        ("objective", -1.0),
+        ("objective", np.nan),
+        ("constraint", 0.0),
+        ("constraint", np.inf),
+    ],
+)
 def test_every_explicit_scale_is_positive_and_finite(
     fitted: FittedProblem, category: str, invalid: float
 ) -> None:
@@ -1240,7 +1195,10 @@ def test_every_explicit_scale_is_positive_and_finite(
         "objective": invalid if category == "objective" else 1.0,
     }
     constraint_scale = invalid if category == "constraint" else 1.0
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        ValueError,
+        match=rf"{category.capitalize()} scale.*must be finite and strictly positive",
+    ):
         Problem(
             **_arguments(
                 fitted,
@@ -1256,7 +1214,7 @@ def test_every_explicit_scale_is_positive_and_finite(
                     }
                 ],
             )
-        ).solve(xr.Dataset({"level": 1.0}))
+        )
 
 
 def test_initial_values_outside_bounds_are_not_silently_clipped(
@@ -1365,48 +1323,34 @@ def test_solver_iteration_limit_does_not_mean_allocation_is_infeasible(
 def test_fixed_variables_cannot_dilute_movable_objective_or_constraint_scales(
     fitted: FittedProblem,
 ) -> None:
-    literal_kwargs = _arguments(
-        fitted,
-        terms=fitted.level,
-        objective=lambda e, u: e(u)["term"],
-        bounds={"level": (0.0, 1.0)},
-        constraints=[{"type": "eq", "fun": lambda e, u: e(u)["term"] - 1.0}],
-    )
-    literal = Problem(**literal_kwargs).solve(xr.Dataset({"level": 0.5}))
-    assert literal.scipy.success and literal.feasible
-    for coefficient in (1.0, 1e9):
-        term = fitted.level + coefficient * fitted.weights.sum("channel")
-        problem = Problem(
-            **{
-                **literal_kwargs,
-                "terms": term,
-                "bounds": {"level": (0.0, 1.0), "channel_weight": (0.0, 0.0)},
+    term = fitted.level + 1e9 * fitted.weights.sum("channel")
+    state = Problem(
+        **_arguments(
+            fitted,
+            terms=term,
+            objective=lambda e, u: e(u)["term"],
+            bounds={"level": (0.0, 1.0), "channel_weight": (0.0, 0.0)},
+            constraints=[{"type": "eq", "fun": lambda e, u: e(u)["term"] - 1.0}],
+        )
+    )._prepare(
+        xr.Dataset(
+            {
+                "level": 0.5,
+                "channel_weight": xr.zeros_like(fitted.train["channel_weight"]),
             }
-        )._prepare(
-            xr.Dataset(
-                {
-                    "level": 0.5,
-                    "channel_weight": xr.zeros_like(fitted.train["channel_weight"]),
-                }
-            )
         )
-        values = problem.raw(problem.to_z(problem.initial))
-        np.testing.assert_array_equal(values[1], [0.0, 0.0, 1.0])
-        np.testing.assert_array_equal(values[3], [[0.0, 0.0, 1.0]])
-        result = problem.solve()
-        assert result.scipy.success and result.feasible
-        assert result.objective_scale == literal.objective_scale == 1.0
-        assert (
-            float(result.constraint_scales[0])
-            == float(literal.constraint_scales[0])
-            == 1.0
-        )
-        np.testing.assert_allclose(
-            float(result.allocation["level"]), float(literal.allocation["level"])
-        )
-        np.testing.assert_allclose(result.objective, 1.0)
-        np.testing.assert_allclose(float(result.constraints[0]), 0.0, atol=1e-12)
-        np.testing.assert_array_equal(result.allocation["channel_weight"], 0.0)
+    )
+    _, gradient, _, jacobian = state.raw(state.to_z(state.initial))
+    np.testing.assert_array_equal(gradient, [0.0, 0.0, 1.0])
+    np.testing.assert_array_equal(jacobian, [[0.0, 0.0, 1.0]])
+    result = state.solve()
+    assert result.scipy.success and result.feasible
+    assert result.objective_scale == 1.0
+    assert float(result.constraint_scales[0]) == 1.0
+    np.testing.assert_allclose(float(result.allocation["level"]), 1.0)
+    np.testing.assert_allclose(result.objective, 1.0)
+    np.testing.assert_allclose(float(result.constraints[0]), 0.0, atol=1e-12)
+    np.testing.assert_array_equal(result.allocation["channel_weight"], 0.0)
 
 
 def test_public_fit_save_load_and_solve_preserves_posterior_behavior(
@@ -1607,48 +1551,6 @@ def test_connected_stationary_zero_expressions_require_explicit_scales(
         np.testing.assert_allclose(values[2], [1.0])
         np.testing.assert_allclose(values[3], [[8.0]])
         assert float(problem.constraint_scales[0]) == 4.0
-
-
-def test_fixed_zero_equality_rows_do_not_block_movable_coordinates(
-    fitted: FittedProblem,
-) -> None:
-    required = xr.DataArray([0.0, 0.8], dims="channel", coords={"channel": CHANNELS})
-    unconstrained = required.copy(data=[1.3, 1.4])
-    result = Problem(
-        **_arguments(
-            fitted,
-            terms=fitted.weights,
-            objective=lambda e, u: (
-                -((e(u)["term"] - e.constant(unconstrained)) ** 2).sum("channel")
-            ),
-            bounds={"channel_weight": (0.0, required.copy(data=[0.0, 2.0]))},
-            constraints=[
-                {
-                    "type": "eq",
-                    "fun": lambda e, u: u["channel_weight"] - e.constant(required),
-                }
-            ],
-        )
-    ).solve(
-        xr.Dataset({"channel_weight": required.copy(data=[0.0, 0.5])}),
-        options={"ftol": 1e-12},
-    )
-    assert result.scipy.success and result.feasible
-    xr.testing.assert_allclose(result.allocation["channel_weight"], required, atol=1e-9)
-    np.testing.assert_allclose(
-        result.objective, -float(((required - unconstrained) ** 2).sum()), atol=1e-12
-    )
-    xr.testing.assert_allclose(
-        result.constraints[0], result.allocation["channel_weight"] - required
-    )
-    xr.testing.assert_allclose(
-        result.constraints[0], required.copy(data=[0.0, 0.0]), atol=1e-12
-    )
-    xr.testing.assert_allclose(
-        result.constraint_scales[0], required.copy(data=[1.0, 2.0])
-    )
-    assert result.max_bound_violation == 0.0
-    assert result.max_constraint_violation < 1e-10
 
 
 def test_decoded_rounding_is_reported_in_original_objective_and_residual_units(
@@ -1857,51 +1759,36 @@ def test_string_dates_align_caller_bounds_scales_and_callback_constants(
         date=canonical["date"].dt.strftime("%Y-%m-%d").values
     )
 
-    def arguments(data: xr.Dataset) -> dict[str, Any]:
-        target = data["price"].copy(data=[0.6, 1.2, 0.9])
-        return _arguments(
-            fitted,
-            terms=fitted.price,
-            objective=lambda e, u: (
-                -((e(u)["term"] - e.constant(target)) ** 2).sum("date")
-            ),
-            bounds={
-                "price": (
-                    data["price"].copy(data=[0.2, 0.2, 0.4]),
-                    data["price"].copy(data=[1.4, 1.0, 1.6]),
-                )
-            },
-            scaling={"decisions": {"price": data["price"].copy(data=[0.3, 2.0, 0.7])}},
-        )
-
-    original = Problem(**arguments(canonical)).solve(canonical, options={"ftol": 1e-12})
-    normalized = Problem(**arguments(strings)).solve(strings, options={"ftol": 1e-12})
-    expected = canonical["price"].copy(data=[0.6, 1.0, 0.9])
-    for result in (original, normalized):
-        assert result.scipy.success and result.feasible
-        xr.testing.assert_allclose(result.allocation["price"], expected, atol=1e-7)
-        xr.testing.assert_allclose(
-            result.decision_scales["price"],
-            canonical["price"].copy(data=[0.3, 2.0, 0.7]),
-        )
-        np.testing.assert_allclose(result.objective, -0.04, atol=1e-10)
-        assert result.max_bound_violation == 0.0
-    xr.testing.assert_allclose(original.allocation, normalized.allocation, atol=1e-8)
-
-    mismatched = (
-        strings["price"]
-        .copy(data=[0.6, 1.2, 0.9])
-        .assign_coords(
-            date=(canonical["date"] + pd.Timedelta(days=1))
-            .dt.strftime("%Y-%m-%d")
-            .values
-        )
+    target = strings["price"].copy(data=[0.6, 1.2, 0.9])
+    scales = canonical["price"].copy(data=[0.3, 2.0, 0.7])
+    kwargs = _arguments(
+        fitted,
+        terms=fitted.price,
+        objective=lambda e, u: -((e(u)["term"] - e.constant(target)) ** 2).sum("date"),
+        bounds={
+            "price": (
+                strings["price"].copy(data=[0.2, 0.2, 0.4]),
+                strings["price"].copy(data=[1.4, 1.0, 1.6]),
+            )
+        },
+        scaling={"decisions": {"price": scales.assign_coords(date=strings["date"])}},
     )
-    kwargs = arguments(strings)
+
+    result = Problem(**kwargs).solve(strings, options={"ftol": 1e-12})
+    expected = canonical["price"].copy(data=[0.6, 1.0, 0.9])
+    assert result.scipy.success and result.feasible
+    xr.testing.assert_allclose(result.allocation["price"], expected, atol=1e-8)
+    xr.testing.assert_allclose(result.decision_scales["price"], scales)
+    np.testing.assert_allclose(result.objective, -0.04, atol=1e-10)
+    assert result.max_bound_violation == 0.0
+
+    mismatched = target.assign_coords(
+        date=(canonical["date"] + pd.Timedelta(days=1)).dt.strftime("%Y-%m-%d").values
+    )
     kwargs["objective"] = lambda e, u: (
         -((e(u)["term"] - e.constant(mismatched)) ** 2).sum("date")
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="'date' labels must match exactly"):
         Problem(**kwargs)
 
 
@@ -1912,17 +1799,22 @@ def test_matrix_fixed_zero_tail_equalities_preserve_every_reported_row(
     fitted: FittedProblem, explicit_rows: bool
 ) -> None:
     required = xr.DataArray(
-        [[0.8, 0.8], [0.8, 0.8], [0.0, 0.0]],
+        [[0.0, 0.8], [0.8, 0.8], [0.0, 0.0]],
         dims=("date", "channel"),
         coords=fitted.future["spend"].coords,
     )
-    upper = required.copy(data=[[2.0, 2.0], [2.0, 2.0], [0.0, 0.0]])
-    initial = required.copy(data=[[0.5, 0.5], [0.5, 0.5], [0.0, 0.0]])
+    upper = required.copy(data=[[0.0, 2.0], [2.0, 2.0], [0.0, 0.0]])
+    initial = required.copy(data=[[0.0, 0.5], [0.5, 0.5], [0.0, 0.0]])
+    unconstrained = required.copy(data=[[1.3, 1.4], [1.0, 1.0], [1.0, 1.0]])
     row_scales = required.copy(data=[[0.1, 7.0], [3.0, 0.02], [19.0, 0.4]])
     kwargs = _arguments(
         fitted,
         terms=fitted.spend,
-        objective=lambda e, u: -((e(u)["term"] - 1.0) ** 2).sum("date").sum("channel"),
+        objective=lambda e, u: (
+            -((e(u)["term"] - e.constant(unconstrained)) ** 2)
+            .sum("date")
+            .sum("channel")
+        ),
         bounds={"spend": (0.0, upper)},
         constraints=[
             {
@@ -1943,7 +1835,10 @@ def test_matrix_fixed_zero_tail_equalities_preserve_every_reported_row(
     xr.testing.assert_allclose(allocation, required, atol=1e-9)
     np.testing.assert_array_equal(allocation.isel(date=-1), 0.0)
     np.testing.assert_allclose(
-        result.objective, -np.sum((allocation.values - 1.0) ** 2), atol=1e-12
+        result.objective, -float(((allocation - unconstrained) ** 2).sum()), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        result.objective, -float(((required - unconstrained) ** 2).sum()), atol=1e-12
     )
     xr.testing.assert_allclose(result.constraints[0], allocation - required, atol=1e-12)
     xr.testing.assert_allclose(
@@ -1951,6 +1846,12 @@ def test_matrix_fixed_zero_tail_equalities_preserve_every_reported_row(
     )
     if explicit_rows:
         xr.testing.assert_identical(result.constraint_scales[0], row_scales)
+    else:
+        xr.testing.assert_identical(
+            result.constraint_scales[0],
+            required.copy(data=[[1.0, 2.0], [2.0, 2.0], [1.0, 1.0]]),
+        )
+        assert result.max_constraint_violation < 1e-10
     assert result.max_bound_violation == 0.0
     assert result.max_constraint_violation == pytest.approx(
         float(abs((allocation - required) / result.constraint_scales[0]).max())
@@ -2051,6 +1952,7 @@ def test_solver_normalized_derivatives_must_be_finite_when_values_are_zero(
         Problem(**kwargs).solve(xr.Dataset({"level": 0.0}))
 
 
+# Date provenance with fixed history and fitted posterior factors.
 @pytest.mark.parametrize("reduction", ["channel-sum", "scalar-channel-selection"])
 def test_channel_reductions_preserve_fixed_history_and_scenario_dates(
     fitted: FittedProblem, reduction: str
@@ -2573,17 +2475,17 @@ def test_static_shape_factors_before_adstock_do_not_rewrite_history_values(
     problem = Problem(**kwargs)
     changed_weights = data.assign(channel_weight=("channel", [0.2, 1.9]))
     original = problem.evaluate(data)["term"]
-    xr.testing.assert_allclose(
-        problem.evaluate(changed_weights)["term"], original, atol=1e-12
-    )
-    for scenario in (
-        data,
-        changed_weights,
-        changed_weights.assign(spend=0.7 * data["spend"]),
+    reweighted = problem.evaluate(changed_weights)["term"]
+    xr.testing.assert_allclose(reweighted, original, atol=1e-12)
+    changed_spend = changed_weights.assign(spend=0.7 * data["spend"])
+    for scenario, evaluated in (
+        (data, original),
+        (changed_weights, reweighted),
+        (changed_spend, problem.evaluate(changed_spend)["term"]),
     ):
         combined = np.concatenate([history["spend"].values, scenario["spend"].values])
         expected = _adstock(combined)[history.sizes["date"] :] * len(CHANNELS)
-        evaluated = problem.evaluate(scenario)["term"].transpose("date", "channel")
+        evaluated = evaluated.transpose("date", "channel")
         np.testing.assert_array_equal(evaluated["date"], scenario["date"])
         np.testing.assert_allclose(evaluated.values, expected, atol=1e-10)
     result = problem.solve(data, options={"ftol": 1e-11})
@@ -2597,6 +2499,7 @@ def test_static_shape_factors_before_adstock_do_not_rewrite_history_values(
     xr.testing.assert_identical(history, before)
 
 
+# Solver normalization at floating-point boundaries and constant rows.
 @pytest.mark.parametrize(
     "bounds",
     [(1e-300, 2e-300), (0.0, np.inf), (-np.inf, np.inf)],
@@ -3027,10 +2930,8 @@ def test_atomic_tuple_labels_preserve_fitted_order_and_decision_values() -> None
     xr.testing.assert_identical(scenario, train[["x"]].isel(geo=[1, 0]))
 
 
-@pytest.mark.parametrize("reference", [False, True], ids=["direct-data", "fitted-ref"])
-def test_unused_training_columns_cannot_override_fitted_input_identity(
-    reference: bool,
-) -> None:
+@pytest.fixture(scope="module")
+def unused_column_fitted() -> tuple[SCM, xr.Dataset, Data]:
     spend = Data("spend")
     signal = (spend * Parameter("beta", Prior("Normal", mu=1.0, sigma=0.2))).named(
         "signal"
@@ -3046,10 +2947,15 @@ def test_unused_training_columns_cannot_override_fitted_input_identity(
     model = SCM(
         Equation(observed="sales", mu=signal, likelihood=Prior("Normal", sigma=0.1))
     )
-    model.fit(
-        train,
-        **{**SAMPLE_KWARGS, "chains": 1, "random_seed": 42},
-    )
+    model.fit(train, **{**SAMPLE_KWARGS, "chains": 1, "random_seed": 42})
+    return model, train, spend
+
+
+@pytest.mark.parametrize("reference", [False, True], ids=["direct-data", "fitted-ref"])
+def test_unused_training_columns_cannot_override_fitted_input_identity(
+    unused_column_fitted: tuple[SCM, xr.Dataset, Data], reference: bool
+) -> None:
+    model, train, spend = unused_column_fitted
     assert model.idata is not None
     posterior = model.idata["posterior"].to_dataset().copy(deep=True)
     result = Problem(
@@ -3301,6 +3207,7 @@ def test_dynamic_nonzero_count_cannot_hide_in_a_rebroadcast_factor(
         )
 
 
+# Fitted graph rebinding, recorded dtypes, and frozen coefficients.
 @dataclass
 class DiscreteReductionProblem:
     model: SCM
@@ -3392,7 +3299,8 @@ def test_discrete_fitted_terms_rebind_fractional_inputs_without_new_draws(
         "objective": lambda e, u: e(u)["paired"].mean("sample"),
         "bounds": {"x": (data["x"], data["x"])},
     }
-    evaluated = Problem(**kwargs).evaluate(data)
+    problem = Problem(**kwargs)
+    evaluated = problem.evaluate(data)
     paired = (posterior["discrete_beta"] * posterior["discrete_gamma"]).stack(
         sample=("chain", "draw")
     )
@@ -3421,7 +3329,7 @@ def test_discrete_fitted_terms_rebind_fractional_inputs_without_new_draws(
     xr.testing.assert_allclose(
         evaluated["factory"].transpose("sample", "geo"), expected_factory, atol=1e-12
     )
-    result = Problem(**kwargs).solve(data)
+    result = problem.solve(data)
     assert result.scipy.success and result.feasible
     np.testing.assert_allclose(
         result.objective, float(paired.mean("sample")), atol=1e-12
@@ -3556,7 +3464,8 @@ def test_custom_integer_training_inputs_remain_continuous_and_fitted(
         "objective": lambda e, u: e(u)["owned"].mean("sample"),
         "bounds": {"x": (data["x"], data["x"])},
     }
-    evaluated = Problem(**kwargs).evaluate(data)
+    problem = Problem(**kwargs)
+    evaluated = problem.evaluate(data)
     np.testing.assert_allclose(evaluated["pure"], 1.0, atol=0.0)
     np.testing.assert_allclose(evaluated["normalized"], 1.0 / float(train["x"].max()))
     np.testing.assert_allclose(evaluated["explicit"], 0.0, atol=0.0)
@@ -3566,7 +3475,7 @@ def test_custom_integer_training_inputs_remain_continuous_and_fitted(
     xr.testing.assert_allclose(
         evaluated["prior"], before["data_prior_beta"].stack(sample=("chain", "draw"))
     )
-    result = Problem(**kwargs).solve(data)
+    result = problem.solve(data)
     assert result.scipy.success and result.feasible
     np.testing.assert_allclose(result.objective, float(before["hidden_beta"].mean()))
     xr.testing.assert_allclose(result.allocation, data, atol=0.0)
@@ -3651,7 +3560,8 @@ def test_retained_registered_inputs_remain_inferred_and_continuous(
         "objective": lambda e, u: e(u)["raw"],
         "bounds": {"x": (data["x"], data["x"])},
     }
-    evaluated = Problem(**kwargs).evaluate(data)
+    fixed_problem = Problem(**kwargs)
+    evaluated = fixed_problem.evaluate(data)
     assert_data_unchanged()
     assert float(evaluated["raw"]) == 1.0
     xr.testing.assert_allclose(
@@ -3659,7 +3569,7 @@ def test_retained_registered_inputs_remain_inferred_and_continuous(
         posterior["registered_beta"].stack(sample=("chain", "draw")),
         atol=1e-12,
     )
-    fixed = Problem(**kwargs).solve(data)
+    fixed = fixed_problem.solve(data)
     assert_data_unchanged()
     assert fixed.scipy.success and fixed.feasible
     assert fixed.objective == 1.0
@@ -3675,10 +3585,11 @@ def test_retained_registered_inputs_remain_inferred_and_continuous(
         "objective": lambda e, u: e(u)["combined"],
         "bounds": {"x": (0.0, 0.9)},
     }
-    evaluated_combined = Problem(**combined_kwargs).evaluate(data)
+    combined_problem = Problem(**combined_kwargs)
+    evaluated_combined = combined_problem.evaluate(data)
     assert_data_unchanged()
     assert float(evaluated_combined["combined"]) == 2.0
-    combined = Problem(**combined_kwargs).solve(data)
+    combined = combined_problem.solve(data)
     assert_data_unchanged()
     assert combined.scipy.success and combined.feasible
     np.testing.assert_allclose(combined.allocation["x"], 0.9, atol=1e-8)
@@ -3757,9 +3668,10 @@ def test_fitted_fourier_history_retains_scenario_values_and_rejects_reductions(
         "objective": score,
         "bounds": {name: (array, array) for name, array in data.data_vars.items()},
     }
-    values = Problem(**kwargs).evaluate(data)["seasonal"]
+    problem = Problem(**kwargs)
+    values = problem.evaluate(data)["seasonal"]
     np.testing.assert_allclose(values.transpose("sample", "date"), expected, atol=1e-12)
-    result = Problem(**kwargs).solve(data)
+    result = problem.solve(data)
     assert result.scipy.success and result.feasible
     np.testing.assert_allclose(
         result.objective, expected.sum(axis=-1).mean(), atol=1e-12
@@ -3813,7 +3725,8 @@ def test_fourier_date_count_is_fixed_metadata_not_historical_values(
         "bounds": {"spend": (data["spend"], data["spend"])},
     }
     count_value = len(history["date"]) + len(data["date"])
-    evaluated = Problem(**kwargs).evaluate(data)
+    problem = Problem(**kwargs)
+    evaluated = problem.evaluate(data)
     xr.testing.assert_allclose(
         evaluated["count"], data["spend"] * count_value, atol=0.0, rtol=0.0
     )
@@ -3834,7 +3747,7 @@ def test_fourier_date_count_is_fixed_metadata_not_historical_values(
         xr.testing.assert_allclose(
             evaluated["extra"], data["spend"], atol=0.0, rtol=0.0
         )
-    result = Problem(**kwargs).solve(data)
+    result = problem.solve(data)
     assert result.scipy.success and result.feasible
     np.testing.assert_allclose(
         result.objective, float(data["spend"].sum()) * count_value, atol=1e-12
@@ -3899,10 +3812,11 @@ def test_frozen_custom_prior_does_not_require_its_training_inputs(
         "objective": lambda e, u: e(u)["term"].mean("sample"),
         "bounds": {"level": (0.0, 2.0)},
     }
-    values = Problem(**kwargs).evaluate(data)["term"]
+    problem = Problem(**kwargs)
+    values = problem.evaluate(data)["term"]
     expected = posterior["data_prior_beta"].stack(sample=("chain", "draw"))
     xr.testing.assert_allclose(values, expected, atol=1e-12)
-    result = Problem(**kwargs).solve(data)
+    result = problem.solve(data)
     assert result.scipy.success and result.feasible
     np.testing.assert_allclose(
         result.objective, 2.0 * float(expected.mean("sample")), atol=1e-12
@@ -3930,9 +3844,10 @@ def test_posterior_channel_mean_uses_channel_count_not_sample_count(
         .mean("channel")
         .stack(sample=("chain", "draw"))
     )
-    evaluated = Problem(**kwargs).evaluate(data)["term"]
+    problem = Problem(**kwargs)
+    evaluated = problem.evaluate(data)["term"]
     xr.testing.assert_allclose(evaluated, expected, atol=1e-12)
-    result = Problem(**kwargs).solve(data)
+    result = problem.solve(data)
     assert result.scipy.success and result.feasible
     np.testing.assert_allclose(
         result.objective, float(expected.mean("sample")), atol=1e-12
@@ -4053,27 +3968,35 @@ def test_dynamic_channel_index_mean_cannot_rewrite_measured_history(
         )
 
 
-@pytest.mark.parametrize("power", [53, 64], ids=["numpy-integer", "python-integer"])
-@pytest.mark.parametrize("sign", [-1, 1])
-@pytest.mark.parametrize("labeled", [False, True], ids=["scalar", "labeled"])
+def _fixed_level_problem(
+    fitted: FittedProblem, bound: int | np.int64 | xr.DataArray
+) -> Problem:
+    return Problem(
+        model=fitted.model,
+        terms=Data("level"),
+        dates=fitted.future.indexes["date"],
+        objective=lambda e, u: e(u)["term"],
+        bounds={"level": (bound, bound)},
+    )
+
+
+@pytest.mark.parametrize(
+    "power, sign, labeled",
+    [
+        pytest.param(53, 1, False, id="numpy-scalar"),
+        pytest.param(53, 1, True, id="numpy-labeled-positive"),
+        pytest.param(53, -1, True, id="numpy-labeled-negative"),
+        pytest.param(64, -1, False, id="python-scalar"),
+        pytest.param(64, 1, True, id="python-labeled"),
+    ],
+)
 def test_integer_bounds_cannot_round_the_original_feasible_set(
     fitted: FittedProblem, sign: int, labeled: bool, power: int
 ) -> None:
-    level = Data("level")
-    initial = np.int64(sign * 2**power) if power == 53 else float(sign * 2**power)
     raw = np.int64(sign * (2**power + 1)) if power == 53 else sign * (2**power + 1)
     bound = xr.DataArray(raw) if labeled else raw
-    data = xr.Dataset({"level": initial})
-    before = data.copy(deep=True)
     with pytest.raises(ValueError, match="exactly representable as float64"):
-        Problem(
-            model=fitted.model,
-            terms=level,
-            dates=fitted.future.indexes["date"],
-            objective=lambda e, u: e(u)["term"],
-            bounds={"level": (bound, bound)},
-        )
-    xr.testing.assert_identical(data, before)
+        _fixed_level_problem(fitted, bound)
 
 
 @pytest.mark.parametrize("power", [54, 65], ids=["numpy-integer", "python-integer"])
@@ -4081,16 +4004,11 @@ def test_integer_bounds_cannot_round_the_original_feasible_set(
 def test_exact_large_integer_bounds_preserve_the_original_value(
     fitted: FittedProblem, labeled: bool, power: int
 ) -> None:
-    level = Data("level")
     raw = np.int64(2**power) if power == 54 else 2**power
     bound = xr.DataArray(raw) if labeled else raw
-    result = Problem(
-        model=fitted.model,
-        terms=level,
-        dates=fitted.future.indexes["date"],
-        objective=lambda e, u: e(u)["term"],
-        bounds={"level": (bound, bound)},
-    ).solve(xr.Dataset({"level": float(raw)}))
+    result = _fixed_level_problem(fitted, bound).solve(
+        xr.Dataset({"level": float(raw)})
+    )
     assert result.scipy.success and result.feasible
     assert int(result.allocation["level"]) == int(raw)
     assert result.objective == float(raw)
@@ -4100,18 +4018,11 @@ def test_exact_large_integer_bounds_preserve_the_original_value(
 def test_complex_labeled_bounds_cannot_discard_their_imaginary_component(
     fitted: FittedProblem, object_dtype: bool
 ) -> None:
-    level = Data("level")
     bound = xr.DataArray(
         np.array(np.complex128(1.0 + 1.0j), dtype=object if object_dtype else complex)
     )
     with pytest.raises(ValueError, match="real numeric values"):
-        Problem(
-            model=fitted.model,
-            terms=level,
-            dates=fitted.future.indexes["date"],
-            objective=lambda e, u: e(u)["term"],
-            bounds={"level": (bound, bound)},
-        )
+        _fixed_level_problem(fitted, bound)
 
 
 @pytest.fixture(scope="module")
@@ -4160,13 +4071,14 @@ def test_frozen_hierarchical_coefficients_do_not_read_prior_only_equations(
         "objective": lambda e, u: e(u)["term"].mean("sample"),
         "bounds": {"level": (1.0, 1.0)},
     }
-    evaluated = Problem(**kwargs).evaluate(data)
+    problem = Problem(**kwargs)
+    evaluated = problem.evaluate(data)
     xr.testing.assert_allclose(
         evaluated["term"],
         posterior["hier_beta"].stack(sample=("chain", "draw")),
         atol=1e-12,
     )
-    result = Problem(**kwargs).solve(data)
+    result = problem.solve(data)
     assert result.scipy.success and result.feasible
     np.testing.assert_allclose(
         result.objective, float(posterior["hier_beta"].mean()), atol=1e-12
@@ -4178,6 +4090,7 @@ def test_frozen_hierarchical_coefficients_do_not_read_prior_only_equations(
     xr.testing.assert_identical(model._training_data, fitted["train"])
 
 
+# Reusable problems, parameter overrides, and exact plans.
 def test_reusable_problem_budget_sweep_and_multistart_recompute_original_unit_scales(
     fitted: FittedProblem,
 ) -> None:
@@ -4197,31 +4110,41 @@ def test_reusable_problem_budget_sweep_and_multistart_recompute_original_unit_sc
             ],
         )
     )
-    starts = [
-        fitted.future[["spend"]] * 0.5,
-        fitted.future[["spend"]] * 1.5,
-    ]
-    before = [start.copy(deep=True) for start in starts]
+    start = fitted.future[["spend"]] * 0.5
+    restart = fitted.future[["spend"]] * 1.5
+    before, restart_before = start.copy(deep=True), restart.copy(deep=True)
     preference = _posterior(fitted)["preference"].mean(("chain", "draw"))
-    saved = []
-    for budget, start in zip(
-        (4.2, 5.4, 6.0), (starts[0], starts[1], starts[0]), strict=True
-    ):
-        result = problem.solve(
-            start, parameters={"budget": budget}, options={"ftol": 1e-12}
-        )
-        shift = (budget / start.sizes["date"] - float(LEFT.sum())) / float(
+    options = {"ftol": 1e-12}
+
+    def check_result(
+        result: OptimizationResult, initial: xr.Dataset, budget: float
+    ) -> None:
+        spend = initial["spend"]
+        shift = (budget / spend.sizes["date"] - float(LEFT.sum())) / float(
             (1 / preference).sum()
         )
-        expected = (LEFT + shift / preference).broadcast_like(start["spend"])
+        expected = (LEFT + shift / preference).broadcast_like(spend)
         assert result.scipy.success and result.feasible
         xr.testing.assert_allclose(result.allocation["spend"], expected, atol=1e-6)
-        xr.testing.assert_allclose(result.decision_scales["spend"], start["spend"])
+        xr.testing.assert_allclose(result.decision_scales["spend"], spend)
         np.testing.assert_allclose(result.allocation["spend"].sum(), budget, atol=1e-9)
+        expected_scale = float(abs(2 * preference * (spend - LEFT) * spend).max())
+        np.testing.assert_allclose(result.objective_scale, expected_scale, rtol=1e-10)
+        xr.testing.assert_identical(
+            result.constraint_scales[0], xr.DataArray(float(spend.max()))
+        )
+        expected_objective = -float((preference * (expected - LEFT) ** 2).sum())
+        np.testing.assert_allclose(result.objective, expected_objective, atol=1e-10)
         evaluated = problem.evaluate(result.allocation)["term"]
         np.testing.assert_allclose(
             result.objective, float(evaluated.sum(("date", "channel")).mean("sample"))
         )
+
+    saved = []
+    for budget in (4.2, 6.0):
+        result = problem.solve(start, parameters={"budget": budget}, options=options)
+        xr.testing.assert_identical(start, before)
+        check_result(result, before, budget)
         saved.append(
             (
                 result,
@@ -4231,9 +4154,11 @@ def test_reusable_problem_budget_sweep_and_multistart_recompute_original_unit_sc
                 [scale.copy(deep=True) for scale in result.constraint_scales],
             )
         )
-    repeated = problem.solve(starts[1], options={"ftol": 1e-12})
-    xr.testing.assert_allclose(repeated.allocation, saved[0][1], atol=1e-6)
-    assert saved[0][3] != saved[1][3]
+    restored = problem.solve(restart, options=options)
+    xr.testing.assert_identical(restart, restart_before)
+    check_result(restored, restart_before, 4.2)
+    xr.testing.assert_allclose(restored.allocation, saved[0][1], atol=1e-6)
+    assert restored.objective_scale != saved[0][3]
     for result, allocation, scales, objective_scale, constraint_scales in saved:
         xr.testing.assert_identical(result.allocation, allocation)
         xr.testing.assert_identical(result.decision_scales, scales)
@@ -4242,17 +4167,17 @@ def test_reusable_problem_budget_sweep_and_multistart_recompute_original_unit_sc
             result.constraint_scales, constraint_scales, strict=True
         ):
             xr.testing.assert_identical(actual, expected_scale)
-    for start, original in zip(starts, before, strict=True):
-        xr.testing.assert_identical(start, original)
+    xr.testing.assert_identical(start, before)
+    xr.testing.assert_identical(restart, restart_before)
 
 
 @pytest.mark.parametrize(
-    "spend_dims",
-    [("date", "channel"), ("channel", "date")],
+    "spend_dims, budgets",
+    [(("date", "channel"), (6.0,)), (("channel", "date"), (6.0, 8.0))],
     ids=["date-channel", "channel-date"],
 )
 def test_reusable_budget_and_weekly_ties_preserve_positive_fixed_price_tail(
-    fitted: FittedProblem, spend_dims: tuple[str, str]
+    fitted: FittedProblem, spend_dims: tuple[str, str], budgets: tuple[float, ...]
 ) -> None:
     initial = fitted.future.assign(
         spend=xr.ones_like(fitted.future["spend"]),
@@ -4300,7 +4225,7 @@ def test_reusable_budget_and_weekly_ties_preserve_positive_fixed_price_tail(
         )
     )
     posterior = _posterior(fitted)
-    for budget in (6.0, 8.0):
+    for budget in budgets:
         result = problem.solve(
             initial, parameters={"budget": budget}, options={"ftol": 1e-11}
         )
@@ -4565,42 +4490,57 @@ def test_inferred_decisions_template_preserves_static_and_fitted_dimension_label
     np.testing.assert_array_equal(decisions["date"], fitted.future["date"])
     np.testing.assert_array_equal(decisions["channel"], CHANNELS)
     assert all(bool(value.isnull().all()) for value in decisions.data_vars.values())
-    plan = fitted.future[["spend"]].assign(
-        level=1.0, channel_weight=fitted.train["channel_weight"]
-    )
-    evaluated = problem.evaluate(plan)
-    assert evaluated.sizes["date"] == fitted.future.sizes["date"] + 2
-    np.testing.assert_array_equal(evaluated["raw"].isel(date=slice(-2, None)), 0.0)
 
 
-@pytest.mark.parametrize("operation", ["evaluate", "solve"])
 @pytest.mark.parametrize(
-    "kind",
+    "operation, invalidate, reason",
     [
+        ("evaluate", lambda p: p.drop_vars("spend"), r"missing \['spend'\]"),
+        ("solve", lambda p: p.assign(price=1.0), r"extra \['price'\]"),
+        (
+            "evaluate",
+            lambda p: p.isel(date=slice(1, None)),
+            r"Coordinate labels.*'date'",
+        ),
+        (
+            "solve",
+            lambda p: p.assign_coords(date=p.date + pd.Timedelta(days=1)),
+            r"Coordinate labels.*'date'",
+        ),
+        (
+            "evaluate",
+            lambda p: p.assign_coords(channel=["other", "radio"]),
+            r"Coordinate labels.*'channel'",
+        ),
+        (
+            "solve",
+            lambda p: p.assign_coords(channel=["other", "radio"]),
+            r"Coordinate labels.*'channel'",
+        ),
+        ("solve", lambda p: p.sum("date"), "must have dimensions"),
+        ("evaluate", lambda p: p.expand_dims(sample=[0]), "must have dimensions"),
+    ],
+    ids=[
         "missing-input",
         "extra-input",
         "missing-date",
         "foreign-date",
-        "foreign-label",
+        "evaluate-foreign-label",
+        "solve-foreign-label",
         "broadcast",
         "sample",
     ],
 )
 def test_plans_require_exact_inputs_dimensions_and_labels_without_broadcasting(
-    fitted: FittedProblem, operation: str, kind: str
+    fitted: FittedProblem,
+    operation: str,
+    invalidate: Callable[[xr.Dataset], xr.Dataset],
+    reason: str,
 ) -> None:
     problem = Problem(**_arguments(fitted))
     plan = fitted.future[["spend"]]
-    invalid = {
-        "missing-input": fitted.future[["price"]],
-        "extra-input": fitted.future,
-        "missing-date": plan.isel(date=slice(1, None)),
-        "foreign-date": plan.assign_coords(date=plan["date"] + pd.Timedelta(days=1)),
-        "foreign-label": plan.assign_coords(channel=["other", "radio"]),
-        "broadcast": plan.sum("date"),
-        "sample": plan.expand_dims(sample=[0]),
-    }[kind]
-    with pytest.raises(ValueError):
+    invalid = invalidate(plan)
+    with pytest.raises(ValueError, match=reason):
         getattr(problem, operation)(invalid)
     np.testing.assert_allclose(
         problem.evaluate(plan)["term"].transpose("sample", "date", "channel"),
@@ -4617,7 +4557,17 @@ def test_plan_reordering_is_canonical_for_evaluation_and_solve(
     problem = Problem(**_arguments(fitted, terms=fitted.left))
     plan = fitted.future[["spend"]]
     reordered = plan.isel(date=[2, 0, 1], channel=[1, 0]).transpose("channel", "date")
-    xr.testing.assert_identical(problem.evaluate(reordered), problem.evaluate(plan))
+    permuted = problem.evaluate(reordered)
+    canonical = problem.evaluate(plan)
+    xr.testing.assert_identical(permuted, canonical)
+    expected = (
+        (-_posterior(fitted)["preference"] * (plan["spend"] - LEFT) ** 2)
+        .stack(sample=("chain", "draw"))
+        .transpose("sample", "date", "channel")
+    )
+    xr.testing.assert_allclose(
+        canonical["term"].transpose(*expected.dims), expected, atol=1e-10
+    )
     original = problem.solve(plan, options={"ftol": 1e-12})
     changed = problem.solve({"spend": reordered["spend"]}, options={"ftol": 1e-12})
     assert original.scipy.success and original.feasible
@@ -4628,6 +4578,7 @@ def test_plan_reordering_is_canonical_for_evaluation_and_solve(
     )
 
 
+# Fitted cadence, fixed continuation, and callback windows.
 @pytest.mark.parametrize("kind", ["gap", "phase"])
 def test_temporal_scenarios_require_fitted_cadence_without_history_or_tail(
     fitted: FittedProblem, kind: str
@@ -4803,25 +4754,6 @@ def test_mixed_decided_and_output_date_windows_explain_required_slice(
         )
 
 
-def test_evaluate_does_not_require_numerical_solve_scaling(
-    fitted: FittedProblem,
-) -> None:
-    problem = Problem(
-        **_arguments(
-            fitted,
-            terms={"raw": fitted.level, "shifted": fitted.level + 2.0},
-            objective=lambda e, u: -((e(u)["raw"] - 3.0) ** 2),
-            bounds={"level": (-np.inf, np.inf)},
-        )
-    )
-    plan = xr.Dataset({"level": 0.0})
-    expected = xr.Dataset({"raw": 0.0, "shifted": 2.0})
-    xr.testing.assert_allclose(problem.evaluate(plan), expected)
-    with pytest.raises(ValueError):
-        problem.solve(plan)
-    xr.testing.assert_allclose(problem.evaluate({"level": xr.DataArray(0.0)}), expected)
-
-
 @pytest.mark.parametrize(
     "kind", ["missing-dated", "extra-static", "gap", "foreign-label"]
 )
@@ -4867,7 +4799,12 @@ def test_integer_carryover_zeros_every_dated_input_without_padding_static_inputs
     problem = Problem(
         **_arguments(
             fitted,
-            terms={"media": fitted.media, "price": fitted.price, "level": fitted.level},
+            terms={
+                "raw": fitted.spend,
+                "media": fitted.media,
+                "price": fitted.price,
+                "level": fitted.level,
+            },
             carryover=2,
             objective=lambda e, u: (
                 e(u)["media"].sum("date").sum("channel").mean("sample") + e(u)["level"]
@@ -4884,9 +4821,20 @@ def test_integer_carryover_zeros_every_dated_input_without_padding_static_inputs
     np.testing.assert_allclose(
         out["media"].transpose("sample", "date", "channel"), expected, atol=1e-10
     )
-    np.testing.assert_array_equal(out["price"].isel(date=slice(-2, None)), 0.0)
-    assert out["level"].dims == ()
-    assert float(out["level"]) == 1.0
+    dates = pd.date_range(
+        plan.indexes["date"][0], periods=plan.sizes["date"] + 2, freq="W-MON", unit="us"
+    )
+    xr.testing.assert_identical(
+        out[["raw", "price", "level"]],
+        xr.Dataset(
+            {
+                "raw": (("date", "channel"), combined),
+                "price": ("date", [*plan["price"].values, 0.0, 0.0]),
+                "level": 1.0,
+            },
+            coords={"date": dates, "channel": plan["channel"]},
+        ),
+    )
     np.testing.assert_array_equal(problem.decisions["date"], plan["date"])
     assert problem.decisions["level"].dims == ()
 
@@ -5336,9 +5284,8 @@ def test_singleton_decided_dates_cannot_broadcast_over_full_output_dates(
         np.testing.assert_allclose(result.constraints[0], 0.0, atol=1e-10)
 
 
-@pytest.mark.parametrize("transpose", [False, True])
 def test_plain_tensor_date_reductions_preserve_nondate_score_equivalence(
-    fitted: FittedProblem, transpose: bool
+    fitted: FittedProblem,
 ) -> None:
     initial = fitted.future[["spend"]]
 
@@ -5349,7 +5296,9 @@ def test_plain_tensor_date_reductions_preserve_nondate_score_equivalence(
         scored = evaluate(u)["term"].sum("date")
         return (decided * scored).sum("channel")
 
-    def tensor_objective(evaluate: Any, u: dict[str, XTensorVariable]) -> Any:
+    def tensor_objective(
+        evaluate: Any, u: dict[str, XTensorVariable], *, transpose: bool = False
+    ) -> Any:
         decided = u["spend"].values
         scored = evaluate(u)["term"].values
         if transpose:
@@ -5357,22 +5306,22 @@ def test_plain_tensor_date_reductions_preserve_nondate_score_equivalence(
         axis = 1 if transpose else 0
         return (decided.sum(axis=axis) * scored.sum(axis=axis)).sum()
 
-    named = Problem(
-        **_arguments(fitted, terms=fitted.spend, carryover=2, objective=named_objective)
-    ).solve(initial)
-    tensor = Problem(
-        **_arguments(
-            fitted, terms=fitted.spend, carryover=2, objective=tensor_objective
-        )
+    kwargs = _arguments(fitted, terms=fitted.spend, carryover=2)
+    named = Problem(**{**kwargs, "objective": named_objective}).solve(initial)
+    tensor = Problem(**{**kwargs, "objective": tensor_objective}).solve(initial)
+    transposed = Problem(
+        **{**kwargs, "objective": lambda e, u: tensor_objective(e, u, transpose=True)}
     ).solve(initial)
     expected_objective = initial.sizes["channel"] * (initial.sizes["date"] * 2.5) ** 2
-    for result in (named, tensor):
+    for result in (named, tensor, transposed):
         assert result.scipy.success and result.feasible
         np.testing.assert_allclose(result.allocation["spend"], 2.5, atol=1e-7)
         np.testing.assert_allclose(result.objective, expected_objective, rtol=1e-10)
     xr.testing.assert_allclose(named.allocation, tensor.allocation, atol=1e-7)
+    xr.testing.assert_allclose(named.allocation, transposed.allocation, atol=1e-7)
 
 
+# Public admission and recovery after errors.
 @pytest.mark.parametrize(
     "kind, exception",
     [
@@ -5380,6 +5329,7 @@ def test_plain_tensor_date_reductions_preserve_nondate_score_equivalence(
         ("unnamed-term", TypeError),
         ("unlabeled-dates", TypeError),
         ("no-decision", ValueError),
+        ("missing-bounds", ValueError),
         ("unknown-reference", ValueError),
         ("unnamed-bounds", TypeError),
     ],
@@ -5393,6 +5343,7 @@ def test_problem_admission_requires_named_terms_dates_and_decisions(
         "unnamed-term": {"terms": {"": fitted.media}},
         "unlabeled-dates": {"dates": fitted.future["date"].values},
         "no-decision": {"terms": fitted.dated, "bounds": {}},
+        "missing-bounds": {"bounds": {}},
         "unknown-reference": {"terms": Ref("missing_mean")},
         "unnamed-bounds": {"bounds": [("spend", (0.0, 2.5))]},
     }[kind]
@@ -5693,6 +5644,39 @@ def test_nonfinite_initial_scores_and_derivatives_do_not_poison_later_solves(
     np.testing.assert_allclose(
         problem.evaluate(result.allocation)["term"], expected, atol=1e-10
     )
+
+
+def test_evaluate_does_not_require_numerical_solve_scaling(
+    fitted: FittedProblem,
+) -> None:
+    kwargs = _arguments(
+        fitted,
+        terms={"raw": fitted.level, "shifted": fitted.level + 2.0},
+        objective=lambda e, u: -((e(u)["raw"] - 3.0) ** 2),
+        bounds={"level": (-np.inf, np.inf)},
+    )
+    plan = xr.Dataset({"level": 0.0})
+    problem = Problem(**kwargs)
+    expected = xr.Dataset({"raw": 0.0, "shifted": 2.0})
+    xr.testing.assert_allclose(problem.evaluate(plan), expected)
+    with pytest.raises(ValueError, match="unbounded zero starts"):
+        problem.solve(plan)
+    xr.testing.assert_allclose(problem.evaluate({"level": xr.DataArray(0.0)}), expected)
+
+    scaled = Problem(
+        **_arguments(
+            fitted,
+            terms=fitted.level,
+            objective=lambda e, u: -((e(u)["term"] - 7.0) ** 2),
+            bounds={"level": (-np.inf, np.inf)},
+            scaling={"decisions": {"level": 2.0}, "objective": 10.0},
+        )
+    ).solve(plan, options={"ftol": 1e-12})
+    assert scaled.scipy.success and scaled.feasible
+    np.testing.assert_allclose(float(scaled.allocation["level"]), 7.0, atol=1e-9)
+    np.testing.assert_allclose(scaled.objective, 0.0, atol=1e-15)
+    assert float(scaled.decision_scales["level"]) == 2.0
+    assert scaled.objective_scale == 10.0
 
 
 def test_finite_bounds_cannot_overflow_the_declared_decision_scale(

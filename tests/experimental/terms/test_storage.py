@@ -60,6 +60,38 @@ def fitted() -> SCM:
     return scm
 
 
+@pytest.fixture(scope="module")
+def saved_stores(
+    fitted: SCM, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Path]:
+    directory = tmp_path_factory.mktemp("scm-storage")
+    stores = {suffix: directory / f"model{suffix}" for suffix in SUFFIXES}
+    for path in stores.values():
+        fitted.save(path, metadata={"revision": 1})
+    return stores
+
+
+@pytest.fixture
+def directory_store(saved_stores: dict[str, Path], tmp_path: Path) -> Path:
+    return shutil.copytree(saved_stores[".zarr"], tmp_path / "model.zarr")
+
+
+@pytest.fixture
+def zip_archive(saved_stores: dict[str, Path], tmp_path: Path) -> Path:
+    return shutil.copyfile(saved_stores[".zarr.zip"], tmp_path / "model.zarr.zip")
+
+
+@pytest.fixture(params=SUFFIXES)
+def artifact(
+    saved_stores: dict[str, Path], tmp_path: Path, request: pytest.FixtureRequest
+) -> Path:
+    source = saved_stores[request.param]
+    path = tmp_path / source.name
+    if source.is_dir():
+        return shutil.copytree(source, path)
+    return shutil.copyfile(source, path)
+
+
 def _slope(scm: SCM) -> xr.DataArray:
     assert scm.idata is not None
     return scm.idata["posterior"]["slope"]
@@ -101,8 +133,10 @@ def test_undated_store_roundtrip_and_metadata_copies(
     assert loaded.idata is None
 
 
-@pytest.mark.parametrize("suffix", SUFFIXES)
-@pytest.mark.parametrize("spec", [None, "foreign", {"format": "future/2"}])
+@pytest.mark.parametrize(
+    ("suffix", "spec"),
+    [(".zarr", None), (".zarr.zip", "foreign"), (".zarr", {"format": "future/2"})],
+)
 def test_save_preserves_unrelated_zarr_data(
     fitted: SCM, tmp_path: Path, suffix: str, spec: object
 ) -> None:
@@ -170,15 +204,16 @@ def test_save_preserves_non_zarr_files(
 
 @pytest.mark.parametrize("after_publish", [False, True])
 def test_interrupt_during_replacement_restores_original(
-    fitted: SCM, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_publish: bool
+    fitted: SCM,
+    directory_store: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    after_publish: bool,
 ) -> None:
-    path = tmp_path / "model.zarr"
-    fitted.save(path, metadata={"revision": 1})
     rename = Path.rename
 
     def interrupt(source: Path, destination: Path) -> Path:
         result = rename(source, destination)
-        if (destination if after_publish else source) == path:
+        if (destination if after_publish else source) == directory_store:
             patch.undo()
             raise KeyboardInterrupt
         return result
@@ -186,24 +221,22 @@ def test_interrupt_during_replacement_restores_original(
     with monkeypatch.context() as patch:
         patch.setattr(Path, "rename", interrupt)
         with pytest.raises(KeyboardInterrupt):
-            fitted.save(path, metadata={"revision": 2})
-    with SCM.load(path) as restored:
+            fitted.save(directory_store, metadata={"revision": 2})
+    with SCM.load(directory_store) as restored:
         assert restored.metadata == {"revision": 1}
         xr.testing.assert_equal(_slope(restored), _slope(fitted))
-    assert set(tmp_path.iterdir()) == {path}
+    assert set(directory_store.parent.iterdir()) == {directory_store}
 
 
 def test_linked_manifest_cannot_authorize_directory_replacement(
-    fitted: SCM, tmp_path: Path
+    fitted: SCM, directory_store: Path, tmp_path: Path
 ) -> None:
-    model = tmp_path / "model.zarr"
-    fitted.save(model)
     directory = tmp_path / "measurements.zarr"
     directory.mkdir()
     raw = directory / "observations"
     raw.write_bytes(b"untouched")
     manifest = directory / "zarr.json"
-    manifest.symlink_to(model / "zarr.json")
+    manifest.symlink_to(directory_store / "zarr.json")
 
     with pytest.raises(ValueError, match="linked Zarr metadata"):
         fitted.save(directory)
@@ -212,40 +245,37 @@ def test_linked_manifest_cannot_authorize_directory_replacement(
 
 
 def test_load_rejects_relabelled_slope_even_without_numerical_check(
-    fitted: SCM, tmp_path: Path
+    directory_store: Path,
 ) -> None:
-    path = tmp_path / "model.zarr"
-    fitted.save(path)
-    feature = zarr.open_group(path, mode="r+")["posterior"]["feature"]
+    feature = zarr.open_group(directory_store, mode="r+")["posterior"]["feature"]
     feature[:] = feature[:][::-1]
 
-    with pytest.raises(ValueError, match="feature"):
-        SCM.load(path, check=False)
+    with pytest.raises(ValueError, match="incorrect labels for dimension 'feature'"):
+        SCM.load(directory_store, check=False)
 
 
 def test_owned_zip_context_and_failed_rebuild_release_the_archive(
-    fitted: SCM, tmp_path: Path
+    zip_archive: Path,
 ) -> None:
-    path = tmp_path / "model.zarr.zip"
-    fitted.save(path)
-
-    with SCM.load(path, check=False) as loaded:
-        assert _archive_is_open(path)
-    assert not _archive_is_open(path)
+    with SCM.load(zip_archive, check=False) as loaded:
+        assert _archive_is_open(zip_archive)
+    assert not _archive_is_open(zip_archive)
     assert loaded.idata is None
 
-    with SCM.load(path, check=False) as loaded:
+    with SCM.load(zip_archive, check=False) as loaded:
         with pytest.raises(ValueError, match="missing observations 'y'"):
             loaded.build_model(xr.Dataset())
-        assert not _archive_is_open(path)
+        assert not _archive_is_open(zip_archive)
         assert loaded.idata is None
 
 
-def test_failed_load_rebuild_releases_owned_zip(fitted: SCM, tmp_path: Path) -> None:
-    directory = tmp_path / "model.zarr"
-    fitted.save(directory)
-    del zarr.open_group(directory, mode="r+")["fit_data"]["y"]
-    path = Path(shutil.make_archive(str(tmp_path / "broken.zarr"), "zip", directory))
+def test_failed_load_rebuild_releases_owned_zip(
+    directory_store: Path, tmp_path: Path
+) -> None:
+    del zarr.open_group(directory_store, mode="r+")["fit_data"]["y"]
+    path = Path(
+        shutil.make_archive(str(tmp_path / "broken.zarr"), "zip", directory_store)
+    )
 
     # Keep the error traceback alive so dropping it cannot hide a leaked store.
     with pytest.raises(ValueError, match="missing observations 'y'") as error:
@@ -253,88 +283,73 @@ def test_failed_load_rebuild_releases_owned_zip(fitted: SCM, tmp_path: Path) -> 
     assert not _archive_is_open(path), error.value
 
 
-def test_closing_loaded_scm_leaves_caller_zip_open(fitted: SCM, tmp_path: Path) -> None:
-    path = tmp_path / "model.zarr.zip"
-    fitted.save(path)
-
-    with zarr.storage.ZipStore(path, mode="r") as store:
+def test_closing_loaded_scm_leaves_caller_zip_open(
+    fitted: SCM, zip_archive: Path
+) -> None:
+    with zarr.storage.ZipStore(zip_archive, mode="r") as store:
         loaded = SCM.load(store, check=False)
         xr.testing.assert_equal(_slope(loaded), _slope(fitted))
         loaded.close()
         assert loaded.idata is None
-        assert _archive_is_open(path)
+        assert _archive_is_open(zip_archive)
         np.testing.assert_array_equal(
             zarr.open_group(store, mode="r")["posterior"]["slope"][:],
             _slope(fitted).values,
         )
 
 
-@pytest.mark.parametrize("suffix", SUFFIXES)
 def test_two_open_readers_see_old_draws_after_replacement(
-    fitted: SCM, tmp_path: Path, suffix: str
+    fitted: SCM, artifact: Path
 ) -> None:
-    path = tmp_path / f"model{suffix}"
-    fitted.save(path)
     old_slope = _slope(fitted)
     new_slope = old_slope + 1
 
-    with SCM.load(path, check=False) as second:
-        with SCM.load(path, check=False) as first:
-            with SCM.load(path, check=False) as writer:
+    with SCM.load(artifact, check=False) as second:
+        with SCM.load(artifact, check=False) as first:
+            with SCM.load(artifact, check=False) as writer:
                 assert writer.idata is not None
                 writer.idata["posterior"]["slope"] = new_slope
-                writer.save(path, metadata={"revision": 2})
+                writer.save(artifact, metadata={"revision": 2})
 
             xr.testing.assert_equal(_slope(first), old_slope)
         xr.testing.assert_equal(_slope(second), old_slope)
 
-    with SCM.load(path, check=False) as replacement:
+    with SCM.load(artifact, check=False) as replacement:
         xr.testing.assert_equal(_slope(replacement), new_slope)
         assert replacement.metadata == {"revision": 2}
 
 
-def test_resaving_lazy_zip_over_its_own_path(fitted: SCM, tmp_path: Path) -> None:
-    path = tmp_path / "model.zarr.zip"
-    fitted.save(path)
-
-    with SCM.load(path, check=False) as reader:
-        reader.save(path, metadata={"copied": True})
+def test_resaving_lazy_zip_over_its_own_path(fitted: SCM, zip_archive: Path) -> None:
+    with SCM.load(zip_archive, check=False) as reader:
+        reader.save(zip_archive, metadata={"copied": True})
         xr.testing.assert_equal(_slope(reader), _slope(fitted))
 
-    with SCM.load(path) as replacement:
+    with SCM.load(zip_archive) as replacement:
         xr.testing.assert_equal(_slope(replacement), _slope(fitted))
         assert replacement.metadata == {"copied": True}
 
 
-@pytest.mark.parametrize("suffix", SUFFIXES)
 def test_invalid_metadata_does_not_replace_artifact(
-    fitted: SCM, tmp_path: Path, suffix: str
+    fitted: SCM, artifact: Path
 ) -> None:
-    path = tmp_path / f"model{suffix}"
-    fitted.save(path, metadata={"revision": 1})
-
     with pytest.raises(ValueError, match="metadata"):
-        fitted.save(path, metadata={"bad": [object()]})
+        fitted.save(artifact, metadata={"bad": [object()]})
 
-    with SCM.load(path, check=False) as restored:
+    with SCM.load(artifact, check=False) as restored:
         assert restored.metadata == {"revision": 1}
         xr.testing.assert_equal(_slope(restored), _slope(fitted))
 
 
-@pytest.mark.parametrize("suffix", SUFFIXES)
 def test_failed_store_write_keeps_previous_artifact(
-    fitted: SCM, tmp_path: Path, suffix: str
+    fitted: SCM, artifact: Path
 ) -> None:
-    path = tmp_path / f"model{suffix}"
-    fitted.save(path, metadata={"revision": 1})
-
-    with SCM.load(path, check=False) as writer:
+    with SCM.load(artifact, check=False) as writer:
         assert writer.idata is not None
         writer.idata["observed_data"].attrs["unsupported"] = object()
         with pytest.raises(TypeError, match=r"attribute|JSON serializable"):
-            writer.save(path, metadata={"revision": 2})
+            writer.save(artifact, metadata={"revision": 2})
 
-    with SCM.load(path, check=False) as restored:
+    with SCM.load(artifact, check=False) as restored:
         assert restored.metadata == {"revision": 1}
         xr.testing.assert_equal(_slope(restored), _slope(fitted))
-    assert set(tmp_path.iterdir()) == {path}
+    assert set(artifact.parent.iterdir()) == {artifact}

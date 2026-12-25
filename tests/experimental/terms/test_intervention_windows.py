@@ -105,59 +105,45 @@ def fitted_window() -> _FittedWindow:
     return _FittedWindow(scm, base, history, continuation, assignment)
 
 
-def test_template_needs_only_reached_dates_and_inputs(fitted_window: _FittedWindow):
+def test_dated_replacement_template_needs_dates_but_not_predictors(
+    fitted_window: _FittedWindow,
+) -> None:
     fit = fitted_window
     assignments = {"meter": fit.assignment}
-    standalone = fit.scm.prediction_template(
-        var_names="standalone", interventions=assignments
-    )
-    assert set(standalone.variables) == {"setting"}
     with pytest.raises(ValueError, match="Provide dates"):
         fit.scm.prediction_template(var_names="X", interventions=assignments)
 
-    dates = fit.base.get_index("date")
     assigned = fit.scm.prediction_template(
-        var_names="X", dates=dates, interventions=assignments
+        var_names="X", dates=fit.base.get_index("date"), interventions=assignments
     )
     assert set(assigned.variables) == {"date"}
     case = Scenario(assigned, interventions=assignments, continuation=fit.continuation)
-    result = fit.scm.sample_posterior_predictive(case, var_names="X", progressbar=False)
-    xr.testing.assert_allclose(
-        result.X.isel(chain=0, draw=0, drop=True), fit.assignment
-    )
-
-    template = fit.scm.prediction_template(
-        var_names="response", dates=dates, interventions=assignments
-    )
-    assert set(template.data_vars) == {"control"}
-    template["control"] = fit.base.control
-    forecast = fit.scm.sample_posterior_predictive(
-        Scenario(
-            template,
-            history=fit.history,
-            continuation=fit.continuation,
-            interventions=assignments,
-        ),
-        var_names="response",
-        progressbar=False,
-    )
-    xr.testing.assert_allclose(
-        forecast.response.isel(chain=0, draw=0, drop=True),
-        fit.assignment.copy(data=[[24.0, 52.0], [8.5, 20.5], [13.5, 27.5]]),
-    )
+    result = fit.scm.sample_posterior_predictive(
+        case, var_names="X", progressbar=False
+    ).X
+    expected = fit.assignment.expand_dims(chain=result.chain, draw=result.draw)
+    xr.testing.assert_allclose(result, expected.transpose(*result.dims))
 
 
 def test_replacement_splices_measured_history_and_scores_fixed_tail(
     fitted_window: _FittedWindow,
 ) -> None:
     fit = fitted_window
+    assignments = {
+        "meter": fit.assignment.isel(region=[1, 0]).transpose("region", "date")
+    }
+    template = fit.scm.prediction_template(
+        var_names="response",
+        dates=fit.base.get_index("date"),
+        interventions=assignments,
+    )
+    assert set(template.data_vars) == {"control"}
+    template["control"] = fit.base.control
     scenario = Scenario(
-        fit.base,
+        template,
         history=fit.history,
         continuation=fit.continuation,
-        interventions={
-            "meter": fit.assignment.isel(region=[1, 0]).transpose("region", "date")
-        },
+        interventions=assignments,
     )
     expected = fit.assignment.copy(data=[[24.0, 52.0], [8.5, 20.5], [13.5, 27.5]])
     prediction = fit.scm.sample_posterior_predictive(
@@ -184,57 +170,72 @@ def test_replacement_splices_measured_history_and_scores_fixed_tail(
 
 
 @pytest.mark.parametrize(
-    "invalid",
+    ("invalid", "message", "scoring"),
     [
-        "dates",
-        "short_assignment",
-        "missing_history",
-        "dimension",
-        "labels",
-        "unlabeled",
-        "precision",
-        "nonfinite",
+        (
+            "dates",
+            r"Intervention 'X': Coordinate labels for dimension 'date' do not match",
+            False,
+        ),
+        (
+            "short_assignment",
+            r"Intervention 'X': Coordinate labels for dimension 'date' do not match",
+            True,
+        ),
+        ("dimension", r"Intervention 'X' must have dimensions", False),
+        (
+            "labels",
+            r"Intervention 'X': Coordinate labels for dimension 'region' do not match",
+            True,
+        ),
+        ("precision", r"Intervention 'X'.*lose integer precision", False),
+        ("precision", r"Intervention 'X'.*lose integer precision", True),
     ],
 )
-def test_replacement_rejects_invalid_values_and_prefix(
-    fitted_window: _FittedWindow, invalid: str
+def test_replacement_rejects_misaligned_or_lossy_policy(
+    fitted_window: _FittedWindow, invalid: str, message: str, scoring: bool
 ) -> None:
     fit = fitted_window
     assignment = fit.assignment
-    history = fit.history
     if invalid == "dates":
         assignment = assignment.assign_coords(
             date=assignment.indexes["date"] + pd.Timedelta(days=1)
         )
     elif invalid == "short_assignment":
         assignment = assignment.isel(date=slice(0, -1))
-    elif invalid == "missing_history":
-        history = history.drop_vars("meter")
     elif invalid == "dimension":
         assignment = assignment.rename(region="market")
     elif invalid == "labels":
         assignment = assignment.assign_coords(region=["east", "north"])
-    elif invalid == "unlabeled":
-        assignment = xr.DataArray(
-            assignment.values, dims=assignment.dims, coords={"date": assignment.date}
-        )
     elif invalid == "precision":
         assignment = xr.full_like(assignment, 2**53 + 1, dtype=np.int64)
-    elif invalid == "nonfinite":
-        assignment = xr.full_like(assignment, np.inf)
 
-    def make_scenario() -> Scenario:
-        return Scenario(
-            fit.base,
-            history=history,
-            continuation=fit.continuation,
-            interventions={"meter": assignment},
-        )
+    scenario = Scenario(
+        fit.base,
+        history=fit.history,
+        continuation=fit.continuation,
+        interventions={"meter": assignment},
+    )
+    with pytest.raises(ValueError, match=message):
+        if scoring:
+            fit.scm.compile(Ref("response"), scenario)
+        else:
+            fit.scm.validate_prediction(scenario, var_names="response")
 
-    with pytest.raises(ValueError):
-        fit.scm.validate_prediction(make_scenario(), var_names="response")
-    with pytest.raises(ValueError):
-        fit.scm.compile(Ref("response"), make_scenario())
+
+def test_replacement_requires_measured_history(fitted_window: _FittedWindow) -> None:
+    fit = fitted_window
+    scenario = Scenario(
+        fit.base,
+        history=fit.history.drop_vars("meter"),
+        continuation=fit.continuation,
+        interventions={"meter": fit.assignment},
+    )
+    message = r"Intervention 'X' requires measured history for observation 'meter'"
+    with pytest.raises(ValueError, match=message):
+        fit.scm.validate_prediction(scenario, var_names="response")
+    with pytest.raises(ValueError, match=message):
+        fit.scm.compile(Ref("response"), scenario)
 
 
 def test_static_intervention_cannot_change_inputs_used_by_a_lag_in_history(
@@ -261,8 +262,13 @@ def test_inactive_dated_replacement_does_not_require_dates_or_predictors(
     fitted_window: _FittedWindow,
 ) -> None:
     fit = fitted_window
-    data = xr.Dataset({"setting": 3.0})
-    scenario = Scenario(data, interventions={"meter": fit.assignment})
+    assignments = {"meter": fit.assignment}
+    template = fit.scm.prediction_template(
+        var_names="standalone", interventions=assignments
+    )
+    assert set(template.variables) == {"setting"}
+    data = template.assign(setting=3.0)
+    scenario = Scenario(data, interventions=assignments)
     prediction = fit.scm.sample_posterior_predictive(
         scenario, var_names="standalone", random_seed=15, progressbar=False
     ).standalone

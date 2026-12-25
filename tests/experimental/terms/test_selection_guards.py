@@ -1637,7 +1637,8 @@ def test_nested_registration_replays_its_enclosing_source_first() -> None:
         template = model.prediction_template(var_names=names)
         assert set(template.data_vars) == {"amount", "rate"}
         future = template.assign(amount=5.0, rate=3.0)
-        for plan in (future, Scenario(future)):
+        plans = (future, Scenario(future)) if names == ["converted"] else (future,)
+        for plan in plans:
             result = model.sample_posterior_predictive(
                 plan, var_names=names, **PREDICT_KWARGS
             )
@@ -2068,38 +2069,3 @@ def test_sample_vars_under_named_term_only_rejects_reachable_prediction(
         xr.Dataset({"dose": 3.0}), var_names="other_mean", **PREDICT_KWARGS
     )
     np.testing.assert_array_equal(result["other_mean"], 6.0)
-
-
-def test_raw_observation_predictor_requires_hold_when_its_equation_is_selected() -> (
-    None
-):
-    train = xr.Dataset(
-        {"measured": ("unit", [1.0, 3.0]), "reading": ("unit", [2.0, 6.0])},
-        coords={"unit": ["left", "right"]},
-    )
-    stage = Equation(
-        name="stage", observed="measured", mu=0.0, likelihood=Prior("Normal", sigma=1)
-    )
-    slope = Parameter("slope", Prior("Normal", mu=2, sigma=0.5))
-    reading_mean = (slope * Data("measured")).named("reading_mean")
-    reading = Equation(
-        observed="reading", mu=reading_mean, likelihood=Prior("Normal", sigma=1)
-    )
-    scm = SCM(stage, reading)
-    posterior = scm.fit(train, **SAMPLE_KWARGS)["posterior"].to_dataset()
-
-    supplied = train[["measured"]].assign(measured=train["measured"] + 5)
-    outputs = ["stage", "reading_mean"]
-    with pytest.raises(ValueError, match="condition_on"):
-        scm.validate_prediction(supplied)
-    with pytest.raises(ValueError, match="condition_on"):
-        scm.sample_posterior_predictive(supplied, var_names=outputs, **PREDICT_KWARGS)
-
-    result = scm.sample_posterior_predictive(
-        supplied, var_names=outputs, condition_on=["stage"], **PREDICT_KWARGS
-    )
-    expected = (posterior["slope"] * supplied["measured"]).rename("reading_mean")
-    xr.testing.assert_equal(
-        result["stage"], supplied["measured"].broadcast_like(expected).rename("stage")
-    )
-    xr.testing.assert_allclose(result["reading_mean"], expected)

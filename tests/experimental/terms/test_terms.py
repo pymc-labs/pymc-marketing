@@ -76,38 +76,35 @@ def _ordered(values: np.ndarray, source: tuple[str, ...], *dims: str) -> np.ndar
     return xr.DataArray(values, dims=source).transpose(*dims).values
 
 
-def test_adstock_then_saturation_matches_numpy_reference(ds):
-    term = (
-        Data("spend")
+def test_media_transform_order_matches_numpy(ds):
+    spend = Data("spend")
+    adstock_first = (
+        spend
         >> GeometricAdstock(l_max=3, priors={"alpha": 0.5})
         >> LogisticSaturation(priors={"lam": 2.0, "beta": 1.5})
     )
+    saturation_first = (
+        spend
+        >> LogisticSaturation(prefix="early", priors={"lam": 2.0, "beta": 1.5})
+        >> GeometricAdstock(prefix="late", l_max=3, priors={"alpha": 0.5})
+    )
     with pm.Model() as model:
-        value = BuildContext(ds).build(term)
-    expected = _logistic_saturation(_geometric_adstock(SPEND, 0.5, 3), 2.0, 1.5)
-    assert value.dims == ("date", "channel")
+        context = BuildContext(ds)
+        left = context.build(adstock_first)
+        right = context.build(saturation_first)
+    assert left.dims == right.dims == ("date", "channel")
     assert model.coords["channel"] == ("radio", "tv")
-    assert model.free_RVs == []
+    assert not model.free_RVs
+    saturated, carried = pytensor.function([], [left, right])()
     assert_allclose(
-        _ordered(value.eval(), value.dims, "date", "channel"),
-        expected,
+        saturated,
+        _logistic_saturation(_geometric_adstock(SPEND, 0.5, 3), 2.0, 1.5),
         rtol=0,
         atol=1e-12,
     )
-
-
-def test_saturation_then_adstock_applies_transforms_in_order(ds):
-    term = (
-        Data("spend")
-        >> LogisticSaturation(priors={"lam": 2.0, "beta": 1.5})
-        >> GeometricAdstock(l_max=3, priors={"alpha": 0.5})
-    )
-    with pm.Model():
-        value = BuildContext(ds).build(term)
-    expected = _geometric_adstock(_logistic_saturation(SPEND, 2.0, 1.5), 0.5, 3)
     assert_allclose(
-        _ordered(value.eval(), value.dims, "date", "channel"),
-        expected,
+        carried,
+        _geometric_adstock(_logistic_saturation(SPEND, 2.0, 1.5), 0.5, 3),
         rtol=0,
         atol=1e-12,
     )
@@ -188,11 +185,9 @@ def test_lookback_sums_adstock_stages_along_each_path():
     assert total_lookback(Data("spend") >> NoAdstock(l_max=4)) == 0
     assert total_lookback(Data("spend") >> LogisticSaturation()) == 0
 
-
-def test_noncausal_adstock_rejects_required_history():
-    term = Data("spend") >> GeometricAdstock(l_max=3, mode=ConvMode.Before)
+    noncausal = Data("spend") >> GeometricAdstock(l_max=3, mode=ConvMode.Before)
     with pytest.raises(ValueError, match="causal"):
-        term.required_history
+        noncausal.required_history
 
 
 def test_repeated_transformation_kind_needs_distinct_prefixes(ds):
@@ -280,24 +275,6 @@ def test_media_stages_require_a_transformation():
         MediaTransform(Data("spend"), object())
 
 
-def test_yearly_seasonality_matches_fourier_reference():
-    dates = pd.date_range("2025-01-06", periods=6, freq="W-MON")
-    ds = xr.Dataset(coords={"date": dates})
-    fourier = YearlyFourier(n_order=2, prior=Prior("Laplace", mu=0, b=1))
-    with pm.Model() as model:
-        value = BuildContext(ds).build(fourier)
-        evaluate = pytensor.function([model["fourier_beta"]], value)
-    assert model.named_vars_to_dims["fourier_beta"] == ("fourier",)
-    assert value.dims == ("date",)
-    beta = np.array([0.5, -1.0, 2.0, 0.25])
-    assert_allclose(
-        evaluate(beta),
-        _fourier_modes(dates, 2, 365.25) @ beta,
-        rtol=0,
-        atol=1e-10,
-    )
-
-
 def test_windowed_seasonality_matches_reference():
     dates = pd.date_range("2024-01-01", periods=70, freq="D")
     ds = xr.Dataset(coords={"date": dates})
@@ -380,18 +357,24 @@ def test_seasonality_prefixes_must_be_distinct_within_a_context():
         context.build(YearlyFourier(n_order=1))
     with pm.Model() as model:
         context = BuildContext(ds)
-        yearly = context.build(YearlyFourier(n_order=2))
+        yearly = context.build(
+            YearlyFourier(n_order=2, prior=Prior("Laplace", mu=0, b=1))
+        )
         weekly = context.build(WeeklyFourier(n_order=1, prefix="weekly"))
         evaluate = pytensor.function(
-            [model["fourier_beta"], model["weekly_beta"]], yearly + weekly
+            [model["fourier_beta"], model["weekly_beta"]], [yearly, yearly + weekly]
         )
+    assert model.named_vars_to_dims["fourier_beta"] == ("fourier",)
     assert model.named_vars_to_dims["weekly_beta"] == ("weekly",)
+    assert yearly.dims == weekly.dims == ("date",)
     yearly_beta = np.array([0.5, -1.0, 2.0, 0.25])
     weekly_beta = np.array([3.0, -2.0])
+    annual, combined = evaluate(yearly_beta, weekly_beta)
+    expected = _fourier_modes(dates, 2, 365.25) @ yearly_beta
+    assert_allclose(annual, expected, rtol=0, atol=1e-10)
     assert_allclose(
-        evaluate(yearly_beta, weekly_beta),
-        _fourier_modes(dates, 2, 365.25) @ yearly_beta
-        + _fourier_modes(dates, 1, 7.0) @ weekly_beta,
+        combined,
+        expected + _fourier_modes(dates, 1, 7.0) @ weekly_beta,
         rtol=0,
         atol=1e-10,
     )

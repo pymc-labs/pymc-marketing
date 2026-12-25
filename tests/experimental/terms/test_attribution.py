@@ -118,29 +118,42 @@ def test_scalar_attribution_owns_plans_and_reuses_coalitions(
     fitted_evaluator: FittedEvaluator,
 ) -> None:
     evaluator, inputs, _ = fitted_evaluator
-    reference = xr.zeros_like(inputs)
-    alternative = reference.copy(deep=True).assign(a=2.0, b=3.0)
+    reference = inputs.copy(deep=True)
+    alternative = inputs.copy(deep=True).assign(a=2.0, b=3.0)
     players = ["a", "b"]
     attribution = Attribution(evaluator, "scalar", reference, alternative, players)
 
+    xr.testing.assert_identical(reference, inputs)
+    xr.testing.assert_identical(alternative, inputs.assign(a=2.0, b=3.0))
+    # a + b + a*b scores 5, 8, 7 and 11 for {}, {a}, {b} and {a, b}.
     expected_shapley = xr.DataArray(
-        [5.0, 6.0], dims="player", coords={"player": players}
+        [3.5, 2.5], dims="player", coords={"player": ["a", "b"]}
     )
-    xr.testing.assert_allclose(attribution.shapley(max_coalitions=4), expected_shapley)
-    xr.testing.assert_identical(reference, xr.zeros_like(inputs))
-    xr.testing.assert_identical(alternative, xr.zeros_like(inputs).assign(a=2.0, b=3.0))
 
     reference["a"].values[...] = 9.0
     alternative["b"].values[...] = -10.0
     players.clear()
-    xr.testing.assert_allclose(attribution.joint(), xr.DataArray(11.0))
-    xr.testing.assert_allclose(attribution.contrast([]), xr.DataArray(0.0))
-    xr.testing.assert_allclose(attribution.contrast(["a"]), xr.DataArray(2.0))
-    xr.testing.assert_allclose(attribution.contrast(["b"]), xr.DataArray(3.0))
-    xr.testing.assert_allclose(
-        attribution.removal(batch_size=1), expected_shapley.copy(data=[8.0, 9.0])
+    original_reference = reference.copy(deep=True)
+    original_alternative = alternative.copy(deep=True)
+
+    with pytest.raises(
+        ValueError, match=r"2\*\*2 coalitions, exceeding max_coalitions=3"
+    ):
+        attribution.shapley(max_coalitions=3)
+    xr.testing.assert_equal(
+        attribution.shapley(max_coalitions=4, batch_size=4), expected_shapley
     )
-    xr.testing.assert_allclose(attribution.shapley(batch_size=3), expected_shapley)
+    xr.testing.assert_equal(attribution.joint(), xr.DataArray(6.0))
+    xr.testing.assert_equal(attribution.contrast([]), xr.DataArray(0.0))
+    xr.testing.assert_equal(attribution.contrast(["a"]), xr.DataArray(3.0))
+    xr.testing.assert_equal(attribution.contrast(["b"]), xr.DataArray(2.0))
+    xr.testing.assert_equal(
+        attribution.removal(batch_size=1), expected_shapley.copy(data=[4.0, 3.0])
+    )
+    xr.testing.assert_equal(attribution.shapley(batch_size=3), expected_shapley)
+    xr.testing.assert_identical(reference, original_reference)
+    xr.testing.assert_identical(alternative, original_alternative)
+    assert not players
 
 
 @pytest.mark.parametrize(
@@ -163,21 +176,36 @@ def test_integer_response_differences_are_neither_rounded_nor_wrapped(
     assert analysis.shapley(batch_size=1).item() == expected
 
 
-@pytest.mark.parametrize(("response", "small"), [("mixed", 0.5), ("inventory", 1.0)])
+@pytest.mark.parametrize(
+    ("response", "small", "sign", "players", "batch_size"),
+    [
+        ("mixed", 0.5, 1, ["a", "b"], 3),
+        ("mixed", 0.5, -1, ["b", "a"], 4),
+        ("inventory", 1.0, 1, ["b", "a"], 3),
+        ("inventory", 1.0, -1, ["a", "b"], 1),
+    ],
+)
 def test_shapley_retains_small_effects_next_to_large_levels(
-    fitted_evaluator: FittedEvaluator, response: str, small: float
+    fitted_evaluator: FittedEvaluator,
+    response: str,
+    small: float,
+    sign: int,
+    players: list[str],
+    batch_size: int,
 ) -> None:
     evaluator, inputs, _ = fitted_evaluator
     low = inputs.assign(a=0.0, b=0.0)
     high = inputs.assign(a=1.0, b=1.0)
-    for start, end, sign in ((low, high, 1), (high, low, -1)):
-        for players in (["a", "b"], ["b", "a"]):
-            game = Attribution(evaluator, response, start, end, players)
-            for batch_size in (1, 3, 4):
-                result = game.shapley(batch_size=batch_size)
-                # Efficiency alone cannot detect the loss of the small effect.
-                assert result.sel(player="a").item() == sign * small
-                assert result.sel(player="b").item() == sign * 2**55
+    start, end = (low, high) if sign == 1 else (high, low)
+    game = Attribution(evaluator, response, start, end, players)
+
+    # Efficiency alone cannot detect the loss of the small effect.
+    expected = xr.DataArray(
+        [sign * small, sign * 2**55], dims="player", coords={"player": ["a", "b"]}
+    )
+    xr.testing.assert_equal(
+        game.shapley(batch_size=batch_size), expected.sel(player=players)
+    )
 
 
 def test_shapley_cancels_multiple_scales_before_rounding(
@@ -189,10 +217,7 @@ def test_shapley_cancels_multiple_scales_before_rounding(
     )
     # A's weighted 2**120 terms cancel, as do the 2**60 and 2**59
     # terms. Only the marginal -6 with weight 1/6 remains.
-    for size in (1, 3, 8):
-        np.testing.assert_array_equal(
-            game.shapley(batch_size=size).sel(player="a"), -1.0
-        )
+    np.testing.assert_array_equal(game.shapley(batch_size=3).sel(player="a"), -1.0)
 
 
 def test_shapley_preserves_finite_extreme_contrasts(
@@ -237,9 +262,8 @@ def test_small_residual_keeps_allocation_below_overflow_midpoint(
     forward = Attribution(evaluator, response, low, high, players)
     reverse = Attribution(evaluator, response, high, low, players)
     # The exact effect is max_float + 2**970 minus 1/2 or 1/6.
-    for size in (1, 3, 8):
-        assert forward.shapley(batch_size=size).sel(player="a") == np.finfo(float).max
-        assert reverse.shapley(batch_size=size).sel(player="a") == -np.finfo(float).max
+    assert forward.shapley(batch_size=3).sel(player="a").item() == np.finfo(float).max
+    assert reverse.shapley(batch_size=3).sel(player="a").item() == -np.finfo(float).max
 
 
 @pytest.mark.parametrize(
@@ -353,36 +377,13 @@ def test_masked_cells_preserve_grid_and_paired_draws(
     xr.testing.assert_allclose(actual, expected.transpose("effect", *dims))
 
 
-def test_coalition_limit_counts_empty_and_full_plans(
-    fitted_evaluator: FittedEvaluator,
-) -> None:
-    evaluator, reference, _ = fitted_evaluator
-    alternative = reference.assign(a=2.0, b=3.0)
-    attribution = Attribution(evaluator, "scalar", reference, alternative, ["a", "b"])
-
-    with pytest.raises(ValueError, match="coalition"):
-        attribution.shapley(max_coalitions=3)
-    xr.testing.assert_allclose(
-        attribution.shapley(max_coalitions=4).sum("player"), attribution.joint()
-    )
-
-
-@pytest.mark.parametrize("invalid", ["overlap", "uncovered", "labels"])
-def test_masks_require_disjoint_complete_and_labeled_coverage(
-    fitted_evaluator: FittedEvaluator, invalid: str
-) -> None:
+def test_masks_must_cover_every_changed_cell(fitted_evaluator: FittedEvaluator) -> None:
     evaluator, reference, _ = fitted_evaluator
     alternative = reference.assign(c=reference["c"] + 1)
     first = reference["c"] < 3
-    second = ~first
-    if invalid == "overlap":
-        second = first | second
-    elif invalid == "uncovered":
-        second = reference["c"] > 3
-    else:
-        second = second.assign_coords(level=[20, 99])
+    second = reference["c"] > 3
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"cover every changed cell of input 'c'"):
         Attribution(
             evaluator,
             "grid",

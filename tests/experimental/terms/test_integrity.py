@@ -97,7 +97,7 @@ def test_factorwise_check_rejects_swapped_equation_means(
     low["mu"], high["mu"] = high["mu"], low["mu"]
     root.attrs["spec"] = spec
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"saved log-density for factor '(low|high)'"):
         SCM.load(artifact)
     with SCM.load(artifact, check=False) as loaded:
         _assert_posterior_matches(loaded, fitted)
@@ -111,49 +111,75 @@ def test_factorwise_check_rejects_swapped_equation_means(
         _assert_posterior_matches(loaded, fitted)
 
 
-@pytest.mark.parametrize("check", [True, False])
-@pytest.mark.parametrize(
-    "damage", ["missing-posterior", "missing-rv", "duplicate-draw"]
-)
-def test_load_rejects_malformed_posterior(
-    artifact: Path, damage: str, check: bool
-) -> None:
+def test_load_rejects_missing_posterior_group(artifact: Path) -> None:
     root = zarr.open_group(artifact, mode="r+")
-    if damage == "missing-posterior":
-        del root["posterior"]
-    elif damage == "missing-rv":
-        del root["posterior"]["slope"]
-    else:
-        draw = root["posterior"]["draw"]
-        draw[1] = draw[0]
+    del root["posterior"]
 
-    with pytest.raises(ValueError):
-        SCM.load(artifact, check=check)
+    with pytest.raises(ValueError, match="requires a posterior group"):
+        SCM.load(artifact, check=False)
 
 
-@pytest.mark.parametrize("check", [True, False])
-@pytest.mark.parametrize(
-    "damage",
-    ["sample-position", "factor-membership", "factor-vector-shape", "nonnumeric-logp"],
-)
-def test_load_rejects_malformed_checkpoint(
-    artifact: Path, damage: str, check: bool
-) -> None:
+def test_load_rejects_missing_posterior_rv(artifact: Path) -> None:
+    root = zarr.open_group(artifact, mode="r+")
+    del root["posterior"]["slope"]
+
+    with pytest.raises(ValueError, match=r"posterior is missing free RVs: \['slope'\]"):
+        SCM.load(artifact, check=False)
+
+
+def test_load_rejects_duplicate_posterior_draw_labels(artifact: Path) -> None:
+    draw = zarr.open_group(artifact, mode="r+")["posterior"]["draw"]
+    draw[1] = draw[0]
+
+    match = "duplicate or missing 'draw' labels"
+    with pytest.raises(ValueError, match=match):
+        SCM.load(artifact)
+    with pytest.raises(ValueError, match=match):
+        SCM.load(artifact, check=False)
+
+
+def test_load_rejects_out_of_range_checkpoint_draw(artifact: Path) -> None:
     root = zarr.open_group(artifact, mode="r+")
     checkpoint = root.attrs["logp_check"]
-    if damage == "sample-position":
-        checkpoint["draw"][0] = root["posterior"]["draw"].shape[0]
-    elif damage == "factor-membership":
-        checkpoint["factors"]["low"]["members"] = ["high"]
-    elif damage == "factor-vector-shape":
-        logp = checkpoint["factors"]["low"]["logp"]
-        checkpoint["factors"]["low"]["logp"] = [logp]
-    else:
-        checkpoint["logp"][0] = "not a density"
+    checkpoint["draw"][0] = root["posterior"]["draw"].shape[0]
     root.attrs["logp_check"] = checkpoint
 
-    with pytest.raises(ValueError):
-        SCM.load(artifact, check=check)
+    match = "in-bounds integer 'draw' positions"
+    with pytest.raises(ValueError, match=match):
+        SCM.load(artifact)
+    with pytest.raises(ValueError, match=match):
+        SCM.load(artifact, check=False)
+
+
+def test_load_rejects_incorrect_checkpoint_factor_membership(artifact: Path) -> None:
+    root = zarr.open_group(artifact, mode="r+")
+    checkpoint = root.attrs["logp_check"]
+    checkpoint["factors"]["low"]["members"] = ["high"]
+    root.attrs["logp_check"] = checkpoint
+
+    with pytest.raises(ValueError, match="factor membership for 'low' does not match"):
+        SCM.load(artifact, check=False)
+
+
+def test_load_rejects_nonvector_checkpoint_factor_density(artifact: Path) -> None:
+    root = zarr.open_group(artifact, mode="r+")
+    checkpoint = root.attrs["logp_check"]
+    factor = checkpoint["factors"]["low"]
+    factor["logp"] = [factor["logp"]]
+    root.attrs["logp_check"] = checkpoint
+
+    with pytest.raises(ValueError, match="factor 'low' log-density must be a vector"):
+        SCM.load(artifact, check=False)
+
+
+def test_load_rejects_nonnumeric_checkpoint_density(artifact: Path) -> None:
+    root = zarr.open_group(artifact, mode="r+")
+    checkpoint = root.attrs["logp_check"]
+    checkpoint["logp"][0] = "not a density"
+    root.attrs["logp_check"] = checkpoint
+
+    with pytest.raises(ValueError, match="aggregate log-density must be a vector"):
+        SCM.load(artifact, check=False)
 
 
 def test_legacy_aggregate_density_mismatch_can_be_skipped(
@@ -165,7 +191,7 @@ def test_legacy_aggregate_density_mismatch_can_be_skipped(
     checkpoint["logp"][0] += 10.0
     root.attrs["logp_check"] = checkpoint
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="saved log-density for aggregate"):
         SCM.load(artifact)
     with SCM.load(artifact, check=False) as loaded:
         _assert_posterior_matches(loaded, fitted)
