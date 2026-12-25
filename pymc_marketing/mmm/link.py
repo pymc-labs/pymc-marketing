@@ -37,6 +37,7 @@ from scipy.special import erfcx
 from scipy.stats import truncnorm
 
 from pymc_marketing.names.mmm import Dim, Var
+from pymc_marketing.special_priors import MaskedPrior
 
 if TYPE_CHECKING:
     import pymc as pm
@@ -202,6 +203,27 @@ def _response_scale_likelihoods_display() -> str:
     )
 
 
+def _unwrap_masked(likelihood: Prior | MaskedPrior) -> Prior:
+    """Return the prior inside any ``MaskedPrior`` layers of *likelihood*.
+
+    A masked likelihood observes only the active cells of its mask, but the
+    distribution it wraps still decides the scale of ``mu``, its support and
+    its mean correction, so those checks dispatch on the inner prior.
+    """
+    # MaskedPrior cannot wrap another MaskedPrior (it holds no ``deepcopy``
+    # for a nested wrap to survive), so one level is enough.
+    if isinstance(likelihood, MaskedPrior):
+        likelihood = likelihood.prior
+    return likelihood
+
+
+def _masked_values(likelihood: Prior | MaskedPrior) -> np.ndarray | None:
+    """Boolean mask values of a masked likelihood, or ``None`` if unmasked."""
+    if isinstance(likelihood, MaskedPrior):
+        return np.asarray(likelihood.mask.values, dtype=bool)
+    return None
+
+
 def _distribution_name(likelihood: Prior) -> str:
     """Return the distribution name of *likelihood*.
 
@@ -209,8 +231,10 @@ def _distribution_name(likelihood: Prior) -> str:
     instead of a name, so unwrap until a name is reached.  Objects without a
     ``distribution`` at all, such as the ``SpecialPrior`` subclasses, fall
     back to their class name, so the checks below compare a real name rather
-    than ``None``.
+    than ``None``.  A ``MaskedPrior`` reports the name of the prior it wraps:
+    masking changes which cells are observed, not the distribution.
     """
+    likelihood = _unwrap_masked(likelihood)
     dist = getattr(likelihood, "distribution", None)
     while dist is not None and not isinstance(dist, str):
         dist = getattr(dist, "distribution", None)
@@ -221,8 +245,11 @@ def _reject_mu_overriding_parameters(likelihood: Prior) -> None:
     """Raise if *likelihood* has parameters that make pymc ignore ``mu``.
 
     ``Censored`` holds the parameters on the prior it wraps, which is always
-    a plain ``Prior``, so one level of unwrapping is enough.
+    a plain ``Prior``, so one level of unwrapping is enough.  A
+    ``MaskedPrior`` is unwrapped first: it holds its parameters on the prior
+    it wraps, and masking does not change whether ``mu`` is ignored.
     """
+    likelihood = _unwrap_masked(likelihood)
     inner = likelihood.distribution if isinstance(likelihood, Censored) else likelihood
     entry = MU_OVERRIDING_PARAMETERS.get(getattr(inner, "distribution", ""))
     if entry is None:
@@ -282,6 +309,24 @@ def _reject_wrapped_likelihood(likelihood: Prior, *, calibration: bool = False) 
         If *likelihood* is one of ``WRAPPER_LIKELIHOODS`` or has no
         ``parameters`` attribute.
     """
+    # A masked likelihood observes a subset of cells but does not move the
+    # mean off ``mu`` (the inner prior decides that), so it is not a wrapper
+    # for this check: dispatch on the prior it wraps.
+    if isinstance(likelihood, MaskedPrior) and _distribution_name(likelihood) in {
+        "LogNormal",
+        "TruncatedNormal",
+    }:
+        # Their mean corrections need the likelihood scale on the full grid,
+        # but a masked likelihood stores it over the active cells only
+        # (``f"{output_var}_active_sigma"``), so the lookups below would
+        # fail with a message about a missing or fixed sigma that is untrue.
+        raise ValueError(
+            f"Mean-scale correction is not supported for a masked likelihood "
+            f"('{_distribution_name(likelihood)}'): its scale is stored over "
+            "the active cells, so the full-grid correction cannot read it. "
+            "Use central_tendency='median'."
+        )
+    likelihood = _unwrap_masked(likelihood)
     if not (
         isinstance(likelihood, WRAPPER_LIKELIHOODS)
         or getattr(likelihood, "parameters", None) is None
@@ -997,6 +1042,13 @@ class LinkSpec(ABC):
         ValueError
             If any observed value lies outside the support.
         """
+        # A masked likelihood's inner prior keeps its own support, but only
+        # the active cells are observed, so the check below runs on those
+        # cells alone: an inactive cell may hold anything (it is commonly
+        # zero-filled) without being a support violation.
+        masked_values = _masked_values(likelihood)
+        likelihood = _unwrap_masked(likelihood)
+
         if not isinstance(getattr(likelihood, "distribution", None), str):
             # Anything whose own ``distribution`` is not a name is either a
             # wrapper such as ``Censored`` or a ``SpecialPrior`` subclass.
@@ -1020,7 +1072,11 @@ class LinkSpec(ABC):
                 # not anticipate is worse than no check.
                 return
 
+        # After ``_align_masked_likelihood`` the mask has the data grid's
+        # shape, so the observed values always match it.
         values = np.asarray(observed, dtype=float)
+        if masked_values is not None:
+            values = values.ravel()[masked_values.ravel()]
         violation = check(likelihood, values)
         if violation is None:
             return
@@ -1170,11 +1226,13 @@ class IdentityLinkSpec(LinkSpec):
         Parameters
         ----------
         posterior : xr.Dataset
-            Posterior group of the fitted model's ``DataTree``.
+            Posterior group of the fitted model's ``DataTree``; unused, kept
+            for the signature shared with the other links.
         likelihood : Prior
             The likelihood prior to check.
         output_var : str
-            Name of the observed variable.
+            Name of the observed variable; unused, kept for the signature
+            shared with the other links.
         as_factor : bool, default ``False``
             Whether the caller needs a multiplicative factor, which the
             likelihoods with an additive correction cannot provide.
@@ -1214,7 +1272,9 @@ class IdentityLinkSpec(LinkSpec):
             )
 
         if dist_name == "StudentT":
-            _check_studentt_mean_exists(posterior, likelihood, output_var)
+            _check_studentt_mean_exists(
+                posterior, _unwrap_masked(likelihood), output_var
+            )
         elif dist_name not in RESPONSE_SCALE_LIKELIHOODS:
             warnings.warn(
                 f"No mean correction is known for likelihood '{dist_name}' under "
@@ -1297,7 +1357,7 @@ class IdentityLinkSpec(LinkSpec):
                 "refitted; otherwise use central_tendency='median'."
             )
 
-        parameters = likelihood.parameters
+        parameters = _unwrap_masked(likelihood).parameters
 
         # A fixed sigma never reaches the posterior, but it is usable directly.
         # Labelled like the bounds: a fixed per-cell scale is just as prone to
