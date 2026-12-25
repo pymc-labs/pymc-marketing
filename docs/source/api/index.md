@@ -104,6 +104,11 @@ After building, `scm.parameters` and `scm.deterministics` also include variables
 `scm.terms["mean_response"]` retrieves the expression belonging to this graph, including after loading.
 With Graphviz installed, `scm.graph()` shows equations and `scm.graph(level="term")` expands their expressions.
 
+Inside an SCM, `Ref("mean_response")` and the declared `mean` expression above refer to the same value.
+References to declared equations, named expressions, parameters and `Data` inputs work in either root order.
+Equation references preserve held observations and measured history.
+For generated PyMC names, such as a `Dot` coefficient, build the producing term first: the name identifies the registered variable rather than the whole expression.
+
 ```{eval-rst}
 .. currentmodule:: pymc_marketing.experimental.terms
 .. autosummary::
