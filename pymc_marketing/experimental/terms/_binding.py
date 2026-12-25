@@ -41,18 +41,20 @@ from pymc_marketing.experimental.terms._date_axis import (
     _date_axis_proof,
     _fixed_shape_proof,
 )
+from pymc_marketing.experimental.terms._dependencies import (
+    Dependencies,
+    _RegisteredInput,
+)
+from pymc_marketing.experimental.terms._history import _check_data_windows
 from pymc_marketing.experimental.terms._interventions import Intervention
 from pymc_marketing.experimental.terms._replay import frozen_names, gp_index, gp_indexes
 from pymc_marketing.experimental.terms._scenario import active_data
 from pymc_marketing.experimental.terms._selection import (
+    bind_producers,
     check_replayable,
     innovation_name,
 )
-from pymc_marketing.experimental.terms._temporal import (
-    check_cadence,
-    fitted_cadence,
-    requires_cadence,
-)
+from pymc_marketing.experimental.terms._temporal import check_cadence, fitted_cadence
 from pymc_marketing.experimental.terms._terms import MediaTransform
 from pymc_marketing.experimental.terms._windows import combine_windows
 from pymc_marketing.mmm.components.adstock import (
@@ -69,6 +71,7 @@ from pymc_marketing.pytensor_utils import (
     frozen_variables,
 )
 from pymc_marketing.terms import (
+    Data,
     Dot,
     Parameter,
     Ref,
@@ -82,7 +85,7 @@ from pymc_marketing.terms._graph import (
     Binding,
     BuildContext,
     Equation,
-    GraphTerm,
+    _symbolic_children,
     walk,
 )
 
@@ -97,10 +100,12 @@ def _input_provenance(
 ) -> dict[Variable, str]:
     """Keep authoritative container ownership before inferring declared shared aliases."""
     model = context.model
-    result = {model[raw]: raw for raw in context.data_variables}
-    for variable, raw in context._registered_inputs.items():
-        result.setdefault(variable, raw)
+    result = context._registered_inputs.copy()
     for raw in declared:
+        # A registered computation may share its name with a different
+        # term's dataset column. Only its own callback can establish identity.
+        if isinstance(context, SCMContext) and raw in context.data_registrations:
+            continue
         if raw in model.named_vars and isinstance(model[raw], XTensorSharedVariable):
             result.setdefault(model[raw], raw)
     return result
@@ -154,7 +159,7 @@ class _SelectedTerms:
                             f"Ref({node.name!r}) must reference a variable in the fitted model."
                         )
                     value = fitted.variables[id(target)]
-                self.references[id(node)] = value
+                self.references[id(node)] = node._validate_variable(value)
             elif isinstance(node, Equation):
                 raise ValueError(
                     "Selected terms must not contain a foreign stochastic Equation."
@@ -173,6 +178,29 @@ class _SelectedTerms:
         }
         self.blockers.update(equations)
         self.nodes = set(ancestors(roots, blockers=self.blockers))
+        # A registered container can hide a deterministic computation
+        # behind an eager conversion. Resolve those edges before cuts.
+        indexes = gp_indexes(fitted)
+        self.registered: dict[Variable, _RegisteredInput] = {}
+        for value in fitted.registration_order():
+            if value not in self.nodes or value in indexes:
+                continue
+            name = str(value.name)
+            owner = fitted.data_registrations.get(name)
+            if owner is None or type(owner) is Dot:
+                continue
+            if not self.registered:
+                self.dependencies = scm._dependencies()
+                bind_producers(fitted, self.dependencies)
+            target = self.dependencies.target(Ref(name))
+            if isinstance(target, _RegisteredInput):
+                self.registered[value] = target
+        registrations: tuple[Any, ...] = ()
+        if self.registered:
+            registrations = tuple(self.dependencies.input_nodes(self.registered))
+            self.nodes.update(
+                self.dependencies.registration_ancestry(registrations, self.blockers)
+            )
         self.held: dict[Variable, Binding] = {
             value: binding
             for value, binding in equations.items()
@@ -205,28 +233,36 @@ class _SelectedTerms:
                         f"Selected terms must be deterministic, not the stochastic innovation {value.name!r}."
                     )
         check_replayable(fresh)
+        # Replaying a data registration never invokes its producer's
+        # create_variable or needs sampler state for its other outputs.
+        bound = supplied.union(fitted.model.data_vars)
         check_replayable(
             node
             for node in walk(scm.equations)
             if fitted.variables.get(id(node)) in self.nodes
-            and fitted.variables.get(id(node)) not in supplied
+            and fitted.variables.get(id(node)) not in bound
         )
         check_replayable(
             owner
             for name, owner in fitted.producers.items()
-            if fitted.model[name] in self.nodes and fitted.model[name] not in supplied
+            if fitted.model[name] in self.nodes and fitted.model[name] not in bound
         )
         self.required = set(_inspection._input_names(fresh))
+        self.required.update(_inspection._input_names(registrations))
         self.required.update(
             raw
             for variable, raw in _fitted_inputs(scm).items()
             if variable in self.nodes
         )
+        self.indexes = {
+            index: term for index, term in indexes.items() if index in self.nodes
+        }
+        self.clocks = {term.var_name for term in self.indexes.values()}
         self.observations = {
             cast(str, binding.observed) for binding in self.held.values()
         }
-        # A raw-only use is not a dependency on the equation, but its explicit
-        # role as a held measurement still excludes it from the decision plan.
+        # Classify holds only once all registered aliases are resolved.
+        # Reading the raw observation still excludes it from the plan.
         self.observations.update(
             binding.observed
             for binding in scm._bindings.values()
@@ -234,14 +270,94 @@ class _SelectedTerms:
             and binding.observed is not None
             and binding.observed in self.required
         )
-        self.indexes = {
-            index: term
-            for index, term in gp_indexes(fitted).items()
-            if index in self.nodes
-        }
-        self.clocks = {term.var_name for term in self.indexes.values()}
         for assignment in (interventions or {}).values():
             assignment.check_inputs(self.required | self.clocks)
+
+
+def _bind_registration(
+    context: SCMContext,
+    original: Variable,
+    value: Any,
+    combined: xr.Dataset,
+    names: tuple[str, ...],
+    varying: set[str],
+    replacements: dict[Variable, Variable],
+) -> None:
+    """Freeze an eager registration, or validate substitution by a raw decision."""
+    if decisions := varying.intersection(names):
+        raw = context._registered_inputs.get(original)
+        # A renamed container in a multi-input callback may combine inputs,
+        # even when its values happen to equal one column on this window.
+        if (
+            raw is None
+            or decisions != {raw}
+            or (raw != original.name and names != (raw,))
+            or not isinstance(value, XTensorSharedVariable)
+            or value.dtype != "float64"
+            or value.dims != combined[raw].dims
+            or not np.array_equal(value.get_value(borrow=True), combined[raw].values)
+            or (
+                original is not value
+                and (
+                    not isinstance(original, XTensorSharedVariable)
+                    or original.dims != context.ds[raw].dims
+                    or not np.array_equal(
+                        original.get_value(borrow=True), context.ds[raw].values
+                    )
+                )
+            )
+        ):
+            raise ValueError(
+                f"Registered data {original.name!r} must be a raw alias to vary its inputs. "
+                "Use vary=() for fixed data or apply the transformation symbolically."
+            )
+        return
+    array = value.get_value(borrow=True)
+    replacements[original] = (
+        as_xtensor(array, dims=value.dims)
+        if isinstance(original, XTensorVariable)
+        else pt.constant(array)
+    )
+
+
+def _registered_replacements(
+    fitted: SCMContext,
+    selection: _SelectedTerms,
+    context: SCMContext,
+    cuts: Mapping[Variable, Variable],
+    varying: set[str],
+) -> dict[Variable, Variable]:
+    """Replay fitted inputs before running any fresh preprocessing callbacks."""
+    if not selection.registered:
+        return {}
+    replacements: dict[Variable, Variable] = {}
+    combined = context.ds
+    coords = {dim: combined.coords[dim].values for dim in combined.dims}
+    with pm.Model(model=None, coords=coords):
+        replay = SCMContext(
+            combined,
+            selection.dependencies,
+            bindings=fitted._bindings,
+            prediction=True,
+            history_length=context.history_length,
+        )
+        for key in fitted.equations:
+            if (source := fitted.variables.get(key)) in cuts:
+                replay.variables[key] = cuts[source]
+        active = set()
+        for original, target in selection.registered.items():
+            value = replay.build(target)
+            active.add(value)
+            context.registration_values[original] = target, value
+            names = _inspection._input_names(
+                selection.dependencies.input_nodes((original,))
+            )
+            _bind_registration(
+                fitted, original, value, combined, names, varying, replacements
+            )
+        if context.history_length:
+            _check_data_windows(replay, active)
+    return replacements
 
 
 def _scenario_data(
@@ -313,17 +429,31 @@ def _dated_constant_replacements(
 def _check_history_dates(
     scm: SCM,
     selection: _SelectedTerms,
-    context: BuildContext,
+    context: SCMContext,
     built: Mapping[str, XTensorVariable],
     inputs: Mapping[Variable, str],
     templates: Mapping[str, xr.DataArray],
     dated_constants: Mapping[Variable, Variable],
     gp_sources: set[Variable],
+    steps: list[tuple[Any, Variable]],
     *,
     history: bool = True,
 ) -> None:
     """Prove ordered combined axes, retaining stricter measured-history semantics."""
     fitted = cast(BuildContext, scm._context)
+
+    def dimensions(value: Variable) -> tuple[str, ...]:
+        if isinstance(value, XTensorVariable):
+            return value.dims
+        # Plain tensors carry their axis names only in the registering model.
+        # A fresh expression can reuse a fitted name for a different container.
+        owner = (
+            context.model
+            if context.model.named_vars.get(value.name) is value
+            else fitted.model
+        )
+        return owner.named_vars_to_dims.get(value.name, ())
+
     leaves = _posterior_leaves(fitted)
     blockers = selection.blockers
     sources = {
@@ -333,14 +463,12 @@ def _check_history_dates(
     }
     sources.update(
         value
-        for value in leaves | gp_sources
-        if Dim.DATE
-        in getattr(value, "dims", fitted.model.named_vars_to_dims.get(value.name, ()))
-    )
-    sources.update(
-        value
-        for value in set(dated_constants) | blockers
-        if Dim.DATE in getattr(value, "dims", ())
+        for value in leaves
+        | gp_sources
+        | blockers
+        | dated_constants.keys()
+        | selection.registered.keys()
+        if Dim.DATE in dimensions(value)
     )
     fourier_outputs = {
         value
@@ -348,28 +476,30 @@ def _check_history_dates(
         if isinstance(value := context.variables.get(id(term)), XTensorVariable)
     }
     sources.update(fourier_outputs)
+    if history:
+        # A report can generate rows from the model calendar without any
+        # dated inputs. Fixed tensor shape metadata is handled separately.
+        sources.update(
+            model.dim_lengths[Dim.DATE]
+            for model in (fitted.model, context.model)
+            if Dim.DATE in model.dim_lengths
+        )
     adstock_inputs: dict[Variable, Variable] = {}
     temporal_parents: list[XTensorVariable] = []
-    selected = set(ancestors(list(built.values()), blockers=blockers))
-    for node in walk([selection.terms, scm.equations]):
-        value = context.variables.get(id(node))
-        if not isinstance(value, XTensorVariable) or value not in selected:
-            continue
-        if (
-            isinstance(node, GraphTerm)
-            and not isinstance(node, MediaTransform)
-            and requires_cadence(node, value)
-        ):
+    for node, value in steps:
+        if not isinstance(node, MediaTransform):
             # A declared temporal primitive owns its internal shifts and padding.
-            # Its own symbolic inputs still need to preserve the date axis.
+            # Check its inputs, not siblings or its downstream calculations.
             sources.add(value)
+            upstream = set(ancestors([value], blockers=blockers))
             temporal_parents.extend(
                 parent
-                for dep in node.dependencies()
-                if isinstance(parent := context.variables.get(id(dep)), XTensorVariable)
+                for dep in _symbolic_children(node)
+                if isinstance(parent := context.operand(node, dep), XTensorVariable)
+                and parent in upstream
             )
             continue
-        if not isinstance(node, MediaTransform) or type(node.transformation) not in (
+        if type(node.transformation) not in (
             BinomialAdstock,
             DelayedAdstock,
             GeometricAdstock,
@@ -390,7 +520,13 @@ def _check_history_dates(
         blockers,
         set(inputs) | blockers | fourier_outputs | gp_sources,
         context.ds.sizes.get(Dim.DATE, 0),
-        adstock_inputs=adstock_inputs,
+        temporal_inputs=adstock_inputs,
+        registered_axes={
+            value: dims.index(Dim.DATE)
+            for value in sources
+            if not isinstance(value, XTensorVariable)
+            and Dim.DATE in (dims := dimensions(value))
+        },
         history=history,
     )
 
@@ -424,31 +560,57 @@ def _check_history_dates(
 def _check_temporal_dates(
     scm: SCM,
     selection: _SelectedTerms,
-    context: BuildContext,
-    built: Mapping[str, XTensorVariable],
-) -> None:
-    """Validate selected temporal cadence even when history and carryover are absent."""
-    selected = set(ancestors(list(built.values()), blockers=selection.blockers))
-    temporal = False
+    context: SCMContext,
+    selected: set[Variable],
+) -> list[tuple[Any, Variable]]:
+    """Check cadence and return the actual steps used by these expressions."""
+    fitted = cast(SCMContext, scm._context)
+    producers = {
+        id(owner)
+        for name, owner in fitted.producers.items()
+        if fitted.model[name] in selected
+    }
+    steps: list[tuple[Any, Variable]] = []
     for node in walk([selection.terms, scm.equations]):
         value = context.variables.get(id(node))
-        if not isinstance(value, Variable) or value not in selected:
+        if not isinstance(value, Variable) or (
+            value not in selected and id(node) not in producers
+        ):
             continue
-        temporal |= requires_cadence(node, value)
-    if temporal:
-        training = cast(xr.Dataset, scm._training_data)
-        check_cadence(training, context.ds, fitted_cadence(training))
+        origin = fitted if id(node) in fitted.variables else context
+        sources = origin.temporal_sources(node)
+        # Index bounds can depend on the date extent. A shift that
+        # was causal at fit need not remain so on the scoring window.
+        length = context.ds.sizes.get(Dim.DATE)
+        current = (
+            origin.temporal_sources(node, length=length)
+            if sources and length != origin.ds.sizes.get(Dim.DATE)
+            else sources
+        )
+        for source, ordered in sources.items():
+            if source not in selected:
+                continue
+            if not ordered or not current.get(source, False):
+                raise ValueError(
+                    f"Cannot prove the original order of the date axis for {source.name!r}. "
+                    "Return the temporal operation from its own term and keep other reports separate."
+                )
+            steps.append((node, source))
+    if steps:
+        check_cadence(fitted.ds, context.ds, fitted_cadence(fitted.ds))
+    return steps
 
 
 def _check_history_inputs(
     scm: SCM,
     selection: _SelectedTerms,
-    context: BuildContext,
+    context: SCMContext,
     built: Mapping[str, XTensorVariable],
     templates: Mapping[str, xr.DataArray],
     dated_constants: Mapping[Variable, Variable],
     gp_sources: set[Variable],
     varying: set[str],
+    steps: list[tuple[Any, Variable]],
 ) -> None:
     """Validate full date provenance and immutable temporal history."""
     blockers = selection.blockers | gp_sources
@@ -472,7 +634,15 @@ def _check_history_inputs(
         and has_fixed_shape(value.owner.inputs[0])
     }
     _check_history_dates(
-        scm, selection, context, built, inputs, templates, dated_constants, gp_sources
+        scm,
+        selection,
+        context,
+        built,
+        inputs,
+        templates,
+        dated_constants,
+        gp_sources,
+        steps,
     )
     dated_inputs = {
         value
@@ -488,17 +658,38 @@ def _check_history_inputs(
             return False
         return any(depends_on_dated_decisions(item) for item in value.owner.inputs)
 
-    for node in walk([selection.terms, scm.equations]):
-        value = context.variables.get(id(node))
-        if not isinstance(value, Variable) or value not in selected:
-            continue
-        lookback = getattr(node, "required_history", 0)
-        if not lookback:
+    for node, value in steps:
+        if not node.required_history:
             continue
         upstream_nodes = set(ancestors([value], blockers=value_blockers))
-        for parent in selection.assigned.keys() & upstream_nodes:
-            binding = selection.assigned[parent].binding
-            if Dim.DATE not in binding.dims:
+        if selection.registered:
+            registrations = tuple(
+                selection.dependencies.input_nodes(
+                    item for item in selection.registered if item in upstream_nodes
+                )
+            )
+            upstream_nodes.update(
+                selection.dependencies.registration_ancestry(
+                    registrations, value_blockers
+                )
+            )
+        if context.data_registrations and context.registration_terms:
+            registrations = tuple(
+                context.dependencies.input_nodes(
+                    item for item in context.model.data_vars if item in upstream_nodes
+                )
+            )
+            upstream_nodes.update(
+                context.dependencies.registration_ancestry(
+                    registrations, value_blockers, origin=cast(SCMContext, scm._context)
+                )
+            )
+        for parent, assignment in selection.assigned.items():
+            binding = assignment.binding
+            if Dim.DATE not in binding.dims and (
+                parent in upstream_nodes
+                or dated_constants.get(parent) in upstream_nodes
+            ):
                 raise ValueError(
                     f"Static intervention on {binding.name!r} would change measured history."
                 )
@@ -560,9 +751,9 @@ def _freeze_posterior_shapes(
         return built
     shape_nodes = set(ancestors(shapes, blockers=blockers))
     replacements: dict[Variable, Variable] = {
-        original: context.model[raw]
+        original: as_xtensor(context._input_array(raw))
         for original, raw in inputs.items()
-        if raw in context.data_variables
+        if original in shape_nodes and raw in context.ds.data_vars
     }
     # These are value-free shape stand-ins, never substitute posterior values or priors.
     for value in shape_nodes.intersection(leaves | fourier | gp_sources):
@@ -716,7 +907,7 @@ class _BoundTerms:
     def __init__(
         self,
         outputs: dict[str, XTensorVariable],
-        containers: dict[str, XTensorSharedVariable],
+        containers: dict[str, XTensorVariable],
         templates: dict[str, xr.DataArray],
         coords: dict[str, pd.Index],
         output_coords: dict[str, pd.Index],
@@ -1035,6 +1226,12 @@ def _bind_terms(
                 "Selected terms contain a stochastic parameter not bound to this fitted model; "
                 "use its actual fitted parameter objects, not new parameters with matching names."
             )
+    cuts: dict[Variable, Variable] = {}
+    for value, binding in selection.held.items():
+        observation = combined[cast(str, binding.observed)].transpose(*binding.dims)
+        cuts[value] = as_xtensor(observation.copy(deep=True))
+    for value, assignment in selection.assigned.items():
+        cuts[value] = as_xtensor(assignment.align(combined, history_length))
     with pm.Model(
         model=None,
         coords={
@@ -1043,10 +1240,13 @@ def _bind_terms(
             if dim in combined.dims
         },
     ) as model:
-        context = BuildContext(
+        context = SCMContext(
             combined,
+            Dependencies((), {}),
             bindings=scm._bindings,
             prediction=True,
+            history_length=history_length,
+            trace_registrations=True,
             allow_constant_date_subset=True,
         )
         # Reuse the fitted deterministic graph and its actual random-variable identities.
@@ -1056,10 +1256,81 @@ def _bind_terms(
         context._suggested_names.update(fitted._suggested_names)
         context._fourier_terms.update(fitted._fourier_terms)
         context._names.update(fitted._names)
-        containers = {
-            name: cast(XTensorSharedVariable, context.data(name)) for name in templates
-        }
+        registered = _registered_replacements(fitted, selection, context, cuts, varying)
+        if history_length and context.registration_values:
+            # Both split checks can enter an imported registration, whose
+            # retained symbols belong to the fitted callback, not the fresh one.
+            context.registration_symbols.update(fitted.registration_symbols)
+            context.registration_terms.update(fitted.registration_terms)
+
+        @cache
+        def temporal_outputs() -> set[Variable]:
+            return {
+                source
+                for node in walk(scm.equations)
+                for source in fitted.temporal_sources(node)
+            }
+
+        @cache
+        def bind_registration_value(key: int, original: Variable) -> Variable:
+            if original not in cuts and original not in fitted.model.deterministics:
+                return original
+            if (owner := fitted.producers.get(str(original.name))) is not None:
+                # Record the boundary before substituting the supplied value.
+                # Even an eagerly evaluated intervention must not rewrite a
+                # measured prefix through a downstream registration.
+                context.registration_terms.setdefault(key, {})[original] = owner
+            if original in cuts:
+                return cuts[original]
+            # A fresh callback can read a deterministic eagerly, before the
+            # usual output substitution pass. Rebind only its input closure.
+            leaves = set(ancestors([original], blockers=blockers))
+            # Temporal expressions must remain symbolic. Keep their exact
+            # identity for the order and history proofs; registration_ancestry
+            # rejects any attempt to materialize them as new input data.
+            if Dim.DATE in combined.dims and not temporal_outputs().isdisjoint(leaves):
+                return original
+            inputs: dict[Variable, Variable] = {
+                node: cuts.get(node, node) for node in blockers if node in leaves
+            }
+            for dim, length in fitted.model.dim_lengths.items():
+                if length in leaves and dim in combined.sizes:
+                    inputs[length] = pt.constant(np.int64(combined.sizes[dim]))
+            for node, (_, replayed) in context.registration_values.items():
+                if node in leaves:
+                    inputs[node] = replayed
+            for node, raw in _fitted_inputs(scm).items():
+                if node in leaves and node not in inputs and raw in combined:
+                    # Restore just the raw leaves for a retained expression,
+                    # not a fitted graph that would reopen equation cuts.
+                    inputs[node] = as_xtensor(combined[raw])
+                    context._registered_inputs[inputs[node]] = raw
+                    registered[inputs[node]] = node
+            if not inputs:
+                return original
+            return clone_get_equiv(
+                list(truncated_graph_inputs([original], inputs)),
+                [original],
+                copy_inputs=False,
+                copy_orphans=False,
+                memo=inputs,
+                strict=False,
+            )[original]
+
+        context.bind_registration_value = bind_registration_value
+        # A fresh callback must see the scenario, not a pre-registered
+        # placeholder or an eager read of the training Data container.
+        for node in admitted:
+            if not isinstance(node, (Data, Ref)):
+                continue
+            raw = node.var_name if isinstance(node, Data) else node.name
+            owner = fitted.data_registrations.get(raw)
+            if type(owner) is Dot or (owner is None and raw in fitted.data_variables):
+                context.variables.pop(id(node), None)
+                if isinstance(node, Ref):
+                    context.dependencies.register_raw(raw)
         built = {name: as_xtensor(context.build(term)) for name, term in terms.items()}
+        context.bind_registration_value = None
     selected = set(ancestors(list(built.values()), blockers=blockers))
     gp_sources = selected.intersection(indexes)
     gp_clones = {id(term): index for index, term in indexes.items()}
@@ -1076,10 +1347,38 @@ def _bind_terms(
             and index in ancestors([value], blockers=blockers)
         ):
             gp_sources.add(value)
+    for original, (_, replayed) in context.registration_values.items():
+        if replayed in selected:
+            # A callback may keep the symbolic container rather than
+            # converting it to an array. Bind both identities to one plan.
+            registered[replayed] = registered.get(original, original)
+            if (source_name := fitted._registered_inputs.get(original)) is not None:
+                context._registered_inputs[replayed] = source_name
+    if context.data_registrations:
+        if history_length or context.registration_terms:
+            context.dependencies = scm._dependencies()
+            bind_producers(fitted, context.dependencies)
+        context.dependencies.register_inputs(context)
+        for name in context.data_registrations:
+            value = model[name]
+            if value not in selected:
+                continue
+            nodes = tuple(context.dependencies.input_nodes((value,)))
+            context.dependencies.registration_ancestry(nodes, blockers, origin=fitted)
+            names = _inspection._input_names(nodes)
+            _bind_registration(
+                context, value, value, combined, names, varying, registered
+            )
+        if history_length:
+            _check_data_windows(context, selected, cuts)
+    # Fixed registered values retain the callback's dtype. Only raw
+    # substitutions require a compatible canonical graph input.
     legacy_inputs = sorted(
         f"{raw!r} ({getattr(value, 'dtype', None)})"
         for value, raw in _fitted_inputs(scm).items()
-        if value in selected and getattr(value, "dtype", None) != "float64"
+        if value in selected
+        and value not in registered
+        and getattr(value, "dtype", None) != "float64"
     )
     if legacy_inputs:
         raise ValueError(
@@ -1088,12 +1387,12 @@ def _bind_terms(
             "graphs use float64 before optimizing."
         )
     dated_constants = _dated_constant_replacements(context, built, blockers)
-    for value, binding in selection.held.items():
-        observation = combined[cast(str, binding.observed)].transpose(*binding.dims)
-        dated_constants[value] = as_xtensor(observation.copy(deep=True))
-    for value, assignment in selection.assigned.items():
-        dated_constants[value] = as_xtensor(assignment.align(combined, history_length))
-    _check_temporal_dates(scm, selection, context, built)
+    dated_constants.update(cuts)
+    # A fresh registration can retain the already-aligned observation
+    # directly rather than the fitted equation it replaces.
+    dated_constants.update({cut: cut for cut in cuts.values() if cut in selected})
+    dated_constants.update(registered)
+    steps = _check_temporal_dates(scm, selection, context, selected)
     if history_length:
         _check_history_inputs(
             scm,
@@ -1104,6 +1403,7 @@ def _bind_terms(
             dated_constants,
             gp_sources,
             varying,
+            steps,
         )
     else:
         inputs = _fitted_inputs(scm)
@@ -1117,9 +1417,10 @@ def _bind_terms(
             templates,
             dated_constants,
             gp_sources,
+            steps,
             history=False,
         )
-    fixed_replacements = dict(dated_constants)
+    fixed_replacements = dated_constants
     fixed_replacements.update(
         {
             index: as_xtensor(gp_index(term, combined).copy(deep=True))
@@ -1155,10 +1456,10 @@ def _bind_terms(
     # Fixed predictors are constants over the entire bound window. Only varying
     # variables go through the evaluator's per-plan prefix and suffix handling.
     bound_inputs = {
-        name: container
+        name: ptx.xtensor(name, dtype="float64", dims=template.dims)
         if name in varying
         else as_xtensor(BuildContext._canonical_input(combined[name], name, copy=True))
-        for name, container in containers.items()
+        for name, template in templates.items()
     }
     replacements: dict[Variable, Variable] = {
         original: bound_inputs[raw]
@@ -1200,11 +1501,10 @@ def _bind_terms(
         raise ValueError(
             "Selected outputs still contain stochastic variables after posterior conditioning."
         )
-    allowed = {containers[name] for name in varying}
     unresolved = {
         node.name
         for node in ancestors(list(outputs.values()))
-        if isinstance(node, SharedVariable) and node not in allowed
+        if isinstance(node, SharedVariable)
     }
     if unresolved:
         raise ValueError(
@@ -1245,7 +1545,7 @@ def _bind_terms(
         )
     return _BoundTerms(
         outputs,
-        {name: value for name, value in containers.items() if name in varying},
+        {name: value for name, value in bound_inputs.items() if name in varying},
         {name: value for name, value in templates.items() if name in varying},
         coords,
         output_coords,

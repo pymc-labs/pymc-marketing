@@ -21,7 +21,7 @@ from itertools import islice
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from pymc_marketing.terms import Data, Dot, Equation, ModelTerm, Named, Parameter
+from pymc_marketing.terms import Data, Dot, Equation, ModelTerm, Named, Parameter, Ref
 from pymc_marketing.terms._graph import Binding, walk
 
 if TYPE_CHECKING:
@@ -149,7 +149,12 @@ def _shared_names(scm: SCM, nodes: tuple[object, ...]) -> Iterable[str]:
     # Count effective uses by identity, including those reached through Ref.
     dependencies = scm._dependencies()
     uses = Counter(map(id, scm.equations))
-    uses.update(id(child) for node in nodes for child in dependencies.children(node))
+    for node in nodes:
+        if isinstance(node, Ref):
+            continue
+        for child in dependencies.children(node):
+            target = dependencies.target(child) if isinstance(child, Ref) else None
+            uses[id(target if target is not None else child)] += 1
     for node in nodes:
         if isinstance(node, ModelTerm) and uses[id(node)] > 1:
             if isinstance(node, Data):
