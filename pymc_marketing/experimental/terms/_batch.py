@@ -26,6 +26,13 @@ from pytensor.graph.traversal import ancestors
 from pymc_marketing.experimental.terms._binding import _BoundTerms, _coordinates
 
 
+def positive_integer(value: int, name: str) -> int:
+    """Validate a batch or coalition limit without accepting boolean flags."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return int(value)
+
+
 def _batch_index(bound: _BoundTerms, plans: xr.Dataset, dim: str) -> pd.Index:
     if not isinstance(dim, str) or not dim:
         raise ValueError("The scenario dimension must be a nonempty string.")
@@ -105,13 +112,7 @@ class BatchEvaluator:
     def __call__(self, plans: xr.Dataset, dim: str, batch_size: int) -> xr.Dataset:
         if not isinstance(plans, xr.Dataset):
             raise TypeError("Batched plans must be an xarray.Dataset.")
-        if (
-            isinstance(batch_size, bool)
-            or not isinstance(batch_size, (int, np.integer))
-            or batch_size < 1
-        ):
-            raise ValueError("batch_size must be a positive integer.")
-        batch_size = int(batch_size)
+        batch_size = positive_integer(batch_size, "batch_size")
         bound = self.bound
         labels = _batch_index(bound, plans, dim)
         bound.check_inputs(plans)
