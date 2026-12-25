@@ -15,9 +15,9 @@
 
 Compose the mean of each observed ``Equation`` from ``pymc_marketing.terms``
 building blocks, ``Data`` references, and the graph terms in this namespace, then
-hand the equations to ``SCM``. Data enter only through ``fit``,
-``sample_prior_predictive``, and ``sample_posterior_predictive`` as an
-``xarray.Dataset`` in which each variable keeps its own labeled dimensions. There
+hand the equations to ``SCM``. Input data are an ``xarray.Dataset`` in which
+each variable keeps its own labeled dimensions. A ``Scenario`` shares these inputs,
+conditions and optional fixed windows across prediction, scoring and optimization. There
 is no model-wide dimension list, no privileged outcome, and no hidden scaling.
 
 ``Data("spend") >> adstock >> saturation`` applies configured transformations
@@ -92,6 +92,7 @@ from pymc_marketing.experimental.terms._latent import (
     LatentStateSpace,
 )
 from pymc_marketing.experimental.terms._optimizer import OptimizationResult, Problem
+from pymc_marketing.experimental.terms._scenario import Scenario
 from pymc_marketing.experimental.terms._scm import SCM
 from pymc_marketing.experimental.terms._terms import MediaTransform
 
@@ -123,4 +124,5 @@ __all__ = [
     "MediaTransform",
     "OptimizationResult",
     "Problem",
+    "Scenario",
 ]

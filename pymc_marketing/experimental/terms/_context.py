@@ -21,7 +21,7 @@ from pytensor.graph.basic import Variable
 
 from pymc_marketing.experimental.terms._dependencies import Dependencies
 from pymc_marketing.terms import ModelTerm, Ref
-from pymc_marketing.terms._graph import BuildContext
+from pymc_marketing.terms._graph import Binding, BuildContext
 
 
 class SCMContext(BuildContext):
@@ -35,6 +35,15 @@ class SCMContext(BuildContext):
         self.producers: dict[str, ModelTerm] = {}
         self.posterior_inputs: dict[str, Variable] = {}
         self.joint_factors: dict[str, list[str]] = {}
+        self.history_equations: set[str] | None = None
+
+    def _history_for(self, binding: Binding) -> int:
+        if (
+            self.history_equations is not None
+            and binding.name not in self.history_equations
+        ):
+            return 0
+        return super()._history_for(binding)
 
     def factor_members(self) -> dict[str, list[str]]:
         """Map each observed factor to its equations without splitting joint likelihoods."""

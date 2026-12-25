@@ -1,0 +1,233 @@
+#   Copyright 2022 - 2026 The PyMC Labs Developers
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+"""Held observations cut stochastic paths in prediction and scoring."""
+
+from dataclasses import dataclass
+
+import pandas as pd
+import pytest
+import xarray as xr
+from pymc_extras.prior import Prior
+
+from pymc_marketing.experimental.terms import SCM, MediaTransform, Problem, Scenario
+from pymc_marketing.mmm import GeometricAdstock
+from pymc_marketing.terms import Data, Equation, Named, Parameter, Ref
+
+
+@dataclass
+class _FittedHold:
+    scm: SCM
+    train: xr.Dataset
+    propagated: Named
+    mean: Named
+
+
+@pytest.fixture(scope="module")
+def fitted_hold() -> _FittedHold:
+    train = xr.Dataset(
+        {
+            "upstream": ("unit", [1.0, 3.0, 2.0]),
+            "measured_x": ("unit", [1.5, 2.5, 2.0]),
+            "dose": 1.0,
+            "y": ("unit", [18.5, 30.0, 24.0]),
+        },
+        coords={"unit": ["east", "north", "west"]},
+    )
+    x = Equation(
+        name="X",
+        observed="measured_x",
+        mu=Data("upstream"),
+        likelihood=Prior("Normal", sigma=1),
+    )
+    gain = Parameter("gain", Prior("Normal", mu=1, sigma=0.5))
+    rate = Parameter("rate", Prior("HalfNormal", sigma=2))
+    propagated = (gain * (2 * x + 3 * Ref("X")) + rate * Data("dose")).named(
+        "propagated"
+    )
+    mean = (propagated + 7 * Data("measured_x")).named("y_mean")
+    scm = SCM(x, Equation(observed="y", mu=mean, likelihood=Prior("Normal", sigma=1)))
+    scm.fit(
+        train,
+        draws=6,
+        tune=20,
+        chains=2,
+        cores=1,
+        random_seed=49,
+        progressbar=False,
+        compute_convergence_checks=False,
+    )
+    return _FittedHold(scm, train, propagated, mean)
+
+
+def _expected(
+    posterior: xr.Dataset, held: xr.DataArray, dose: xr.DataArray
+) -> xr.DataArray:
+    return (5 * posterior["gain"] + 7) * held + posterior["rate"] * dose
+
+
+@pytest.mark.parametrize(
+    "selector", ["X", "measured_x"], ids=["equation", "observation"]
+)
+def test_held_scenario_predicts_scores_and_allocates_only_dose(
+    fitted_hold: _FittedHold, selector: str
+) -> None:
+    scm = fitted_hold.scm
+    assert scm.idata is not None
+    posterior = scm.idata["posterior"].to_dataset().copy(deep=True)
+    plan = xr.Dataset({"dose": 1.25})
+    held = xr.DataArray(
+        [4.0, -1.0, 6.0], dims="unit", coords={"unit": fitted_hold.train["unit"]}
+    )
+    scenario = Scenario(plan.assign(measured_x=held), condition_on=(selector,))
+
+    scm.validate_prediction(scenario, var_names=["X", "y_mean"])
+    prediction = scm.sample_posterior_predictive(
+        scenario, var_names=["X", "y_mean"], random_seed=13, progressbar=False
+    )
+    expected = _expected(posterior, held, plan["dose"])
+    xr.testing.assert_allclose(
+        prediction["y_mean"], expected.transpose(*prediction["y_mean"].dims)
+    )
+    xr.testing.assert_equal(
+        prediction["X"],
+        held.broadcast_like(expected).transpose(*prediction["X"].dims).rename("X"),
+    )
+
+    evaluator = scm.compile(fitted_hold.mean, scenario)
+    problem = Problem(
+        model=scm,
+        terms=Ref("y_mean"),
+        data=scenario,
+        bounds={"dose": (0.0, 3.0)},
+        objective=lambda e, u: e(u)["term"].sum("unit").mean("sample"),
+    )
+    assert set(evaluator.inputs.data_vars) == {"dose"}
+    assert set(problem.decisions.data_vars) == {"dose"}
+    for score in (evaluator.evaluate(plan)["term"], problem.evaluate(plan)["term"]):
+        xr.testing.assert_allclose(
+            score, expected.stack(sample=("chain", "draw")).transpose(*score.dims)
+        )
+
+    solution = problem.solve(plan)
+    assert solution.scipy.success and solution.feasible
+    optimum = xr.Dataset({"dose": 3.0})
+    xr.testing.assert_allclose(solution.allocation, optimum)
+    optimum_mean = _expected(posterior, held, optimum["dose"])
+    assert solution.objective == pytest.approx(
+        float(optimum_mean.sum("unit").mean(("chain", "draw")))
+    )
+    xr.testing.assert_identical(scm.idata["posterior"].to_dataset(), posterior)
+
+
+def test_held_observation_cannot_vary_even_when_read_as_raw_data(
+    fitted_hold: _FittedHold,
+) -> None:
+    base = fitted_hold.train[["measured_x", "dose"]]
+    scenario = Scenario(base, condition_on=["X"])
+    raw = fitted_hold.scm.compile(Data("measured_x") + Data("dose"), scenario)
+    assert set(raw.inputs) == {"dose"}
+    xr.testing.assert_allclose(
+        raw.evaluate(xr.Dataset({"dose": 3.0})).term, base.measured_x + 3.0
+    )
+    with pytest.raises(ValueError, match="measured_x"):
+        fitted_hold.scm.compile(
+            fitted_hold.mean,
+            Scenario(base, condition_on=("X",), vary=("dose", "measured_x")),
+        )
+    with pytest.raises(ValueError, match="measured_x"):
+        Problem(
+            model=fitted_hold.scm,
+            terms=fitted_hold.mean,
+            data=Scenario(base, condition_on=("X",), vary=("dose", "measured_x")),
+            bounds={"dose": (0.0, 3.0), "measured_x": (0.0, 10.0)},
+            objective=lambda e, u: e(u)["term"].sum("unit").mean("sample"),
+        )
+
+
+@pytest.mark.parametrize("reference", [False, True], ids=["named", "fitted-ref"])
+def test_unheld_stochastic_path_cannot_be_scored_at_training_values(
+    fitted_hold: _FittedHold, reference: bool
+) -> None:
+    term = Ref("propagated") if reference else fitted_hold.propagated
+    scenario = Scenario(fitted_hold.train, vary=("dose",))
+    with pytest.raises(ValueError, match=r"(?i)stochastic|equation"):
+        fitted_hold.scm.compile(term, data=scenario)
+    with pytest.raises(ValueError, match=r"(?i)stochastic|equation"):
+        Problem(
+            model=fitted_hold.scm,
+            terms=term,
+            data=scenario,
+            bounds={"dose": (0.0, 3.0)},
+            objective=lambda e, u: e(u)["term"].sum("unit").mean("sample"),
+        )
+
+
+def test_observation_history_is_only_required_where_a_lag_reads_it() -> None:
+    dates = pd.date_range("2026-03-01", periods=7).as_unit("us")
+    stage = Equation(
+        name="stage",
+        observed="meter",
+        mu=Data("driver"),
+        likelihood=Prior("Normal", sigma=1),
+    )
+    mean = MediaTransform(
+        Ref("stage"),
+        GeometricAdstock(l_max=2, normalize=False, priors={"alpha": 0.5}),
+    ).named("smoothed")
+    scm = SCM(stage, Equation(observed="reported", mu=mean))
+    train = xr.Dataset(
+        {
+            name: ("date", [1.0, 2.0, 3.0, 4.0])
+            for name in ("driver", "meter", "reported")
+        },
+        coords={"date": dates[:4]},
+    )
+    scm.fit(
+        train,
+        draws=6,
+        tune=10,
+        chains=1,
+        cores=1,
+        random_seed=79,
+        progressbar=False,
+        compute_convergence_checks=False,
+    )
+    history = xr.Dataset({"meter": ("date", [40.0])}, coords={"date": dates[3:4]})
+    base = xr.Dataset({"meter": ("date", [3.0, 5.0])}, coords={"date": dates[4:6]})
+    suffix = xr.Dataset({"meter": ("date", [7.0])}, coords={"date": dates[6:]})
+    held = Scenario(base, condition_on=["meter"], history=history, continuation=suffix)
+    expected = xr.DataArray([23.0, 6.5, 9.5], dims="date", coords={"date": dates[4:]})
+    xr.testing.assert_allclose(scm.compile(mean, held).evaluate().term, expected)
+    draws = scm.sample_posterior_predictive(
+        held, var_names=["reported", "smoothed"], progressbar=False
+    )
+    xr.testing.assert_allclose(draws.smoothed, expected.broadcast_like(draws.smoothed))
+
+    forecast = base.rename(meter="driver")
+    missing = history.rename(meter="driver")
+    with pytest.raises(ValueError, match="meter"):
+        scm.validate_prediction(
+            Scenario(forecast, history=missing), var_names="smoothed"
+        )
+    generated = Scenario(forecast, history=missing.assign(meter=history.meter))
+    simulated = scm.sample_posterior_predictive(
+        generated,
+        var_names=["stage", "smoothed", "reported"],
+        random_seed=15,
+        progressbar=False,
+    )
+    expected_draws = simulated.stage + 0.5 * simulated.stage.shift(
+        date=1, fill_value=40.0
+    )
+    xr.testing.assert_allclose(simulated.smoothed, expected_draws)

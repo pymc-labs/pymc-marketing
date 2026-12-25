@@ -47,18 +47,12 @@ from scipy.optimize import Bounds, OptimizeResult, minimize
 
 from pymc_marketing.experimental.terms._binding import (
     _LOWER,
-    _bind_terms,
     _BoundTerms,
     _coordinates,
-    _data_dependencies,
 )
 from pymc_marketing.experimental.terms._date_axis import _tensor_date_axis
-from pymc_marketing.experimental.terms._evaluation import (
-    _construction_data,
-    _normalize_dates,
-    _normalize_terms,
-    _Term,
-)
+from pymc_marketing.experimental.terms._evaluation import _Term, bind_evaluation
+from pymc_marketing.experimental.terms._scenario import Scenario
 from pymc_marketing.experimental.terms._scm import SCM
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms._data import _align_labels
@@ -629,7 +623,11 @@ class Problem:
     terms : term or mapping of str to term
         One deterministic expression, available as ``evaluate(u)["term"]``, or
         separately named expressions retaining their fitted parameter identities.
-        New deterministic wrappers and reductions are allowed; stochastic equations are not.
+        New deterministic wrappers and reductions are allowed; stochastic equations must be held at supplied values.
+    data : xarray.Dataset or Scenario, optional
+        Labeled input values and dimensions instead of ``dates``.
+        A scenario binds any fixed inputs, held observations and explicit windows;
+        only its varying inputs are decisions. Omit ``dates``, ``history`` and ``carryover`` in that case.
     dates : pandas.DatetimeIndex, optional
         Nonempty, sorted, unique scenario dates, required for date-indexed inputs
         or terms that need a scenario calendar.
@@ -696,6 +694,7 @@ class Problem:
         *,
         model: SCM,
         terms: _Term | Mapping[str, _Term],
+        data: xr.Dataset | Scenario | None = None,
         dates: pd.DatetimeIndex | None = None,
         objective: _Callback,
         bounds: Mapping[str, tuple[_Array, _Array]],
@@ -705,35 +704,30 @@ class Problem:
         parameters: Mapping[str, _Array] | None = None,
         scaling: str | Mapping[str, Any] | None = "auto",
     ) -> None:
-        terms = _normalize_terms(terms)
-        dates = _normalize_dates(dates)
-        required = _data_dependencies(terms, model)
-        if not required:
-            raise ValueError(
-                "Selected terms must depend on at least one Data input to optimize."
-            )
         if not isinstance(bounds, Mapping):
             raise TypeError("bounds must map every inferred decision to a bound pair.")
+        if carryover is None or isinstance(carryover, bool):
+            raise ValueError(
+                "Carryover must be a nonnegative integer or an xarray.Dataset."
+            )
+        self._evaluator = bind_evaluation(
+            model,
+            terms,
+            data,
+            dates=dates,
+            history=history,
+            continuation=None
+            if isinstance(carryover, (int, np.integer)) and not carryover
+            else carryover,
+            optimize=True,
+        )
+        required = set(self._evaluator.templates)
         if unknown := set(bounds) - required:
             raise ValueError(f"Bounds for unknown inputs {sorted(unknown)}.")
         if missing := required - set(bounds):
             raise ValueError(
                 f"Bounds are required for every decision: missing {sorted(missing)}."
             )
-        data = _construction_data(model, required, dates)
-        if carryover is None:
-            raise ValueError(
-                "Carryover must be a nonnegative integer or an xarray.Dataset."
-            )
-        self._evaluator = _bind_terms(
-            model,
-            terms,
-            data,
-            history=history,
-            continuation=carryover,
-            required=required,
-            varying=required,
-        )
         self._layout = _Layout(self._evaluator.templates)
         self._lower: dict[str, xr.DataArray] = {}
         self._upper: dict[str, xr.DataArray] = {}

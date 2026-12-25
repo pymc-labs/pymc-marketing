@@ -25,8 +25,9 @@ import xarray as xr
 from pymc_marketing.experimental.terms._binding import (
     _bind_terms,
     _BoundTerms,
-    _data_dependencies,
+    _SelectedTerms,
 )
+from pymc_marketing.experimental.terms._scenario import Scenario, varying_inputs
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms import ModelTerm, Product, Sum
 from pymc_marketing.terms._data import _dates
@@ -66,26 +67,6 @@ def _normalize_dates(dates: pd.DatetimeIndex | None) -> pd.DatetimeIndex | None:
     if not len(dates) or not dates.is_unique or not dates.is_monotonic_increasing:
         raise ValueError("dates must be nonempty, unique, and in increasing order.")
     return dates
-
-
-def _varying_inputs(required: set[str], vary: Sequence[str] | None) -> set[str]:
-    """Resolve the role of each input before looking up fixed scenario values."""
-    if vary is None:
-        return required
-    if (
-        isinstance(vary, str)
-        or not isinstance(vary, Sequence)
-        or any(not isinstance(name, str) for name in vary)
-    ):
-        raise TypeError("vary must be a sequence of input names.")
-    varying = set(vary)
-    if len(varying) != len(vary):
-        raise ValueError("vary must name each input at most once.")
-    if unknown := varying - required:
-        raise ValueError(
-            f"Unknown varying inputs: {sorted(unknown)}. Available inputs: {sorted(required)}."
-        )
-    return varying
 
 
 def _construction_data(
@@ -162,43 +143,67 @@ class Evaluator:
         return self._bound.evaluate({} if plan is None else plan)
 
 
-def compile_terms(
+def bind_evaluation(
     model: SCM,
     terms: _Term | Mapping[str, _Term],
-    data: xr.Dataset | None,
+    data: xr.Dataset | Scenario | None,
     *,
     dates: pd.DatetimeIndex | None,
-    vary: Sequence[str] | None,
     history: xr.Dataset | None,
-    continuation: xr.Dataset | None,
-) -> Evaluator:
-    """Resolve fitted templates or an explicit dataset, then bind and compile once."""
-    model._check_fitted("compiling deterministic terms")
+    continuation: int | xr.Dataset | None,
+    vary: Sequence[str] | None = None,
+    optimize: bool = False,
+) -> _BoundTerms:
+    """Resolve one set of mechanisms, labels, roles and windows before binding a numerical graph."""
+    model._check_fitted("binding deterministic terms")
     named = _normalize_terms(terms)
-    if data is not None and dates is not None:
-        raise ValueError("Supply either data with its coordinates or dates, not both.")
-    if continuation is not None and not isinstance(continuation, xr.Dataset):
+    project = isinstance(data, Scenario)
+    if isinstance(data, Scenario):
+        if any(value is not None for value in (dates, vary, history, continuation)):
+            raise ValueError(
+                "A Scenario already defines dates, vary, history and continuation. "
+                "Do not also pass these arguments or carryover."
+            )
+        condition = model._condition_names(data.condition_on, vary=data.vary)
+        selection = _SelectedTerms(model, named, condition)
+        history = data._history
+        continuation = data._continuation
+        if data.vary is not None:
+            vary = tuple(name for name in data.vary if name in selection.required)
+        data = data._data
+    else:
+        if data is not None and dates is not None:
+            raise ValueError(
+                "Supply either data with its coordinates or dates, not both."
+            )
+        selection = _SelectedTerms(model, named, ())
+    if (
+        not optimize
+        and continuation is not None
+        and not isinstance(continuation, xr.Dataset)
+    ):
         raise TypeError("continuation must be a labeled xarray.Dataset.")
-    required = _data_dependencies(named, model)
-    varying = _varying_inputs(required, vary)
+    varying = varying_inputs(selection.required - selection.observations, vary)
+    if optimize and not varying:
+        raise ValueError(
+            "Selected terms must depend on at least one varying Data input to optimize."
+        )
     if data is None:
-        if dates is None:
+        if dates is None and not optimize:
             data = cast(xr.Dataset, model._training_data)
         else:
             data = _construction_data(
                 model,
-                required,
+                selection.required,
                 _normalize_dates(dates),
                 vary=varying,
             )
-    return Evaluator(
-        _bind_terms(
-            model,
-            named,
-            data,
-            history=history,
-            continuation=continuation,
-            required=required,
-            varying=varying,
-        )
+    return _bind_terms(
+        model,
+        selection,
+        data,
+        history=history,
+        continuation=continuation,
+        varying=varying,
+        project=project,
     )
