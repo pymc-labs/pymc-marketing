@@ -69,10 +69,30 @@ Raw observations and the stored training dataset retain their values and dtypes;
 Integer inputs outside the exact `float64` range $[-2^{53}, 2^{53}]$ are rejected before conversion in training, scenarios, measured history, and numeric evaluation, rather than silently losing their original values; complex-valued inputs are also rejected.
 An older in-memory graph with selected integer or `float32` shared inputs must be rebuilt and refitted; a saved reload is usable only when its rebuilt graph passes the standard joint-logp check and has canonical inputs.
 
+## Score without optimizing
+
+To compare concrete plans on the same joint posterior draws, compile only the expressions of interest.
+No objective, bounds or optimizer are needed.
+For example, given an `initial` Dataset containing `spend` on the dates to score:
+
+```python
+scorer = scm.compile({"sales": sales_media, "signups": signups_media}, initial)
+baseline = scorer.evaluate(initial)
+alternative = scorer.evaluate(initial * 1.1)
+change = alternative - baseline
+```
+
+`scorer.inputs` contains only the variables that vary.
+Use `vary=["spend"]` when the selected terms also read other inputs that should stay fixed at their supplied values.
+Only outputs that use posterior draws acquire a `sample` dimension.
+Pass `history=` for measured preceding rows and `continuation=` for fixed subsequent rows; neither is added automatically.
+Historical rows are excluded from the result, and continuation rows are included.
+
 ## Build once, evaluate, then solve
 
 `initial` is a labeled Dataset containing an initial spend array; `channel_caps` is a labeled channel DataArray, and `budget` and `weekly_cap` are in the same monetary units as spend.
-The required `dates` index describes only periods whose inputs can be decided, not historical rows or a carryover tail.
+The `dates` index describes only periods whose inputs can be decided, not historical rows or a carryover tail.
+Omit `dates` for expressions with no date axis, such as a cross-sectional model over subjects.
 
 ```python
 def profit(evaluate, u):
@@ -214,7 +234,8 @@ scored = problem.evaluate(result.allocation)
 Historical rows are prepended only to date-indexed inputs and excluded from both allocation and evaluated outputs.
 Choose sufficient measured history for the selected transformations; omitting it starts the scenario independently.
 For temporal terms, decided dates must follow the fitted cadence even when no history is supplied.
-Any supplied history must immediately precede the decided dates; any tail must immediately follow them.
+For these terms, any supplied history must immediately precede the decided dates and any tail must immediately follow them.
+For ordinary dated expressions, explicit windows must be ordered and disjoint but need not be regularly spaced.
 
 Integer `carryover=N` appends `N` fixed zero rows to every dated input at the fitted cadence.
 Those rows contribute to evaluated outputs and the objective, but never appear in `u`, `problem.decisions` or `result.allocation`.

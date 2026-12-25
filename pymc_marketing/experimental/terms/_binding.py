@@ -11,14 +11,14 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-"""Bind selected fitted terms to deterministic, labeled optimization inputs."""
+"""Bind fitted terms to deterministic, labeled inputs shared by scoring and optimization."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from functools import cache
 from numbers import Integral
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
@@ -42,7 +42,7 @@ from pymc_marketing.experimental.terms._date_axis import (
     _fixed_shape_proof,
 )
 from pymc_marketing.experimental.terms._replay import frozen_names, gp_index, gp_indexes
-from pymc_marketing.experimental.terms._scm import SCM
+from pymc_marketing.experimental.terms._selection import check_replayable
 from pymc_marketing.experimental.terms._temporal import (
     check_cadence,
     fitted_cadence,
@@ -79,6 +79,9 @@ from pymc_marketing.terms._graph import (
     Equation,
     walk,
 )
+
+if TYPE_CHECKING:
+    from pymc_marketing.experimental.terms._scm import SCM
 
 _LOWER = ("lower_xtensor", "canonicalize", "stabilize")
 
@@ -173,14 +176,14 @@ def _scenario_data(
 ) -> tuple[xr.Dataset, dict[str, xr.DataArray]]:
     """Align scenario inputs, retaining fitted dimension and nondate label order."""
     if not isinstance(data, xr.Dataset):
-        raise TypeError("Optimizer data must be an xarray.Dataset.")
+        raise TypeError("Scenario data must be an xarray.Dataset.")
     missing = required.difference(data.data_vars)
     if missing:
-        raise ValueError(f"Required optimizer data are missing: {sorted(missing)}.")
+        raise ValueError(f"Required scenario data are missing: {sorted(missing)}.")
     if missing_clocks := clocks.difference(data.variables):
         raise ValueError(
             f"Selected fitted GPs require fixed time references {sorted(missing_clocks)}. "
-            "Supply their values in scenario data; optimizer dates do not supply a separate clock."
+            "Supply their values in scenario data; dates alone do not supply a separate clock."
         )
     # Non-dimension clocks are fixed inputs even when supplied as auxiliary coordinates.
     data = scm._prediction_data(
@@ -247,7 +250,6 @@ def _append_carryover(
         )
         if Dim.DATE not in tail.dims:
             raise ValueError("Carryover data must contain labeled tail dates.")
-        frequency = fitted_cadence(cast(xr.Dataset, scm._training_data))
     else:
         if (
             isinstance(carryover, bool)
@@ -319,7 +321,8 @@ def _append_carryover(
         [scenario.coords[Dim.DATE].values, tail.coords[Dim.DATE].values]
     )
     combined = xr.Dataset(arrays, coords=coords)
-    check_cadence(cast(xr.Dataset, scm._training_data), combined, frequency)
+    if not isinstance(carryover, xr.Dataset):
+        check_cadence(cast(xr.Dataset, scm._training_data), combined, frequency)
     return combined, fixed
 
 
@@ -334,6 +337,8 @@ def _prepend_history(
         return scenario, {}, 0
     if not isinstance(history, xr.Dataset):
         raise TypeError("History must be an xarray.Dataset.")
+    if Dim.DATE not in scenario.dims:
+        raise ValueError("History requires a date-indexed scenario.")
     dated = {name for name, value in templates.items() if Dim.DATE in value.dims}
     dated_clocks = {
         name
@@ -534,6 +539,7 @@ def _check_history_inputs(
     templates: Mapping[str, xr.DataArray],
     dated_constants: Mapping[Variable, Variable],
     gp_sources: set[Variable],
+    varying: set[str],
 ) -> None:
     """Validate full date provenance and immutable temporal history."""
     fitted = cast(BuildContext, scm._context)
@@ -588,7 +594,7 @@ def _check_history_inputs(
         static = sorted(
             raw
             for raw in upstream
-            if raw in templates and Dim.DATE not in templates[raw].dims
+            if raw in varying and Dim.DATE not in templates[raw].dims
         )
         if static:
             raise ValueError(
@@ -708,7 +714,7 @@ def _condition_outputs(
     }
     if nodes.intersection(equations):
         raise ValueError(
-            "Optimizer targets and dependencies must be deterministic terms, not stochastic Equation outputs."
+            "Selected terms must be deterministic, not stochastic Equation outputs."
         )
     placeholders = clone_replace(
         list(built.values()), replace={value: value.clone() for value in leaves}
@@ -790,7 +796,7 @@ def _coordinates(coords: Mapping[str, pd.Index]) -> xr.Coordinates:
     return result
 
 
-class _Evaluator:
+class _BoundTerms:
     """Evaluate selected deterministic terms on original-unit scenario decisions."""
 
     def __init__(
@@ -1022,33 +1028,50 @@ def _bind_terms(
     terms: Mapping[str, Any],
     data: xr.Dataset,
     history: xr.Dataset | None = None,
-    carryover: int | xr.Dataset = 0,
-) -> _Evaluator:
+    continuation: int | xr.Dataset | None = None,
+    *,
+    required: set[str],
+    varying: set[str],
+) -> _BoundTerms:
     """Reuse fitted term provenance, freeze the joint posterior, and bind only selected inputs."""
     scm._check_fitted("binding deterministic terms")
     fitted = cast(SCMContext, scm._context)
     admitted = tuple(walk(terms, stop=lambda node: id(node) in fitted.variables))
-    if any(isinstance(node, Equation) for node in admitted):
-        raise ValueError(
-            "Optimizer targets and dependencies must be deterministic terms, not stochastic Equations."
-        )
-    required = _data_dependencies(terms, scm)
+    check_replayable(admitted)
     blockers = _posterior_leaves(fitted) | set(fitted.model.observed_RVs)
-    indexes = gp_indexes(fitted)
-    if indexes:
-        fitted_nodes = set(ancestors(_fitted_graphs(terms, scm), blockers=blockers))
-        indexes = {
-            index: term for index, term in indexes.items() if index in fitted_nodes
-        }
+    fitted_nodes = set(ancestors(_fitted_graphs(terms, scm), blockers=blockers))
+    # Check before rebuilding or rewriting the graph. A non-date
+    # latent is still an equation, even when its fitted draw is a free RV.
+    if any(isinstance(node, Equation) for node in admitted) or any(
+        fitted.variables.get(key) in fitted_nodes for key in fitted.equations
+    ):
+        raise ValueError(
+            "Selected terms must be deterministic, not stochastic Equation outputs."
+        )
+    check_replayable(
+        node
+        for node in walk(scm.equations)
+        if fitted.variables.get(id(node)) in fitted_nodes
+    )
+    check_replayable(
+        owner
+        for name, owner in fitted.producers.items()
+        if fitted.model[name] in fitted_nodes
+    )
+    indexes = {
+        index: term
+        for index, term in gp_indexes(fitted).items()
+        if index in fitted_nodes
+    }
     clocks = {term.var_name for term in indexes.values()}
-    if shared := required.intersection(clocks):
+    if shared := varying.intersection(clocks):
         raise ValueError(
             f"GP time references {sorted(shared)} also appear as ordinary inputs. "
-            "Problem varies every input, but the GP index must stay fixed."
+            "Keep the GP index fixed by excluding these names from vary."
         )
     scenario, templates = _scenario_data(scm, required, data, clocks)
     output_scenario, tail = _append_carryover(
-        scm, scenario, templates, carryover, clocks
+        scm, scenario, templates, 0 if continuation is None else continuation, clocks
     )
     combined, fixed, history_length = _prepend_history(
         output_scenario, templates, history, clocks
@@ -1060,11 +1083,12 @@ def _bind_terms(
                 "use its actual fitted parameter objects, not new parameters with matching names."
             )
     with pm.Model(
+        model=None,
         coords={
             dim: coord.values
             for dim, coord in combined.coords.items()
             if dim in combined.dims
-        }
+        },
     ) as model:
         context = BuildContext(
             combined,
@@ -1116,7 +1140,7 @@ def _bind_terms(
     _check_temporal_dates(scm, terms, context, built)
     if history_length or (history is not None and history.sizes.get(Dim.DATE, 0) > 0):
         _check_history_inputs(
-            scm, terms, context, built, templates, dated_constants, gp_sources
+            scm, terms, context, built, templates, dated_constants, gp_sources, varying
         )
     else:
         inputs = _fitted_inputs(scm)
@@ -1164,14 +1188,22 @@ def _bind_terms(
                 context.variables[key] = memo[value]
         gp_sources = {memo[value] for value in gp_sources if value in memo}
     built, samples = _condition_outputs(scm, built, combined, context, gp_sources)
+    # Fixed predictors are constants over the entire bound window. Only varying
+    # variables go through the evaluator's per-plan prefix and suffix handling.
+    bound_inputs = {
+        name: container
+        if name in varying
+        else as_xtensor(combined[name].copy(deep=True))
+        for name, container in containers.items()
+    }
     replacements: dict[Variable, Variable] = {
-        original: containers[raw]
+        original: bound_inputs[raw]
         for original, raw in _fitted_inputs(scm).items()
-        if raw in containers
+        if raw in bound_inputs
     }
     replacements.update(
         {
-            original: containers[raw]
+            original: bound_inputs[raw]
             for original, raw in _input_provenance(context, templates).items()
         }
     )
@@ -1204,7 +1236,7 @@ def _bind_terms(
         raise ValueError(
             "Selected outputs still contain stochastic variables after posterior conditioning."
         )
-    allowed = set(containers.values())
+    allowed = {containers[name] for name in varying}
     unresolved = {
         node.name
         for node in ancestors(list(outputs.values()))
@@ -1231,16 +1263,28 @@ def _bind_terms(
     output_coords = dict(coords)
     if Dim.DATE in output_scenario.dims:
         output_coords[Dim.DATE] = output_scenario.get_index(Dim.DATE)
-    missing = {
-        dim
-        for output in outputs.values()
-        for dim in output.dims
-        if dim not in output_coords
-    }
-    if missing:
+    dimensions = {dim for output in outputs.values() for dim in output.dims}
+    if missing := dimensions.difference(output_coords):
         raise ValueError(
             f"Selected outputs require labeled coordinates for dimensions {sorted(missing)}."
         )
-    return _Evaluator(
-        outputs, containers, templates, coords, output_coords, fixed, tail
+    # xarray promotes a variable with a dimension's name into a coordinate,
+    # silently discarding the original labels. MultiIndex levels count too.
+    coordinates = set(dimensions)
+    for dim in dimensions:
+        if isinstance(index := output_coords[dim], pd.MultiIndex):
+            coordinates.update(index.names)
+    if collisions := coordinates.intersection(outputs):
+        raise ValueError(
+            f"Output names {sorted(collisions)} conflict with result coordinates. "
+            "Choose distinct names for the selected terms."
+        )
+    return _BoundTerms(
+        outputs,
+        {name: value for name, value in containers.items() if name in varying},
+        {name: value for name, value in templates.items() if name in varying},
+        coords,
+        output_coords,
+        {name: value for name, value in fixed.items() if name in varying},
+        {name: value for name, value in tail.items() if name in varying},
     )
