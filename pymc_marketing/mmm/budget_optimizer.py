@@ -321,7 +321,10 @@ MMM_CHANNEL_DATA_VAR = Var.CHANNEL_DATA
 
 
 class ConstraintIterationInfo(TypedDict):
-    """Constraint state at one solver iteration."""
+    """Constraint state at one solver iteration.
+
+    Keys: ``key``, ``type`` (``"eq"`` or ``"ineq"``), ``value``, ``jac``.
+    """
 
     key: str
     type: str
@@ -333,18 +336,7 @@ class ConstraintResidual(TypedDict):
     """One constraint's value at a plan, with the sense it must satisfy.
 
     ``constraint_type`` rather than ``type``, matching
-    :class:`~pymc_marketing.mmm.constraints.Constraint`'s own field name. The
-    shorter name would add a second ``<class>.type`` target to this module,
-    and the Python domain resolves a bare ``type`` cross-reference -- which
-    every ``type[...]`` annotation in the package emits -- by fuzzy-matching
-    any object whose name ends in ``.type``. Two candidates turn that into a
-    build-breaking ambiguity warning.
-
-    This name avoids the collision; it does not fix its cause. Those
-    annotations still resolve to :class:`ConstraintIterationInfo`'s ``type``
-    field instead of the builtin, and the next attribute named ``type``
-    anywhere in the package breaks the docs build the same way. Tracked
-    separately.
+    :class:`~pymc_marketing.mmm.constraints.Constraint`'s own field name.
     """
 
     constraint_type: Literal["eq", "ineq"]
