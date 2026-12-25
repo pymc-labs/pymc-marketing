@@ -662,7 +662,12 @@ def geo_channel_scale_fitted_mmm(panel_mmm_data):
         dims=("country",),
         control_columns=None,
         adstock=GeometricAdstock(l_max=10),
-        saturation=LogisticSaturation(),
+        saturation=LogisticSaturation(
+            priors={
+                "lam": Prior("Gamma", alpha=3, beta=1, dims="channel"),
+                "beta": Prior("HalfNormal", sigma=2, dims="channel"),
+            }
+        ),
         scaling=Scaling(
             target=DataDerivedScaling(method="max", dims=("country",)),
             channel=DataDerivedScaling(method="max", dims=()),

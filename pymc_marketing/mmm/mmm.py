@@ -4339,6 +4339,10 @@ class MMM(RegressionModelBuilder):
         original_scale: bool = Field(
             True, description="Whether to return curve in original scale."
         ),
+        original_scale_index: bool = Field(
+            False,
+            description="Whether to attach an OriginalScaleIndex to the curve.",
+        ),
         idata: InstanceOf[xr.DataTree] | None = Field(
             None, description="Optional DataTree to sample from."
         ),
@@ -4374,13 +4378,19 @@ class MMM(RegressionModelBuilder):
         original_scale : bool, optional
             Whether to return the curve in original scale. If True (default),
             y-axis values (contribution) are multiplied by ``target_scale`` to
-            convert from scaled to original units, and an
-            :class:`~pymc_marketing.mmm.OriginalScaleIndex` is attached to the
-            returned DataArray so that ``.sel(channel=...)`` automatically
-            replaces the ``x`` coordinate with that channel's original-domain
-            values — ``plot_curve`` picks this up without any extra arguments.
-            If False, both x and y remain in scaled space as used internally
-            by the model.
+            convert from scaled to original units. The ``x`` coordinate stays
+            on the shared scaled grid unless ``original_scale_index`` is also
+            True. If False, both x and y remain in scaled space as used
+            internally by the model.
+        original_scale_index : bool, optional
+            Whether to attach an :class:`~pymc_marketing.mmm.OriginalScaleIndex`
+            to the returned DataArray so that ``.sel(channel=...)`` replaces the
+            ``x`` coordinate with that channel's original-domain values —
+            ``plot_curve`` picks this up without any extra arguments. Defaults
+            to False so the default return keeps the pre-existing behavior:
+            one shared scaled ``x`` grid for every channel. Only used when
+            ``original_scale=True``; with ``original_scale=False`` the curve
+            stays in scaled space and no index is attached.
         idata : xr.DataTree or None, optional
             Optional DataTree to sample from. If None (default), uses
             self.idata. This allows sampling curves from different posterior
@@ -4389,20 +4399,23 @@ class MMM(RegressionModelBuilder):
         Returns
         -------
         xr.DataArray
-            Sampled saturation curves with dimensions:
-
-            - Simple model: ``(chain, draw, x, channel)``
-            - Panel model: ``(chain, draw, x, *custom_dims, channel)``
+            Sampled saturation curves with dimensions ``(chain, draw, channel,
+            x)``, plus any panel dimensions the saturation priors carry (e.g.
+            ``country``); with ``original_scale_index=True``, scale dimensions
+            of ``channel_scale`` missing from the curve are broadcast in ahead
+            of ``channel``.
 
             When subsampling (``num_samples`` < total posterior draws), the
             ``chain`` dimension has size 1 and ``draw`` has size ``num_samples``.
             When all samples are used, the original chain/draw structure from
             the posterior is preserved. The ``"x"`` coordinate stores scaled
-            values consistent with ``max_value``. When ``original_scale=True``,
-            an :class:`~pymc_marketing.mmm.OriginalScaleIndex` is attached so
-            that ``.sel(channel=...)`` transparently converts ``x`` to the
-            channel's original domain. Y-values are in original scale when
-            ``original_scale=True``, otherwise in scaled space.
+            values consistent with ``max_value``. Y-values are in original
+            scale when ``original_scale=True``, otherwise in scaled space.
+
+            When ``original_scale=True`` and ``original_scale_index=True``, an
+            :class:`~pymc_marketing.mmm.OriginalScaleIndex` is attached so that
+            ``.sel(channel=...)`` transparently converts ``x`` to the channel's
+            original domain.
 
             With a scalar channel scale (channels scaled away entirely), the
             index is not attached and ``x`` stays in scaled space. The index
@@ -4433,11 +4446,13 @@ class MMM(RegressionModelBuilder):
 
         >>> curves_scaled = mmm.sample_saturation_curve(original_scale=False)
 
-        Plot with original-domain x-axis — no extra arguments needed:
+        Plot with original-domain x-axis — pass ``original_scale_index=True``:
 
         .. code-block:: python
 
-            curve = mmm.sample_saturation_curve(original_scale=True)
+            curve = mmm.sample_saturation_curve(
+                original_scale=True, original_scale_index=True
+            )
             fig, axes = mmm.saturation.plot_curve(curve)
             # x-axis shows original spend / impressions per channel
 
@@ -4453,7 +4468,9 @@ class MMM(RegressionModelBuilder):
 
         .. code-block:: python
 
-            geo_curve = mmm_geo.sample_saturation_curve(original_scale=True)
+            geo_curve = mmm_geo.sample_saturation_curve(
+                original_scale=True, original_scale_index=True
+            )
             us_x1 = geo_curve.sel(geo="US", channel="x1")
             us_x1.coords["x"]  # original-domain x values for US / x1
             # partial selection keeps the index alive for the remaining dim:
@@ -4479,6 +4496,12 @@ class MMM(RegressionModelBuilder):
         -----
         - The max_value parameter is always in **scaled space**, consistent with how
           the model operates internally. This matches the pattern of other MMM methods.
+        - Known limitations of the attached index (``original_scale_index=True``):
+          a positional ``.isel`` that reduces ``"x"`` or a scale dimension to a
+          scalar drops the index, so ``x`` keeps its scaled values there; use
+          ``.sel`` for the spend axis, or call
+          :func:`~pymc_marketing.mmm.original_scale_index.restore_pandas_indexes`
+          before ``isel`` if the downstream code needs a plain index.
         - For panel models, curves are generated for each combination of custom
           dimensions (e.g., each country) and channel.
         - The returned array includes "chain" and "draw" dimensions for
@@ -4521,16 +4544,17 @@ class MMM(RegressionModelBuilder):
             target_scale = data.get_target_scale()
             curve = curve * target_scale
 
-            # Attach OriginalScaleIndex so that .sel(dim=...) automatically
-            # replaces "x" with original-domain values once all scale dims are
-            # resolved. channel_scale may be 1-D ("channel",) for simple models
+            # Attach OriginalScaleIndex (opt-in via original_scale_index) so
+            # that .sel(dim=...) automatically replaces "x" with
+            # original-domain values once all scale dims are resolved.
+            # channel_scale may be 1-D ("channel",) for simple models
             # or multi-D ("country", "channel") for panel models — the index
             # handles both via xarray broadcasting. With a scalar
             # channel_scale (channels scaled away entirely, e.g.
             # dims=("country", "channel")), x stays in scaled space and no
             # index is attached.
             channel_scale = data.get_channel_scale()
-            if channel_scale.ndim > 0:
+            if original_scale_index and channel_scale.ndim > 0:
                 scale_dims = list(channel_scale.dims)
                 managed = ["x", *scale_dims]
                 curve_dims = list(curve.dims)

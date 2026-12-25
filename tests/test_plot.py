@@ -412,7 +412,7 @@ def test_drop_scalar_coords(mock_curve_with_scalars) -> None:
 
 @pytest.fixture
 def curve_with_original_scale_index() -> xr.DataArray:
-    """Curve with OriginalScaleIndex attached, mimicking sample_saturation_curve(original_scale=True)."""
+    """Curve with OriginalScaleIndex attached, mimicking sample_saturation_curve(original_scale_index=True)."""
     channels = np.array(["x1", "x2"])
     x = np.linspace(0, 1, 10)
     channel_scale = xr.DataArray(
