@@ -29,6 +29,7 @@ from pymc_marketing.clv.plotting import (
     plot_expected_purchases_ppc,
     plot_frequency_recency_matrix,
     plot_probability_alive_matrix,
+    simultaneous_band,
 )
 from pymc_marketing.clv.rfm import rfm_segments, rfm_summary, rfm_train_test_split
 from pymc_marketing.clv.utils import customer_lifetime_value
@@ -51,4 +52,5 @@ __all__ = (
     "rfm_segments",
     "rfm_summary",
     "rfm_train_test_split",
+    "simultaneous_band",
 )
