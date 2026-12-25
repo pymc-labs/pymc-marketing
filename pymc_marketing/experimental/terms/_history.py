@@ -168,9 +168,15 @@ def explicit_window(
             lagged,
             stop=lambda node: selection.stopped(node) or isinstance(node, Equation),
         ):
-            if not isinstance(node, Equation) or selection.stopped(node):
+            if not isinstance(node, Equation):
                 continue
             binding = selection.bindings[id(node)]
+            if id(node) in selection.assigned and Dim.DATE not in binding.dims:
+                raise ValueError(
+                    f"Static intervention on {binding.name!r} would change measured history."
+                )
+            if selection.stopped(node):
+                continue
             if Dim.DATE not in binding.dims:
                 if binding.observed is not None:
                     raise ValueError(

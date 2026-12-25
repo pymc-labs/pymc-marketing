@@ -189,8 +189,7 @@ def bind_evaluation(
                 "A Scenario already defines dates, vary, history and continuation. "
                 "Do not also pass these arguments or carryover."
             )
-        condition = model._condition_names(data.condition_on, vary=data.vary)
-        selection = _SelectedTerms(model, named, condition)
+        selection = _SelectedTerms(model, named, *model._scenario_cuts(data))
         history = data._history
         continuation = data._continuation
         if data.vary is not None:

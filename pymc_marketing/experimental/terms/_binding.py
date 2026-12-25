@@ -41,6 +41,7 @@ from pymc_marketing.experimental.terms._date_axis import (
     _date_axis_proof,
     _fixed_shape_proof,
 )
+from pymc_marketing.experimental.terms._interventions import Intervention
 from pymc_marketing.experimental.terms._replay import frozen_names, gp_index, gp_indexes
 from pymc_marketing.experimental.terms._scenario import active_data
 from pymc_marketing.experimental.terms._selection import check_replayable
@@ -118,7 +119,11 @@ class _SelectedTerms:
     """Discover actual fitted dependencies, stopping at posterior leaves and supplied values."""
 
     def __init__(
-        self, scm: SCM, terms: Mapping[str, Any], condition: tuple[str, ...]
+        self,
+        scm: SCM,
+        terms: Mapping[str, Any],
+        condition: tuple[str, ...],
+        interventions: Mapping[str, Intervention] | None = None,
     ) -> None:
         fitted = cast(SCMContext, scm._context)
         self.terms = terms
@@ -170,25 +175,31 @@ class _SelectedTerms:
             for value, binding in equations.items()
             if value in self.nodes and binding.name in condition
         }
+        self.assigned = {
+            value: interventions[binding.name]
+            for value, binding in equations.items()
+            if value in self.nodes and interventions and binding.name in interventions
+        }
+        supplied = self.held.keys() | self.assigned.keys()
         # A non-date latent remains a stochastic equation, even if its fitted
         # draw is a free RV. Do not silently score it at the training realization.
-        if unheld := self.nodes.intersection(equations).difference(self.held):
+        if unheld := self.nodes.intersection(equations).difference(supplied):
             names = sorted(equations[value].name for value in unheld)
             raise ValueError(
                 f"Selected terms must be deterministic, not stochastic Equation outputs {names}. "
-                "Hold observed equations in a Scenario to use their supplied values."
+                "Hold observed equations or supply explicit interventions in a Scenario."
             )
         check_replayable(fresh)
         check_replayable(
             node
             for node in walk(scm.equations)
             if fitted.variables.get(id(node)) in self.nodes
-            and fitted.variables.get(id(node)) not in self.held
+            and fitted.variables.get(id(node)) not in supplied
         )
         check_replayable(
             owner
             for name, owner in fitted.producers.items()
-            if fitted.model[name] in self.nodes and fitted.model[name] not in self.held
+            if fitted.model[name] in self.nodes and fitted.model[name] not in supplied
         )
         self.required = set(_inspection._input_names(fresh))
         self.required.update(
@@ -214,6 +225,8 @@ class _SelectedTerms:
             if index in self.nodes
         }
         self.clocks = {term.var_name for term in self.indexes.values()}
+        for assignment in (interventions or {}).values():
+            assignment.check_inputs(self.required | self.clocks)
 
 
 def _scenario_data(
@@ -284,7 +297,7 @@ def _dated_constant_replacements(
 
 def _check_history_dates(
     scm: SCM,
-    terms: Mapping[str, Any],
+    selection: _SelectedTerms,
     context: BuildContext,
     built: Mapping[str, XTensorVariable],
     inputs: Mapping[Variable, str],
@@ -297,7 +310,7 @@ def _check_history_dates(
     """Prove ordered combined axes, retaining stricter measured-history semantics."""
     fitted = cast(BuildContext, scm._context)
     leaves = _posterior_leaves(fitted)
-    blockers = leaves | set(fitted.model.observed_RVs)
+    blockers = selection.blockers
     sources = {
         value
         for value, raw in inputs.items()
@@ -323,7 +336,7 @@ def _check_history_dates(
     adstock_inputs: dict[Variable, Variable] = {}
     temporal_parents: list[XTensorVariable] = []
     selected = set(ancestors(list(built.values()), blockers=blockers))
-    for node in walk([terms, scm.equations]):
+    for node in walk([selection.terms, scm.equations]):
         value = context.variables.get(id(node))
         if not isinstance(value, XTensorVariable) or value not in selected:
             continue
@@ -395,16 +408,14 @@ def _check_history_dates(
 
 def _check_temporal_dates(
     scm: SCM,
-    terms: Mapping[str, Any],
+    selection: _SelectedTerms,
     context: BuildContext,
     built: Mapping[str, XTensorVariable],
 ) -> None:
     """Validate selected temporal cadence even when history and carryover are absent."""
-    fitted = cast(BuildContext, scm._context)
-    blockers = _posterior_leaves(fitted) | set(fitted.model.observed_RVs)
-    selected = set(ancestors(list(built.values()), blockers=blockers))
+    selected = set(ancestors(list(built.values()), blockers=selection.blockers))
     temporal = False
-    for node in walk([terms, scm.equations]):
+    for node in walk([selection.terms, scm.equations]):
         value = context.variables.get(id(node))
         if not isinstance(value, Variable) or value not in selected:
             continue
@@ -416,7 +427,7 @@ def _check_temporal_dates(
 
 def _check_history_inputs(
     scm: SCM,
-    terms: Mapping[str, Any],
+    selection: _SelectedTerms,
     context: BuildContext,
     built: Mapping[str, XTensorVariable],
     templates: Mapping[str, xr.DataArray],
@@ -425,8 +436,7 @@ def _check_history_inputs(
     varying: set[str],
 ) -> None:
     """Validate full date provenance and immutable temporal history."""
-    fitted = cast(BuildContext, scm._context)
-    blockers = _posterior_leaves(fitted) | set(fitted.model.observed_RVs) | gp_sources
+    blockers = selection.blockers | gp_sources
     selected = set(ancestors(list(built.values()), blockers=blockers))
     inputs = _fitted_inputs(scm)
     inputs.update(_input_provenance(context, templates))
@@ -447,7 +457,7 @@ def _check_history_inputs(
         and has_fixed_shape(value.owner.inputs[0])
     }
     _check_history_dates(
-        scm, terms, context, built, inputs, templates, dated_constants, gp_sources
+        scm, selection, context, built, inputs, templates, dated_constants, gp_sources
     )
     dated_inputs = {
         value
@@ -463,7 +473,7 @@ def _check_history_inputs(
             return False
         return any(depends_on_dated_decisions(item) for item in value.owner.inputs)
 
-    for node in walk([terms, scm.equations]):
+    for node in walk([selection.terms, scm.equations]):
         value = context.variables.get(id(node))
         if not isinstance(value, Variable) or value not in selected:
             continue
@@ -471,6 +481,12 @@ def _check_history_inputs(
         if not lookback:
             continue
         upstream_nodes = set(ancestors([value], blockers=value_blockers))
+        for parent in selection.assigned.keys() & upstream_nodes:
+            binding = selection.assigned[parent].binding
+            if Dim.DATE not in binding.dims:
+                raise ValueError(
+                    f"Static intervention on {binding.name!r} would change measured history."
+                )
         upstream = {
             inputs[ancestor] for ancestor in upstream_nodes if ancestor in inputs
         }
@@ -1048,17 +1064,26 @@ def _bind_terms(
     for value, binding in selection.held.items():
         observation = combined[cast(str, binding.observed)].transpose(*binding.dims)
         dated_constants[value] = as_xtensor(observation.copy(deep=True))
-    _check_temporal_dates(scm, terms, context, built)
+    for value, assignment in selection.assigned.items():
+        dated_constants[value] = as_xtensor(assignment.align(combined, history_length))
+    _check_temporal_dates(scm, selection, context, built)
     if history_length:
         _check_history_inputs(
-            scm, terms, context, built, templates, dated_constants, gp_sources, varying
+            scm,
+            selection,
+            context,
+            built,
+            templates,
+            dated_constants,
+            gp_sources,
+            varying,
         )
     else:
         inputs = _fitted_inputs(scm)
         inputs.update(_input_provenance(context, templates))
         _check_history_dates(
             scm,
-            terms,
+            selection,
             context,
             built,
             inputs,

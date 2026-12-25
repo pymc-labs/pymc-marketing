@@ -21,7 +21,7 @@ import xarray as xr
 from pymc_extras.prior import Prior
 from pytensor.xtensor.type import XTensorVariable
 
-from pymc_marketing.experimental.terms import SCM
+from pymc_marketing.experimental.terms import SCM, Scenario
 from pymc_marketing.terms import Data, Equation, ModelTerm, Parameter, Product, Ref, Sum
 
 
@@ -108,6 +108,23 @@ def test_compile_rejects_stochastic_equations_at_training_values(
         fitted_scores.scm.compile(
             fitted_scores.targets[target], data=fitted_scores.train[["x"]]
         )
+
+
+def test_replacing_latent_uses_assigned_values_not_posterior_realizations(
+    fitted_scores: _FittedScores,
+) -> None:
+    model = fitted_scores.scm
+    assigned = fitted_scores.train.x + 7
+    case = Scenario(xr.Dataset(), interventions={"Z": assigned})
+    variables = {"latent": fitted_scores.targets["latent"], "mean": Ref("y_mean")}
+    scores = model.compile(variables, case).evaluate()
+    xr.testing.assert_equal(scores.latent, assigned)
+    xr.testing.assert_allclose(scores["mean"], 3 * assigned)
+    simulated = model.sample_posterior_predictive(
+        case, var_names=["Z", "y_mean"], progressbar=False
+    )
+    xr.testing.assert_allclose(simulated.Z, assigned.broadcast_like(simulated.Z))
+    xr.testing.assert_allclose(simulated.y_mean, 3 * simulated.Z)
 
 
 def test_compile_rejects_foreign_parameter_with_same_name_and_prior(

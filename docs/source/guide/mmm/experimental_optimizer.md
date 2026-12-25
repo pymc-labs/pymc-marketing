@@ -117,6 +117,9 @@ Pass `data=case` to `Problem` instead of `dates=`, `history=` and `carryover=`.
 For a lagged expression, supply `history=` and `continuation=` to `Scenario` if those rows belong in the analysis.
 When a selected expression depends on a stochastic equation, use `Scenario(..., condition_on=["name"])` to supply that equation's measurements instead of generating them.
 This removes its upstream input requirements without changing the posterior.
+To replace the mechanism with a value chosen outside the model, use `Scenario(..., interventions={"name": policy})` instead.
+Supply a scalar for a scalar equation or a labeled array for its full scored window, including any continuation.
+An assignment is fixed during optimization. Keep measured history separate and do not list the same equation in `condition_on`.
 
 ## Build once, evaluate, then solve
 

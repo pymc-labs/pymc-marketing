@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 import pandas as pd
 import pymc as pm
+import pymc.dims as pmd
 import pytensor
 import xarray as xr
 from pytensor.graph.traversal import ancestors
@@ -49,6 +50,7 @@ from pymc_marketing.experimental.terms._history import (
     prediction_window,
 )
 from pymc_marketing.experimental.terms._integrity import logp_check, verify_artifact
+from pymc_marketing.experimental.terms._interventions import Intervention
 from pymc_marketing.experimental.terms._latent import Marginalization
 from pymc_marketing.experimental.terms._replay import frozen_names, replay_gp
 from pymc_marketing.experimental.terms._scenario import Scenario
@@ -368,13 +370,22 @@ class SCM:
                 prediction=selection is not None,
                 condition_on=()
                 if selection is None
-                else tuple(b.name for b in selection.observations),
+                else tuple(
+                    selection.bindings[key].name
+                    for key in selection.held | selection.assigned.keys()
+                ),
                 history_length=history_length,
             )
             if selection is not None:
                 context.history_equations = history_equations
                 fitted = cast(SCMContext, self._context)
                 context.bind_posterior(fitted, selection.frozen, selection.owners)
+                for key, assignment in selection.assigned.items():
+                    value = assignment.align(data, history_length)
+                    binding = context.register_equation(fitted.equations[key])
+                    context.variables[key] = pmd.Deterministic(
+                        binding.name, pmd.as_xtensor(value), dims=binding.dims
+                    )
                 for node in selection.nodes:
                     if isinstance(node, GPDataTerm) and not selection.stopped(node):
                         replay_gp(fitted, context, node)
@@ -750,6 +761,26 @@ class SCM:
                 f"The fitted model specification changed; call fit again before {operation}."
             )
 
+    def _resolve_equation(self, selector: str, *, observed_only: bool) -> Binding:
+        choices = [
+            binding
+            for binding in self._bindings.values()
+            if not observed_only or binding.observed is not None
+        ]
+        matches = [b for b in choices if selector in (b.name, b.observed)]
+        if not matches:
+            raise _unknown_name(
+                "observed equation" if observed_only else "intervention target",
+                selector,
+                [b.name for b in choices],
+            )
+        if len(matches) > 1:
+            raise ValueError(
+                f"Ambiguous observation {selector!r} matches equations {[b.name for b in matches]}. "
+                "Use a unique equation name."
+            )
+        return matches[0]
+
     def _condition_names(
         self, condition_on: Sequence[str], *, vary: Sequence[str] | None = None
     ) -> tuple[str, ...]:
@@ -757,41 +788,41 @@ class SCM:
             raise TypeError(
                 "condition_on must be a sequence of equation or observation names."
             )
-        observed = [
-            binding
-            for binding in self._bindings.values()
-            if binding.observed is not None
+        if any(not isinstance(selector, str) for selector in condition_on):
+            raise TypeError("condition_on entries must be strings.")
+        held = [
+            self._resolve_equation(name, observed_only=True) for name in condition_on
         ]
-        resolved = []
-        for selector in condition_on:
-            if not isinstance(selector, str):
-                raise TypeError("condition_on entries must be strings.")
-            matches = [
-                binding.name
-                for binding in observed
-                if selector in (binding.name, binding.observed)
-            ]
-            if not matches:
-                raise _unknown_name(
-                    "observed equation",
-                    selector,
-                    [binding.name for binding in observed],
-                )
-            if len(matches) > 1:
+        if vary and (
+            varying := {cast(str, b.observed) for b in held}.intersection(vary)
+        ):
+            raise ValueError(f"Held observations cannot vary: {sorted(varying)}.")
+        return tuple(dict.fromkeys(b.name for b in held))
+
+    def _scenario_cuts(
+        self, scenario: Scenario
+    ) -> tuple[tuple[str, ...], dict[str, Intervention]]:
+        """Resolve roles once, before traversing any incoming equation dependencies."""
+        held = self._condition_names(scenario.condition_on, vary=scenario.vary)
+        assigned: dict[str, Intervention] = {}
+        for selector, value in scenario._interventions.items():
+            binding = self._resolve_equation(selector, observed_only=False)
+            if binding.name in held:
                 raise ValueError(
-                    f"Ambiguous observation {selector!r} matches equations {matches}. "
-                    "Use a unique equation name."
+                    f"Equation {binding.name!r} cannot be both held with condition_on and replaced by an intervention."
                 )
-            resolved.append(matches[0])
-        if vary:
-            held = {
-                cast(str, binding.observed)
-                for binding in observed
-                if binding.name in resolved
-            }
-            if varying := held.intersection(vary):
-                raise ValueError(f"Held observations cannot vary: {sorted(varying)}.")
-        return tuple(dict.fromkeys(resolved))
+            if binding.name in assigned:
+                raise ValueError(
+                    f"Multiple interventions target equation {binding.name!r}."
+                )
+            if scenario.vary and (
+                binding.name in scenario.vary or binding.observed in scenario.vary
+            ):
+                raise ValueError(
+                    f"Intervention target {binding.name!r} (observation {binding.observed!r}) cannot vary."
+                )
+            assigned[binding.name] = Intervention(binding, value, scenario._history)
+        return held, assigned
 
     def _prediction_data(
         self,
@@ -879,9 +910,7 @@ class SCM:
     def _selection(
         self,
         var_names: str | Sequence[str] | None,
-        condition_on: Sequence[str],
-        *,
-        vary: Sequence[str] | None = None,
+        condition_on: Sequence[str] | Scenario,
     ) -> Selection:
         """Resolve outputs and conditions before preparing any data or posterior arrays."""
         self._check_fitted("posterior prediction")
@@ -901,11 +930,17 @@ class SCM:
                 raise TypeError("Prediction variable names must be strings.")
             if name not in available:
                 raise _unknown_name("prediction variable", name, sorted(available))
+        held, assignments = (
+            self._scenario_cuts(condition_on)
+            if isinstance(condition_on, Scenario)
+            else (self._condition_names(condition_on), {})
+        )
         return Selection(
             fitted,
             self._dependencies(),
             list(dict.fromkeys(outputs)),
-            self._condition_names(condition_on, vary=vary),
+            held,
+            assignments,
         )
 
     def _prediction_inputs(self, data: xr.Dataset, selection: Selection) -> xr.Dataset:
@@ -1047,7 +1082,7 @@ class SCM:
                     "A Scenario already defines condition_on and history. "
                     "Omit condition_on and include_last_observations."
                 )
-            selection = self._selection(var_names, data.condition_on, vary=data.vary)
+            selection = self._selection(var_names, data)
         else:
             selection = self._selection(var_names, condition_on)
         return self._prepare_selected(data, selection, include_last_observations)
