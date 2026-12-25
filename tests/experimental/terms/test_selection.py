@@ -18,7 +18,7 @@ import pytest
 import xarray as xr
 from pymc_extras.prior import Prior
 
-from pymc_marketing.experimental.terms import SCM
+from pymc_marketing.experimental.terms import SCM, Scenario
 from pymc_marketing.mmm import GeometricAdstock
 from pymc_marketing.terms import Data, Dot, Equation, Parameter, Ref
 
@@ -170,6 +170,20 @@ def test_undated_hold_cuts_a_date_reduction_out_of_the_template():
     xr.testing.assert_equal(
         result.expected.isel(chain=0, draw=0, drop=True), 2 * held["total"]
     )
+
+    assignments = {"total": held["total"]}
+    template = model.prediction_template(
+        var_names="expected", interventions=assignments
+    )
+    assert not template.variables
+    case = Scenario(template, interventions=assignments)
+    model.validate_prediction(case, var_names="expected")
+    predicted = model.sample_posterior_predictive(
+        case, var_names="expected", **PREDICT_KWARGS
+    )
+    xr.testing.assert_equal(predicted, result)
+    with pytest.raises(ValueError, match="both held"):
+        model.prediction_template(**selection, interventions=assignments)
 
 
 def test_coordinate_only_template_and_scalar_predictor_do_not_invent_axes():

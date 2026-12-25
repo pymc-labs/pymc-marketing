@@ -33,8 +33,10 @@ def _numeric(value: xr.DataArray, name: str) -> None:
     BuildContext._finite(value, name)
 
 
-def snapshot(values: Mapping[str, Assignment] | None) -> dict[str, xr.DataArray]:
-    """Own the numeric replacement values and their explicit dimension labels."""
+def normalize_assignments(
+    values: Mapping[str, Assignment] | None, *, copy: bool
+) -> dict[str, xr.DataArray]:
+    """Validate labels and values, taking ownership only for a persistent scenario."""
     if values is None:
         return {}
     if not isinstance(values, Mapping):
@@ -45,7 +47,9 @@ def snapshot(values: Mapping[str, Assignment] | None) -> dict[str, xr.DataArray]
             raise ValueError("Intervention names must be nonempty strings.")
         label = f"Intervention {name!r}"
         if isinstance(value, xr.DataArray):
-            array = value.reset_coords(drop=True).copy(deep=True).load()
+            array = (
+                value.reset_coords(drop=True).copy(deep=True).load() if copy else value
+            )
         elif isinstance(
             value, (float, int, np.floating, np.integer)
         ) and not isinstance(value, bool):

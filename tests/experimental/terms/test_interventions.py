@@ -13,6 +13,7 @@
 #   limitations under the License.
 """Explicit equation replacements in undated prediction and scoring."""
 
+import pandas as pd
 import pytest
 import xarray as xr
 from pymc_extras.prior import Prior
@@ -68,6 +69,86 @@ def fitted_intervention() -> tuple[SCM, Named]:
         compute_convergence_checks=False,
     )
     return scm, mean
+
+
+@pytest.mark.parametrize("dim", ["subject", "date"])
+def test_common_cause_contrasts_condition_on_the_fitted_latent_only_if_undated(
+    dim: str,
+) -> None:
+    labels = (
+        ["a", "b", "c"]
+        if dim == "subject"
+        else pd.to_datetime(["2026-03-01", "2026-03-04", "2026-03-19"])
+    )
+    train = xr.Dataset(
+        {
+            "treatment": (dim, [1.5, 1.0, -0.5]),
+            "offset": (dim, [0.0, 0.5, 1.0]),
+            "outcome": (dim, [6.75, 4.5, -0.25]),
+        },
+        coords={dim: labels},
+    )
+    cause = Equation(name="C", dims=dim, mu=0, likelihood=Prior("Normal", sigma=1))
+    x = Equation(observed="treatment", mu=cause, likelihood=Prior("Normal", sigma=0.1))
+    mean = (x + (2 + x) * cause + Data("offset")).named("expected")
+    source = SCM(
+        x, Equation(observed="outcome", mu=mean, likelihood=Prior("Normal", sigma=0.1))
+    )
+    fit = source.fit_result(
+        train,
+        draws=8,
+        tune=16,
+        chains=1,
+        cores=1,
+        random_seed=42,
+        compute_convergence_checks=False,
+        progressbar=False,
+    )
+    posterior = fit.idata.posterior.C
+    outputs = ["expected", "C"]
+    for value in (0.0, 2.0):
+        policy = {"treatment": xr.full_like(train.treatment, value)}
+        kwargs = {"dates": labels} if dim == "date" else {}
+        template = fit.prediction_template(
+            var_names=outputs, interventions=policy, **kwargs
+        )
+        assert set(template.data_vars) == {"offset"}
+        template["offset"] = train.offset
+        assigned = Scenario(template, interventions=policy)
+        held = Scenario(template.assign(policy), condition_on=("treatment",))
+        results = [
+            fit.sample_posterior_predictive(
+                case, var_names=outputs, random_seed=84, progressbar=False
+            )
+            for case in (assigned, held)
+        ]
+        xr.testing.assert_equal(*results)
+        draws = results[0]
+        if dim == "date":
+            assert not draws.C.equals(posterior)
+        else:
+            xr.testing.assert_equal(draws.C, posterior)
+        expected = value + (2 + value) * draws.C + train.offset
+        xr.testing.assert_allclose(
+            draws.expected, expected.transpose(*draws.expected.dims)
+        )
+        with pytest.raises(ValueError, match=r"stochastic Equation.*C"):
+            fit.compile(mean, assigned)
+
+
+def test_misplaced_scenario_cannot_silently_change_cut_points(
+    fitted_intervention: tuple[SCM, Named],
+) -> None:
+    scm, _ = fitted_intervention
+    case = Scenario(xr.Dataset(), interventions={"X": 1.0})
+    with pytest.raises(TypeError, match="condition_on"):
+        scm.prediction_template(
+            var_names="Y_mean", condition_on=case, interventions={"X": 3.0}
+        )
+    with pytest.raises(TypeError, match="condition_on"):
+        scm.validate_prediction(
+            xr.Dataset({"U": 4.0}), var_names="Y_mean", condition_on=case
+        )
 
 
 def test_intervention_replaces_observation_for_prediction_and_scoring(

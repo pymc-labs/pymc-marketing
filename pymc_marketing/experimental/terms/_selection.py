@@ -47,6 +47,18 @@ def check_replayable(nodes: Iterable[Any]) -> None:
             )
 
 
+def innovation_name(node: Equation, binding: Binding) -> str:
+    """Identify the equation's own draw, not a nested prior with identical dimensions."""
+    # Prior.create_variable names the base before applying a transform
+    # and draws an offset for a noncentered base.
+    name = binding.name
+    if node.likelihood.transform:
+        name = f"{name}_raw"
+    if not node.likelihood.centered:
+        name = f"{name}_offset"
+    return name
+
+
 def _clocks(nodes: Iterable[Any]) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(node.var_name for node in nodes if isinstance(node, GPDataTerm))
@@ -95,7 +107,12 @@ class Selection:
             and fitted.variables.get(id(owner)) is fitted.model[name]
         }
         for name, owner in fitted.producers.items():
-            if fitted.model[name] not in free:
+            # Asking for the innovation alone must follow the same mechanism
+            # as asking for it alongside the transformed equation.
+            if fitted.model[name] not in free or (
+                isinstance(owner, Equation)
+                and name == innovation_name(owner, self.bindings[id(owner)])
+            ):
                 dependencies.artifacts[name] = owner
         self.nodes = self._reachable()
         keys = {id(node) for node in self.nodes}
@@ -118,7 +135,10 @@ class Selection:
             if isinstance(node, Ref) and dependencies.target(node) is None:
                 check_replayable((fitted.producers.get(node.name),))
                 if node.name not in self.owners:
-                    if fitted.model[node.name] not in free:
+                    if (
+                        node.name in dependencies.artifacts
+                        or fitted.model[node.name] not in free
+                    ):
                         raise ValueError(
                             f"{node.name!r} is a fit-only artifact with no active prediction mechanism."
                         )
@@ -173,6 +193,18 @@ class Selection:
             or id(node) in self.frozen
         )
 
+    def innovations(self) -> list[str]:
+        """Select the actual draws of generated outcomes, not their fitted hyperparameters."""
+        result = []
+        for node in self.nodes:
+            if not isinstance(node, Equation) or self.stopped(node):
+                continue
+            binding = self.bindings[id(node)]
+            if binding.observed is None and Dim.DATE not in binding.dims:
+                continue
+            result.append(innovation_name(node, binding))
+        return result
+
     @property
     def required_history(self) -> int:
         """History for selected mechanisms only."""
@@ -180,7 +212,7 @@ class Selection:
 
     def _uses_dates(self, fitted: SCMContext) -> bool:
         """Detect a clock on the selected graph, even if an expression reduces it away."""
-        if any(
+        if any(Dim.DATE in self.bindings[key].dims for key in self.assigned) or any(
             Dim.DATE in binding.dims
             for binding in (*self.generated, *self.observations)
         ):
@@ -196,6 +228,8 @@ class Selection:
         values.extend(model[name] for name in self.outputs if name in model.named_vars)
         # A Fourier term, for instance, can consume only a coordinate.
         leaves = set(model.free_RVs) | set(model.observed_RVs)
+        # Replacements also cut deterministic wrappers around latent draws.
+        leaves.update(fitted.variables[key] for key in self.assigned)
         leaves.update(
             model[name] for name in self.normalizers if name in model.named_vars
         )

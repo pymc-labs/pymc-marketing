@@ -50,7 +50,11 @@ from pymc_marketing.experimental.terms._history import (
     prediction_window,
 )
 from pymc_marketing.experimental.terms._integrity import logp_check, verify_artifact
-from pymc_marketing.experimental.terms._interventions import Intervention
+from pymc_marketing.experimental.terms._interventions import (
+    Assignment,
+    Intervention,
+    normalize_assignments,
+)
 from pymc_marketing.experimental.terms._latent import Marginalization
 from pymc_marketing.experimental.terms._replay import frozen_names, replay_gp
 from pymc_marketing.experimental.terms._scenario import Scenario
@@ -836,10 +840,26 @@ class SCM:
     def _scenario_cuts(
         self, scenario: Scenario
     ) -> tuple[tuple[str, ...], dict[str, Intervention]]:
-        """Resolve roles once, before traversing any incoming equation dependencies."""
-        held = self._condition_names(scenario.condition_on, vary=scenario.vary)
+        """Bind the declarations already owned by a scenario."""
+        return self._resolve_cuts(
+            scenario.condition_on,
+            scenario._interventions,
+            vary=scenario.vary,
+            history=scenario._history,
+        )
+
+    def _resolve_cuts(
+        self,
+        condition_on: Sequence[str],
+        values: Mapping[str, xr.DataArray],
+        *,
+        vary: Sequence[str] | None = None,
+        history: xr.Dataset | None = None,
+    ) -> tuple[tuple[str, ...], dict[str, Intervention]]:
+        """Resolve the same cut points for a template, prediction or score."""
+        held = self._condition_names(condition_on, vary=vary)
         assigned: dict[str, Intervention] = {}
-        for selector, value in scenario._interventions.items():
+        for selector, value in values.items():
             binding = self._resolve_equation(selector, observed_only=False)
             if binding.name in held:
                 raise ValueError(
@@ -849,13 +869,11 @@ class SCM:
                 raise ValueError(
                     f"Multiple interventions target equation {binding.name!r}."
                 )
-            if scenario.vary and (
-                binding.name in scenario.vary or binding.observed in scenario.vary
-            ):
+            if vary and (binding.name in vary or binding.observed in vary):
                 raise ValueError(
                     f"Intervention target {binding.name!r} (observation {binding.observed!r}) cannot vary."
                 )
-            assigned[binding.name] = Intervention(binding, value, scenario._history)
+            assigned[binding.name] = Intervention(binding, value, history)
         return held, assigned
 
     def _prediction_data(
@@ -944,7 +962,10 @@ class SCM:
     def _selection(
         self,
         var_names: str | Sequence[str] | None,
-        condition_on: Sequence[str] | Scenario,
+        *,
+        condition_on: Sequence[str] = (),
+        interventions: Mapping[str, Assignment] | None = None,
+        scenario: Scenario | None = None,
     ) -> Selection:
         """Resolve outputs and conditions before preparing any data or posterior arrays."""
         self._check_fitted("posterior prediction")
@@ -964,11 +985,12 @@ class SCM:
                 raise TypeError("Prediction variable names must be strings.")
             if name not in available:
                 raise _unknown_name("prediction variable", name, sorted(available))
-        held, assignments = (
-            self._scenario_cuts(condition_on)
-            if isinstance(condition_on, Scenario)
-            else (self._condition_names(condition_on), {})
-        )
+        if scenario is None:
+            held, assignments = self._resolve_cuts(
+                condition_on, normalize_assignments(interventions, copy=False)
+            )
+        else:
+            held, assignments = self._scenario_cuts(scenario)
         return Selection(
             fitted,
             self._dependencies(),
@@ -986,7 +1008,6 @@ class SCM:
             observations=tuple(cast(str, b.observed) for b in selection.observations),
         )
         self._validate_observations(data, selection.observations)
-        selection.validate_latents(data, cast(xr.Dataset, self._training_data))
         return data
 
     @staticmethod
@@ -1009,6 +1030,7 @@ class SCM:
         dates: pd.DatetimeIndex | Sequence[str] | None = None,
         var_names: str | Sequence[str] | None = None,
         condition_on: Sequence[str] = (),
+        interventions: Mapping[str, Assignment] | None = None,
     ) -> xr.Dataset:
         """Create a labeled, unfilled dataset for the selected prediction.
 
@@ -1020,14 +1042,20 @@ class SCM:
             Outputs to predict. Defaults to all root equations.
         condition_on : sequence of str, default ()
             Observed equations to hold fixed. Reached holds require the observation instead of its predictors.
+        interventions : mapping of str to scalar or xarray.DataArray, optional
+            Replacements as for ``Scenario``. Omit inputs used only by the replaced equations.
+            Pass the same assignments to the scenario, not as fields in the returned dataset.
 
         Returns
         -------
         xarray.Dataset
             Required predictors, time references and held observations with their fitted dimensions.
-            Fill missing values before prediction. Generated observations and automatic history are excluded.
+            Fill missing values before prediction. Supply any history and continuation separately.
+            Use ``validate_prediction`` on the resulting scenario to check the full window and assignment labels.
         """
-        selection = self._selection(var_names, condition_on)
+        selection = self._selection(
+            var_names, condition_on=condition_on, interventions=interventions
+        )
         return selection.template(
             cast(SCMContext, self._context),
             cast(xr.Dataset, self._training_data),
@@ -1079,7 +1107,9 @@ class SCM:
         var_names : str or sequence of str, optional
             Model variables to return, including deterministics. Defaults to the root equations.
             Only the inputs and upstream mechanisms required by these variables are evaluated.
-            A fixed, undated latent equation can reuse posterior draws only for unchanged inputs.
+            Undated latent equations retain fitted draws.
+            Changing their inputs or intervening upstream raises an error.
+            Date-indexed latent equations generate fresh draws, even on the training grid.
         condition_on : sequence of str, default ()
             Equation or observation names whose supplied observations are held fixed;
             every other observed equation is generated.
@@ -1116,9 +1146,9 @@ class SCM:
                     "A Scenario already defines condition_on and history. "
                     "Omit condition_on and include_last_observations."
                 )
-            selection = self._selection(var_names, data)
+            selection = self._selection(var_names, scenario=data)
         else:
-            selection = self._selection(var_names, condition_on)
+            selection = self._selection(var_names, condition_on=condition_on)
         return self._prepare_selected(data, selection, include_last_observations)
 
     def _prepare_selected(
@@ -1145,6 +1175,8 @@ class SCM:
                 if include_last_observations is None
                 else include_last_observations,
             )
+        # Validate what the mechanism will actually see, including any tail.
+        selection.validate_latents(data, fitted.ds)
         model, context = self._new_model(
             data,
             selection.dependencies,
@@ -1154,11 +1186,7 @@ class SCM:
         )
         if history_length:
             check_report_window(context, selection)
-        resample = [
-            binding.name
-            for binding in selection.generated
-            if binding.observed is not None or Dim.DATE in binding.dims
-        ]
+        resample = selection.innovations()
         keep = [str(rv.name) for rv in model.free_RVs if rv.name not in resample]
         keep.extend(context.posterior_inputs)
         if selection.normalizers:

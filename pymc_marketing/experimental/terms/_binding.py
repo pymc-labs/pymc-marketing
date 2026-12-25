@@ -44,7 +44,10 @@ from pymc_marketing.experimental.terms._date_axis import (
 from pymc_marketing.experimental.terms._interventions import Intervention
 from pymc_marketing.experimental.terms._replay import frozen_names, gp_index, gp_indexes
 from pymc_marketing.experimental.terms._scenario import active_data
-from pymc_marketing.experimental.terms._selection import check_replayable
+from pymc_marketing.experimental.terms._selection import (
+    check_replayable,
+    innovation_name,
+)
 from pymc_marketing.experimental.terms._temporal import (
     check_cadence,
     fitted_cadence,
@@ -189,6 +192,18 @@ class _SelectedTerms:
                 f"Selected terms must be deterministic, not stochastic Equation outputs {names}. "
                 "Hold observed equations or supply explicit interventions in a Scenario."
             )
+        # A raw or offset draw referenced directly bypasses the deterministic
+        # wrapper. Replacing the result does not supply its underlying noise.
+        for value in self.nodes.intersection(self.blockers):
+            owner = fitted.producers.get(str(value.name))
+            if isinstance(owner, Equation):
+                binding = fitted.binding(owner)
+                if value.name != binding.name and value.name == innovation_name(
+                    owner, binding
+                ):
+                    raise ValueError(
+                        f"Selected terms must be deterministic, not the stochastic innovation {value.name!r}."
+                    )
         check_replayable(fresh)
         check_replayable(
             node
