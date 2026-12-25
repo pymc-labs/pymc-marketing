@@ -733,6 +733,18 @@ class _BoundTerms:
         self._full_date_sources: set[Variable] = set()
         self._numeric: Callable[..., list[np.ndarray]] | None = None
 
+    def select_output(self, name: str) -> _BoundTerms:
+        """Share the bound plan and draws, but lower only the requested expression."""
+        return _BoundTerms(
+            {name: self.outputs[name]},
+            self.containers,
+            self.templates,
+            self.coords,
+            self.output_coords,
+            self._history,
+            self._carryover,
+        )
+
     def __call__(self, u: Mapping[str, XTensorVariable]) -> dict[str, XTensorVariable]:
         """Expose full-window expressions to the optimizer's date-axis proof."""
         outputs = self._substitute(u)
