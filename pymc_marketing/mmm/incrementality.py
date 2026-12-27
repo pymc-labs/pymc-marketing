@@ -1701,6 +1701,12 @@ class PeriodReduction:
         Check on every row that the accounted terms carry the predictor's
         whole move; see :meth:`Incrementality._check_rows`.  Needs the factual
         rows in the scenarios.
+    check_accounted_on_window : bool, default=False
+        For a windowed total on a model with channel-dependent effects, check
+        on each period's factual row that every accounted term matches its
+        full-axis baseline; see
+        :meth:`Incrementality._check_accounted_on_window`.  Needs the factual
+        rows in the scenarios.
     """
 
     scope: Estimand
@@ -1716,6 +1722,7 @@ class PeriodReduction:
     readout: PeriodReadout
     context: ReadoutContext
     check_rows: bool
+    check_accounted_on_window: bool = False
 
     @property
     def per_channel(self) -> bool:
@@ -6252,6 +6259,17 @@ class Incrementality:
             # through channel_contribution alone.  A mediator is compared with
             # itself in the same way, in a model with a predictor or without.
             check_rows = reads.is_path and probed.has_predictor
+            # A total does not evaluate the predictor on windows, so it skips
+            # ``_check_rows``.  With channel-dependent effects on windows, an
+            # accounted term can still take another value on a window than on
+            # the full date axis with spend unchanged; compare those terms
+            # against the full-axis baseline on each period's factual row.
+            check_accounted_on_window = (
+                bool(reads.wanted)
+                and not check_rows
+                and bool(prepared.effects)
+                and not self._evaluates_on_full_axis(probed.reach)
+            )
             scenarios = prepared.windows.build_scenarios(
                 baseline_array=probed.baseline_array,
                 counterfactual_spend_factor=counterfactual_spend_factor,
@@ -6259,7 +6277,9 @@ class Incrementality:
                 channel_axis=channel_axis,
                 n_channels=len(self.model.channel_columns),
                 estimand=scope,
-                factual_rows=check_rows or bool(prepared.mediators),
+                factual_rows=(
+                    check_rows or check_accounted_on_window or bool(prepared.mediators)
+                ),
             )
             reduction = PeriodReduction(
                 scope=scope,
@@ -6275,6 +6295,7 @@ class Incrementality:
                 readout=readout,
                 context=self._readout_context(prepared),
                 check_rows=check_rows,
+                check_accounted_on_window=check_accounted_on_window,
             )
             finished = self._finish_periods(
                 self._reduce_in_sample_blocks(prepared, scenarios, reduction),
@@ -7411,6 +7432,15 @@ class Incrementality:
                     non_date_dims=reduction.non_date_dims,
                     accounted=(Var.CHANNEL_CONTRIBUTION, *reduction.effect_names),
                 )
+            elif reduction.check_accounted_on_window and evaluated:
+                self._check_accounted_on_window(
+                    accounted=(Var.CHANNEL_CONTRIBUTION, *reduction.effect_names),
+                    rows=sorted(set(rows)),
+                    factual_row=scenarios.factual_rows[period_idx],
+                    cf_slice=cf_slice,
+                    baseline=period_baseline,
+                    counterfactual=counterfactual,
+                )
             if reduction.wanted:
                 increments = self._path_increments(
                     rows=rows,
@@ -7876,6 +7906,90 @@ class Incrementality:
         return [name for name, size in sizes.items() if size > atol] or [
             max(sizes, key=sizes.__getitem__)
         ]
+
+    @staticmethod
+    def _check_accounted_on_window(
+        *,
+        accounted: Sequence[str],
+        rows: Sequence[int],
+        factual_row: int,
+        cf_slice: slice,
+        baseline: Mapping[str, np.ndarray],
+        counterfactual: Mapping[str, np.ndarray],
+    ) -> None:
+        """Refuse a windowed total when an accounted term differs from the full axis.
+
+        A total compares counterfactual accounted terms on a period's window
+        against the baseline evaluated on the full date axis.  If an accounted
+        term reads another date-indexed input through more history than the
+        window carries, or reduces over ``date``, it takes another value on the
+        window with spend unchanged and that difference lands in the increment.
+
+        Parameters
+        ----------
+        accounted : sequence of str
+            ``channel_contribution`` and the effects' contribution variables.
+        rows : sequence of int
+            The perturbed rows of the period.
+        factual_row : int
+            The row holding actual spend on the period's window.
+        cf_slice : slice
+            The evaluated dates' positions in the padded window.
+        baseline : mapping
+            Per accounted node, the full-axis baseline on the evaluated dates.
+        counterfactual : mapping
+            Per node, every row's evaluation on the block's samples.
+
+        Raises
+        ------
+        ValueError
+            If an accounted node is not finite on the window, or differs there
+            from the full date axis with spend unchanged.
+        """
+        largest_move = 0.0
+        magnitude = 0.0
+        for name in accounted:
+            on_axis = baseline[name]
+            on_window = counterfactual[name][factual_row, :, cf_slice]
+            SpendProbe._assert_finite(name, on_window)
+            magnitude = max(magnitude, float(np.abs(on_axis).max()))
+            for row in rows:
+                move = float(
+                    np.abs(counterfactual[name][row, :, cf_slice] - on_axis).max()
+                )
+                largest_move = max(largest_move, move)
+        differing: list[str] = []
+        worst_gap = 0.0
+        for name in accounted:
+            on_axis = baseline[name]
+            on_window = counterfactual[name][factual_row, :, cf_slice]
+            atol = completeness_tolerance(
+                scale=largest_move,
+                magnitude=magnitude,
+                dtype=on_window.dtype,
+            )
+            gap = float(np.abs(on_window - on_axis).max())
+            if gap > atol:
+                differing.append(name)
+                worst_gap = max(worst_gap, gap)
+        if differing:
+            detail = (
+                f"{worst_gap / largest_move:.1%} of the largest move"
+                if largest_move > 0
+                else f"{worst_gap:.3g} against zero move"
+            )
+            raise ValueError(
+                f"With spend unchanged, the accounted terms {differing} take "
+                "another value on a period's evaluation window than on the full "
+                "date axis, so their move on a window is not the effect of "
+                f"spend alone: it is off by {detail}.  A term does this when "
+                "it reads a date-indexed input through more history than the "
+                "window carries, such as an adstock of another series that is "
+                "longer than the reach measured for spend, or when it reduces "
+                "over 'date'.  Declare evaluation_mode='full' in the "
+                "IncrementalitySpec of the effect, which evaluates every "
+                "period on the full date axis."
+            )
 
     @staticmethod
     def _check_mediators_on_window(

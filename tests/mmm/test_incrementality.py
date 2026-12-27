@@ -8823,6 +8823,40 @@ class TestAccountingOnRows:
         expected = oracle(full, frequency="monthly", held=FUNNEL_NODES)
         assert_matches(direct, expected["direct"])
 
+    def test_a_windowed_total_that_differs_on_a_window_is_named(self, funnel_mmm_data):
+        """A default total also refuses an accounted term with a window artefact.
+
+        The fix it names works: declared with ``evaluation_mode='full'``, the
+        total matches the intervention on the full date axis.
+        """
+        windowed = _build_funnel_mmm(
+            funnel_mmm_data,
+            link="identity",
+            effects=[_funnel_effect(MemoryFunnelEffect)],
+        )
+        full = _build_funnel_mmm(
+            funnel_mmm_data,
+            link="identity",
+            effects=[
+                _funnel_effect(MemoryFunnelEffect).model_copy(
+                    update={"evaluation_mode": "full"}
+                )
+            ],
+        )
+
+        with pytest.raises(
+            ValueError, match=r"(?s)'funnel_total_contribution'.*evaluation_mode='full'"
+        ):
+            windowed.incrementality.compute_incremental_contribution(
+                frequency="monthly"
+            )
+        total = full.incrementality.compute_incremental_contribution(
+            frequency="monthly"
+        )
+
+        expected = oracle(full, frequency="monthly")
+        assert_matches(total, expected["total"])
+
     def test_a_model_the_probe_cannot_place_is_still_checked(self, no_probe_funnel_mmm):
         """The rows need no probe, so a path is verified where a total is not.
 
