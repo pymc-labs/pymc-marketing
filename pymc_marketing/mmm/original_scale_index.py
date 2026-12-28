@@ -85,6 +85,7 @@ class OriginalScaleIndex(Index):
     resolved through a :class:`~xarray.indexes.PandasIndex` per dimension.
 
     **Known limitations.**
+
     - :meth:`~xarray.DataArray.groupby` over a scale dimension keeps **scaled**
       ``x`` on each group: groupby reduces via a one-element list, so the index
       never reaches its fully-resolved branch. Use ``.sel`` per group for
