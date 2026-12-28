@@ -46,8 +46,17 @@ class OriginalScaleIndex(Index):
     ``da.xindexes["x"]`` and ``da.xindexes["channel"]`` return the same
     ``OriginalScaleIndex`` instance.
 
-    Selection semantics
-    -------------------
+    Parameters
+    ----------
+    x_original : xr.DataArray
+        Pre-computed original-domain x values. Must have ``"x"`` as one dimension;
+        all other dimensions are treated as scale dimensions (e.g. ``("x", "channel")``
+        or ``("x", "geo", "channel")``). The ``"x"`` coordinate holds the scaled
+        linspace values; the DataArray values are ``x_scaled * channel_scale``.
+
+    Notes
+    -----
+    **Selection semantics.**
     ``"x"`` labels are always interpreted in the **original (spend) domain**, and
     they can only be resolved once every scale dimension has been reduced to a
     scalar, because a single spend value maps to a different position on each
@@ -75,24 +84,26 @@ class OriginalScaleIndex(Index):
     labels accept scalars, lists and slices and are
     resolved through a :class:`~xarray.indexes.PandasIndex` per dimension.
 
-    Known limitations
-    -----------------
+    **Known limitations.**
     - :meth:`~xarray.DataArray.groupby` over a scale dimension keeps **scaled**
       ``x`` on each group: groupby reduces via a one-element list, so the index
       never reaches its fully-resolved branch. Use ``.sel`` per group for
       original-domain ``x``.
     - Selecting a **list** on a scale dimension keeps the remaining curve in the
       scaled domain (the original domain is a different axis per channel).
-    - To operate on the raw scaled coordinate, drop the index first:
-      ``curve.drop_indexes(["channel", "x"])``.
-
-    Parameters
-    ----------
-    x_original : xr.DataArray
-        Pre-computed original-domain x values. Must have ``"x"`` as one dimension;
-        all other dimensions are treated as scale dimensions (e.g. ``("x", "channel")``
-        or ``("x", "geo", "channel")``). The ``"x"`` coordinate holds the scaled
-        linspace values; the DataArray values are ``x_scaled * channel_scale``.
+    - Alignment and concatenation are not implemented. Arithmetic with another
+      array works only when its scale-dimension labels are in the same order:
+      ``curve * scale.isel(channel=[1, 0])``, ``curve + curve.isel(x=slice(0, 3))``
+      and ``xr.concat`` along a scale dimension raise.
+    - Conversion to pandas (``to_series``, ``to_dataframe``, ``to_pandas``,
+      ``.indexes``) raises :class:`TypeError` while any scale dimension is
+      unresolved.
+    - Vectorized selection on a scale dimension is not supported: passing a
+      :class:`~xarray.DataArray` indexer with extra dimensions raises
+      :class:`NotImplementedError`.
+    - To operate on the raw scaled coordinate, or to export the whole curve,
+      drop the index first:
+      ``curve.drop_indexes(["channel", "x"]).to_dataframe(name="y")``.
 
     Examples
     --------
@@ -185,6 +196,13 @@ class OriginalScaleIndex(Index):
             raise ValueError(
                 "OriginalScaleIndex requires 'channel_scale' in options. "
                 "Pass it via set_xindex(..., channel_scale=da)."
+            )
+        extra = set(channel_scale.dims) - set(variables)
+        if extra:
+            raise ValueError(
+                f"channel_scale has dimensions {sorted(extra)} that were not "
+                "passed to set_xindex. Pass those coordinates to set_xindex "
+                "too, or reduce channel_scale over them first."
             )
         # Reorder to the data's own coordinate labels: a ``channel_scale`` whose
         # label order differs from the data's would otherwise flip which
@@ -283,7 +301,16 @@ class OriginalScaleIndex(Index):
             res = self._scale_indexes[dim].sel(
                 {dim: val}, method=method, tolerance=tolerance
             )
-            dim_indexers[dim] = res.dim_indexers[dim]
+            idx = res.dim_indexers[dim]
+            if isinstance(idx, xr.Variable | xr.DataArray) and idx.dims not in {
+                (),
+                (dim,),
+            }:
+                raise NotImplementedError(
+                    "OriginalScaleIndex does not support vectorized selection. "
+                    "Drop the index first: curve.drop_indexes(['channel', 'x'])."
+                )
+            dim_indexers[dim] = idx
 
         selected = self.x_original.isel(dim_indexers)
         remaining = [d for d in self._scale_dims if d in selected.dims]

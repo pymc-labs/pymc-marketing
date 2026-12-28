@@ -13,6 +13,8 @@
 #   limitations under the License.
 """Unit tests for OriginalScaleIndex."""
 
+import warnings
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -339,7 +341,7 @@ def test_groupby_channel_works(curve) -> None:
     groups = dict(list(curve.groupby("channel")))
     assert set(groups) == {"TV", "Radio"}
     # NOTE: groups keep scaled x because groupby reduces via a one-element
-    # list; see the "Known limitations" section of OriginalScaleIndex.
+    # list; see the Notes section of OriginalScaleIndex.
     np.testing.assert_allclose(groups["TV"].coords["x"].values, np.linspace(0, 1, 5))
 
 
@@ -447,3 +449,42 @@ def test_rename_managed_coord_raises(curve) -> None:
     with pytest.raises(NotImplementedError, match="rename"):
         curve.rename(x="spend")
     assert isinstance(curve.rename(draw="d").xindexes["channel"], OriginalScaleIndex)
+
+
+def test_channel_scale_dim_missing_from_set_xindex_raises(x, channels) -> None:
+    """A channel_scale dim not passed to set_xindex gets a clear error."""
+    channel_scale = xr.DataArray(
+        [[5000.0, 1200.0], [3000.0, 800.0]],
+        dims=["country", "channel"],
+        coords={"country": ["US", "UK"], "channel": channels},
+    )
+    da = xr.DataArray(
+        np.ones((len(channels), len(x))),
+        dims=["channel", "x"],
+        coords={"channel": channels, "x": x},
+    )
+    with pytest.raises(ValueError, match="were not passed to set_xindex"):
+        da.drop_indexes(["x", "channel"]).set_xindex(
+            ["x", "channel"], OriginalScaleIndex, channel_scale=channel_scale
+        )
+
+
+def test_vectorized_sel_raises(curve) -> None:
+    """Vectorized selection on a scale dim is refused with guidance."""
+    with pytest.raises(NotImplementedError, match="vectorized"):
+        curve.sel(channel=xr.DataArray(["TV", "Radio"], dims="pt"))
+
+
+def test_numpydoc_renders_selection_semantics_and_limitations() -> None:
+    """Non-standard sections are folded into Notes so numpydoc keeps their text."""
+    numpydoc = pytest.importorskip("numpydoc.docscrape")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        doc = numpydoc.ClassDoc(OriginalScaleIndex)
+    unknown = [str(w.message) for w in caught if "Unknown section" in str(w.message)]
+    assert unknown == []
+    text = str(doc)
+    # Selection-semantics rules and the known-limitations list both survive.
+    assert "groupby" in text
+    assert "to_dataframe" in text
+    assert "Vectorized selection" in text
