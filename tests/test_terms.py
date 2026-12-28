@@ -57,6 +57,7 @@ from pymc_marketing.terms import (
     register_data,
     set_data,
 )
+from pymc_marketing.testing import assert_config_roundtrip
 
 
 @pytest.fixture
@@ -908,16 +909,16 @@ def test_serialize_shared_r2d2_decomposition_through_parameter():
         "a": Parameter("a", prior=r2d2.split("control")),
         "b": Parameter("b", prior=r2d2.split("fourier")),
     }
-    serialized = serialization.serialize_model_config(config)
-    loaded = serialization.deserialize_model_config(json.loads(json.dumps(serialized)))
 
-    assert loaded["a"].prior.decomposition is loaded["b"].prior.decomposition
+    def build_model(config):
+        with pm.Model(
+            coords={"control": ["c1", "c2"], "fourier": ["f1", "f2"]}
+        ) as model:
+            config["a"].prior.create_variable("a_coef")
+            config["b"].prior.create_variable("b_coef")
+        return model
 
-    with pm.Model(coords={"control": ["c1", "c2"], "fourier": ["f1", "f2"]}) as model:
-        loaded["a"].prior.create_variable("a_coef")
-        loaded["b"].prior.create_variable("b_coef")
-        assert model["a_coef"] is not None
-        assert model["b_coef"] is not None
+    assert_config_roundtrip(config, build_model)
 
 
 @pytest.mark.parametrize(

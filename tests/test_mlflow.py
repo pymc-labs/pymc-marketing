@@ -11,7 +11,6 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-import functools
 import json
 import logging
 import os
@@ -46,10 +45,12 @@ from pymc_marketing.clv import BetaGeoModel
 from pymc_marketing.clv.models.basic import CLVModel
 from pymc_marketing.data.idata.io import load_idata
 from pymc_marketing.mlflow import (
+    IDATA_LOGGED_TAG,
     _idata_artifact_name,
     autolog,
     create_log_callback,
     create_nutpie_log_callback,
+    idata_logged,
     load_mmm,
     load_mmm_from_run,
     log_arviz_summary,
@@ -69,20 +70,20 @@ from pymc_marketing.version import __version__
 seed = sum(map(ord, "mlflow-with-pymc"))
 rng = np.random.default_rng(seed)
 
+# The unpatched callables, captured before any test enables autologging.
+_PRISTINE = {
+    (pm, "sample"): pm.sample,
+    (pm, "find_MAP"): pm.find_MAP,
+    (MMM, "fit"): MMM.fit,
+    (CLVModel, "fit"): CLVModel.fit,
+    (BassModel, "fit"): BassModel.fit,
+}
+
 
 def parsed_schema(dataset) -> list[tuple[str, tuple[int, ...]]]:
     """The schema as MLflow stores it, i.e. through JSON and back."""
     schema = TensorDatasetSchema.from_dict(json.loads(dataset.schema))
     return [(spec.name, spec.shape) for spec in schema.features.inputs]
-
-
-def _unwrap_autolog() -> None:
-    """Remove the wrappers ``autolog`` installed on every patched callable."""
-    pm.sample = pmm_mlflow._without_autolog_wrappers(pm.sample)
-    pm.find_MAP = pmm_mlflow._without_autolog_wrappers(pm.find_MAP)
-    MMM.fit = pmm_mlflow._without_autolog_wrappers(MMM.fit)
-    CLVModel.fit = pmm_mlflow._without_autolog_wrappers(CLVModel.fit)
-    BassModel.fit = pmm_mlflow._without_autolog_wrappers(BassModel.fit)
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -94,7 +95,7 @@ def idata_format(request) -> Iterator[str]:
 
     yield fmt
 
-    _unwrap_autolog()
+    autolog(disable=True)
 
 
 def _filesystem_is_case_insensitive() -> bool:
@@ -542,11 +543,8 @@ def test_multi_likelihood_type(multi_likelihood_model) -> None:
 
 
 def test_dims_censored_likelihood_type() -> None:
-    """`pymc.dims` builds a censored variable as a clip, not as a CensoredRV.
-
-    There is no distribution name on the op to read, so the name has to come
-    from the shape of the graph instead.
-    """
+    """`pymc.dims` builds a censored variable as a `DimCensoredRV`, which is
+    reported as "Censored", like `pm.Censored`."""
     coords = {"T": np.arange(3)}
     with pm.Model(coords=coords) as model:
         pmd.Censored(
@@ -858,7 +856,7 @@ def test_autolog_mmm(idata_format, mmm, toy_X, toy_y) -> None:
         "model_repr.txt",
         "summary.html",
     }
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert len(inputs) == 1
     profile = json.loads(inputs[0].dataset.profile)
@@ -1007,7 +1005,7 @@ def test_autolog_multidimensional_mmm(
         "model_repr.txt",
         "summary.html",
     }
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert len(inputs) == 1
 
@@ -1212,6 +1210,75 @@ def test_log_inference_data_tolerates_an_undeletable_temp_file(
     assert leftover.name.startswith(".pymc_marketing_idata_")
 
 
+@pytest.mark.parametrize("artifact", ["idata.nc", "idata.zarr"], ids=["netcdf", "zarr"])
+def test_log_inference_data_stamps_the_idata_logged_tag(
+    small_idata, tmp_path, artifact
+) -> None:
+    with mlflow.start_run() as run:
+        log_inference_data(small_idata, save_file=tmp_path / artifact)
+
+    tags = get_run_data(run.info.run_id).tags
+    assert tags[IDATA_LOGGED_TAG] == artifact
+
+
+def test_log_inference_data_leaves_no_tag_on_a_failed_upload(
+    small_idata, tmp_path, monkeypatch
+) -> None:
+    def flaky_log_artifact(*args, **kwargs):
+        raise ConnectionError("simulated upload failure")
+
+    monkeypatch.setattr(mlflow, "log_artifact", flaky_log_artifact)
+
+    with mlflow.start_run() as run, pytest.raises(ConnectionError):
+        log_inference_data(small_idata, save_file=tmp_path / "idata.zarr")
+
+    assert IDATA_LOGGED_TAG not in get_run_data(run.info.run_id).tags
+
+
+def test_idata_logged_without_the_tag() -> None:
+    with mlflow.start_run() as run:
+        mlflow.log_param("not_idata", True)
+
+    run_id = run.info.run_id
+    assert not idata_logged(run_id)
+    assert not idata_logged(run_id, artifact="idata.zarr")
+
+
+@pytest.mark.parametrize("artifact", ["idata.nc", "idata.zarr"], ids=["netcdf", "zarr"])
+def test_idata_logged_after_a_complete_upload(small_idata, tmp_path, artifact) -> None:
+    with mlflow.start_run() as run:
+        log_inference_data(small_idata, save_file=tmp_path / artifact)
+
+    run_id = run.info.run_id
+    other = "idata.zarr" if artifact == "idata.nc" else "idata.nc"
+    assert idata_logged(run_id)
+    assert idata_logged(run_id, artifact=artifact)
+    assert idata_logged(run_id, artifact=Path(artifact))
+    assert not idata_logged(run_id, artifact=other)
+
+
+def test_idata_logged_unknown_run_raises() -> None:
+    with pytest.raises(mlflow.exceptions.MlflowException) as exc_info:
+        idata_logged("0" * 32)
+
+    assert exc_info.value.error_code == "RESOURCE_DOES_NOT_EXIST"
+
+
+def test_idata_logged_rejects_artifacts_that_are_not_plain_names() -> None:
+    with mlflow.start_run() as run:
+        pass
+
+    with pytest.raises(ValueError, match="plain name at the root of the run"):
+        idata_logged(run.info.run_id, artifact="artifacts/idata.zarr")
+
+
+@pytest.mark.parametrize("idata_format", ["netcdf", "zarr"], indirect=True)
+def test_an_autologged_fit_reports_idata_logged(idata_format, fitted_mmm_run) -> None:
+    _, run_id = fitted_mmm_run
+
+    assert idata_logged(run_id, artifact=_idata_artifact_name(idata_format))
+
+
 def test_log_versions_logs_only_installed_idata_backends(monkeypatch) -> None:
     real_version = metadata.version
 
@@ -1339,23 +1406,6 @@ def test_autolog_does_not_stack_wrappers() -> None:
     ]
 
 
-def test_autolog_keeps_wrappers_it_did_not_install() -> None:
-    original = pmm_mlflow._without_autolog_wrappers(pm.find_MAP)
-
-    @functools.wraps(original)
-    def foreign(*args, **kwargs):
-        return original(*args, **kwargs)
-
-    pm.find_MAP = foreign
-    try:
-        autolog()
-
-        assert pm.find_MAP.__wrapped__ is foreign
-        assert pmm_mlflow._without_autolog_wrappers(pm.find_MAP) is foreign
-    finally:
-        pm.find_MAP = original
-
-
 def test_autolog_disable_switches_the_patches_off(mmm, toy_X, toy_y) -> None:
     autolog(disable=True)
 
@@ -1366,30 +1416,38 @@ def test_autolog_disable_switches_the_patches_off(mmm, toy_X, toy_y) -> None:
     assert artifacts == []
     assert params == {}
 
+    # The next autolog call re-enables logging.
+    autolog()
+    with mlflow.start_run() as run:
+        mmm.fit(toy_X, toy_y, draws=2, chains=1, tune=1)
+    assert (
+        pmm_mlflow._idata_artifact_name("netcdf")
+        in get_run_data(run.info.run_id).artifacts
+    )
 
-@pytest.mark.parametrize(
-    ("owner", "name"),
-    [(pm, "find_MAP"), (CLVModel, "fit"), (BassModel, "fit")],
-    ids=["find_MAP", "clv-fit", "bass-fit"],
-)
-def test_autolog_disable_passes_straight_through(monkeypatch, owner, name) -> None:
-    calls = []
 
-    def original(*args, **kwargs):
-        calls.append((args, kwargs))
-        return "result"
-
-    monkeypatch.setattr(owner, name, original)
-    autolog()  # wraps `original`
+@pytest.mark.parametrize(("owner", "name"), list(_PRISTINE))
+def test_autolog_disable_restores_the_original_functions(owner, name) -> None:
     autolog(disable=True)
 
-    with mlflow.start_run() as run:
-        assert getattr(owner, name)(object()) == "result"
+    # Common mlflow behavior: disable reverts every patch, so the callables
+    # are exactly what they were before autologging was ever enabled.
+    assert getattr(owner, name) is _PRISTINE[(owner, name)]
 
-    assert len(calls) == 1
-    _, params, _, _, artifacts = get_run_data(run.info.run_id)
-    assert params == {}
-    assert artifacts == []
+
+def test_autolog_logging_failure_warns_and_returns_idata(caplog, bass_data) -> None:
+    # A duplicate key makes the config logging raise inside the fit patch:
+    # mlflow catches it, logs one warning, and the fit still returns idata,
+    # but nothing from that fit is logged.
+    with mlflow.start_run() as run, caplog.at_level(logging.WARNING):
+        mlflow.log_param("model_type", "other")
+        idata = BassModel(
+            sampler_config={"draws": 2, "chains": 1, "tune": 1, "nuts_sampler": "pymc"}
+        ).fit(data=bass_data, random_seed=42)
+
+    assert "mlflow_run_id" not in idata.attrs
+    assert _idata_artifact_name("netcdf") not in get_run_data(run.info.run_id).artifacts
+    assert "Encountered unexpected error during pymc autologging" in caplog.text
 
 
 def test_autolog_disable_skips_error_logging(bad_starting_point_model) -> None:
@@ -1636,7 +1694,7 @@ def test_clv_fit_mcmc(idata_format, model_cls, clv_data) -> None:
         f"Expected exactly one divergence metric, got {divergence_metric} from {set(metrics.keys())}"
     )
 
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert set(artifacts) == {
         "coords.json",
@@ -1667,7 +1725,7 @@ def test_clv_fit_map(idata_format, model_cls, clv_data) -> None:
 
     assert set(metrics.keys()) == set()
 
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert set(artifacts) == {
         "coords.json",
@@ -1746,7 +1804,7 @@ def test_autolog_bass(idata_format, bass_data) -> None:
         "time_per_draw",
     }
 
-    assert tags == {}
+    assert tags == {IDATA_LOGGED_TAG: _idata_artifact_name(idata_format)}
 
     assert set(artifacts) == {
         "coords.json",

@@ -26,8 +26,10 @@ import pymc as pm
 import pytest
 import xarray as xr
 from pymc_extras.deserialize import DeserializableError
+from pymc_extras.prior import Prior
 from rich.table import Table
 
+import pymc_marketing.serialization as serialization_module
 from pymc_marketing.data.idata.io import load_idata
 from pymc_marketing.hsgp_kwargs import HSGPKwargs
 from pymc_marketing.model_builder import (
@@ -37,6 +39,8 @@ from pymc_marketing.model_builder import (
     RegressionModelBuilder,
     create_sample_kwargs,
 )
+from pymc_marketing.r2d2 import R2D2
+from pymc_marketing.serialization import serialization
 
 
 @pytest.fixture(scope="module")
@@ -1487,3 +1491,78 @@ class TestModelConfigFormattingClassForm:
         result = ModelIO._model_config_formatting(model_config)
 
         assert isinstance(result["x"], LogNormalPrior)
+
+
+def _saved_shared_decompositions_config():
+    """Saved config with two thin refs of one shared parent (issue #3057).
+
+    Generic ModelBuilder path: JSON has no object identity, so each
+    ref deserializes its own parent copy. The merge walk in
+    ``_model_config_formatting`` canonicalizes them so ``load()``
+    rebuilds the model as saved; without it a generic-path model with
+    two refs fails with a duplicate variable name.
+    """
+    r2d2 = R2D2(
+        r2=Prior("Beta", mu=0.8, sigma=0.2),
+        total_sigma=Prior("LogNormal", mu=0.0, sigma=1.0),
+        dims={"control": "control"},
+    )
+    return json.loads(
+        json.dumps(
+            serialization.serialize_model_config(
+                {"gamma": r2d2.split("control"), "sigma": r2d2.error_sigma}
+            )
+        )
+    )
+
+
+def test_shared_decompositions_identity_restored_on_load():
+    """Both refs deserialize to the SAME parent object instance."""
+    out = ModelIO._model_config_formatting(_saved_shared_decompositions_config())
+
+    assert out["gamma"].decomposition is out["sigma"].decomposition
+
+
+def test_shared_decompositions_sharing_lost_without_merge(monkeypatch):
+    """With the merge walk disabled the refs get independent parents.
+
+    Pins the regression: the fix in ``_model_config_formatting`` is
+    the merge call, not some incidental behavior.
+    """
+    monkeypatch.setattr(
+        serialization_module,
+        "_merge_shared_decompositions",
+        lambda config: config,
+    )
+
+    out = ModelIO._model_config_formatting(_saved_shared_decompositions_config())
+
+    assert out["gamma"].decomposition is not out["sigma"].decomposition
+
+
+def test_to_pandas(to_eager_backend):
+    from pymc_marketing.model_builder import _to_pandas
+
+    df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    result = _to_pandas(to_eager_backend(df))
+    assert isinstance(result, pd.DataFrame)
+    pd.testing.assert_frame_equal(result, df, check_dtype=False)
+
+
+def test_to_pandas_rejects_lazy_frames(to_lazy_backend):
+    from pymc_marketing.model_builder import _to_pandas
+
+    with pytest.raises(TypeError, match=r"Lazy frames .* are not supported"):
+        _to_pandas(to_lazy_backend(pd.DataFrame({"a": [1, 2, 3]})))
+
+
+def test_to_pandas_series_and_pass_through():
+    from pymc_marketing.model_builder import _to_pandas
+
+    pl = pytest.importorskip("polars")
+    series = _to_pandas(pl.Series("y", [1.0, 2.0]))
+    pd.testing.assert_series_equal(series, pd.Series([1.0, 2.0], name="y"))
+
+    array = np.arange(3)
+    assert _to_pandas(array) is array
+    assert _to_pandas(None) is None

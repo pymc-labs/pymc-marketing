@@ -20,7 +20,11 @@ from pymc_extras.prior import Prior
 
 from pymc_marketing.clv import ParetoNBDModel
 from pymc_marketing.clv.distributions import ParetoNBD
-from tests.clv.conftest import create_mock_fit, set_model_fit
+from tests.clv.conftest import (
+    assert_save_load_roundtrip,
+    create_mock_fit,
+    set_model_fit,
+)
 
 
 class TestParetoNBDModel:
@@ -441,24 +445,8 @@ class TestParetoNBDModel:
         np.testing.assert_allclose(customer_freq.mean(), ref_freq.mean(), rtol=0.5)
         np.testing.assert_allclose(customer_freq.std(), ref_freq.std(), rtol=0.5)
 
-    def test_save_load_pareto_nbd(self, tmp_path):
-        save_path = tmp_path / "test_model"
-        self.model.save(save_path)
-        # Testing the valid case.
-
-        loaded_model = ParetoNBDModel.load(save_path)
-
-        # Check if the loaded model is indeed an instance of the class
-        assert isinstance(loaded_model, ParetoNBDModel)
-        # Check if the loaded data matches with the model data
-        pd.testing.assert_frame_equal(
-            self.model.data,
-            loaded_model.data,
-            check_names=False,
-        )
-        assert self.model.model_config == loaded_model.model_config
-        assert self.model.sampler_config == loaded_model.sampler_config
-        assert self.model.idata == loaded_model.idata
+    def test_save_load(self, tmp_path):
+        assert_save_load_roundtrip(self.model, tmp_path)
 
 
 class TestParetoNBDModelWithCovariates:

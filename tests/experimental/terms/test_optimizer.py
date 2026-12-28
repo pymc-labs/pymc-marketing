@@ -656,6 +656,28 @@ def test_objective_gradient_and_every_constraint_jacobian_match_finite_differenc
     assert bound_violation == pytest.approx(0.1)
 
 
+def test_objective_gradient_is_taken_before_specialization(
+    fitted: FittedProblem,
+) -> None:
+    # Specialization rewrites integer powers into fused elementwise ops without a
+    # gradient, so the objective must be differentiated before it is specialized.
+    data = fitted.future[["spend"]]
+
+    def objective(evaluate: Any, u: dict[str, XTensorVariable]) -> XTensorVariable:
+        return (evaluate(u)["term"] ** 3).sum("date").sum("channel").mean("sample")
+
+    problem = Problem(**_arguments(fitted, objective=objective))._prepare(data)
+    z = problem.to_z({"spend": data["spend"] + 0.07})
+    step = 1e-6
+    finite = np.array(
+        [
+            (problem.raw(z + step * d)[0] - problem.raw(z - step * d)[0]) / (2 * step)
+            for d in np.eye(z.size)
+        ]
+    )
+    np.testing.assert_allclose(problem.raw(z)[1], finite, rtol=2e-6, atol=2e-8)
+
+
 def test_equality_vector_and_model_constraints_are_reported_in_original_units(
     fitted: FittedProblem,
 ) -> None:

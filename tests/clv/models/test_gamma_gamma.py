@@ -23,7 +23,7 @@ from pymc_marketing.clv.models.gamma_gamma import (
     GammaGammaModel,
     GammaGammaModelIndividual,
 )
-from tests.clv.conftest import mock_fit_map, set_model_fit
+from tests.clv.conftest import assert_save_load_roundtrip, mock_fit_map, set_model_fit
 
 
 class BaseTestGammaGammaModel:
@@ -322,25 +322,13 @@ class TestGammaGammaModel(BaseTestGammaGammaModel):
     )
     def test_save_load(self, mocker, tmp_path):
         model = GammaGammaModel()
-        save_path = tmp_path / "test_model"
         model.model_config = {
             param: Prior("HalfNormal") for param in model.model_config
         }
 
         mocker.patch("pymc_marketing.clv.models.basic.CLVModel._fit_map", mock_fit_map)
         model.fit(data=self.data, method="map", maxeval=1)
-        model.save(save_path)
-        # Testing the valid case.
-
-        model2 = GammaGammaModel.load(save_path)
-
-        # Check if the loaded model is indeed an instance of the class
-        assert isinstance(model, GammaGammaModel)
-        # Check if the loaded data matches with the model data
-        pd.testing.assert_frame_equal(model.data, model2.data, check_names=False)
-        assert model.model_config == model2.model_config
-        assert model.sampler_config == model2.sampler_config
-        assert model.idata == model2.idata
+        assert_save_load_roundtrip(model, tmp_path)
 
 
 class TestGammaGammaModelIndividual(BaseTestGammaGammaModel):
@@ -490,21 +478,9 @@ class TestGammaGammaModelIndividual(BaseTestGammaGammaModel):
 
     def test_save_load(self, mocker, tmp_path):
         model = GammaGammaModelIndividual()
-        save_path = tmp_path / "test_model"
         model.model_config = {
             param: Prior("HalfNormal") for param in model.model_config
         }
         mocker.patch("pymc_marketing.clv.models.basic.CLVModel._fit_map", mock_fit_map)
         model.fit(data=self.individual_data, method="map", maxeval=1)
-        model.save(save_path)
-        # Testing the valid case.
-
-        model2 = GammaGammaModelIndividual.load(save_path)
-
-        # Check if the loaded model is indeed an instance of the class
-        assert isinstance(model, GammaGammaModelIndividual)
-        # Check if the loaded data matches with the model data
-        pd.testing.assert_frame_equal(model.data, model2.data, check_names=False)
-        assert model.model_config == model2.model_config
-        assert model.sampler_config == model2.sampler_config
-        assert model.idata == model2.idata
+        assert_save_load_roundtrip(model, tmp_path)

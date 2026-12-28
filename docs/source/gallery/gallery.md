@@ -368,6 +368,11 @@ Welcome to the PyMC-Marketing example gallery! This gallery provides visual navi
 :link: ../notebooks/clv/pareto_nbd.html
 :::
 
+:::{grid-item-card} Pareto/GGG Model
+:img-top: ../gallery/images/pareto_ggg.png
+:link: ../notebooks/clv/pareto_ggg.html
+:::
+
 :::{grid-item-card} Gamma-Gamma Model
 :img-top: ../gallery/images/gamma_gamma.png
 :link: ../notebooks/clv/gamma_gamma.html

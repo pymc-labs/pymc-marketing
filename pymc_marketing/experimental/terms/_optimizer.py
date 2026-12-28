@@ -984,8 +984,7 @@ class Problem:
             )
         report_graphs = [utility.values]
         tensor = rewrite_graph(
-            clone_replace(utility.values, replace=decoded),
-            include=(*_LOWER, "specialize"),
+            clone_replace(utility.values, replace=decoded), include=_LOWER
         )
         self._objective_connected = z in ancestors([tensor])
         outputs = [tensor, pt.grad(tensor, z, disconnected_inputs="ignore")]

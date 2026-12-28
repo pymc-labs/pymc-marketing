@@ -8,6 +8,7 @@
   :toctree: generated/
 
   bass
+  bundle
   causal_utils
   clv
   customer_choice
@@ -17,6 +18,7 @@
   metrics
   mlflow
   mmm
+  coupled
   model_builder
   model_config
   model_graph
@@ -29,6 +31,7 @@
   serialization
   serialization_migration
   special_priors
+  testing
   terms
   utils
 ```

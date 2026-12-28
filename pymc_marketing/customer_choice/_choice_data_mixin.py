@@ -17,15 +17,80 @@ import json
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 import numpy as np
 import pandas as pd
 import pymc as pm
 import xarray as xr
 
-from pymc_marketing.names import Group
-from pymc_marketing.names.customer_choice import Attr, Dim, Var
+from pymc_marketing.names.customer_choice import Attr, Dim, Group, Var
+
+
+def choice_df_to_dataset(choice_df: pd.DataFrame) -> xr.Dataset:
+    """Encode choice data for storage in an InferenceData group.
+
+    Categorical columns are stored as their integer codes.
+    The categories and ``ordered`` flag are kept as variable metadata.
+    The original column order is stored as metadata for backends that reorder variables.
+    NetCDF cannot represent a pandas ``CategoricalDtype`` directly.
+    Storing the labels as strings would turn non-string categories into ``NaN``.
+
+    Parameters
+    ----------
+    choice_df : pd.DataFrame
+        Choice data to encode.
+
+    Returns
+    -------
+    xr.Dataset
+        Choice data with an ``obs`` dimension.
+    """
+    categorical_dtypes = {
+        name: dtype
+        for name, dtype in choice_df.dtypes.items()
+        if isinstance(dtype, pd.CategoricalDtype)
+    }
+    encoded_df = choice_df.copy()
+    for name in categorical_dtypes:
+        encoded_df[name] = choice_df[name].cat.codes
+
+    dataset = encoded_df.rename_axis(Dim.OBS).to_xarray()
+    dataset.attrs[Attr.CHOICE_DATA_COLUMNS] = json.dumps(list(choice_df.columns))
+    for name, dtype in categorical_dtypes.items():
+        dataset[name].attrs = {
+            "categories": json.dumps(dtype.categories.tolist()),
+            "ordered": int(bool(dtype.ordered)),
+        }
+    return dataset
+
+
+def dataset_to_choice_df(dataset: xr.Dataset) -> pd.DataFrame:
+    """Decode choice data stored by :func:`choice_df_to_dataset`.
+
+    Parameters
+    ----------
+    dataset : xr.Dataset
+        Encoded choice data.
+
+    Returns
+    -------
+    pd.DataFrame
+        Choice data with categorical columns restored.
+    """
+    choice_df = dataset.to_dataframe().rename_axis(None)
+    for name, variable in dataset.data_vars.items():
+        categories = variable.attrs.get("categories")
+        if categories is None:
+            continue
+        choice_df[name] = pd.Categorical.from_codes(
+            choice_df[name].to_numpy(),
+            categories=json.loads(categories),
+            ordered=bool(variable.attrs["ordered"]),
+        )
+    if columns := dataset.attrs.get(Attr.CHOICE_DATA_COLUMNS):
+        choice_df = choice_df.loc[:, json.loads(columns)]
+    return choice_df
 
 
 class ChoiceDataMixin:
@@ -52,12 +117,23 @@ class ChoiceDataMixin:
     choice_df: pd.DataFrame | None
     utility_equations: list[str]
 
+    #: Child nodes of ``fit_data`` that this class writes. A choice-data
+    #: column with one of these names would collide with the stored node.
+    _fit_data_nodes: ClassVar[frozenset[str]] = frozenset()
+
+    @property
+    def _reserved_columns(self) -> frozenset[str]:
+        """Choice-data column names reserved by the model."""
+        return frozenset({Dim.OBS}) | type(self)._fit_data_nodes
+
     #: Name of the model's fixed-covariate data container.
-    #: It is ``"F"`` on :class:`MNLogit` and ``"W"`` on :class:`NestedLogit`.
+    #: It is ``"F"`` on :class:`MNLogit`, and ``"W"`` on :class:`NestedLogit`
+    #: and :class:`MixedLogit`.
     _fixed_data_name: str
 
     #: Name of the attribute holding the model's design matrix.
-    #: It is ``"X"`` on :class:`MNLogit` and ``"X_data"`` on :class:`NestedLogit`.
+    #: It is ``"X"`` on :class:`MNLogit` and :class:`MixedLogit`, and
+    #: ``"X_data"`` on :class:`NestedLogit`.
     _X_data_name: str
 
     if TYPE_CHECKING:
@@ -123,11 +199,11 @@ class ChoiceDataMixin:
         """Point the model at prediction data, resetting it to the training data on exit.
 
         The ``None`` case leaves the model untouched. Otherwise the new data is
-        preprocessed and set on the model, and the training arrays stored by
-        :meth:`build_model` are reset on exit without re-preprocessing, even
-        when the body fails. If the reset fails too, the original error is re-raised
-        with the reset failure attached as a note, so the traceback does not
-        claim the reset caused it.
+        preprocessed and set on the model, and the training data from
+        :meth:`_training_arrays` is reset on exit, even when the body fails. If
+        the reset fails too, the original error is re-raised with the reset
+        failure attached as a note, so the traceback does not claim the reset
+        caused it.
         """
         if choice_df is None:
             yield
@@ -243,9 +319,11 @@ class ChoiceDataMixin:
         """Whether ``choice_df`` holds the same values as the stored data.
 
         Values are compared exactly (no tolerance) while ignoring dtype, index
-        type, column type and names. A frame restored from NetCDF can change
-        dtype (datetime resolution, object to string) and the index name, so
-        those are ignored, but any change to the values is caught.
+        type, column type, column order and names. A frame restored from NetCDF
+        can change dtype (datetime resolution, object to string) and the index
+        name, and one restored from an older ``.zarr`` store can change the
+        column order, so those are ignored, but any change to the values or the
+        row order is caught.
 
         Returns
         -------
@@ -254,6 +332,10 @@ class ChoiceDataMixin:
         """
         if self.choice_df is None:
             return False
+        columns = self.choice_df.columns
+        same_names = set(choice_df.columns) == set(columns)
+        if same_names and not choice_df.columns.equals(columns):
+            choice_df = choice_df[columns]
         try:
             pd.testing.assert_frame_equal(
                 self.choice_df,
@@ -284,9 +366,15 @@ class ChoiceDataMixin:
         Raises
         ------
         ValueError
-            If the model was already built with different choice data or
-            different utility equations.
+            If a choice-data column is reserved, or the model was already built
+            with different choice data or different utility equations.
         """
+        if choice_df is not None and (
+            clashes := self._reserved_columns & set(choice_df.columns)
+        ):
+            raise ValueError(
+                f"Choice-data columns {sorted(clashes)} are reserved names; rename them."
+            )
         if (
             choice_df is not None
             and hasattr(self, "model")
@@ -327,7 +415,7 @@ class ChoiceDataMixin:
             "sampler_config": json.loads(attrs[Attr.SAMPLER_CONFIG]),
         }
 
-    def create_fit_data_group(self) -> xr.Dataset:
+    def create_fit_data_group(self) -> xr.Dataset | xr.DataTree:
         """Build the ``fit_data`` group storing the choice data.
 
         Categorical columns are stored as their integer codes, with the
@@ -337,29 +425,12 @@ class ChoiceDataMixin:
 
         Returns
         -------
-        xr.Dataset
-            Choice data as an xarray Dataset with an ``obs`` dimension.
+        xr.Dataset or xr.DataTree
+            Choice data as an xarray Dataset with an ``obs`` dimension. A
+            subclass may return a DataTree to store further arrays in child
+            nodes.
         """
-        choice_df = self._require_choice_df()
-        categorical_dtypes = {
-            name: dtype
-            for name, dtype in choice_df.dtypes.items()
-            if isinstance(dtype, pd.CategoricalDtype)
-        }
-        if not categorical_dtypes:
-            return choice_df.rename_axis(Dim.OBS).to_xarray()
-
-        encoded_df = choice_df.copy()
-        for name in categorical_dtypes:
-            encoded_df[name] = choice_df[name].cat.codes
-
-        dataset = encoded_df.rename_axis(Dim.OBS).to_xarray()
-        for name, dtype in categorical_dtypes.items():
-            dataset[name].attrs = {
-                "categories": json.dumps(dtype.categories.tolist()),
-                "ordered": int(bool(dtype.ordered)),
-            }
-        return dataset
+        return choice_df_to_dataset(self._require_choice_df())
 
     def build_from_idata(self, idata: xr.DataTree) -> None:
         """Build the model from a loaded DataTree.
@@ -372,17 +443,6 @@ class ChoiceDataMixin:
         idata : xr.DataTree
             Loaded inference data.
         """
-        dataset = idata[Group.FIT_DATA].dataset
-        choice_df = dataset.to_dataframe().rename_axis(None)
-        for name, variable in dataset.data_vars.items():
-            categories = variable.attrs.get("categories")
-            if categories is None:
-                continue
-            choice_df[name] = pd.Categorical.from_codes(
-                choice_df[name].to_numpy(),
-                categories=json.loads(categories),
-                ordered=bool(variable.attrs["ordered"]),
-            )
-        self.choice_df = choice_df
+        self.choice_df = dataset_to_choice_df(idata[Group.FIT_DATA].dataset)
         if not hasattr(self, "model"):
             self.build_model()

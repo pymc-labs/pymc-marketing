@@ -15,17 +15,46 @@ import inspect
 import json
 import os
 import re
+from collections.abc import Callable
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import cloudpickle
+import narwhals.stable.v2 as nw
 import numpy as np
+import pandas as pd
 import pymc as pm
 import pytest
 from filelock import FileLock
 from pymc.testing import mock_sample, mock_sample_setup_and_teardown
+
+# Workaround for pymc-devs/pytensor#2742: XReduce lacks __props__, so two
+# identical xtensor reductions compare unequal in
+# pymc.testing.assert_equivalent_model (any model whose config builds a
+# reduction, e.g. an R2D2 split summed over dims, fails the save/load
+# roundtrip comparison). Applied here so results do not depend on which test
+# modules get collected. Remove once that fix ships.
+try:
+    from pytensor.xtensor.reduction import XReduce
+
+    if getattr(XReduce, "__props__", None) is None:
+
+        def _xreduce_eq(self, other):
+            return self is other or (
+                type(self) is type(other)
+                and (self.binary_op, self.dims) == (other.binary_op, other.dims)
+            )
+
+        def _xreduce_hash(self):
+            return hash((type(self), self.binary_op, self.dims))
+
+        XReduce.__eq__ = _xreduce_eq
+        XReduce.__hash__ = _xreduce_hash
+except ImportError:  # pragma: no cover
+    pass
 
 
 def session_artifact(fixture_func):
@@ -187,3 +216,65 @@ def pytest_sessionfinish(session, exitstatus):
     ):
         ran = {test: _durations[test] for test in sorted(_ran)}
         Path(out).write_text(json.dumps(ran, indent=2) + "\n")
+
+
+# Dataframe libraries the Narwhals-based code paths are tested against.
+EAGER_BACKENDS = ["pandas", "pandas_pyarrow", "polars", "pyarrow"]
+# Accepted by the RFM utilities; the models reject them and ask for a collect.
+LAZY_BACKENDS = ["polars_lazy", "duckdb"]
+BACKENDS = EAGER_BACKENDS + LAZY_BACKENDS
+
+
+def _backend_converter(name: str) -> Callable[[pd.DataFrame], Any]:
+    """Return a function converting a pandas frame into ``name``'s native frame."""
+
+    def convert(df: pd.DataFrame):
+        if name == "pandas":
+            return df
+        if name == "pandas_pyarrow":
+            # What pd.read_parquet(..., dtype_backend="pyarrow") returns.
+            pytest.importorskip("pyarrow")
+            return df.convert_dtypes(dtype_backend="pyarrow")
+        if name in ("polars", "polars_lazy"):
+            pl = pytest.importorskip("polars")
+            out = pl.from_pandas(df)
+            return out.lazy() if name == "polars_lazy" else out
+        pa = pytest.importorskip("pyarrow")
+        table = pa.Table.from_pandas(df, preserve_index=False)
+        if name == "pyarrow":
+            return table
+        duckdb = pytest.importorskip("duckdb")
+        return duckdb.from_arrow(table)
+
+    convert.backend_name = name  # type: ignore[attr-defined]
+    return convert
+
+
+@pytest.fixture(params=BACKENDS)
+def to_backend(request) -> Callable[[pd.DataFrame], Any]:
+    """Convert a pandas frame into the native frame of the parametrised backend."""
+    return _backend_converter(request.param)
+
+
+@pytest.fixture(params=EAGER_BACKENDS)
+def to_eager_backend(request) -> Callable[[pd.DataFrame], Any]:
+    """Like ``to_backend``, for the in-memory backends only."""
+    return _backend_converter(request.param)
+
+
+@pytest.fixture(params=LAZY_BACKENDS)
+def to_lazy_backend(request) -> Callable[[pd.DataFrame], Any]:
+    """Like ``to_backend``, for the lazy backends only."""
+    return _backend_converter(request.param)
+
+
+def collect_sorted(result, by: str | list[str] = "customer_id") -> pd.DataFrame:
+    """Materialise any native frame into a pandas frame sorted by ``by``."""
+    frame = nw.from_native(result)
+    if isinstance(frame, nw.LazyFrame):
+        frame = frame.collect()
+    result = frame.sort(by).to_pandas().reset_index(drop=True)
+    if any(isinstance(dtype, pd.ArrowDtype) for dtype in result.dtypes):
+        # Compare values, not the PyArrow dtypes of the pandas_pyarrow backend.
+        result = frame.sort(by).to_arrow().replace_schema_metadata(None).to_pandas()
+    return result

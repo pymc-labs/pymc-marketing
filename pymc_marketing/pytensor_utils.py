@@ -115,7 +115,7 @@ def _prefix_model(f2, prefix: str, exclude_vars: set | None = None):
         if isinstance(op, ModelValuedVar) and new_name != old_name:
             # The value var of a free RV is a graph input named "<name>" or
             # "<name>_<transform>__". Observed value vars are either Data (a
-            # ModelNamed node, rebuilt in this loop) or unnamed constants.
+            # ModelData node, rebuilt in this loop) or unnamed constants.
             value = node.inputs[1]
             if isinstance(value.name, str) and value.name and value.owner is None:
                 value.name = f"{prefix}_{value.name}"

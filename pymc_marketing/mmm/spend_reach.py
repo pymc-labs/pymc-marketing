@@ -827,6 +827,20 @@ class ProbeStatistics:
         Per dtype, the largest ``|value|`` of any compared node of that dtype,
         baseline or probed.  Each dtype sets its own rounding floor: a float32
         predictor rounds on float32's grid even when float64 nodes feed it.
+
+    Notes
+    -----
+    The rounding floor uses the magnitudes of ``mu`` and the accounted nodes.
+    A large intercept and an opposing control contribution can cancel inside
+    ``mu``, leaving a small predictor value. In float32, adding a channel
+    contribution to the intercept can round away part of the increment before
+    the control cancels the intercept. The completeness check can then report
+    an unattributed path even when the channel accounts for the full increment.
+
+    To investigate, inspect the individual intercept and control contributions
+    at the affected draws and dates. If they are large and opposite in sign,
+    recompute the baseline and probed predictors in float64 with the same
+    inputs. A smaller residual supports rounding as the cause.
     """
 
     FOLD_ELEMENTS: ClassVar[int] = 4_000_000

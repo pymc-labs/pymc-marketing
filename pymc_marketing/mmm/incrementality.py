@@ -4524,7 +4524,7 @@ class Incrementality:
         )
         spend = self.data.get_channel_data().sel(in_total_order)
 
-        adstocked = sum(_adstock_terms(weights, spend))
+        adstocked = cast(xr.DataArray, sum(_adstock_terms(weights, spend)))
         positive = adstocked > 0
         # The contribution per unit of adstocked spend: each cohort's entry is
         # this times its own term.  A NaN contribution on a date with spend

@@ -886,6 +886,14 @@ class BudgetModelEffect(MuEffect):
         chosen, active = factual["chosen"], factual["active"]
         pmd.Data(f"{p}_chosen_spend", chosen.values, dims=chosen.dims)
         pmd.Data(f"{p}_active", active.values, dims=active.dims)
+        # The spend likelihood observes active * chosen as data of its own: an
+        # expression of the two containers would make them ancestors of an
+        # observed value, which pymc >= 6.5 keeps out of constant_data.
+        pmd.Data(
+            f"{p}_observed_spend",
+            (active * chosen).transpose(*chosen.dims).values,
+            dims=chosen.dims,
+        )
         if self.surprise_lags > 0:
             model.add_coord(self.lag_dim, list(range(1, self.surprise_lags + 1)))
             model.add_coord(self.source_date_dim, data.dates)
@@ -987,7 +995,7 @@ class BudgetModelEffect(MuEffect):
             f"{p}_spend",
             mu=active * spend_mu,
             sigma=active * sigma + (1 - active),
-            observed=active * chosen,
+            observed=model[f"{p}_observed_spend"],
         )
 
         # The control function sum_l gamma_l v_{t-l}.
@@ -1067,6 +1075,9 @@ class BudgetModelEffect(MuEffect):
         new_data: dict[str, Any] = {
             f"{p}_chosen_spend": inputs["chosen"].values,
             f"{p}_active": inputs["active"].values,
+            f"{p}_observed_spend": (inputs["active"] * inputs["chosen"])
+            .transpose(*inputs["chosen"].dims)
+            .values,
         }
         if data.fourier_order > 0:
             new_data[f"{p}_dayofyear"] = new_dates.dayofyear.to_numpy()

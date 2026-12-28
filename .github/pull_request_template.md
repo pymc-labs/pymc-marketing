@@ -16,7 +16,7 @@
 ## Checklist
 <!--- Make sure you have completed the following steps before submitting your PR -->
 <!--- Feel free to type an `x` in all the boxes below to let us know you have completed the steps: -->
-- [ ] Checked that [the pre-commit linting/style checks pass](https://www.pymc-marketing.io/en/latest/contributing/index.html). Feel free to comment [`pre-commit.ci autofix` to auto-fix](https://pre-commit.ci/#configuration-autofix_prs).
+- [ ] Checked that [the pre-commit linting/style checks pass](https://www.pymc-marketing.io/en/latest/contributing/index.html). You can run `pre-commit run --all-files` locally to auto-fix most findings.
 - [ ] Included tests that prove the fix is effective or that the new feature works
 - [ ] Added necessary documentation (docstrings and/or example notebooks) using [numpydoc format](https://numpydoc.readthedocs.io/en/latest/format.html).
 - [ ] If you are a pro: each commit corresponds to a [relevant logical change](https://wiki.openstack.org/wiki/GitCommitMessages#Structural_split_of_changes)
