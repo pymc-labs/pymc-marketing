@@ -585,7 +585,10 @@ def logistic_saturation(x: XTensorLike, lam: XTensorLike = 0.5) -> XTensorVariab
     """
     x = as_xtensor(x)
     lam = as_xtensor(lam)
-    return (1 - ptx.math.exp(-lam * x)) / (1 + ptx.math.exp(-lam * x))
+    z = lam * x
+    # Numba can share exp(-abs(z)) across both sigmoids and reuse their
+    # outputs when computing the gradient.
+    return ptx.math.sigmoid(z) - ptx.math.sigmoid(-z)
 
 
 def inverse_scaled_logistic_saturation(

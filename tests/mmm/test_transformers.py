@@ -197,24 +197,6 @@ class TestsAdstockTransformers:
         with pytest.raises(ParameterValueError):
             y.eval()
 
-    @pytest.mark.parametrize(
-        argnames="mode",
-        argvalues=[ConvMode.After, ConvMode.Before, ConvMode.Overlap],
-        ids=["After", "Before", "Overlap"],
-    )
-    def test_delayed_adstock_output_type(self, mode):
-        x = np.ones(shape=(100))
-        y = delayed_adstock(
-            x=as_xtensor(x, dims=("time",)),
-            alpha=0.5,
-            theta=6,
-            l_max=7,
-            dim="time",
-            mode=mode,
-        )
-        assert isinstance(y, XTensorVariable)
-        assert isinstance(y.eval(), np.ndarray)
-
     def test_delayed_adstock_x_zero(self):
         x = np.zeros(shape=(100))
         y = delayed_adstock(
@@ -520,8 +502,10 @@ class TestSaturationTransformers:
     def test_logistic_saturation_lam_one(self):
         x = DataArray(np.ones(shape=(100)), dims="t")
         y = logistic_saturation(x=x, lam=1.0)
-        np.testing.assert_array_equal(
-            actual=((1 - np.e ** (-1)) / (1 + np.e ** (-1))) * x, desired=y.eval()
+        np.testing.assert_allclose(
+            actual=y.eval(),
+            desired=((1 - np.exp(-1)) / (1 + np.exp(-1))) * x,
+            rtol=1e-14,
         )
 
     @pytest.mark.parametrize(

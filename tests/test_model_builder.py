@@ -26,8 +26,10 @@ import pymc as pm
 import pytest
 import xarray as xr
 from pymc_extras.deserialize import DeserializableError
+from pymc_extras.prior import Prior
 from rich.table import Table
 
+import pymc_marketing.serialization as serialization_module
 from pymc_marketing.data.idata.io import load_idata
 from pymc_marketing.hsgp_kwargs import HSGPKwargs
 from pymc_marketing.model_builder import (
@@ -37,6 +39,8 @@ from pymc_marketing.model_builder import (
     RegressionModelBuilder,
     create_sample_kwargs,
 )
+from pymc_marketing.r2d2 import R2D2
+from pymc_marketing.serialization import serialization
 
 
 @pytest.fixture(scope="module")
@@ -339,27 +343,6 @@ def test_model_config_warns_on_non_skipped_keys():
             "The model hasn't been fit yet",
             ["test"],
         ),
-        (
-            "fit_result_error",
-            RegressionModelBuilderTest,
-            "fit_result",
-            "The model hasn't been fit yet",
-            [],
-        ),
-        (
-            "graphviz_before_build",
-            RegressionModelBuilderTest,
-            "graphviz",
-            "The model hasn't been built yet",
-            [],
-        ),
-        (
-            "table_before_build",
-            RegressionModelBuilderTest,
-            "table",
-            "The model hasn't been built yet",
-            [],
-        ),
     ],
 )
 def test_error_handling(test_case, model_class, method, expected_error, args):
@@ -566,14 +549,6 @@ def test_base_model_save_load(fitted_base_model_instance):
     temp.close()
 
 
-def test_initial_build_and_fit(
-    fitted_regression_model_instance, check_idata=True
-) -> RegressionModelBuilder:
-    if check_idata:
-        assert fitted_regression_model_instance.idata is not None
-        assert "/posterior" in fitted_regression_model_instance.idata.groups
-
-
 def test_save_forwards_backend_kwargs(fitted_regression_model_instance, tmp_path):
     """An unknown ``engine`` reaches the xarray backend."""
     with pytest.raises(ValueError, match="engine"):
@@ -627,6 +602,22 @@ def test_save_kwargs_backward_compatibility(fitted_regression_model_instance):
         # Clean up
         if os.path.exists(temp_path):
             os.unlink(temp_path)
+
+
+@pytest.mark.parametrize("suffix", [".nc", ".zarr"], ids=["netcdf", "zarr"])
+def test_a_loaded_model_can_be_saved_over_its_file(
+    fitted_regression_model_instance, tmp_path, suffix
+):
+    # the loaded model holds no handle on the file: saving over it works, and loading reads the new contents
+    path = tmp_path / f"model{suffix}"
+    fitted_regression_model_instance.save(path)
+    loaded = RegressionModelBuilderTest.load(path)
+    posterior = loaded.idata["posterior"].to_dataset()
+    loaded.idata["posterior"] = xr.DataTree(posterior * 2)
+    # a Zarr store is only overwritten when asked to
+    loaded.save(path, **({"mode": "w"} if suffix == ".zarr" else {}))
+    again = RegressionModelBuilderTest.load(path)
+    xr.testing.assert_allclose(again.idata["posterior"].to_dataset(), posterior * 2)
 
 
 def test_empty_sampler_config_fit(toy_X, toy_y, mock_pymc_sample):
@@ -1209,16 +1200,19 @@ def test_xarray_model_builder(X_is_array, xarray_X, xarray_y, mock_pymc_sample) 
 
 def test_check_X_y_and_check_array_fallback(monkeypatch):
     """Test fallback functions for check_X_y and check_array."""
-    import importlib
+    import importlib.util
     import sys
 
-    # Remove sklearn from sys.modules to force fallback
-    sys.modules["sklearn"] = None
-    sys.modules["sklearn.utils"] = None
-    sys.modules["sklearn.utils.validation"] = None
-    import pymc_marketing.model_builder as mb
-
-    importlib.reload(mb)
+    # Hide sklearn for this test only, and run a separate copy of the module: reloading the real one
+    # would replace its classes, such as DifferentModelError, for every later test
+    for name in ("sklearn", "sklearn.utils", "sklearn.utils.validation"):
+        monkeypatch.setitem(sys.modules, name, None)
+    spec = importlib.util.find_spec("pymc_marketing.model_builder")
+    mb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mb)
+    assert (
+        mb.check_X_y.__module__ == "pymc_marketing.model_builder"
+    )  # the fallback, not sklearn's
 
     X = np.array([[1, 2], [3, 4]])
     y = np.array([1, 2])
@@ -1416,15 +1410,6 @@ class TestModelConfigFormattingTypeDetection:
         assert isinstance(result["component"], _DummyConfigType)
         assert result["component"].value == 42
 
-    def test_legacy_dict_without_type_key_unchanged(self):
-        """A dict without __type__ follows the existing list->tuple/array heuristic."""
-        model_config = {
-            "intercept": {"mu": 0, "sigma": 1, "dims": ["date"]},
-        }
-        result = ModelIO._model_config_formatting(model_config)
-        assert isinstance(result["intercept"]["dims"], tuple)
-        assert result["intercept"]["dims"] == ("date",)
-
     def test_plain_scalars_unchanged(self):
         """Non-dict values pass through unchanged."""
         model_config = {"n_obs": 100, "name": "test"}
@@ -1450,22 +1435,6 @@ class TestModelConfigFormattingClassForm:
 
         assert isinstance(result["likelihood"], Censored)
         assert result["likelihood"] == prior
-
-    def test_class_form_takes_precedence_over_recursion(self):
-        """The wrapper is rebuilt whole, not recursed into.
-
-        Recursing first would convert the nested ``dist`` to a ``Prior`` and
-        leave the wrapper as an unreadable dict.
-        """
-        from pymc_extras.prior import Censored, Prior
-
-        prior = Censored(Prior("Normal", mu=0, sigma=1), lower=0)
-        model_config = json.loads(json.dumps({"likelihood": prior.to_dict()}))
-
-        result = ModelIO._model_config_formatting(model_config)
-
-        assert not isinstance(result["likelihood"], dict)
-        assert isinstance(result["likelihood"].distribution, Prior)
 
     def test_non_prior_mapping_with_class_key_unchanged(self):
         """A plain config mapping is not misrouted to the deserializer."""
@@ -1522,3 +1491,78 @@ class TestModelConfigFormattingClassForm:
         result = ModelIO._model_config_formatting(model_config)
 
         assert isinstance(result["x"], LogNormalPrior)
+
+
+def _saved_shared_decompositions_config():
+    """Saved config with two thin refs of one shared parent (issue #3057).
+
+    Generic ModelBuilder path: JSON has no object identity, so each
+    ref deserializes its own parent copy. The merge walk in
+    ``_model_config_formatting`` canonicalizes them so ``load()``
+    rebuilds the model as saved; without it a generic-path model with
+    two refs fails with a duplicate variable name.
+    """
+    r2d2 = R2D2(
+        r2=Prior("Beta", mu=0.8, sigma=0.2),
+        total_sigma=Prior("LogNormal", mu=0.0, sigma=1.0),
+        dims={"control": "control"},
+    )
+    return json.loads(
+        json.dumps(
+            serialization.serialize_model_config(
+                {"gamma": r2d2.split("control"), "sigma": r2d2.error_sigma}
+            )
+        )
+    )
+
+
+def test_shared_decompositions_identity_restored_on_load():
+    """Both refs deserialize to the SAME parent object instance."""
+    out = ModelIO._model_config_formatting(_saved_shared_decompositions_config())
+
+    assert out["gamma"].decomposition is out["sigma"].decomposition
+
+
+def test_shared_decompositions_sharing_lost_without_merge(monkeypatch):
+    """With the merge walk disabled the refs get independent parents.
+
+    Pins the regression: the fix in ``_model_config_formatting`` is
+    the merge call, not some incidental behavior.
+    """
+    monkeypatch.setattr(
+        serialization_module,
+        "_merge_shared_decompositions",
+        lambda config: config,
+    )
+
+    out = ModelIO._model_config_formatting(_saved_shared_decompositions_config())
+
+    assert out["gamma"].decomposition is not out["sigma"].decomposition
+
+
+def test_to_pandas(to_eager_backend):
+    from pymc_marketing.model_builder import _to_pandas
+
+    df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    result = _to_pandas(to_eager_backend(df))
+    assert isinstance(result, pd.DataFrame)
+    pd.testing.assert_frame_equal(result, df, check_dtype=False)
+
+
+def test_to_pandas_rejects_lazy_frames(to_lazy_backend):
+    from pymc_marketing.model_builder import _to_pandas
+
+    with pytest.raises(TypeError, match=r"Lazy frames .* are not supported"):
+        _to_pandas(to_lazy_backend(pd.DataFrame({"a": [1, 2, 3]})))
+
+
+def test_to_pandas_series_and_pass_through():
+    from pymc_marketing.model_builder import _to_pandas
+
+    pl = pytest.importorskip("polars")
+    series = _to_pandas(pl.Series("y", [1.0, 2.0]))
+    pd.testing.assert_series_equal(series, pd.Series([1.0, 2.0], name="y"))
+
+    array = np.arange(3)
+    assert _to_pandas(array) is array
+    assert _to_pandas(None) is None

@@ -18,6 +18,7 @@ import warnings
 import pytest
 
 from pymc_marketing.customer_choice import BayesianBLP, generate_blp_panel
+from tests.conftest import session_artifact
 
 
 @pytest.fixture(scope="session")
@@ -61,13 +62,20 @@ def blp_panel_multi_region():
     return df, truth
 
 
-@pytest.fixture(scope="session")
+@session_artifact
 def fitted_blp(blp_panel_small):
     """A small BayesianBLP fitted on ``blp_panel_small`` (1-D price RC).
 
-    Session-scoped — the ~30s fit runs once for the entire test session.
+    Built once per run via ``session_artifact``: xdist workers share the
+    cached fit instead of each repeating the fit. Consumed only by the
+    slow-marked tests that assert economic direction or sampler health.
     Promoted from ``test_bayesian_blp.py`` to ``conftest.py`` so other
     test modules (e.g. ``test_taste_profiles.py``) can reuse it.
+
+    numpyro is pinned deliberately: the directional tests below were
+    calibrated against this posterior. With the default sampler they
+    flipped in CI (shocked share 0.294 vs baseline 0.268 on
+    test_price_increase_reduces_own_share).
     """
     df, truth = blp_panel_small
     model = BayesianBLP(
@@ -91,14 +99,33 @@ def fitted_blp(blp_panel_small):
     return model, truth
 
 
-@pytest.fixture(scope="session")
-def fitted_blp_multidim(blp_panel_small):
-    """BayesianBLP fitted with random_coef_on=['price', 'x_0', 'x_1'].
+# Structural stand-ins: prior-predictive sampling instead of MCMC, via the
+# repo-wide ``mock_pymc_sample`` fixture. They support tests that pin shapes,
+# coordinates, filtering and validation paths. Tests that assert economic
+# direction or compare against the posterior itself must use the real cached
+# fixture above. Module-scoped because ``mock_pymc_sample`` is; the mocked
+# fit is cheap enough to repeat per module.
 
-    Used by tests that need to exercise multi-dimensional taste-profile paths
-    (the dim>0 slice of brand_buyer_nu, the full (S, M, D) shape of
-    buyer_nu_posterior). Session-scoped — the ~30s fit runs once.
-    """
+
+@pytest.fixture(scope="module")
+def mock_fitted_blp(mock_pymc_sample, blp_panel_small):
+    """BayesianBLP fitted under the sampling mock (1-D price RC)."""
+    df, truth = blp_panel_small
+    model = BayesianBLP(
+        market_data=df,
+        characteristics=truth["characteristic_cols"],
+        instruments=truth["instrument_cols"],
+        random_coef_on=["price"],
+        n_mc_draws=80,
+        random_seed=0,
+    )
+    model.fit(draws=100, progressbar=False, random_seed=0)
+    return model, truth
+
+
+@pytest.fixture(scope="module")
+def mock_fitted_blp_multidim(mock_pymc_sample, blp_panel_small):
+    """BayesianBLP fitted under the sampling mock (price + 2 characteristics)."""
     df, truth = blp_panel_small
     model = BayesianBLP(
         market_data=df,
@@ -108,15 +135,23 @@ def fitted_blp_multidim(blp_panel_small):
         n_mc_draws=120,
         random_seed=0,
     )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        model.fit(
-            nuts_sampler="numpyro",
-            draws=200,
-            tune=200,
-            chains=2,
-            target_accept=0.95,
-            progressbar=False,
-            random_seed=0,
-        )
+    model.fit(draws=150, progressbar=False, random_seed=0)
+    return model, truth
+
+
+@pytest.fixture(scope="module")
+def mock_fitted_blp_time(mock_pymc_sample, blp_panel_multi_region):
+    """BayesianBLP with time_col fitted under the sampling mock."""
+    df, truth = blp_panel_multi_region
+    model = BayesianBLP(
+        market_data=df,
+        characteristics=truth["characteristic_cols"],
+        instruments=truth["instrument_cols"],
+        region_col="region",
+        time_col="period",
+        random_coef_on=["price"],
+        n_mc_draws=50,
+        random_seed=0,
+    )
+    model.fit(draws=100, progressbar=False, random_seed=0)
     return model, truth

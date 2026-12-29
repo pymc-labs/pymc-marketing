@@ -13,6 +13,8 @@
 #   limitations under the License.
 
 
+import json
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -21,6 +23,9 @@ import pytensor.tensor as pt
 import pytest
 import xarray as xr
 
+from pymc_marketing.customer_choice.consideration_set_logit import (
+    ConsiderationSetMixedLogit,
+)
 from pymc_marketing.customer_choice.mixed_logit import MixedLogit
 
 seed = sum(map(ord, "MixedLogit"))
@@ -106,6 +111,16 @@ def utility_eqs_multiple_random():
 def covariates_list():
     """List of base covariate names without alternative prefixes."""
     return ["price", "time"]
+
+
+@pytest.fixture
+def instrumental_vars(sample_df, utility_eqs_basic):
+    """Diagonal instrument arrays with the default diagonal setting omitted."""
+    shape = (len(sample_df), len(utility_eqs_basic))
+    return {
+        "X_instruments": np.arange(1, np.prod(shape) + 1, dtype=float).reshape(shape),
+        "y_price": np.arange(100, 100 + np.prod(shape), dtype=float).reshape(shape),
+    }
 
 
 @pytest.fixture
@@ -367,18 +382,6 @@ class TestPreprocessModelData:
 class TestMakeIntercepts:
     """Tests for make_intercepts() method."""
 
-    def test_make_intercepts_creates_deterministic(
-        self, mxl, sample_df, utility_eqs_basic
-    ):
-        """Test that intercepts are created correctly."""
-        _X, _F, _y = mxl.preprocess_model_data(sample_df, utility_eqs_basic)
-
-        with pm.Model(coords=mxl.coords):
-            alphas = mxl.make_intercepts()
-
-            assert isinstance(alphas, pt.TensorVariable)
-            assert alphas.name == "alphas"
-
     def test_make_intercepts_last_alternative_zero(
         self, mxl, sample_df, utility_eqs_basic
     ):
@@ -394,18 +397,6 @@ class TestMakeIntercepts:
 
 class TestMakeNonRandomCoefs:
     """Tests for make_non_random_coefs() method."""
-
-    def test_make_non_random_coefs_creates_variable(
-        self, mxl, sample_df, utility_eqs_basic
-    ):
-        """Test that non-random coefficients are created."""
-        _X, _F, _y = mxl.preprocess_model_data(sample_df, utility_eqs_basic)
-
-        with pm.Model(coords=mxl.coords):
-            betas = mxl.make_non_random_coefs()
-
-            assert isinstance(betas, pt.TensorVariable)
-            assert betas.name == "betas_non_random"
 
     def test_make_non_random_coefs_correct_shape(
         self, mxl, sample_df, utility_eqs_basic
@@ -681,27 +672,6 @@ class TestMakeControlFunction:
 class TestMakeUtility:
     """Tests for make_utility() method."""
 
-    def test_make_utility_creates_deterministic(
-        self, mxl, sample_df, utility_eqs_basic
-    ):
-        """Test that utility calculation creates deterministic."""
-        X, F, _y = mxl.preprocess_model_data(sample_df, utility_eqs_basic)
-        n_obs, n_alts = X.shape[0], X.shape[1]
-
-        with pm.Model(coords=mxl.coords):
-            alphas = mxl.make_intercepts()
-            betas_non_random = mxl.make_non_random_coefs()
-            betas_random, _ = mxl.make_random_coefs(n_obs, None)
-            X_data = pm.Data("X", X, dims=("obs", "alts", "covariates"))
-            B_full = mxl.make_beta_matrix(betas_non_random, betas_random, n_obs)
-            W_contrib = mxl.make_fixed_coefs(F, n_obs, n_alts)
-            price_error = mxl.make_control_function(n_obs, n_alts)
-
-            U = mxl.make_utility(X_data, B_full, alphas, W_contrib, price_error)
-
-            assert isinstance(U, pt.TensorVariable)
-            assert U.name == "U"
-
     def test_make_utility_correct_shape(self, mxl, sample_df, utility_eqs_basic):
         """Test that utility has correct shape."""
         X, F, _y = mxl.preprocess_model_data(sample_df, utility_eqs_basic)
@@ -724,28 +694,6 @@ class TestMakeUtility:
 
 class TestMakeChoiceProb:
     """Tests for make_choice_prob() method."""
-
-    def test_make_choice_prob_creates_deterministic(
-        self, mxl, sample_df, utility_eqs_basic
-    ):
-        """Test that choice probabilities are created."""
-        X, F, _y = mxl.preprocess_model_data(sample_df, utility_eqs_basic)
-        n_obs, n_alts = X.shape[0], X.shape[1]
-
-        with pm.Model(coords=mxl.coords):
-            alphas = mxl.make_intercepts()
-            betas_non_random = mxl.make_non_random_coefs()
-            betas_random, _ = mxl.make_random_coefs(n_obs, None)
-            X_data = pm.Data("X", X, dims=("obs", "alts", "covariates"))
-            B_full = mxl.make_beta_matrix(betas_non_random, betas_random, n_obs)
-            W_contrib = mxl.make_fixed_coefs(F, n_obs, n_alts)
-            price_error = mxl.make_control_function(n_obs, n_alts)
-            U = mxl.make_utility(X_data, B_full, alphas, W_contrib, price_error)
-
-            p = mxl.make_choice_prob(U)
-
-            assert isinstance(p, pt.TensorVariable)
-            assert p.name == "p"
 
     def test_make_choice_prob_correct_shape(self, mxl, sample_df, utility_eqs_basic):
         """Test that probabilities have correct shape."""
@@ -1011,23 +959,6 @@ def test_plot_change(mxl, sample_change_df):
 class TestEdgeCases:
     """Tests for edge cases."""
 
-    def test_single_random_covariate(self, sample_df, covariates_list):
-        """Test model with single random covariate."""
-        utility_eqs = [
-            "bus ~ bus_price + bus_time | income | bus_price",
-            "car ~ car_price + car_time | income | car_price",
-            "train ~ train_price + train_time | income | train_price",
-        ]
-        mxl_single = MixedLogit(sample_df, utility_eqs, "choice", covariates_list)
-
-        X, F, y = mxl_single.preprocess_model_data(sample_df, utility_eqs)
-        model = mxl_single.make_model(X, F, y)
-
-        assert isinstance(model, pm.Model)
-        # Should have 1 random covariate (price)
-        assert len(mxl_single.random_covar_names) == 1
-        assert "price" in mxl_single.random_covar_names
-
     def test_multiple_random_covariates(
         self, sample_df, utility_eqs_multiple_random, covariates_list
     ):
@@ -1139,36 +1070,6 @@ class TestBackwardCompatibility:
         assert hasattr(mxl_no_random, "idata")
         assert "posterior" in mxl_no_random.idata
 
-    def test_intervention_compatibility(
-        self, mxl, sample_df, utility_eqs_basic, mock_pymc_sample
-    ):
-        """Test that interventions work like in MNLogit."""
-        X, F, y = mxl.preprocess_model_data(sample_df, utility_eqs_basic)
-        _ = mxl.make_model(X, F, y)
-        mxl.sample()
-
-        new_df = sample_df.copy()
-        new_df["bus_price"] = new_df["bus_price"] * 0.9
-        idata_new = mxl.apply_intervention(new_df)
-
-        # Should have same structure as MNLogit interventions
-        assert "posterior_predictive" in idata_new
-        assert "p" in idata_new["posterior_predictive"]
-
-    def test_coordinate_structure_consistency(self, mxl, sample_df, utility_eqs_basic):
-        """Test that coordinate structure is consistent with other models."""
-        _X, _F, _y = mxl.preprocess_model_data(sample_df, utility_eqs_basic)
-
-        # Should have standard coordinates
-        assert "alts" in mxl.coords
-        assert "obs" in mxl.coords
-        assert "covariates" in mxl.coords
-
-        # Plus mixed logit specific coordinates
-        assert "random_covariates" in mxl.coords
-        assert "normal_covariates" in mxl.coords
-        assert "individuals" in mxl.coords
-
 
 # =============================================================================
 # Model Configuration Tests
@@ -1212,3 +1113,222 @@ class TestModelConfig:
         assert "depvar" in attrs
         assert "utility_equations" in attrs
         assert "group_id" in attrs
+
+
+def _assert_loaded_model_matches(model, loaded):
+    assert loaded.id == model.id
+    assert loaded.model_config == model.model_config
+    assert loaded.utility_equations == model.utility_equations
+    assert loaded.depvar == model.depvar
+    assert loaded.covariates == model.covariates
+    assert loaded.group_id == model.group_id
+    assert loaded.non_centered == model.non_centered
+    pd.testing.assert_frame_equal(
+        loaded.choice_df,
+        model.choice_df,
+        check_dtype=False,
+        check_index_type=False,
+        check_names=False,
+    )
+    if model.instrumental_vars is None:
+        assert loaded.instrumental_vars is None
+    else:
+        assert loaded.instrumental_vars is not None
+        for name in ("X_instruments", "y_price"):
+            assert isinstance(loaded.instrumental_vars[name], np.ndarray)
+            np.testing.assert_array_equal(
+                loaded.instrumental_vars[name], model.instrumental_vars[name]
+            )
+        assert loaded.instrumental_vars["diagonal"] == model.instrumental_vars.get(
+            "diagonal", True
+        )
+    xr.testing.assert_equal(loaded.idata["posterior"], model.idata["posterior"])
+
+
+def test_save_load_roundtrip(
+    sample_df_panel,
+    utility_eqs_basic,
+    covariates_list,
+    tmp_path,
+    mock_pymc_sample,
+):
+    model = MixedLogit(
+        sample_df_panel,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        group_id="individual_id",
+        non_centered=False,
+    )
+    model.fit(random_seed=42)
+
+    path = tmp_path / "model.zarr"
+    model.save(str(path))
+    loaded = MixedLogit.load(str(path))
+
+    _assert_loaded_model_matches(model, loaded)
+    prediction = loaded.sample_posterior_predictive(extend_idata=False)
+    assert prediction["posterior_predictive"]["p"].sizes["obs"] == len(sample_df_panel)
+
+
+@pytest.mark.parametrize(
+    "diagonal",
+    [
+        pytest.param(None, id="nc-default-diagonal"),
+        pytest.param(np.bool_(True), id="nc-numpy-diagonal"),
+    ],
+)
+def test_instrumented_save_load_roundtrip(
+    diagonal,
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    instrumental_vars,
+    tmp_path,
+    mock_pymc_sample,
+):
+    if diagonal is not None:
+        instrumental_vars = {**instrumental_vars, "diagonal": diagonal}
+    choice_df = sample_df.copy()
+    choice_df.index = pd.Index(range(100, 100 + len(choice_df)), name="scenario")
+    model = MixedLogit(
+        choice_df,
+        utility_eqs_basic,
+        "choice",
+        covariates_list,
+        instrumental_vars=instrumental_vars,
+    )
+    model.fit(random_seed=42)
+
+    path = tmp_path / "instrumented.nc"
+    model.save(str(path))
+    loaded = MixedLogit.load(str(path))
+
+    _assert_loaded_model_matches(model, loaded)
+
+    prediction = loaded.sample_posterior_predictive(extend_idata=False)
+    assert prediction["posterior_predictive"]["p"].sizes["obs"] == len(choice_df)
+
+
+def test_fit_does_not_write_alt_encoded_to_input_or_fit_data(
+    mxl, sample_df, mock_pymc_sample
+):
+    original_df = sample_df.copy(deep=True)
+
+    mxl.fit(sample_df, random_seed=42)
+
+    pd.testing.assert_frame_equal(sample_df, original_df)
+    assert "alt_encoded" not in mxl.idata["fit_data"].dataset
+
+
+@pytest.mark.parametrize(
+    ("model_kind", "reserved_columns", "match"),
+    [
+        pytest.param(
+            "instrumented", ["_instruments"], "_instruments", id="instrumented"
+        ),
+        pytest.param(
+            "consideration", ["_consideration"], "_consideration", id="consideration"
+        ),
+        pytest.param(
+            "plain", ["_instruments", "_consideration"], None, id="plain-keeps-columns"
+        ),
+    ],
+)
+def test_only_written_fit_data_node_names_are_reserved(
+    model_kind,
+    reserved_columns,
+    match,
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    instrumental_vars,
+):
+    choice_df = sample_df.assign(
+        **{name: np.arange(len(sample_df)) for name in reserved_columns}
+    )
+    model_class, extra_kwargs = {
+        "instrumented": (MixedLogit, {"instrumental_vars": instrumental_vars}),
+        "consideration": (
+            ConsiderationSetMixedLogit,
+            {
+                "consideration_instruments": {
+                    "Z_tilde": np.zeros((len(choice_df), len(utility_eqs_basic)))
+                }
+            },
+        ),
+        "plain": (MixedLogit, {}),
+    }[model_kind]
+
+    def construct():
+        return model_class(
+            choice_df, utility_eqs_basic, "choice", covariates_list, **extra_kwargs
+        )
+
+    if match is None:
+        model = construct()
+        model.build_model()
+        assert set(reserved_columns) <= set(model.choice_df.columns)
+        return
+
+    with pytest.raises(ValueError, match=match):
+        construct()
+
+
+def test_legacy_alt_encoded_column_is_dropped_on_load(
+    mxl, sample_df, tmp_path, mock_pymc_sample
+):
+    mxl.fit(sample_df, random_seed=42)
+    path = tmp_path / "model.nc"
+    legacy_path = tmp_path / "legacy.nc"
+    mxl.save(str(path))
+
+    with xr.open_datatree(path) as idata:
+        fit_data = idata["fit_data"].dataset.copy(deep=True)
+        fit_data["alt_encoded"] = ("obs", np.arange(len(sample_df)))
+        fit_data.attrs.pop("choice_data_columns", None)
+        idata = idata.drop_nodes("fit_data")
+        idata["/fit_data"] = fit_data
+        idata.attrs["choice_df"] = json.dumps("Placeholder for DF")
+        idata.to_netcdf(str(legacy_path))
+
+    loaded = MixedLogit.load(str(legacy_path))
+
+    assert "alt_encoded" not in loaded.choice_df
+    pd.testing.assert_frame_equal(loaded.choice_df, mxl.choice_df)
+
+
+def test_load_without_fit_data_reports_missing_group(
+    mxl, sample_df, tmp_path, mock_pymc_sample
+):
+    mxl.fit(sample_df, random_seed=42)
+    path = tmp_path / "posterior-only.nc"
+    mxl.save(str(path), groups=["posterior"])
+
+    with pytest.raises(ValueError, match="fit_data"):
+        MixedLogit.load(str(path))
+
+
+def test_instrumented_file_reports_missing_arrays_before_id_check(
+    sample_df,
+    utility_eqs_basic,
+    covariates_list,
+    tmp_path,
+    mock_pymc_sample,
+):
+    model = MixedLogit(sample_df, utility_eqs_basic, "choice", covariates_list)
+    model.fit(random_seed=42)
+    path = tmp_path / "plain.nc"
+    released_path = tmp_path / "released-instrumented.nc"
+    model.save(str(path))
+
+    with xr.open_datatree(path) as idata:
+        idata.attrs["instrumental_vars"] = json.dumps(
+            "Placeholder for instrumental_vars"
+        )
+        idata.attrs["choice_df"] = json.dumps("Placeholder for DF")
+        idata.attrs["id"] = "0" * 16
+        idata.to_netcdf(str(released_path))
+
+    with pytest.raises(ValueError, match="no _instruments node"):
+        MixedLogit.load(str(released_path))

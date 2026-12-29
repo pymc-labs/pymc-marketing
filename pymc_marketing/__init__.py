@@ -28,7 +28,6 @@ from pymc_marketing import (
     mmm,
     pie,
     terms,
-    terms_gp,
 )
 from pymc_marketing.version import __version__
 
@@ -41,5 +40,4 @@ __all__ = [
     "pie",
     "r2d2",
     "terms",
-    "terms_gp",
 ]

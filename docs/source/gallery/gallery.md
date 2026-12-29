@@ -140,6 +140,11 @@ Welcome to the PyMC-Marketing example gallery! This gallery provides visual navi
 :link: ../notebooks/mmm/mmm_credibility_disaggregation.html
 :::
 
+:::{grid-item-card} Campaign-Granularity MMM with `NestedMediaEffect`
+:img-top: ../gallery/images/mmm_campaign_media.png
+:link: ../notebooks/mmm/mmm_campaign_media.html
+:::
+
 :::{grid-item-card} Year-over-Year Target Transform for Highly Seasonal KPIs
 :img-top: ../gallery/images/mmm_yoy_target_transform.png
 :link: ../notebooks/mmm/mmm_yoy_target_transform.html
@@ -322,6 +327,11 @@ Welcome to the PyMC-Marketing example gallery! This gallery provides visual navi
 :link: ../notebooks/mmm/mmm_case_study2.html
 :::
 
+:::{grid-item-card} MMM Case Study III: Multiplicative Funnel Model, Channel Synergies, and Prior Sensitivity
+:img-top: ../gallery/images/mmm_case_study3.png
+:link: ../notebooks/mmm/mmm_case_study3.html
+:::
+
 :::{grid-item-card} Pareto Optimization Across Products with a Shared Media Budget
 :img-top: ../gallery/images/mmm_pareto_optimization_frontier.png
 :link: ../notebooks/mmm/mmm_pareto_optimization.html
@@ -356,6 +366,11 @@ Welcome to the PyMC-Marketing example gallery! This gallery provides visual navi
 :::{grid-item-card} Pareto/NBD Model
 :img-top: ../gallery/images/pareto_nbd.png
 :link: ../notebooks/clv/pareto_nbd.html
+:::
+
+:::{grid-item-card} Pareto/GGG Model
+:img-top: ../gallery/images/pareto_ggg.png
+:link: ../notebooks/clv/pareto_ggg.html
 :::
 
 :::{grid-item-card} Gamma-Gamma Model

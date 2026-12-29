@@ -226,7 +226,11 @@ from pymc_marketing.mmm.causal import CausalGraphModel
 from pymc_marketing.mmm.components.adstock import AdstockTransformation
 from pymc_marketing.mmm.components.saturation import SaturationTransformation
 from pymc_marketing.mmm.constraints import Constraint
-from pymc_marketing.mmm.data_conversion import has_embedded_target, to_mmm_dataset
+from pymc_marketing.mmm.data_conversion import (
+    _to_mmm_target,
+    has_embedded_target,
+    to_mmm_dataset,
+)
 from pymc_marketing.mmm.decomposition import (
     identity_counterfactual_component,
     log_counterfactual_remove_component,
@@ -272,6 +276,7 @@ from pymc_marketing.mmm.spend_reach import _PKG_PREFIX
 from pymc_marketing.mmm.tvp import create_hsgp_from_config, infer_time_index
 from pymc_marketing.mmm.utility import UtilityFunctionType, average_response
 from pymc_marketing.mmm.utils import (
+    _shift_by_periods,
     add_noise_to_channel_allocation,
     align_planned_controls,
     create_zero_dataset,
@@ -422,6 +427,22 @@ def _calibrations_by_name(
     }
 
 
+def _scale_target(target: xr.DataArray, target_scale: xr.DataArray) -> xr.DataArray:
+    """Return the target the likelihood observes: ``target / target_scale``.
+
+    NaN (0/0 when a target slice is all zero) and +/-inf (a non-zero value
+    over a zero scale, which per-dim ``DataDerivedScaling`` with heterogeneous
+    slices can produce) are set to 0, so the likelihood receives finite values.
+
+    It runs in NumPy rather than in the model graph so that the likelihood
+    observes data, not an expression of ``target_data`` and ``target_scale``:
+    pymc >= 6.5 records no ancestor of an observed value in ``constant_data``,
+    and both inputs have to stay there.
+    """
+    scaled = target / target_scale
+    return scaled.where(np.isfinite(scaled), 0.0).transpose(*target.dims)
+
+
 def _reject_infinite_target(target: npt.NDArray) -> None:
     """Raise if the canonical ``_target`` holds an infinite value.
 
@@ -548,15 +569,28 @@ Not the accessor's own name, which the stored cache would shadow.
 """
 
 
-class _WindowLayout(NamedTuple):
+class WindowLayout(NamedTuple):
     """The three blocks an optimization model's date axis divides into.
 
-    Only ``decisions`` is optimized.  ``carry_in`` holds spend already made
-    before the window, so the adstock does not start cold, and ``carry_over``
-    the zero-spend periods that catch the tail the decisions produce after the
-    window closes.  The three must together cover the axis exactly; that is the
-    invariant :class:`~pymc_marketing.mmm.budget_optimizer.BudgetOptimizer`
-    re-checks for callers who set the three numbers by hand.
+    Returned by :meth:`MMM.window_layout`.  Only ``decisions`` is optimized.
+    ``carry_in`` holds spend already made before the window, so the adstock
+    does not start cold, and ``carry_over`` the zero-spend periods that catch
+    the tail the decisions produce after the window closes.  The three must
+    together cover the axis exactly; that is the invariant
+    :class:`~pymc_marketing.mmm.budget_optimizer.BudgetOptimizer` re-checks for
+    callers who set the three numbers by hand.
+
+    Attributes
+    ----------
+    carry_in : int
+        Leading periods before the window's start date, held at the model's
+        own channel data.  ``BudgetOptimizer``'s ``carry_in_periods``.
+    decisions : int
+        Periods whose spend is optimized.  ``BudgetOptimizer``'s
+        ``num_periods``.
+    carry_over : int
+        Trailing zero-spend periods, :meth:`MMM.effective_carryover_lags`
+        long.  ``BudgetOptimizer``'s ``adstock_periods``.
     """
 
     carry_in: int
@@ -1579,16 +1613,11 @@ class MMM(RegressionModelBuilder):
     def attrs_to_init_kwargs(cls, attrs: dict[str, str]) -> dict[str, Any]:
         """Convert the idata attributes to the model initialization kwargs."""
 
-        def _deser(raw: str, fallback=None):
+        def _deser(raw: str):
             data = json.loads(raw)
             if isinstance(data, dict) and Key.TYPE in data:
                 return serialization.deserialize(data)
-            return fallback if fallback is not None else data
-
-        tvi_raw = attrs.get(Attr.TIME_VARYING_INTERCEPT, "false")
-        tvm_raw = attrs.get(Attr.TIME_VARYING_MEDIA, "false")
-        tvi_data = json.loads(tvi_raw)
-        tvm_data = json.loads(tvm_raw)
+            return data
 
         return {
             "model_config": cls._model_config_formatting(
@@ -1602,17 +1631,11 @@ class MMM(RegressionModelBuilder):
             "adstock_first": json.loads(attrs.get("adstock_first", "true")),
             "link": attrs.get(Attr.LINK, "identity"),
             "yearly_seasonality": json.loads(attrs["yearly_seasonality"]),
-            "time_varying_intercept": (
-                serialization.deserialize(tvi_data)
-                if isinstance(tvi_data, dict) and Key.TYPE in tvi_data
-                else tvi_data
+            "time_varying_intercept": _deser(
+                attrs.get(Attr.TIME_VARYING_INTERCEPT, "false")
             ),
             "target_column": attrs["target_column"],
-            "time_varying_media": (
-                serialization.deserialize(tvm_data)
-                if isinstance(tvm_data, dict) and Key.TYPE in tvm_data
-                else tvm_data
-            ),
+            "time_varying_media": _deser(attrs.get(Attr.TIME_VARYING_MEDIA, "false")),
             "sampler_config": json.loads(attrs[Attr.SAMPLER_CONFIG]),
             "dims": tuple(json.loads(attrs.get("dims", "[]"))),
             "scaling": _deser(attrs.get("scaling", "null")),
@@ -3130,14 +3153,10 @@ class MMM(RegressionModelBuilder):
         # the check rather than reject the placeholder.
         if not np.any(target.values != 0):
             return
-        # The likelihood observes the target over its scale, with NaN/inf
-        # clamped to 0 as `target_data_scaled` does in `build_model`, not
-        # the raw target: the scale can be negative, so the raw values are
-        # not the ones being fitted.
-        scaled = (target / target_scale).transpose(Dim.DATE, *self.dims).values
+        # Check the same scaled values that the likelihood observes.
         LinkSpec.validate_likelihood_support(
             likelihood,
-            np.where(np.isfinite(scaled), scaled, 0.0),
+            _scale_target(target, target_scale).values,
             target_scale=target_scale.values,
         )
 
@@ -3286,9 +3305,9 @@ class MMM(RegressionModelBuilder):
 
             _channel_data = pmd.Data(Var.CHANNEL_DATA, self.xarray_dataset._channel)
 
-            _target = pmd.Data(Var.TARGET_DATA, self.xarray_dataset._target)
+            pmd.Data(Var.TARGET_DATA, self.xarray_dataset._target)
 
-            # Scale `channel_data` and `target`. The switches guard against
+            # Scale `channel_data`. The switches guard against
             # NaN (0/0 when a channel/target is all-zero) and against +/-inf
             # (non-zero numerator over a zero scale, which can arise under
             # per-dim ``DataDerivedScaling`` with heterogeneous slices).
@@ -3305,16 +3324,16 @@ class MMM(RegressionModelBuilder):
             ## TODO: Find a better way to save it or access it in the pytensor graph.
             self.channel_data_scaled = channel_data_
 
-            target_data_scaled = _target / _target_scale
-            target_data_scaled = pmd.math.switch(
-                pmd.math.logical_or(
-                    pmd.math.isnan(target_data_scaled),
-                    pmd.math.isinf(target_data_scaled),
-                ),
-                0.0,
-                target_data_scaled,
+            # The likelihood observes the scaled target as data of its own,
+            # with the same guards as above applied by `_scale_target`. An
+            # expression of `target_data` and `target_scale` would make them
+            # ancestors of the observed value, which pymc >= 6.5 keeps out of
+            # `constant_data`. `_set_xarray_data` updates both containers, so
+            # set a new target through the MMM, not with `pm.set_data`.
+            target_data_scaled = pmd.Data(
+                Var.TARGET_SCALED,
+                _scale_target(self.xarray_dataset._target, self.scalers._target),
             )
-            target_data_scaled.name = "target_scaled"
             ## TODO: Find a better way to save it or access it in the pytensor graph.
             self.target_data_scaled = target_data_scaled
 
@@ -3698,6 +3717,11 @@ class MMM(RegressionModelBuilder):
                 data[Var.TARGET_DATA] = target_values.astype(original_dtype)
             else:
                 data[Var.TARGET_DATA] = target_values
+            if Var.TARGET_SCALED in model.named_vars:
+                scaled_dtype = model.named_vars[Var.TARGET_SCALED].type.dtype
+                data[Var.TARGET_SCALED] = _scale_target(
+                    target_values, self.scalers._target
+                ).astype(scaled_dtype)
 
         pm.set_data(data, coords=coords, model=model)
 
@@ -3743,27 +3767,33 @@ class MMM(RegressionModelBuilder):
                 declared = max(declared, int(lags))
         return int(getattr(self.adstock, "l_max", 0)) + declared
 
-    def _window_layout(
+    def window_layout(
         self,
         pymc_model: pm.Model,
         start_date: str | pd.Timestamp,
-        date_dim: str = "date",
-    ) -> _WindowLayout:
+        date_dim: str = Dim.DATE,
+    ) -> WindowLayout:
         """Split an optimization model's date axis into its three blocks.
 
         Only the date axis is read off *pymc_model*; the carry-over comes from
         this MMM's own adstock and effects. The two therefore have to describe
         the same window -- pass the model
         :meth:`create_optimization_model` returned for *start_date*, not one
-        built from different parameters, or the three blocks will not add up to
-        the axis and ``BudgetOptimizer`` will refuse them.
+        built from different parameters.  The three blocks add up to the axis
+        whatever *start_date* is, so ``BudgetOptimizer`` cannot catch a
+        mismatch; a later *start_date* is refused here when the date axis
+        reveals it (see Raises).
 
         Derived in one place so the three numbers cannot drift apart: the
         leading dates are whatever
         :func:`~pymc_marketing.mmm.utils.create_zero_dataset` was able to
-        prepend -- it clips against the training index, so asking is the only
-        way to know -- and the trailing block is
+        prepend -- it clips against the training index, and prepends none when
+        a gap separates the window from the training dates, so asking is the
+        only way to know -- and the trailing block is
         :meth:`effective_carryover_lags`, leaving the decisions in between.
+        :meth:`budget_optimizer` sets ``BudgetOptimizer``'s three period counts
+        from it; call it to build a ``BudgetOptimizer`` on the same window
+        yourself.
 
         Parameters
         ----------
@@ -3776,14 +3806,42 @@ class MMM(RegressionModelBuilder):
 
         Returns
         -------
-        _WindowLayout
+        WindowLayout
             Carry-in, decision and carry-over period counts.
 
         Raises
         ------
         ValueError
-            If the model has no *date_dim* coordinate, or the window leaves no
-            room for a decision once both flanking blocks are taken out.
+            If the model has no *date_dim* coordinate, the window leaves no
+            room for a decision once both flanking blocks are taken out, or
+            *start_date* is later than the one the model was built with:
+            :meth:`create_optimization_model` puts at most
+            :meth:`effective_carryover_lags` training dates before the window,
+            so more dates before *start_date*, or one after the training data,
+            reveal it.  A later *start_date* can go unnoticed when the model's
+            carry-in is shorter than that and the window opens inside the
+            training data (clipped at its start, or started cold).  An earlier
+            *start_date* is not detected.
+
+        Examples
+        --------
+        Build by hand the optimizer :meth:`budget_optimizer` builds:
+
+        .. code-block:: python
+
+            from pymc_marketing.mmm import BudgetOptimizer
+
+            model = mmm.create_optimization_model("2025-01-06", "2025-03-31")
+            layout = mmm.window_layout(model, "2025-01-06")
+            optimizer = BudgetOptimizer(
+                model=model,
+                idata=mmm.idata,
+                num_periods=layout.decisions,
+                carry_in_periods=layout.carry_in,
+                adstock_periods=layout.carry_over,
+                frozen_deterministics=mmm.frozen_deterministics,
+                response_variable="total_media_contribution_original_scale",
+            )
         """
         if date_dim not in pymc_model.coords:
             raise ValueError(
@@ -3796,8 +3854,28 @@ class MMM(RegressionModelBuilder):
         # Leading dates hold spend that already happened, so they are neither
         # decisions nor carry-over. Counting them as either would spread the
         # budget over history.
-        carry_in = int((model_dates < pd.Timestamp(start_date)).sum())
+        start = pd.Timestamp(start_date)
+        before_start = model_dates[model_dates < start]
+        carry_in = len(before_start)
         carry_over = self.effective_carryover_lags()
+        # create_optimization_model prepends at most carry_over training dates,
+        # so a longer carry-in, or one reaching past training, holds planned
+        # dates. The blocks still add up, so BudgetOptimizer cannot tell.
+        training_end = self._training_end()
+        planned = before_start[before_start > training_end]
+        if len(planned) or carry_in > carry_over:
+            reason = (
+                f"{planned[0].date()}, a model date before it, comes after the "
+                f"training data, which ends {training_end.date()}"
+                if len(planned)
+                else f"the model has {carry_in} dates before it, but "
+                f"create_optimization_model prepends at most {carry_over}"
+            )
+            raise ValueError(
+                f"start_date {start.date()} is later than the one this model "
+                f"was built with: {reason}. Pass the start_date given to "
+                "create_optimization_model."
+            )
         decisions = len(model_dates) - carry_in - carry_over
         if decisions <= 0:
             raise ValueError(
@@ -3805,9 +3883,28 @@ class MMM(RegressionModelBuilder):
                 f"periods, which does not exceed the carry-over of {carry_over} "
                 "periods. Widen the window between start_date and end_date."
             )
-        return _WindowLayout(
+        return WindowLayout(
             carry_in=carry_in, decisions=decisions, carry_over=carry_over
         )
+
+    def _window_layout(
+        self,
+        pymc_model: pm.Model,
+        start_date: str | pd.Timestamp,
+        date_dim: str = Dim.DATE,
+    ) -> WindowLayout:
+        """Warn that this name is deprecated, then call :meth:`window_layout`."""
+        warnings.warn(
+            "MMM._window_layout is deprecated and will be removed in a future "
+            "release; use MMM.window_layout.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return self.window_layout(pymc_model, start_date, date_dim=date_dim)
+
+    def _training_end(self) -> pd.Timestamp:
+        """Return the last date of the training data."""
+        return pd.DatetimeIndex(self.xarray_dataset.coords[Dim.DATE].values).max()
 
     def _window_dates_after_training(
         self, window_controls: xr.DataArray
@@ -3817,9 +3914,7 @@ class MMM(RegressionModelBuilder):
         Those are the dates :func:`~pymc_marketing.mmm.utils.create_zero_dataset`
         zero-fills, because the training data has no observed value there.
         """
-        training_end = pd.DatetimeIndex(
-            self.xarray_dataset.coords[Dim.DATE].values
-        ).max()
+        training_end = self._training_end()
         window_dates = pd.DatetimeIndex(window_controls.coords[Dim.DATE].values)
         return training_end, window_dates[window_dates > training_end]
 
@@ -3914,7 +4009,8 @@ class MMM(RegressionModelBuilder):
         and can be passed directly to :class:`~pymc_marketing.mmm.budget_optimizer.BudgetOptimizer`.
 
         The date axis is the carry-in dates before ``start_date``, the plan
-        dates, and the carry-over dates after ``end_date``.  On every date the
+        dates, and the carry-over dates after ``end_date``;
+        :meth:`window_layout` counts the three.  On every date the
         training data covers, the controls take their observed values.  On the
         dates after it they are 0 unless *control_data* gives their planned
         values.
@@ -4078,9 +4174,9 @@ class MMM(RegressionModelBuilder):
         """Create a :class:`~pymc_marketing.mmm.budget_optimizer.BudgetOptimizer` for a future window.
 
         This is the recommended entry point for budget optimization with the
-        multidimensional MMM.  It handles building the optimization model,
-        computing ``num_periods`` and pulling ``adstock_periods`` from the fitted
-        adstock.  When ``budgets_to_optimize`` is not supplied,
+        multidimensional MMM.  It handles building the optimization model and
+        setting ``num_periods``, ``carry_in_periods`` and ``adstock_periods``
+        from :meth:`window_layout`.  When ``budgets_to_optimize`` is not supplied,
         :class:`~pymc_marketing.mmm.budget_optimizer.BudgetOptimizer` auto-detects
         the optimizable cells from the posterior.
 
@@ -4131,7 +4227,7 @@ class MMM(RegressionModelBuilder):
         # Honour a caller-supplied date_dim rather than assuming "date": this is
         # the method that feeds BudgetOptimizer's configurable date_dim field.
         date_dim = kwargs.get("date_dim", "date")
-        layout = self._window_layout(pymc_model, start_date, date_dim=date_dim)
+        layout = self.window_layout(pymc_model, start_date, date_dim=date_dim)
 
         # budgets_to_optimize is intentionally passed through untouched. When it is
         # None, BudgetOptimizer auto-detects the optimizable cells from the posterior;
@@ -5765,9 +5861,14 @@ class MMM(RegressionModelBuilder):
             - If ``self.date_column`` is missing in ``X``.
             - If ``y`` is ``None`` and ``X`` does not carry the target.
             - If ``y`` is a ``np.ndarray`` and its length does not match ``X``.
-            - If ``y`` cannot be aligned to ``X`` by index or position.
-        RuntimeError
-            If the target column is missing after alignment.
+            - If ``y`` has ``date`` labels and dims other than ``date`` and the
+              dims of the model present in ``X``.
+            - If ``y`` has ``date`` labels and a date or a dim label of ``X`` is
+              missing from ``y``.
+            - If ``y`` has ``date`` labels of another type than the labels of
+              ``X``, for example time-zone dates on one side only.
+            - If ``y`` has no ``date`` labels and more than one dim, or a length
+              other than that of ``X``.
 
         Notes
         -----
@@ -5780,6 +5881,10 @@ class MMM(RegressionModelBuilder):
           ``fit_data.to_dataframe()`` repeat every other variable along those
           dims. Select the variables on ``(self.date_column, *dims)`` before
           converting, as :meth:`build_from_idata` does for ``X``.
+        - A long-format ``y`` (a MultiIndex Series or a one-column DataFrame)
+          that lacks only some (date, dim) pairs does not raise: the fit data
+          stores NaN for those pairs, where :meth:`build_model` uses 0. ``load``
+          fills NaN with 0, so the rebuilt model still matches.
         """
         if isinstance(X, xr.Dataset | xr.DataArray):
             ds = to_mmm_dataset(
@@ -5846,35 +5951,59 @@ class MMM(RegressionModelBuilder):
         coord_cols = [self.date_column, *dims_in_X]
 
         # Alignment strategies
-        if isinstance(y_s.index, pd.MultiIndex) and set(coord_cols).issubset(
-            y_s.index.names
-        ):
-            X_mi = X_df.set_index(coord_cols)
-            aligned = y_s.reindex(X_mi.index)
-            if aligned.isna().any():
-                X_df = X_df.merge(
-                    y_s.reset_index(),
+        y_da = None if y is None else _to_mmm_target(y)
+        if y_da is not None and Dim.DATE in y_da.coords:
+            # build_model joins a y with date labels by label, so fit_data must
+            # too. Dates are converted only for the join, as build_model does.
+            keys = X_df[coord_cols].assign(
+                **{self.date_column: pd.to_datetime(X_df[self.date_column])}
+            )
+            if set(y_da.dims) != {Dim.DATE, *dims_in_X}:
+                raise ValueError(
+                    f"Cannot align y with X: y has dims {list(y_da.dims)}, X has "
+                    f"columns {coord_cols}"
+                )
+            # A dim of y without labels takes the labels of X by position, in the
+            # order build_model uses (category order for a categorical column).
+            y_da = y_da.assign_coords(
+                {
+                    d: pd.factorize(X_df[d], sort=True)[1].to_numpy()
+                    for d in dims_in_X
+                    if d not in y_da.indexes
+                }
+            )
+            y_labeled = (
+                y_da.to_series()
+                .rename(self.target_column)
+                .rename_axis(index={Dim.DATE: self.date_column})
+            )
+            try:
+                joined = keys.merge(
+                    y_labeled.reset_index(),
                     on=coord_cols,
                     how="left",
+                    validate="many_to_one",
+                    indicator=True,
                 )
-            else:
-                X_df[self.target_column] = aligned.values
+            except ValueError as err:
+                # For example labels of different types in X and y.
+                raise ValueError(f"Cannot join y to X on {coord_cols}: {err}") from err
+            if (joined["_merge"] == "left_only").any():
+                raise ValueError(
+                    f"A row of X has no label in y on {coord_cols}; y must cover "
+                    "every date (and dim label) of X"
+                )
+            X_df[self.target_column] = joined[self.target_column].to_numpy()
+        elif y_da is not None and y_da.ndim > 1:
+            # build_model cannot pair such a y with the rows of X either.
+            raise ValueError(
+                f"Cannot align y with X: y has dims {list(y_da.dims)} and no 'date' "
+                "labels"
+            )
         elif len(y_s) == len(X_df):
             X_df[self.target_column] = y_s.to_numpy()
         else:
-            if isinstance(y_s.index, pd.MultiIndex) and set(coord_cols).issubset(
-                y_s.index.names
-            ):
-                X_df = X_df.merge(y_s.reset_index(), on=coord_cols, how="left")
-            else:
-                raise ValueError(
-                    "Cannot align y with X; incompatible indices / lengths"
-                )
-
-        if self.target_column not in X_df.columns:
-            raise RuntimeError(
-                f"Target column {self.target_column} missing after alignment"
-            )
+            raise ValueError("Cannot align y with X; incompatible indices / lengths")
 
         ds = X_df.sort_values(coord_cols).set_index(coord_cols).to_xarray()
         return self._add_effect_data(ds)
@@ -6203,7 +6332,11 @@ class BudgetOptimizerWrapper(OptimizerCompatibleModelWrapper):
     ):
         warnings.warn(
             "BudgetOptimizerWrapper is deprecated. "
-            "Use mmm.budget_optimizer(start_date, end_date, ...) instead.",
+            "Use mmm.budget_optimizer(start_date, end_date, ...) instead. "
+            "To build response samples for BudgetPlots or BudgetSummaryFactory "
+            "from BudgetOptimizer.evaluate_response_distribution, see "
+            "https://www.pymc-marketing.io/en/stable/guide/mmm/data_export.html"
+            "#budget-allocation-samples",
             DeprecationWarning,
             stacklevel=2,
         )
@@ -6245,7 +6378,7 @@ class BudgetOptimizerWrapper(OptimizerCompatibleModelWrapper):
         --------
         .. code-block:: python
 
-            samples = optimizer.allocate_budget(...)
+            samples = optimizer.sample_response_distribution(...)
             df = optimizer.summary.allocation_roas(samples=samples)
             records = df.to_dict(orient="records")
 
@@ -6533,8 +6666,6 @@ class BudgetOptimizerWrapper(OptimizerCompatibleModelWrapper):
         self,
         data_with_noise: xr.Dataset,
     ) -> xr.Dataset:
-        from pymc_marketing.mmm.utils import _convert_frequency_to_timedelta
-
         dates = pd.DatetimeIndex(data_with_noise.coords[Dim.DATE].values)
         inferred_freq = infer_frequency(dates)
         if inferred_freq is None:
@@ -6545,9 +6676,7 @@ class BudgetOptimizerWrapper(OptimizerCompatibleModelWrapper):
             )
             inferred_freq = "W"
 
-        cutoff_date = dates.max() - _convert_frequency_to_timedelta(
-            self.adstock.l_max, inferred_freq
-        )
+        cutoff_date = _shift_by_periods(dates.max(), -self.adstock.l_max, inferred_freq)
 
         result = data_with_noise.copy()
         result[DatasetVar.CHANNEL] = data_with_noise[DatasetVar.CHANNEL].where(

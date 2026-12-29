@@ -17,18 +17,23 @@ import warnings
 from collections.abc import Sequence
 
 import matplotlib.pyplot as plt
+import narwhals.stable.v2 as nw
 import numpy as np
 import pandas as pd
 import pymc as pm
-from arviz_stats.ecdf_utils import (
-    compute_ecdf,
-    get_pointwise_confidence_band,
-    simulate_confidence_bands,
-)
 from matplotlib.lines import Line2D
+from narwhals.stable.v2.typing import IntoFrame
+from scipy.special import bdtr
+from scipy.stats import binom
 
 from pymc_marketing.clv import BetaGeoModel, ParetoNBDModel
-from pymc_marketing.clv.utils import _expected_cumulative_transactions
+from pymc_marketing.clv._narwhals_utils import (
+    TIME_UNIT_DAYS,
+    TempCol,
+    _collect_small,
+    _prepare_transactions,
+    _resolve_time_spec,
+)
 from pymc_marketing.names.clv import Col, Dim, Var
 
 __all__ = [
@@ -37,6 +42,7 @@ __all__ = [
     "plot_expected_purchases_ppc",
     "plot_frequency_recency_matrix",
     "plot_probability_alive_matrix",
+    "simultaneous_band",
 ]
 
 # Predictive samples per observation below which the ECDF confidence band is too narrow, because
@@ -365,19 +371,160 @@ def plot_probability_alive_matrix(
     return ax
 
 
+# pandas period alias of each time unit, for the optional date index.
+_PERIOD_ALIASES = {"day": "D", "month": "M", "quarter": "Q", "year": "Y"}
+# pandas names a week by its last day, the day before ``week_start``.
+_WEEK_ENDS = ("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")
+
+
+def _expected_cumulative_transactions(
+    model: BetaGeoModel | ParetoNBDModel,
+    transactions: IntoFrame,
+    customer_id_col: str,
+    datetime_col: str,
+    t: int,
+    granularity: str | None = None,
+    time_unit: str = "day",
+    week_start: str | None = None,
+    set_index_date: bool = False,
+) -> pd.DataFrame:
+    """
+    Aggregate actual and expected cumulative transactions over time for a fitted ``BetaGeoModel`` or ``ParetoNBDModel``.
+
+    This function follows the formulation on page 8 of [1]_. Specifically, we take only customers who have made their
+    first transaction before the specified number of ``t`` time periods, run ``expected_purchases_new_customer()``
+    for all remaining time periods, then sum across the customer population.
+
+    Adapted from legacy ``lifetimes`` library:
+    https://github.com/CamDavidsonPilon/lifetimes/blob/master/lifetimes/utils.py#L506
+
+    Parameters
+    ----------
+    model:
+        A fitted ``BetaGeoModel`` or ``ParetoNBDModel``.
+    transactions : DataFrame
+        Any dataframe supported by Narwhals, containing *customer_id_col* and
+        *datetime_col*, which must have a datetime or date dtype.
+    customer_id_col : string
+        Column in the *transactions* DataFrame denoting the *customer_id*.
+    datetime_col :  string
+        Column in the *transactions* DataFrame denoting datetimes purchase were made.
+    t: int
+        Number of periods of ``granularity`` since the earliest transaction for which
+        we want to aggregate cumulative transactions.
+    granularity : string, optional
+        Calendar period in which a customer's purchases count as one transaction:
+        ``"day"``, ``"week"``, ``"month"``, ``"quarter"`` or ``"year"``. Defaults to the period
+        of ``time_unit``.
+    time_unit : {"day", "week", "month", "quarter", "year"}, optional
+        Unit the model was fitted in. Default ``"day"``. It must be the period of
+        ``granularity`` or a whole number of them, as with daily periods and a
+        model in weeks; the result then has one row per ``time_unit``.
+    week_start : string, optional
+        First day of the week for weekly periods, e.g. ``"sunday"``. Default
+        ``"monday"``.
+    set_index_date: bool, optional
+        Set to True to return a dataframe with a period index.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Dataframe containing columns for actual and predicted values, one row per
+        ``time_unit``.
+
+    References
+    ----------
+    .. [1] Fader, Peter S., Bruce G.S. Hardie, and Ka Lok Lee (2005),
+    A Note on Implementing the Pareto/NBD Model in MATLAB.
+    http://brucehardie.com/notes/008/
+    """
+    spec = _resolve_time_spec(granularity, time_unit, week_start)
+    period_days = TIME_UNIT_DAYS[spec.unit]
+    step = TIME_UNIT_DAYS[spec.time_unit] / period_days
+    if not step.is_integer():
+        raise ValueError(
+            f"time_unit {time_unit!r} is not a whole number of {spec.unit}s; use the "
+            "unit of the granularity or a multiple of it."
+        )
+    step = int(step)
+
+    frame, _ = _prepare_transactions(
+        transactions, customer_id_col, datetime_col, None, spec
+    )
+    # Two small tables, one row per period: the customers who buy in it, and those
+    # among them who buy for the first time.
+    active = _collect_small(
+        frame.group_by(TempCol.PERIOD).agg(
+            nw.col(customer_id_col).n_unique().alias("n")
+        )
+    )
+    first = _collect_small(
+        frame.group_by(customer_id_col)
+        .agg(nw.col(TempCol.PERIOD).min())
+        .group_by(TempCol.PERIOD)
+        .agg(nw.len().alias("n"))
+    )
+    start = int(first[TempCol.PERIOD].min())
+
+    def per_period(counts: nw.DataFrame) -> np.ndarray:
+        """Return the counts of periods 0 to ``t`` after the log's first purchase."""
+        days = counts[TempCol.PERIOD].to_numpy() - start
+        # Whole periods: starts of n calendar periods are within a few days of n
+        # times the mean period length.
+        index = np.rint(days / period_days).astype(int)
+        result = np.zeros(t + 1)
+        result[index[index <= t]] = counts["n"].to_numpy()[index <= t]
+        return result
+
+    new_customers = per_period(first)
+    repeat_purchases = per_period(active) - new_customers
+
+    # Expected purchases of one new customer after 1 to ``t`` periods, in the
+    # model's unit. The id column only labels the rows.
+    # TODO: This does not currently support a covariate model
+    horizons = np.arange(1, t + 1) / step
+    expected = (
+        model.expected_purchases_new_customer(
+            pd.DataFrame({Col.CUSTOMER_ID: horizons, Col.NEW_CUSTOMER_T: horizons})
+        )
+        .mean(dim=("chain", "draw"))
+        .to_numpy()
+    )
+    # At each period, every earlier cohort adds its size times the expected
+    # purchases of a customer of its age.
+    predicted = np.convolve(new_customers[:t], expected)[:t]
+    actual = np.cumsum(repeat_purchases[:t])
+
+    # One row per time unit: the last period of each.
+    index: pd.Index | range = range(t // step)
+    if set_index_date:
+        freq = (
+            f"W-{_WEEK_ENDS[spec.week_start_offset]}"
+            if spec.unit == "week"
+            else _PERIOD_ALIASES[spec.unit]
+        )
+        index = pd.period_range(
+            pd.Timestamp("1970-01-01") + pd.Timedelta(days=start), periods=t, freq=freq
+        )[step - 1 :: step]
+    return pd.DataFrame(
+        {"actual": actual[step - 1 :: step], "predicted": predicted[step - 1 :: step]},
+        index=index,
+    )
+
+
 def plot_expected_purchases_over_time(
-    model,
-    purchase_history: pd.DataFrame,
+    model: BetaGeoModel | ParetoNBDModel,
+    purchase_history: IntoFrame,
     customer_id_col: str,
     datetime_col: str,
     t: int,
     plot_cumulative: bool = True,
     t_start_eval: int | None = None,
-    datetime_format: str | None = None,
-    time_unit: str = "D",
-    time_scaler: float | None = 1,
-    sort_purchases: bool | None = True,
-    set_index_date: bool | None = False,
+    *,
+    granularity: str | None = None,
+    time_unit: str = "day",
+    week_start: str | None = None,
+    set_index_date: bool = False,
     title: str | None = None,
     xlabel: str = "Time Periods",
     ylabel: str = "Purchases",
@@ -398,35 +545,37 @@ def plot_expected_purchases_over_time(
     ----------
     model :
         A fitted ``BetaGeoModel`` or ``ParetoNBDModel``.
-    purchase_history : ~pandas.DataFrame
-        A Pandas DataFrame containing *customer_id_col* and *datetime_col*.
+    purchase_history : DataFrame
+        Any dataframe supported by Narwhals, containing *customer_id_col* and
+        *datetime_col*, which must have a datetime or date dtype.
     customer_id_col : string
         Column in the *purchases* DataFrame denoting the *customer_id*.
     datetime_col :  string
         Column in the *purchases* DataFrame denoting datetimes purchase were made.
     t : int
-        Number of time units since earliest purchase to include in plot.
+        Number of periods of ``granularity`` since the earliest purchase to include
+        in the plot.
     plot_cumulative : bool
         Default: *True*
         Plot cumulative purchases over time. Set to *False* to plot incremental purchases.
     t_start_eval : int, optional
         If testing model on unobserved data, specify number of time units in training data to add an indicator for
         the start of the testing period.
-    datetime_format : string, optional
-        A string that represents the timestamp format. Useful if Pandas doesn't recognize the provided format.
-    time_unit : string, optional
-        Time granularity for study.
-        Default: 'D' for days. Possible values listed here:
-        https://numpy.org/devdocs/reference/arrays.datetime.html#datetime-units
-    time_scaler : int, optional
-        Default: 1. Scales *recency* & *T* to a different time granularity.
-        This is useful for datasets spanning many years, and running predictions in different time scales.
-    sort_purchases : bool, optional
-        Default: *True*
-        If *purchase_history* DataFrame is already sorted in chronological order,
-        set to *False* to improve computational efficiency.
+    granularity : string, optional
+        Calendar period in which a customer's purchases count as one transaction:
+        ``"day"``, ``"week"``, ``"month"``, ``"quarter"`` or ``"year"``. Defaults to the period
+        of ``time_unit``. Use the values the model's data was summarized with in
+        :func:`~pymc_marketing.clv.rfm.rfm_summary`.
+    time_unit : {"day", "week", "month", "quarter", "year"}, optional
+        Unit the model was fitted in. Default ``"day"``. It must be the period of
+        ``granularity`` or a whole number of them; the plot then has one point per
+        ``time_unit``. Daily periods with a model in weeks work; daily periods with
+        a model in months do not, because a month is no whole number of days.
+    week_start : string, optional
+        First day of the week for weekly periods, e.g. ``"sunday"``. Default
+        ``"monday"``. Use the value the model's data was summarized with.
     set_index_date : bool, optional
-        Set to True to return a dataframe with a datetime index.
+        Set to True to plot against calendar periods instead of period numbers.
     title : str, optional
         Figure title
     xlabel : str, optional
@@ -457,10 +606,9 @@ def plot_expected_purchases_over_time(
         customer_id_col=customer_id_col,
         datetime_col=datetime_col,
         t=t,
-        datetime_format=datetime_format,
+        granularity=granularity,
         time_unit=time_unit,
-        time_scaler=time_scaler,
-        sort_transactions=sort_purchases,
+        week_start=week_start,
         set_index_date=set_index_date,
     )
 
@@ -669,25 +817,20 @@ def _plot_expected_purchases_ecdf(
     else:
         ax_ecdf, ax_diff = ax
 
-    rng = np.random.default_rng(random_seed)
     # purchase counts are integers, so evaluate on the attainable counts
     x = np.arange(observed.min(), observed.max() + 1)
     # reference cdf estimated from the (prior or posterior) predictive samples
-    z = compute_ecdf(ppc, x)
-    n = len(observed)
-    # simulation-based simultaneous confidence band of Sailynoja et al. (2021)
-    gamma = simulate_confidence_bands(
-        n_draws=n,
-        n_chains=1,
-        eval_points=z,
+    z = _ecdf(ppc, x)
+    lower, upper = simultaneous_band(
+        z,
+        n=len(observed),
         prob=confidence_level,
         n_simulations=num_trials,
-        rng=rng,
+        rng=np.random.default_rng(random_seed),
     )
-    lower, upper = get_pointwise_confidence_band(gamma, n, z)
 
     band_label = f"{confidence_level * 100:.4g}% simultaneous band"
-    observed_ecdf = compute_ecdf(observed, x)
+    observed_ecdf = _ecdf(observed, x)
 
     ax_ecdf.step(x, observed_ecdf, where="post", label="Observed")
     ax_ecdf.fill_between(x, lower, upper, step="post", alpha=0.2, label=band_label)
@@ -706,6 +849,113 @@ def _plot_expected_purchases_ecdf(
     ax_diff.legend()
 
     return ax_ecdf, ax_diff
+
+
+def _ecdf(sample: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Empirical CDF of ``sample`` evaluated at ``x``."""
+    return np.searchsorted(np.sort(sample), x, side="right") / len(sample)
+
+
+def simultaneous_band(
+    z: np.ndarray,
+    n: int,
+    prob: float,
+    n_simulations: int,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    r"""Compute a simultaneous confidence band for an empirical CDF.
+
+    Returns the band that contains the whole ECDF of ``n`` independent draws, at every evaluation
+    point at once, with probability about ``prob``. The evaluation points are given by the values
+    ``z`` of the reference CDF there, so the band applies to any distribution, discrete or
+    continuous. This is the simulation method of Säilynoja et al. [1]_, for a single sample.
+
+    Parameters
+    ----------
+    z : ndarray
+        Reference CDF at the evaluation points, each value in [0, 1] and sorted in increasing order.
+        For a predictive check, this is the ECDF of the predictive draws at the points where the
+        observed ECDF is evaluated.
+    n : int
+        Number of draws behind the ECDF that the band is for, such as the number of observations.
+    prob : float
+        Simultaneous coverage probability of the band, in (0, 1), for example 0.95.
+    n_simulations : int
+        Number of ECDFs of uniform samples to simulate when calibrating the band. More simulations
+        give a less noisy band at linear cost.
+    rng : numpy.random.Generator
+        Random number generator for the simulations.
+
+    Returns
+    -------
+    lower : ndarray
+        Lower bound of the band at each point of ``z``, as a proportion of ``n``.
+    upper : ndarray
+        Upper bound of the band at each point of ``z``, as a proportion of ``n``.
+
+    See Also
+    --------
+    plot_expected_purchases_ppc : Draws this band around the observed ECDF when ``plot_type`` is
+        'ecdf'.
+
+    Notes
+    -----
+    The ECDF count at a point where the reference CDF equals :math:`z_j` is
+    :math:`\mathrm{Binomial}(n, z_j)`. Each simulation draws ``n`` uniforms, takes their ECDF at
+    ``z``, and records :math:`\gamma`, the smallest pointwise level whose binomial band contains
+    that ECDF at every point. The band is the pointwise binomial band at the ``prob`` quantile of
+    :math:`\gamma`, so it contains the whole ECDF with probability ``prob``, up to Monte Carlo error.
+
+    With integer data the simulated levels tie, and the quantile often equals one of them exactly.
+    Such ties resolve towards the wider band, so the band keeps the ECDFs that set its level.
+
+    The band treats ``z`` as known. When ``z`` is estimated from predictive draws, use many more
+    draws than ``n``; otherwise the band comes out too narrow.
+
+    This function replaces ``simulate_confidence_bands`` and ``get_pointwise_confidence_band``,
+    which arviz-stats removed in version 1.4.0.
+
+    References
+    ----------
+    .. [1] Säilynoja, T., Bürkner, P.-C., and Vehtari, A. (2022). "Graphical test for discrete
+       uniformity and its applications in goodness-of-fit evaluation and multiple sample
+       comparison". *Statistics and Computing*, 32, 32. https://doi.org/10.1007/s11222-022-10090-6
+
+    Examples
+    --------
+    Check the observed purchase counts against a predictive distribution:
+
+    .. code-block:: python
+
+        import numpy as np
+
+        from pymc_marketing.clv.plotting import simultaneous_band
+
+        rng = np.random.default_rng(42)
+        observed = rng.poisson(2.0, size=500)
+        predictive = rng.poisson(2.0, size=50_000)
+
+        x = np.arange(observed.max() + 1)
+        z = np.searchsorted(np.sort(predictive), x, side="right") / predictive.size
+        lower, upper = simultaneous_band(
+            z, n=observed.size, prob=0.95, n_simulations=500, rng=rng
+        )
+
+        observed_ecdf = (
+            np.searchsorted(np.sort(observed), x, side="right") / observed.size
+        )
+        np.all((lower <= observed_ecdf) & (observed_ecdf <= upper))
+    """
+    gamma = np.empty(n_simulations)
+    for i in range(n_simulations):
+        counts = np.searchsorted(np.sort(rng.uniform(size=n)), z, side="right")
+        lower_tail = np.min(bdtr(counts, n, z))
+        upper_tail = np.min(1 - bdtr(counts - 1, n, z))
+        gamma[i] = 1 - 2 * min(lower_tail, upper_tail)
+    # Integer counts make gamma tie, so the quantile can equal a simulated level exactly; widen by
+    # far more than rounding error so the band keeps the ECDF that set it, as the simulation did.
+    tail = (1 - np.quantile(gamma, prob)) / 2 - 1e-12
+    return binom.ppf(tail, n, z) / n, binom.ppf(1 - tail, n, z) / n
 
 
 def _force_aspect(ax: plt.Axes, aspect=1):

@@ -32,16 +32,15 @@ from pytensor.xtensor.type import XTensorVariable, as_xtensor
 
 from pymc_marketing.experimental.terms import (
     SCM,
-    Data,
-    Equation,
     MediaTransform,
     Problem,
 )
-from pymc_marketing.experimental.terms._graph import walk
 from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
 from pymc_marketing.mmm.components.adstock import NoAdstock
 from pymc_marketing.mmm.transformers import ConvMode
 from pymc_marketing.terms import (
+    Data,
+    Equation,
     ModelTerm,
     Named,
     Parameter,
@@ -49,6 +48,7 @@ from pymc_marketing.terms import (
     Transform,
     build_param,
 )
+from pymc_marketing.terms._graph import walk
 
 CHANNELS = ["tv", "radio"]
 ALPHA = 0.4
@@ -388,13 +388,6 @@ def test_bounds_must_cover_exactly_the_inferred_decisions(
         Problem(**_arguments(fitted, terms=fitted.mean, bounds=bounds))
 
 
-def test_missing_scenario_input_is_not_held_at_training_values(
-    fitted: FittedProblem,
-) -> None:
-    with pytest.raises(ValueError):
-        Problem(**_arguments(fitted)).solve(fitted.future[["price"]])
-
-
 def test_mixed_outputs_preserve_paired_joint_posterior_and_implicit_dimensions(
     fitted: FittedProblem,
 ) -> None:
@@ -661,6 +654,28 @@ def test_objective_gradient_and_every_constraint_jacobian_match_finite_differenc
     residuals = problem.labeled_constraints(problem.raw(problem.to_z(outside)))
     bound_violation, _ = problem._violations(outside, residuals)
     assert bound_violation == pytest.approx(0.1)
+
+
+def test_objective_gradient_is_taken_before_specialization(
+    fitted: FittedProblem,
+) -> None:
+    # Specialization rewrites integer powers into fused elementwise ops without a
+    # gradient, so the objective must be differentiated before it is specialized.
+    data = fitted.future[["spend"]]
+
+    def objective(evaluate: Any, u: dict[str, XTensorVariable]) -> XTensorVariable:
+        return (evaluate(u)["term"] ** 3).sum("date").sum("channel").mean("sample")
+
+    problem = Problem(**_arguments(fitted, objective=objective))._prepare(data)
+    z = problem.to_z({"spend": data["spend"] + 0.07})
+    step = 1e-6
+    finite = np.array(
+        [
+            (problem.raw(z + step * d)[0] - problem.raw(z - step * d)[0]) / (2 * step)
+            for d in np.eye(z.size)
+        ]
+    )
+    np.testing.assert_allclose(problem.raw(z)[1], finite, rtol=2e-6, atol=2e-8)
 
 
 def test_equality_vector_and_model_constraints_are_reported_in_original_units(

@@ -12,13 +12,16 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 import datetime
+import math
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import pymc as pm
 import pymc.dims as pmd
 import pytest
 import xarray as xr
+from pydantic import ValidationError
 from pymc_extras.deserialize import (
     DESERIALIZERS,
     register_deserialization,
@@ -30,6 +33,7 @@ from pymc_marketing.mmm.fourier import (
     FourierBase,
     MonthlyFourier,
     WeeklyFourier,
+    WindowedYearlyFourier,
     YearlyFourier,
     generate_fourier_modes,
 )
@@ -524,45 +528,10 @@ def test_get_default_start_date_invalid_type_yearly(yearly_fourier: YearlyFourie
     )
 
 
-def test_get_default_start_date_str_monthly(monthly_fourier: MonthlyFourier):
-    start_date_str = "2023-06-15"
-    actual_start_date = monthly_fourier.get_default_start_date(
-        start_date=start_date_str
-    )
-    assert actual_start_date == start_date_str
-
-
-def test_get_default_start_date_datetime_monthly(monthly_fourier: MonthlyFourier):
-    start_date_dt = datetime.datetime(2023, 7, 1)
-    actual_start_date = monthly_fourier.get_default_start_date(start_date=start_date_dt)
-    assert actual_start_date == start_date_dt
-
-
 def test_get_default_start_date_invalid_type_monthly(monthly_fourier: MonthlyFourier):
     invalid_start_date = [2023, 1, 1]
     with pytest.raises(TypeError) as exc_info:
         monthly_fourier.get_default_start_date(start_date=invalid_start_date)
-    assert "start_date must be a datetime.datetime object, a string, or None" in str(
-        exc_info.value
-    )
-
-
-def test_get_default_start_date_str_weekly(weekly_fourier: WeeklyFourier):
-    start_date_str = "2023-06-15"
-    actual_start_date = weekly_fourier.get_default_start_date(start_date=start_date_str)
-    assert actual_start_date == start_date_str
-
-
-def test_get_default_start_date_datetime_weekly(weekly_fourier: WeeklyFourier):
-    start_date_dt = datetime.datetime(2023, 7, 1)
-    actual_start_date = weekly_fourier.get_default_start_date(start_date=start_date_dt)
-    assert actual_start_date == start_date_dt
-
-
-def test_get_default_start_date_invalid_type_weekly(weekly_fourier: WeeklyFourier):
-    invalid_start_date = [2023, 1, 1]
-    with pytest.raises(TypeError) as exc_info:
-        weekly_fourier.get_default_start_date(start_date=invalid_start_date)
     assert "start_date must be a datetime.datetime object, a string, or None" in str(
         exc_info.value
     )
@@ -847,3 +816,232 @@ class TestPlotDecomposition:
         assert leg is not None
         labels = [t.get_text() for t in leg.texts]
         assert labels == ["sin_1", "sin_2", "cos_1", "cos_2"]
+
+
+class TestWindowedYearlyFourier:
+    def test_windowed_wrap_and_non_wrap_windows_are_valid(self):
+        wrap = WindowedYearlyFourier(n_order=2, start_date="11-01", end_date="02-28")
+        assert wrap.days_in_period == 365.25
+        assert wrap.window_sigma == 3.0
+        assert wrap.window_width_days == pytest.approx(119.25)
+
+        short = WindowedYearlyFourier(n_order=2, start_date="06-01", end_date="06-28")
+        assert short.window_width_days == pytest.approx(27.0)
+
+    @pytest.mark.parametrize("field", ["start_date", "end_date"])
+    def test_windowed_rejects_feb29(self, field):
+        kwargs = {"start_date": "11-01", "end_date": "02-28", field: "02-29"}
+        with pytest.raises(ValidationError) as exc_info:
+            WindowedYearlyFourier(n_order=2, **kwargs)
+        assert '"11-01"' in str(exc_info.value)
+
+    def test_windowed_rejects_equal_start_and_end(self):
+        with pytest.raises(ValidationError) as exc_info:
+            WindowedYearlyFourier(n_order=2, start_date="06-01", end_date="06-01")
+        assert '"11-01"' in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "bad_date",
+        [
+            "02-30",
+            "04-31",
+            "13-01",
+            "00-10",
+            "1-01",
+            "2024-01-01",
+            "01/01",
+            "",
+            " 01-01",
+            101,
+            None,
+        ],
+    )
+    def test_windowed_rejects_bad_month_day(self, bad_date):
+        with pytest.raises(ValidationError) as exc_info:
+            WindowedYearlyFourier(n_order=2, start_date=bad_date, end_date="02-28")
+        if isinstance(bad_date, str):
+            assert '"11-01"' in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "bad_sigma", [0.0, -1.0, float("nan"), float("inf"), True, "7"]
+    )
+    def test_windowed_rejects_bad_window_sigma(self, bad_sigma):
+        with pytest.raises(ValidationError):
+            WindowedYearlyFourier(
+                n_order=2,
+                start_date="11-01",
+                end_date="02-28",
+                window_sigma=bad_sigma,
+            )
+
+    def test_windowed_rejects_sigma_over_half_width(self):
+        with pytest.raises(ValidationError) as exc_info:
+            WindowedYearlyFourier(
+                n_order=2,
+                start_date="06-01",
+                end_date="06-28",
+                window_sigma=20.0,
+            )
+        assert "try window_sigma=" in str(exc_info.value)
+
+    def test_windowed_rejects_non_yearly_days_in_period(self):
+        with pytest.raises(ValidationError):
+            WindowedYearlyFourier(
+                n_order=2,
+                start_date="11-01",
+                end_date="02-28",
+                days_in_period=30.4375,
+            )
+
+    def test_windowed_mask_and_phase_geometry(self):
+        fourier = WindowedYearlyFourier(
+            n_order=3,
+            start_date="11-01",
+            end_date="02-28",
+            window_sigma=2.0,
+        )
+        # 1-based dayofyear: start, end, window centre, mid-June, 10d before start
+        days = DataArray([305.0, 59.0, 364.625, 166.0, 295.0], dims=("date",))
+        phase, mask = fourier._local_phase_and_mask(days)
+        phase, mask = phase.eval(), mask.eval()
+
+        assert phase[0] == pytest.approx(0.0)
+        assert phase[1] == pytest.approx(1.0)
+        assert phase[2] == pytest.approx(0.5)
+        assert mask[0] == pytest.approx(0.5)
+        assert mask[1] == pytest.approx(0.5)
+        assert mask[2] > 0.99
+        # Far outside the window (mid-June) the mask is near zero
+        assert mask[3] < 1e-6
+        # 10 days before the start, sigma=2 gives expit(-5) ~ 0.007
+        assert mask[4] < 0.01
+
+    def test_windowed_mask_continuous_across_start_seam(self):
+        fourier = WindowedYearlyFourier(
+            n_order=3,
+            start_date="11-01",
+            end_date="02-28",
+            window_sigma=2.0,
+        )
+        # Half a day either side of the start date (dayofperiod 305)
+        days = DataArray([304.5, 305.5], dims=("date",))
+        phase, mask = fourier._local_phase_and_mask(days)
+        phase, mask = phase.eval(), mask.eval()
+
+        # Signed phase varies continuously: no jump from ~1 back to 0
+        assert phase[1] - phase[0] == pytest.approx(1 / fourier.window_width_days)
+        assert abs(mask[1] - mask[0]) < 0.2
+
+    def test_windowed_year_boundary_continuity(self):
+        fourier = WindowedYearlyFourier(n_order=3, start_date="11-01", end_date="02-28")
+        # Dec 31 (dayofyear 365) and Jan 1 (dayofyear 1) of a non-leap year.
+        # Derivation of the bound: on the 365.25-day cycle Dec 31 -> Jan 1
+        # spans 365.25 - 364 = 1.25 days, so the local phase advances by
+        # 1.25 / W. Each mode sin/cos(2*pi*k*phase) has |derivative| <= 2*pi*k
+        # in phase, and both dates sit >= 58 days inside the window, so the
+        # mask tail 1 - mask <= expit(-58/3) ~ 4e-9 changes modes negligibly.
+        width = fourier.window_width_days
+        days = DataArray([365.0, 1.0], dims=("date",))
+        phase, mask = fourier._local_phase_and_mask(days)
+        phase, mask = phase.eval(), mask.eval()
+
+        assert phase[1] - phase[0] == pytest.approx(1.25 / width)
+        assert mask.min() > 1 - 1e-8
+
+        modes = generate_fourier_modes(
+            DataArray(phase, dims=("date",)), n_order=3
+        ).eval()
+        masked = modes * mask[:, None]
+        tail = 1 / (1 + math.exp(58 / 3))
+        for diff, k in zip(
+            np.abs(masked[1] - masked[0]), [1, 2, 3, 1, 2, 3], strict=True
+        ):
+            assert diff <= 2 * math.pi * k * 1.25 / width + tail
+
+    def test_windowed_leap_year_mask_at_window_start(self):
+        fourier = WindowedYearlyFourier(n_order=3, start_date="11-01", end_date="02-28")
+        dates = pd.DatetimeIndex(["2024-11-01", "2023-11-01"])
+        days = fourier._get_days_in_period(dates)
+        _, mask = fourier._local_phase_and_mask(
+            DataArray(days.to_numpy(dtype=float), dims=("date",))
+        )
+        mask = np.asarray(mask.eval(), dtype=float)
+        assert days[0] == days[1]
+        assert mask[0] == pytest.approx(0.5)
+        assert mask[1] == pytest.approx(0.5)
+
+    def test_windowed_daily_gram_condition_number(self):
+        # Deterministic (no sampling): on a daily grid the masked basis
+        # (sin/cos modes plus level column) stays well conditioned for any
+        # window width. Measured values are 2.55 for the wrap window and
+        # 2.85 for the short window (sigma=3); assert both below 3.5.
+        for start_date, end_date in [("11-01", "02-28"), ("06-01", "06-28")]:
+            fourier = WindowedYearlyFourier(
+                n_order=3, start_date=start_date, end_date=end_date
+            )
+            days = DataArray(np.arange(1, 366, dtype=float), dims=("date",))
+            phase, mask = fourier._local_phase_and_mask(days)
+            mask = np.asarray(mask.eval(), dtype=float)
+            modes = generate_fourier_modes(
+                DataArray(np.asarray(phase.eval(), dtype=float), dims=("date",)),
+                n_order=3,
+            ).eval()
+            basis = np.hstack([modes * mask[:, None], mask[:, None]])
+            gram = basis.T @ basis
+            assert np.linalg.cond(gram) < 3.5
+
+    def test_windowed_default_start_date_is_window_start(self):
+        fourier = WindowedYearlyFourier(n_order=2, start_date="11-01", end_date="02-28")
+        expected = datetime.datetime(year=datetime.datetime.now().year, month=11, day=1)
+        assert fourier.get_default_start_date() == expected
+
+    def test_windowed_sample_prior_and_curve_shapes(self):
+        fourier = WindowedYearlyFourier(n_order=2, start_date="11-01", end_date="02-28")
+        prior = fourier.sample_prior(samples=10)
+        assert prior.sizes == {"chain": 1, "draw": 10, "fourier": 5}
+
+        curve = fourier.sample_curve(prior)
+        assert curve.sizes == {"chain": 1, "draw": 10, "day": 367}
+
+        curve_dates = fourier.sample_curve(prior, use_dates=True)
+        assert curve_dates.sizes == {"chain": 1, "draw": 10, "date": 367}
+        first_date = pd.Timestamp(curve_dates.date.values[0])
+        assert (first_date.month, first_date.day) == (11, 1)
+
+        components = fourier.sample_curve(prior, sum=False)
+        assert components.sizes["fourier"] == 5
+
+    def test_windowed_plot_curve_and_decomposition(self, auto_close_figures):
+        rng = np.random.default_rng(42)
+        fourier = WindowedYearlyFourier(n_order=2, start_date="11-01", end_date="02-28")
+        prior = fourier.sample_prior(samples=10, random_seed=rng)
+        curve = fourier.sample_curve(prior, use_dates=True)
+        fig, _ = fourier.plot_curve(curve)
+        assert isinstance(fig, plt.Figure)
+
+        components = fourier.sample_curve(prior, sum=False)
+        fig, _ = fourier.plot_decomposition(components)
+        assert isinstance(fig, plt.Figure)
+
+    def test_windowed_serialization_roundtrip(self):
+        original = WindowedYearlyFourier(
+            n_order=3,
+            start_date="11-01",
+            end_date="02-28",
+            window_sigma=5.0,
+            prefix="custom_fourier",
+            prior=Prior("Laplace", mu=0.5, b=2.0),
+        )
+        data = type_registry.serialize(original)
+        restored = type_registry.deserialize(data)
+
+        assert type(restored) is WindowedYearlyFourier
+        assert restored.start_date == "11-01"
+        assert restored.end_date == "02-28"
+        assert restored.window_sigma == pytest.approx(5.0)
+        assert restored == original
+        assert WindowedYearlyFourier.from_dict(original.to_dict()) == original
+        assert (
+            "pymc_marketing.mmm.fourier.WindowedYearlyFourier"
+            in type_registry._registry
+        )

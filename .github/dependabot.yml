@@ -5,6 +5,9 @@
 
 version: 2
 updates:
+  # Hook revisions in .pre-commit-config.yaml, formerly updated by
+  # pre-commit.ci autoupdate (Dependabot supports this ecosystem since
+  # March 2026).
   - package-ecosystem: "github-actions" # See documentation for possible values
     directory: "/" # Location of package manifests
     schedule:
@@ -15,6 +18,19 @@ updates:
     groups:
       actions-all:
         patterns:
-          - "actions/*"
+          - "*"
+    cooldown:
+      default-days: 7
+  - package-ecosystem: "pre-commit"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "no releasenotes"
+    groups:
+      pre-commit-all:
+        patterns:
+          - "*"
     cooldown:
       default-days: 7

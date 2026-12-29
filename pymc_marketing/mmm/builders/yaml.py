@@ -231,6 +231,8 @@ def build_mmm_from_yaml(
         idata_path = Path(cfg.idata_path)
         if os.path.exists(idata_path):
             _raise_if_lfs_pointer(idata_path)
-            model.idata = load_idata(idata_path)
+            # read into memory and close the file, as ModelBuilder.load does
+            with load_idata(idata_path) as tree:
+                model.idata = tree.load()
 
     return model

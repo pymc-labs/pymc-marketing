@@ -186,6 +186,7 @@ Notes
 
 import itertools
 import warnings
+from collections import namedtuple
 from collections.abc import Iterable
 from typing import Any, Literal, cast
 
@@ -314,6 +315,115 @@ class MMMPlotSuite:
             return ", ".join(title_parts)
         return fallback_title
 
+    def _align_y_axes(self, ax_left: Axes, ax_right: Axes) -> None:
+        """Align y=0 position between primary and secondary y-axes.
+
+        This function ensures that the zero point (y=0) appears at the same
+        relative position on both axes, making it easier to compare values
+        across axes with different scales. The function adjusts the y-limits
+        of one or both axes to achieve this alignment.
+
+        Parameters
+        ----------
+        ax_left : matplotlib.axes.Axes
+            The primary axis (left y-axis) to align.
+        ax_right : matplotlib.axes.Axes
+            The secondary axis (right y-axis) to align with the primary axis.
+
+        Returns
+        -------
+        None
+            This function modifies the axes in-place and returns nothing.
+
+        Notes
+        -----
+        The alignment algorithm works by:
+        1. Calculating the relative position of zero on both axes (0 = bottom,
+           1 = top, values in between indicate mixed positive/negative ranges).
+        2. If both axes have mixed values, adjusting one axis to match the
+           other's zero position.
+        3. If one axis is all positive (zero at bottom) and the other has
+           negative values, adjusting the bottom limit of the positive axis.
+        4. If one axis is all negative (zero at top) and the other has
+           positive values, adjusting the top limit of the negative axis.
+
+        This ensures visual alignment of the zero baseline across dual-axis plots.
+        """
+        # Store limits of both axes in named tuples.
+        YLimits = namedtuple("YLimits", ["bottom", "top"])
+        ylims_left = YLimits(*ax_left.axes.get_ylim())
+        ylims_right = YLimits(*ax_right.axes.get_ylim())
+
+        # Calculate the relative position of zero on both axes.
+        # 0 means all values are positive (zero is at the bottom)
+        # 1 means all values are negative (zero is at the top)
+        zero_rel_pos_left = -ylims_left.bottom / (ylims_left.top - ylims_left.bottom)
+        zero_rel_pos_right = -ylims_right.bottom / (
+            ylims_right.top - ylims_right.bottom
+        )
+
+        # If relative positions are equal, no action needed
+        if zero_rel_pos_left == zero_rel_pos_right:
+            return
+
+        # If both axes include mixed values, edit one to match the other by solving
+        # rel_pos_other = (0 - new_bottom) / (top - new_bottom) for new_bottom.
+        if zero_rel_pos_left not in [0, 1] and zero_rel_pos_right not in [0, 1]:
+            if zero_rel_pos_left < zero_rel_pos_right:
+                ax_left.set_ylim(
+                    bottom=-zero_rel_pos_right
+                    * ylims_left.top
+                    / (1 - zero_rel_pos_right)
+                )
+            else:
+                ax_right.set_ylim(
+                    bottom=-zero_rel_pos_left
+                    * ylims_right.top
+                    / (1 - zero_rel_pos_left)
+                )
+
+        # If one relative position is 1, edit the top by solving
+        # rel_pos_other = (0 - bottom) / (new_top - bottom) for new_top.
+        if zero_rel_pos_left == 1:
+            # Left axis is all negative, right axis has positive values
+            # if other axis is fully positive, place y=0 at the center of this axis.
+            ax_left.set_ylim(
+                top=ylims_left.bottom * (1 - 1 / zero_rel_pos_right)
+                if zero_rel_pos_right
+                else -ylims_left.bottom
+            )
+            # Update lims and zero_rel_pos in case we need to edit the other axis.
+            ylims_left = YLimits(*ax_left.axes.get_ylim())
+            zero_rel_pos_left = -ylims_left.bottom / (
+                ylims_left.top - ylims_left.bottom
+            )
+        elif zero_rel_pos_right == 1:
+            # Right axis is all negative, left axis has positive values
+            # if other axis is fully positive, place y=0 at the center of this axis.
+            ax_right.set_ylim(
+                top=ylims_right.bottom * (1 - 1 / zero_rel_pos_left)
+                if zero_rel_pos_left
+                else -ylims_right.bottom
+            )
+            # Update lims and zero_rel_pos in case we need to edit the other axis.
+            ylims_right = YLimits(*ax_right.axes.get_ylim())
+            zero_rel_pos_right = -ylims_right.bottom / (
+                ylims_right.top - ylims_right.bottom
+            )
+
+        # If one relative position is 0, edit bottom by solving
+        # rel_pos_other = (0 - new_bottom) / (top - new_bottom) for new_bottom.
+        if zero_rel_pos_left == 0:
+            # Left axis is all positive, right axis has negative values
+            ax_left.set_ylim(
+                bottom=-zero_rel_pos_right * ylims_left.top / (1 - zero_rel_pos_right)
+            )
+        elif zero_rel_pos_right == 0:
+            # Right axis is all positive, left axis has negative values
+            ax_right.set_ylim(
+                bottom=-zero_rel_pos_left * ylims_right.top / (1 - zero_rel_pos_left)
+            )
+
     def _get_additional_dim_combinations(
         self,
         data: xr.Dataset,
@@ -381,7 +491,7 @@ class MMMPlotSuite:
         if idata is not None:
             return idata
 
-        # Otherwise, check if self.idata has posterior_predictive
+        # Otherwise, check if self.idata has prior_predictive
         if (
             not hasattr(self.idata, "prior_predictive")  # type: ignore
             or self.idata.prior_predictive is None  # type: ignore
@@ -602,18 +712,18 @@ class MMMPlotSuite:
         idata: xr.Dataset | None = None,
         hdi_prob: float = 0.85,
     ) -> tuple[Figure, NDArray[Axes]]:
-        """Plot time series from the posterior predictive distribution.
+        """Plot time series from the prior predictive distribution.
 
         By default, if both `var` and `idata` are not provided, uses
-        `self.idata.posterior_predictive` and defaults the variable to `"y"`.
+        `self.idata.prior_predictive` and defaults the variable to `"y"`.
 
         Parameters
         ----------
         var : str, optional
             The variable name to plot. Default is "y" if not provided.
         idata : xarray.Dataset, optional
-            The posterior predictive dataset to plot. If not provided, tries to
-            use `self.idata.posterior_predictive`.
+            The prior predictive dataset to plot. If not provided, tries to
+            use `self.idata.prior_predictive`.
         hdi_prob: float, optional
             The probability mass of the highest density interval to be displayed. Default is 0.85.
 
@@ -627,13 +737,14 @@ class MMMPlotSuite:
         Raises
         ------
         ValueError
-            If no `idata` is provided and `self.idata.posterior_predictive` does
-            not exist, instructing the user to run `MMM.sample_posterior_predictive()`.
+            If no `idata` is provided and `self.idata.prior_predictive` does
+            not exist, instructing the user to run `MMM.sample_prior_predictive()`.
+            If `var` is not in the prior predictive data.
             If `hdi_prob` is not between 0 and 1, instructing the user to provide a valid value.
         """
         if not 0 < hdi_prob < 1:
             raise ValueError("HDI probability must be between 0 and 1.")
-        # 1. Retrieve or validate posterior_predictive data
+        # 1. Retrieve or validate prior_predictive data
         pp_data = self._get_prior_predictive_data(idata)
 
         # 2. Determine variable to plot
@@ -662,11 +773,6 @@ class MMMPlotSuite:
             )
 
             # 6. Plot the requested variable
-            if var not in pp_data:
-                raise ValueError(
-                    f"Variable '{var}' not in the posterior_predictive dataset."
-                )
-
             data = pp_data[var].sel(**indexers)
             # Sum leftover dims, stack chain+draw if needed
             data = self._reduce_and_stack(data, ignored_dims)
@@ -676,11 +782,11 @@ class MMMPlotSuite:
             title = self._build_subplot_title(
                 dims=additional_dims,
                 combo=combo,
-                fallback_title="Posterior Predictive Time Series",
+                fallback_title="Prior Predictive Time Series",
             )
             ax.set_title(title)
             ax.set_xlabel("Date")
-            ax.set_ylabel("Posterior Predictive")
+            ax.set_ylabel("Prior Predictive")
             ax.legend(loc="best")
 
         return fig, axes
@@ -2692,6 +2798,9 @@ class MMMPlotSuite:
         ax.set_xticks([i + bar_width / 2 for i in index])
         ax.set_xticklabels(channels)
         ax.tick_params(axis="x", rotation=90)
+
+        # Ensure that y=0 are aligned between ax and ax2.
+        self._align_y_axes(ax, ax2)
 
         # Turn off grid and add legend
         ax.grid(False)

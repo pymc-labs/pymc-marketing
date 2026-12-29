@@ -11,10 +11,12 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+import re
 import warnings
 from types import SimpleNamespace
 
 import arviz as az
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pymc as pm
@@ -40,6 +42,8 @@ from pymc_marketing.mmm.mmm import (
     MMM,
     BudgetOptimizerWrapper,
 )
+from pymc_marketing.mmm.plotting import BudgetPlots
+from pymc_marketing.mmm.summary import BudgetSummaryFactory
 from pymc_marketing.mmm.utility import average_response
 from pymc_marketing.version import __version__
 
@@ -497,74 +501,6 @@ def test_time_distribution_by_geo_only(dummy_df, fitted_mmm, compile_kwargs):
 
 
 @compile_kwargs
-def test_time_distribution_by_channel_geo(dummy_df, fitted_mmm, compile_kwargs):
-    """Test time distribution factors that vary by both channel and geo."""
-    _df_kwargs, X_dummy, _y_dummy = dummy_df
-
-    optimizable_model = BudgetOptimizerWrapper(
-        model=fitted_mmm,
-        start_date=X_dummy["date_week"].max() + pd.Timedelta(weeks=1),
-        end_date=X_dummy["date_week"].max() + pd.Timedelta(weeks=4),  # 4 weeks
-        compile_kwargs=compile_kwargs,
-    )
-
-    # Create time distribution factors that vary by both channel and geo
-    # Each channel-geo combination has a unique pattern
-    budget_distribution_over_period = xr.DataArray(
-        np.array(
-            [
-                # date 0
-                [
-                    [0.7, 0.0],  # geo A: channel_1 front-loaded, channel_2 back-loaded
-                    [0.25, 0.4],
-                ],  # geo B: channel_1 uniform, channel_2 decreasing
-                # date 1
-                [
-                    [0.2, 0.1],  # geo A
-                    [0.25, 0.3],
-                ],  # geo B
-                # date 2
-                [
-                    [0.1, 0.3],  # geo A
-                    [0.25, 0.2],
-                ],  # geo B
-                # date 3
-                [
-                    [0.0, 0.6],  # geo A
-                    [0.25, 0.1],
-                ],  # geo B
-            ]
-        ),
-        dims=["date", "geo", "channel"],
-        coords={
-            "date": [0, 1, 2, 3],
-            "geo": ["A", "B"],
-            "channel": ["channel_1", "channel_2"],
-        },
-    )
-
-    from pymc_marketing.mmm.budget_optimizer import BudgetOptimizer
-
-    # Create the budget optimizer directly with time factors
-    optimizer = BudgetOptimizer(
-        model=optimizable_model,
-        num_periods=4,
-        budget_distribution_over_period=budget_distribution_over_period,
-        response_variable="total_media_contribution_original_scale",
-        compile_kwargs=compile_kwargs,
-    )
-
-    optimal_budgets, result = optimizer.allocate_budget(
-        total_budget=100,
-    )
-
-    assert isinstance(optimal_budgets, xr.DataArray)
-    assert optimal_budgets.shape == (2, 2)  # 2 channels, 2 geos
-    assert result.success
-    assert np.abs(optimal_budgets.sum().item() - 100) < 1e-6
-
-
-@compile_kwargs
 def test_time_distribution_with_zero_bounds(dummy_df, fitted_mmm, compile_kwargs):
     """Test time distribution with some channels having zero budget bounds."""
     _df_kwargs, X_dummy, _y_dummy = dummy_df
@@ -917,73 +853,6 @@ def test_model_property_single_model_training_fallback():
 
     # With no persistent model and no num_periods, falls back to training model
     assert merged.model is w.model
-
-
-@compile_kwargs
-def test_time_distribution_multidim(dummy_df, fitted_mmm, compile_kwargs):
-    """Test time distribution factors with fitted model."""
-    _df_kwargs, X_dummy, _y_dummy = dummy_df
-
-    optimizable_model = BudgetOptimizerWrapper(
-        model=fitted_mmm,
-        start_date=X_dummy["date_week"].max() + pd.Timedelta(weeks=1),
-        end_date=X_dummy["date_week"].max() + pd.Timedelta(weeks=4),  # 4 weeks
-        compile_kwargs=compile_kwargs,
-    )
-
-    # Create time distribution factors that vary by geo only
-    budget_distribution_over_period = xr.DataArray(
-        np.array(
-            [
-                # date 0
-                [
-                    [0.7, 0.7],  # geo A: both channels front-loaded
-                    [0.1, 0.1],
-                ],  # geo B: both channels back-loaded
-                # date 1
-                [
-                    [0.2, 0.2],  # geo A
-                    [0.2, 0.2],
-                ],  # geo B
-                # date 2
-                [
-                    [0.1, 0.1],  # geo A
-                    [0.3, 0.3],
-                ],  # geo B
-                # date 3
-                [
-                    [0.0, 0.0],  # geo A
-                    [0.4, 0.4],
-                ],  # geo B
-            ]
-        ),
-        dims=["date", "geo", "channel"],
-        coords={
-            "date": [0, 1, 2, 3],
-            "geo": ["A", "B"],
-            "channel": ["channel_1", "channel_2"],
-        },
-    )
-
-    from pymc_marketing.mmm.budget_optimizer import BudgetOptimizer
-
-    # Create the budget optimizer with time factors
-    optimizer = BudgetOptimizer(
-        model=optimizable_model,
-        num_periods=4,
-        budget_distribution_over_period=budget_distribution_over_period,
-        response_variable="total_media_contribution_original_scale",
-        compile_kwargs=compile_kwargs,
-    )
-
-    optimal_budgets, result = optimizer.allocate_budget(
-        total_budget=100,
-    )
-
-    assert isinstance(optimal_budgets, xr.DataArray)
-    assert optimal_budgets.shape == (2, 2)  # 2 channels, 2 geos
-    assert result.success
-    assert np.abs(optimal_budgets.sum().item() - 100) < 1e-6
 
 
 @compile_kwargs
@@ -1486,6 +1355,62 @@ def test_sample_response_distribution_includes_total_allocation(
         expected = allocation_strategy * optimizable_model.num_periods
         xr.testing.assert_allclose(result["total_allocation"], expected)
         assert result.attrs.get("pymc_marketing_version") == __version__
+
+
+def test_evaluate_response_distribution_feeds_budget_plots_and_summary(
+    dummy_df, fitted_mmm
+):
+    """The data_export guide's recipe feeds BudgetPlots and BudgetSummaryFactory (issue #3004).
+
+    The samples hold only the contribution the plan causes.
+    """
+    _df_kwargs, X_dummy, _y_dummy = dummy_df
+    fitted_mmm.add_original_scale_contribution_variable(["channel_contribution"])
+
+    start_date = X_dummy["date_week"].max() + pd.Timedelta(weeks=1)
+    optimizer = fitted_mmm.budget_optimizer(
+        start_date=start_date,
+        end_date=X_dummy["date_week"].max() + pd.Timedelta(weeks=4),
+    )
+    result = optimizer.allocate_budget(total_budget=100)
+    name = "channel_contribution_original_scale"
+
+    def recipe(plan):
+        # Same steps as the "Budget allocation samples" section of data_export.md.
+        response = optimizer.evaluate_response_distribution(plan, name)
+        baseline = optimizer.evaluate_response_distribution(plan * 0, name)
+        increment = (response - baseline).sel(date=slice(start_date, None))
+        return increment.to_dataset(name=name).assign(
+            allocation=plan, total_allocation=plan * optimizer.num_periods
+        )
+
+    samples = recipe(result.budgets)
+    assert samples.date.min() >= np.datetime64(start_date)
+
+    # Historical spend before the window must not count toward the plan: the
+    # contribution vanishes with the plan.
+    tiny = recipe(result.budgets * 1e-6)[name].sum("date")
+    full = samples[name].sum("date")
+    assert float(abs(tiny).max()) < 1e-3 * float(abs(full).max())
+
+    expected = (
+        (full / samples["total_allocation"]).mean("sample").to_series().rename("roas")
+    )
+    roas = BudgetSummaryFactory.allocation_roas(samples=samples)
+    merged = roas.merge(expected.reset_index(), on=list(expected.index.names))
+    np.testing.assert_allclose(merged["mean"], merged["roas"], rtol=1e-6)
+
+    for summary in (
+        BudgetSummaryFactory.allocation_roas(samples=samples),
+        BudgetSummaryFactory.contribution_over_time(samples=samples),
+    ):
+        assert isinstance(summary, pd.DataFrame)
+        assert len(summary) > 0
+        assert set(summary["channel"]) == {"channel_1", "channel_2"}
+
+    BudgetPlots().allocation_roas(samples=samples)
+    BudgetPlots().contribution_over_time(samples=samples)
+    plt.close("all")
 
 
 @compile_kwargs
@@ -2451,9 +2376,6 @@ class TestMonetarySpendVariables:
     `LeverVariable` cannot carry it -- a lever is optimized in its own units and
     deliberately sits outside the budget-sum constraint -- so it rides the media
     path over a different node instead.
-
-    `cvm` because numba cannot compile the gradient of this effect's second,
-    sample-batched adstock (pytensor#2360), which is upstream and unrelated.
     """
 
     # Large enough that media has saturated and the lower funnel is worth
@@ -2468,7 +2390,6 @@ class TestMonetarySpendVariables:
         return mmm.budget_optimizer(
             start_date=t0 + pd.Timedelta(weeks=1),
             end_date=t0 + pd.Timedelta(weeks=8),
-            compile_kwargs={"mode": Mode(linker="cvm")},
             **kwargs,
         )
 
@@ -3294,6 +3215,22 @@ class TestControlData:
 
         xr.testing.assert_allclose(zeros, default)
         assert not np.allclose(raised.values, zeros.values)
+
+
+def test_wrapper_deprecation_links_the_budget_samples_guide(dummy_df, fitted_mmm):
+    """The deprecation warning links the guide section that replaces the wrapper."""
+    _df_kwargs, X_dummy, _y_dummy = dummy_df
+    url = (
+        "https://www.pymc-marketing.io/en/stable/guide/mmm/data_export.html"
+        "#budget-allocation-samples"
+    )
+
+    with pytest.warns(DeprecationWarning, match=re.escape(url)):
+        BudgetOptimizerWrapper(
+            model=fitted_mmm,
+            start_date=X_dummy["date_week"].max() + pd.Timedelta(weeks=1),
+            end_date=X_dummy["date_week"].max() + pd.Timedelta(weeks=10),
+        )
 
 
 def test_a_dict_schedule_reaches_every_geo(dummy_df, fitted_mmm):

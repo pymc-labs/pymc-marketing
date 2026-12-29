@@ -22,17 +22,19 @@ import xarray as xr
 from numpy.testing import assert_allclose
 from pymc_extras.prior import Prior
 
-from pymc_marketing.experimental.terms import Data, MediaTransform
-from pymc_marketing.experimental.terms._graph import BuildContext, total_lookback
+from pymc_marketing.experimental.terms import MediaTransform
 from pymc_marketing.mmm import (
     GeometricAdstock,
     LogisticSaturation,
     NoAdstock,
     WeeklyFourier,
+    WindowedYearlyFourier,
     YearlyFourier,
 )
+from pymc_marketing.mmm.fourier import generate_fourier_modes
 from pymc_marketing.mmm.transformers import ConvMode
-from pymc_marketing.terms import Parameter
+from pymc_marketing.terms import Data, Parameter
+from pymc_marketing.terms._graph import BuildContext, total_lookback
 
 DATES = pd.date_range("2025-01-06", periods=5, freq="W-MON")
 CHANNELS = ["radio", "tv"]
@@ -294,6 +296,34 @@ def test_yearly_seasonality_matches_fourier_reference():
         rtol=0,
         atol=1e-10,
     )
+
+
+def test_windowed_seasonality_matches_reference():
+    dates = pd.date_range("2024-01-01", periods=70, freq="D")
+    ds = xr.Dataset(coords={"date": dates})
+    fourier = WindowedYearlyFourier(
+        n_order=1,
+        start_date="11-01",
+        end_date="02-28",
+        prior=Prior("Laplace", mu=0, b=1),
+    )
+    with pm.Model() as model:
+        value = BuildContext(ds).build(fourier)
+        evaluate = pytensor.function([model["fourier_beta"]], value)
+    assert model.named_vars_to_dims["fourier_beta"] == ("fourier",)
+    assert value.dims == ("date",)
+
+    days = fourier._get_days_in_period(dates)
+    phase, mask = fourier._local_phase_and_mask(
+        xr.DataArray(days.to_numpy(dtype=float), dims=("date",))
+    )
+    phase, mask = phase.eval(), mask.eval()
+    modes = generate_fourier_modes(
+        xr.DataArray(phase, dims=("date",)), n_order=1
+    ).eval()
+    basis = np.hstack([modes * mask[:, None], mask[:, None]])
+    beta = np.array([0.5, -1.0, 2.0])
+    assert_allclose(evaluate(beta), basis @ beta, rtol=0, atol=1e-10)
 
 
 def test_seasonality_prior_dims_broadcast_over_geo():

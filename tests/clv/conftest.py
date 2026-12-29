@@ -36,7 +36,9 @@ def cdnow_trans() -> pd.DataFrame:
 
     Data source: https://www.brucehardie.com/datasets/
     """
-    return pd.read_csv("data/cdnow_transactions.csv")
+    df = pd.read_csv("data/cdnow_transactions.csv")
+    df["date"] = pd.to_datetime(df["date"], format="%Y%m%d")
+    return df
 
 
 @pytest.fixture(scope="module")
@@ -81,6 +83,19 @@ def set_idata(model):
     fit_data = model.create_fit_data_group()
     if fit_data is not None:
         model.idata["/fit_data"] = fit_data
+
+
+def assert_save_load_roundtrip(model: CLVModel, tmp_path) -> None:
+    """Save a fitted CLV model, load it back and check nothing was lost."""
+    save_path = tmp_path / "test_model"
+    model.save(save_path)
+    loaded = type(model).load(save_path)
+
+    assert isinstance(loaded, type(model))
+    pd.testing.assert_frame_equal(model.data, loaded.data, check_names=False)
+    assert model.model_config == loaded.model_config
+    assert model.sampler_config == loaded.sampler_config
+    assert model.idata == loaded.idata
 
 
 def create_mock_fit(params: dict[str, float]):
