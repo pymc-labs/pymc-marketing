@@ -11515,6 +11515,62 @@ def test_masked_spend_scales_normally_but_masked_target_does_not():
     xr.testing.assert_equal(garbage.scalers["_target"], clean.scalers["_target"])
 
 
+def test_fully_masked_scaling_group_gets_zero_target_scale_and_optimizes():
+    """A scaling group with no observed cell gets a zero target scale, not NaN.
+
+    With one target scale per cell (``scaling={"target": {"method": "max",
+    "dims": ()}}``), a geo masked in every week leaves its whole scaling
+    group unobserved even though the panel holds values for it. NaN would
+    spread into ``channel_contribution_original_scale`` and make the budget
+    optimizer fail; zero is what an unmasked all-zero group gets. The
+    fully masked geo contributes nothing, so the optimizer gives it no
+    budget.
+    """
+    from tests.mmm.conftest import mock_fit, seed
+
+    # Geo A is observed in every week, geo B in no week at all.
+    fully_masked_b = xr.DataArray(
+        np.repeat([[True, False]], len(MASKED_DATES), axis=0),
+        dims=("date", "geo"),
+        coords={"date": MASKED_DATES, "geo": MASKED_GEOS},
+    )
+    df = _masked_panel_frame()
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["C1", "C2"],
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+        dims=("geo",),
+        scaling={"target": {"method": "max", "dims": ()}},
+        model_config={
+            "likelihood": MaskedPrior(
+                Prior(
+                    "Normal",
+                    sigma=Prior("HalfNormal", sigma=2),
+                    dims=("date", "geo"),
+                ),
+                fully_masked_b,
+            )
+        },
+    )
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    target_scale = mmm.scalers["_target"]
+    assert not target_scale.isnull().any()
+    assert target_scale.sel(geo="B").item() == 0
+    assert target_scale.sel(geo="A").item() == pytest.approx(260)
+
+    contributions = mmm.idata.posterior["channel_contribution_original_scale"]
+    assert bool(np.isfinite(contributions.values).all())
+
+    optimizer = BudgetOptimizerWrapper(mmm, "2025-01-06", "2025-02-03")
+    allocation, result = optimizer.optimize_budget(budget=100)
+
+    assert result.success
+    np.testing.assert_allclose(allocation.sel(geo="B").values, 0.0, atol=1e-8)
+    assert allocation.sum().item() == pytest.approx(100)
+
+
 def test_mask_label_order_is_aligned_by_label():
     canonical = _masked_panel_mmm(_masked_panel_mask())
     df = _masked_panel_frame()
