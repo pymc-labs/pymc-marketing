@@ -50,6 +50,7 @@ from pymc_marketing.data.idata.mmm_wrapper import MMMIDataWrapper
 from pymc_marketing.data.idata.schema import Frequency
 from pymc_marketing.data.idata.utils import _aggregate_over_time
 from pymc_marketing.mmm.incrementality import Incrementality
+from pymc_marketing.mmm.original_scale_index import restore_pandas_indexes
 from pymc_marketing.mmm.summary.helpers import (
     DataFrameType,
     OutputFormat,
@@ -255,6 +256,11 @@ class MMMSummaryFactory:
         - Uses az.stats.hdi() for HDI computation when data has chain/draw dims
         - Uses quantile-based HDI for data with sample dimension
         """
+        # Drop custom xarray indexes (e.g. OriginalScaleIndex attached by
+        # sample_saturation_curve) before tabular conversion: they cannot be
+        # cast to pandas.Index, and the summary only needs coordinate values.
+        data = restore_pandas_indexes(data)
+
         # Auto-detect sample dimensions based on what's present in the data
         if "chain" in data.dims and "draw" in data.dims:
             sample_dims = ["chain", "draw"]
