@@ -2468,6 +2468,56 @@ class MMM(RegressionModelBuilder):
                 active_dim=likelihood.active_dim,
             )
 
+    def set_idata_attrs(self, idata: xr.DataTree | None = None) -> xr.DataTree:
+        """Set the idata attributes and record a masked likelihood's mask.
+
+        Every path that assembles an idata tree calls this, so it is where a
+        masked likelihood's mask lands in the tree's ``constant_data``: fit,
+        prior predictive (including a tree later extended onto ``self.idata``
+        or the detached one of ``extend_idata=False``) and the mock fit of the
+        test suite. See :meth:`_ensure_mask_constant_data`.
+        """
+        tree = super().set_idata_attrs(idata)
+        self._ensure_mask_constant_data(tree)
+        return tree
+
+    def _ensure_mask_constant_data(self, idata: xr.DataTree | None = None) -> None:
+        """Record a masked likelihood's mask in a tree's ``constant_data``.
+
+        The mask is registered as ``pm.Data`` (``y_mask``) for the graph, but
+        PyMC records no ancestor of an observed value in ``constant_data``:
+        ``y_mask`` feeds the observed value of ``y_active``, so every tree
+        PyMC assembles itself (fit, prior and posterior predictive) misses it
+        and the summary reads keyed on ``constant_data['y_mask']`` never mask
+        anything. Writing the aligned mask explicitly, after a tree is
+        assembled, closes that gap; loading a file that predates this entry
+        re-derives it the same way in :meth:`build_from_idata`.
+
+        Idempotent: an entry already present (as on a tree saved after this
+        ran) is left untouched.
+        """
+        likelihood = self.model_config.get("likelihood")
+        if not isinstance(likelihood, MaskedPrior):
+            return
+        tree = self.idata if idata is None else idata
+        if tree is None or not hasattr(tree, "constant_data"):
+            return
+        mask_name = f"{Var.Y}_mask"
+        if mask_name in tree.constant_data:
+            return
+        dataset = getattr(self, "xarray_dataset", None)
+        if dataset is None:
+            # No built model: the aligned mask the entry must match does not
+            # exist yet. ``build_model`` runs before every tree assembly.
+            return
+        # Re-label with the model's own coordinates, so the entry reindexes
+        # against the rest of ``constant_data`` by exactly the labels the
+        # model was built on, whatever coordinates the mask carried.
+        mask = likelihood.mask.transpose(Dim.DATE, *self.dims).assign_coords(
+            {dim: dataset.coords[dim].values for dim in self.dims}
+        )
+        tree.constant_data[mask_name] = mask
+
     @property
     def y(self) -> npt.NDArray[np.floating]:
         """Return the target values as a numpy array.
@@ -6262,6 +6312,12 @@ class MMM(RegressionModelBuilder):
                     UserWarning,
                     stacklevel=2,
                 )
+
+        # Files saved before the mask was recorded in ``constant_data`` load
+        # without it; re-derive it from the rebuilt model config so summary
+        # reads mask the masked cells. A file that carries the entry is left
+        # as saved.
+        self._ensure_mask_constant_data()
 
     def set_cost_per_unit(
         self,

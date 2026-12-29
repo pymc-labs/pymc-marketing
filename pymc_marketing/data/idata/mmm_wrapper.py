@@ -290,6 +290,10 @@ class MMMIDataWrapper:
         named ``f"{Var.Y}_mask"`` in ``constant_data``. Dates it does not cover,
         such as forecast dates, are kept, and so are variables without every
         mask dim, such as a time-invariant intercept.
+
+        PyMC keeps no ancestor of an observed value in ``constant_data``, so
+        ``y_mask`` never lands there on its own: MMM writes it explicitly at
+        fit, prior-predictive and load time (``MMM._ensure_mask_constant_data``).
         """
         name = f"{Var.Y}_mask"
         if not (

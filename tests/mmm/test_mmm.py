@@ -11738,6 +11738,102 @@ def test_save_load_labels_the_mask_for_later_rebuilds(tmp_path):
     )
 
 
+def test_masked_cells_read_nan_in_baseline_summary():
+    """Summary reads treat the cells a masked likelihood does not observe as NaN.
+
+    PR 3598 review finding 11. PyMC keeps no ancestor of an observed value
+    in ``constant_data``, so the ``y_mask`` registered with ``pm.Data`` never
+    lands in a tree on its own and the summary read real values for the
+    pre-launch cells (265.80 for geo A on 2025-01-27 in the reviewer's fit).
+    The model now records the mask in ``constant_data`` explicitly, so the
+    baseline summary masks the unobserved cells.
+    """
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mmm.fit(df.drop(columns="y"), df["y"].rename("y"), method="map")
+
+    assert "y_mask" in mmm.idata.constant_data
+
+    baseline = mmm.summary.contributions(component="baseline")
+    # Geo A is unobserved on the last week, geo B on the first.
+    for date, geo in [(MASKED_DATES[3], "A"), (MASKED_DATES[0], "B")]:
+        row = baseline[(baseline["date"] == date) & (baseline["geo"] == geo)]
+        assert row["mean"].isna().all()
+        assert row["median"].isna().all()
+    # The observed cells keep their values.
+    row = baseline[(baseline["date"] == MASKED_DATES[0]) & (baseline["geo"] == "A")]
+    assert row["mean"].notna().all()
+
+
+def test_masked_rows_nan_in_posterior_predictive_summary():
+    """The posterior predictive summary masks the unobserved cells too.
+
+    Companion to review finding 11: draws and observed values of a masked
+    cell read NaN instead of numbers the likelihood never saw.
+    """
+    df = _masked_panel_frame()
+    X, y = df.drop(columns="y"), df["y"].rename("y")
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mmm.fit(X, y, method="map")
+    mmm.sample_posterior_predictive(X)
+
+    pp = mmm.summary.posterior_predictive()
+    for date, geo in [(MASKED_DATES[3], "A"), (MASKED_DATES[0], "B")]:
+        row = pp[(pp["date"] == date) & (pp["geo"] == geo)]
+        assert row["mean"].isna().all()
+        assert row["observed"].isna().all()
+    row = pp[(pp["date"] == MASKED_DATES[0]) & (pp["geo"] == "A")]
+    assert row["mean"].notna().all()
+    assert row["observed"].notna().all()
+
+
+def test_mask_round_trips_through_save_and_load(tmp_path):
+    """The mask entry persists in the file, and a file without it re-derives it.
+
+    A model saved after the fit carries ``y_mask`` in ``constant_data`` and a
+    loaded summary still masks the unobserved cells. A file saved before the
+    entry was recorded loads without it, so the rebuild re-derives the mask
+    from the model config instead of leaving summary reads unmasked.
+    """
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mmm.fit(df.drop(columns="y"), df["y"].rename("y"), method="map")
+
+    path = tmp_path / "masked_mmm.nc"
+    mmm.save(path)
+    loaded = MMM.load(path)
+    np.testing.assert_array_equal(
+        loaded.idata.constant_data["y_mask"].values, MASKED_MASK_VALS
+    )
+    baseline = loaded.summary.contributions(component="baseline")
+    row = baseline[(baseline["date"] == MASKED_DATES[3]) & (baseline["geo"] == "A")]
+    assert row["mean"].isna().all()
+
+    # Simulate a file saved before the entry existed: strip it, save, load.
+    del loaded.idata["/constant_data"]["y_mask"]
+    old_path = tmp_path / "older_format.nc"
+    loaded.save(old_path)
+    reloaded = MMM.load(old_path)
+    assert "y_mask" in reloaded.idata.constant_data
+    np.testing.assert_array_equal(
+        reloaded.idata.constant_data["y_mask"].values, MASKED_MASK_VALS
+    )
+
+
+def test_mock_fit_records_the_mask_too():
+    """The mock fit of the test suite lands the mask in constant_data as well."""
+    from tests.mmm.conftest import mock_fit, seed
+
+    df = _masked_panel_frame()
+    mmm = _masked_panel_mmm(_masked_panel_mask())
+    mock_fit(mmm, df.drop(columns="y"), df["y"].rename("y"), random_seed=seed, draws=5)
+
+    assert "y_mask" in mmm.idata.constant_data
+    np.testing.assert_array_equal(
+        mmm.idata.constant_data["y_mask"].values, MASKED_MASK_VALS
+    )
+
+
 def test_new_brand_panel_builds_with_staggered_entry():
     dates = MASKED_DATES[:3]
     geos = ["A", "B"]
