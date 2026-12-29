@@ -163,6 +163,14 @@ def create_purchase_covariates(
     return _Covariates("alpha", expr, dims=Dim.CUSTOMER_ID, cols=cols)
 
 
+def _dropout_exp_dot(coefficient: VariableFactory, name: str) -> Transform:
+    """Shared ``exp(dropout_data @ beta)`` factor of the a/b recipe expressions."""
+    return Transform(
+        Dot(var_name="dropout_data", name=name, prior=coefficient),
+        func=ptx.math.exp,
+    )
+
+
 def create_dropout_covariates(
     dropout_covariate_cols: Sequence[str],
     *,
@@ -184,7 +192,10 @@ def create_dropout_covariates(
     config key.
 
     Pass ``a_prior`` / ``b_prior`` for the nested form instead: independent
-    ``a_scale`` and ``b_scale`` free variables.
+    ``a_scale`` and ``b_scale`` free variables. The two prior styles are
+    mutually exclusive: passing ``a_prior``/``b_prior`` together with
+    ``phi_prior``/``kappa_prior`` raises ``ValueError`` because one style
+    would be silently ignored.
 
     Parameters
     ----------
@@ -214,28 +225,27 @@ def create_dropout_covariates(
         parameters otherwise.
     """
     cols = list(dropout_covariate_cols)
-    if a_prior is not None or b_prior is not None:
+    nested = a_prior is not None or b_prior is not None
+    pooled = phi_prior is not None or kappa_prior is not None
+    if nested and pooled:
+        raise ValueError(
+            "Pass either a_prior/b_prior (nested form) or "
+            "phi_prior/kappa_prior (pooled form) to create_dropout_covariates, "
+            "not both: the nested and pooled prior styles are mutually "
+            "exclusive and the other style would be silently ignored."
+        )
+    if nested:
         # nested form: independent a_scale / b_scale
         a_scale = a_prior or Prior("Beta", alpha=2, beta=3)
         b_scale = b_prior or Prior("Beta", alpha=3, beta=2)
         coefficient = copy.deepcopy(coefficient_prior or Prior("Normal", mu=0, sigma=1))
         if hasattr(coefficient, "dims"):
             coefficient.dims = Dim.DROPOUT_COVARIATE
-        a_expr = Parameter(Var.A_SCALE, prior=a_scale) * Transform(
-            Dot(
-                var_name="dropout_data",
-                name=Var.DROPOUT_COEFFICIENT_A,
-                prior=coefficient,
-            ),
-            func=ptx.math.exp,
+        a_expr = Parameter(Var.A_SCALE, prior=a_scale) * _dropout_exp_dot(
+            coefficient, Var.DROPOUT_COEFFICIENT_A
         )
-        b_expr = Parameter(Var.B_SCALE, prior=b_scale) * Transform(
-            Dot(
-                var_name="dropout_data",
-                name=Var.DROPOUT_COEFFICIENT_B,
-                prior=coefficient,
-            ),
-            func=ptx.math.exp,
+        b_expr = Parameter(Var.B_SCALE, prior=b_scale) * _dropout_exp_dot(
+            coefficient, Var.DROPOUT_COEFFICIENT_B
         )
         return (
             _Covariates("a", a_expr, dims=Dim.CUSTOMER_ID, cols=cols),
@@ -253,24 +263,12 @@ def create_dropout_covariates(
         "kappa_dropout", prior=kappa_prior or Prior("Pareto", alpha=1, m=1)
     )
     if cols:
-        a_expr = Named(Var.A_SCALE, phi * kappa) * Transform(
-            Dot(
-                var_name="dropout_data",
-                name=Var.DROPOUT_COEFFICIENT_A,
-                prior=coefficient,
-            ),
-            func=ptx.math.exp,
+        a_expr = Named(Var.A_SCALE, phi * kappa) * _dropout_exp_dot(
+            coefficient, Var.DROPOUT_COEFFICIENT_A
         )
         b_expr = Named(
             Var.B_SCALE, (1 - Ref("phi_dropout")) * Ref("kappa_dropout")
-        ) * Transform(
-            Dot(
-                var_name="dropout_data",
-                name=Var.DROPOUT_COEFFICIENT_B,
-                prior=coefficient,
-            ),
-            func=ptx.math.exp,
-        )
+        ) * _dropout_exp_dot(coefficient, Var.DROPOUT_COEFFICIENT_B)
         return (
             _Covariates("a", a_expr, dims=Dim.CUSTOMER_ID, cols=cols),
             _Covariates("b", b_expr, dims=Dim.CUSTOMER_ID, cols=cols),
@@ -605,7 +603,8 @@ class BetaGeoModel(CLVModel):
         "dropout_covariate_cols": (
             "Pass term recipes instead, e.g. model_config={'a': recipe_a, "
             "'b': recipe_b} from create_dropout_covariates(['cov']). The "
-            "default recipes match this pooled structure. The "
+            "default recipes match this pooled structure, and any custom "
+            "phi_prior=/kappa_prior= also move into that recipe call. The "
             "columns become part of the terms and are serialized with them."
         ),
         Var.PURCHASE_COEFFICIENT: (

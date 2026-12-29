@@ -1125,20 +1125,28 @@ def covariate_data():
 
 
 def _mock_recipe_fit(model):
-    """Mock a fit for a covariate recipe model (pooled a/b)."""
+    """Mock a fit with every posterior variable a prediction path may read.
+
+    Supplies the plain ``alpha`` and hierarchical ``a``/``b`` deterministics
+    on top of the pooled recipe variables, so any combination-matrix model
+    (and the dedicated recipe tests) can run a prediction without a fit.
+    """
     rng = np.random.default_rng(42)
     chains, draws = 1, 20
-    phi = rng.uniform(0.2, 0.8, size=(chains, draws))
-    kappa = rng.uniform(1.0, 3.0, size=(chains, draws))
+    phi = rng.uniform(0.6, 0.9, size=(chains, draws))
+    kappa = rng.uniform(2.0, 3.0, size=(chains, draws))
     mock_fit = az.from_dict(
         {
             "posterior": {
                 "r": rng.normal(2.0, 1e-2, size=(chains, draws)),
+                "alpha": rng.normal(5.0, 1e-2, size=(chains, draws)),
                 "alpha_scale": rng.normal(5.0, 1e-2, size=(chains, draws)),
                 "phi_dropout": phi,
                 "kappa_dropout": kappa,
                 "a_scale": phi * kappa,
                 "b_scale": (1 - phi) * kappa,
+                "a": phi * kappa,
+                "b": (1 - phi) * kappa,
                 "purchase_coefficient_alpha": rng.normal(
                     0.0, 1e-2, size=(chains, draws, len(PURCHASE_COLS))
                 ),
@@ -1294,6 +1302,38 @@ class TestParameterRecipes:
         result = model.expected_purchases_new_customer(t=10)
         assert result.sizes["customer_id"] == len(covariate_data)
         assert np.isfinite(result.values).all()
+
+    def test_dropout_deprecation_warning_names_prior_styles(self):
+        """The dropout deprecation points custom phi/kappa users at the recipes."""
+        with pytest.warns(DeprecationWarning) as record:
+            BetaGeoModel(model_config={"dropout_covariate_cols": DROPOUT_COLS})
+        message = str(record[0].message)
+        assert "dropout_covariate_cols" in message
+        assert "phi_prior" in message
+        assert "kappa_prior" in message
+
+    def test_dropout_helper_rejects_both_prior_styles(self):
+        """Nested (a/b) and pooled (phi/kappa) priors are mutually exclusive.
+
+        Passing both used to silently drop phi_prior/kappa_prior; now it
+        raises so the user picks one form.
+        """
+        a_prior = Prior("Beta", alpha=2, beta=3)
+        phi_prior = Prior("Uniform", lower=0, upper=1)
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            create_dropout_covariates(
+                DROPOUT_COLS, a_prior=a_prior, phi_prior=phi_prior
+            )
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            create_dropout_covariates(
+                DROPOUT_COLS,
+                b_prior=Prior("Beta", alpha=3, beta=2),
+                kappa_prior=Prior("Pareto", alpha=1, m=1),
+            )
+
+        # a single style on either side is still fine
+        create_dropout_covariates(DROPOUT_COLS, a_prior=a_prior)
+        create_dropout_covariates(DROPOUT_COLS, phi_prior=phi_prior)
 
     def test_ab_recipes_require_pair(self, covariate_data):
         a, _ = create_dropout_covariates(DROPOUT_COLS)
@@ -1744,6 +1784,20 @@ class TestAllCombinations:
         expected |= _EXPECTED_FREE_RVS[dropout_key]
         free = {rv.name for rv in model.model.free_RVs}
         assert expected <= free, f"missing {expected - free}"
+
+        # every combination must also run through the prediction path that
+        # _check_recipes_predictable guards, not just build. Only the
+        # data-bound custom-dot alpha raises; the data-free custom dropout
+        # recipes read plain a/b from the posterior and predict.
+        _mock_recipe_fit(model)
+        if alpha_spec == "custom-dot":
+            with pytest.raises(NotImplementedError, match="Predictive methods"):
+                model.expected_purchases_new_customer(t=10)
+            return
+
+        result = model.expected_purchases_new_customer(t=10)
+        assert result.sizes["customer_id"] == len(covariate_data)
+        assert np.isfinite(result.values).all()
 
     def test_mixed_recipe_and_deprecated_dropout_keys(self, covariate_data):
         """Partial migration: recipe for alpha, deprecated keys for dropout."""
