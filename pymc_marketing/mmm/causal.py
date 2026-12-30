@@ -998,7 +998,7 @@ class TBFPC:
         logBF10 = -0.5 * delta_bic
         BF10 = np.exp(logBF10)
 
-        independence = BF10 < self.bf_thresh
+        independence = bool(BF10 < self.bf_thresh)
         result: TestResult = {
             "bic0": bic0,
             "bic1": bic1,

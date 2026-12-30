@@ -889,3 +889,11 @@ def test_tbfpc_has_forbidden_blocks_edges(df_non_ts: pd.DataFrame):
     # Build minimal state to call _ci_independent
     m.fit(df_non_ts, drivers=["A", "B", "C"])  # initializes y_sh and bic_fn
     assert m._ci_independent(df_non_ts, "A", "Y", []) is True
+
+
+def test_tbfpc_ci_independent_returns_builtin_bool(df_non_ts: pd.DataFrame):
+    m = TBFPC(target="Y")
+    m.fit(df_non_ts, drivers=["A", "B", "C"])
+    independent = m._ci_independent(df_non_ts, "A", "Y", [])
+    assert type(independent) is bool
+    assert type(m.test_results[("A", "Y", frozenset())]["independent"]) is bool
