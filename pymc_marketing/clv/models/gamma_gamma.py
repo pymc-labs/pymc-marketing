@@ -59,10 +59,15 @@ class BaseGammaGammaModel(CLVModel):
             Optional random seed to fix sampling results.
 
         """
+        self._validate_cols(
+            data,
+            required_cols=[Col.CUSTOMER_ID, Col.MONETARY_VALUE, Col.FREQUENCY],
+            must_be_unique=[Col.CUSTOMER_ID],
+        )
         x = data[Col.FREQUENCY]
         z_mean = data[Col.MONETARY_VALUE]
 
-        coords = {Dim.CUSTOMER_ID: np.unique(data[Col.CUSTOMER_ID])}
+        coords = {Dim.CUSTOMER_ID: data[Col.CUSTOMER_ID]}
         with pm.Model(coords=coords):
             p = pm.HalfFlat("p")
             q = pm.HalfFlat("q")

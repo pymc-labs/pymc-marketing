@@ -259,6 +259,66 @@ class TestGammaGammaModel(BaseTestGammaGammaModel):
                 preds.mean(("draw", "chain")), expected_preds_mean, rtol=0.025
             )
 
+    def test_distribution_customer_spend_unsorted_customer_ids(self):
+        rng = np.random.default_rng(42)
+        custom_model_config = {
+            "p": Prior("Normal", mu=self.p_true, sigma=0.01),
+            "q": Prior("Normal", mu=self.q_true, sigma=0.01),
+            "v": Prior("Normal", mu=self.v_true, sigma=0.01),
+        }
+        model = GammaGammaModel(model_config=custom_model_config)
+        model.build_model(data=self.data)
+        fake_fit = pm.sample_prior_predictive(
+            draws=1000, model=model.model, random_seed=rng
+        )
+        set_model_fit(model, fake_fit.prior)
+
+        unsorted_data = pd.DataFrame(
+            {
+                "customer_id": ["bob", "alice"],
+                "frequency": [100, 100],
+                "monetary_value": [100.0, 10.0],
+            },
+            index=[10, 5],
+        )
+
+        expected = model.expected_customer_spend(data=unsorted_data)
+        dist = model.distribution_customer_spend(data=unsorted_data, random_seed=rng)
+
+        assert list(dist.coords["customer_id"].values) == ["bob", "alice"]
+        np.testing.assert_allclose(
+            dist.sel(customer_id="bob").mean(("chain", "draw")),
+            expected.sel(customer_id="bob").mean(("chain", "draw")),
+            rtol=0.05,
+        )
+        np.testing.assert_allclose(
+            dist.sel(customer_id="alice").mean(("chain", "draw")),
+            expected.sel(customer_id="alice").mean(("chain", "draw")),
+            rtol=0.05,
+        )
+
+    def test_distribution_customer_spend_duplicate_customer_ids(self):
+        rng = np.random.default_rng(42)
+        model = GammaGammaModel()
+        model.build_model(data=self.data)
+        fake_fit = pm.sample_prior_predictive(
+            draws=10, model=model.model, random_seed=rng
+        )
+        set_model_fit(model, fake_fit.prior)
+
+        duplicate_data = pd.DataFrame(
+            {
+                "customer_id": ["bob", "bob"],
+                "frequency": [10, 20],
+                "monetary_value": [100.0, 50.0],
+            }
+        )
+
+        with pytest.raises(
+            ValueError, match="Column customer_id has duplicate entries"
+        ):
+            model.distribution_customer_spend(data=duplicate_data, random_seed=rng)
+
     @pytest.mark.parametrize("distribution", (True, False))
     def test_new_customer_spend(self, distribution):
         p_mean = 35
