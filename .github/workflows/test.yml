@@ -91,7 +91,7 @@ jobs:
           uv run --no-sync --frozen python -c "import pymc; assert pymc.__version__ == '${OLDEST}', pymc.__version__"
       - name: Restore PyTensor compile cache
         id: pytensor-cache
-        uses: williambdean/pytensor-cache/restore@v0.3.0
+        uses: williambdean/pytensor-cache/restore@v0.3.1
         with:
           python-version: ${{ matrix.config.python-version }}
       - name: Run tests
@@ -119,7 +119,7 @@ jobs:
           echo "fresh numba compiles:   $((after - before))"
       - name: Save PyTensor compile cache slice
         if: success()
-        uses: williambdean/pytensor-cache/save@v0.3.0
+        uses: williambdean/pytensor-cache/save@v0.3.1
         with:
           toolchain-hash: ${{ steps.pytensor-cache.outputs.hash }}
           artifact-name: pytensor-cache-py${{ matrix.config.python-version }}-${{ matrix.config.oldest-pymc && 'oldest' || 'latest' }}-${{ matrix.group }}
@@ -170,7 +170,7 @@ jobs:
           uv pip install -e .[test]
       - name: Restore PyTensor compile cache
         id: pytensor-cache
-        uses: williambdean/pytensor-cache/restore@v0.3.0
+        uses: williambdean/pytensor-cache/restore@v0.3.1
         with:
           python-version: "3.14"
       # --no-sync: the venv must stay exactly what `uv pip install`
@@ -197,7 +197,7 @@ jobs:
           echo "fresh numba compiles:   $((after - before))"
       - name: Save PyTensor compile cache slice
         if: success()
-        uses: williambdean/pytensor-cache/save@v0.3.0
+        uses: williambdean/pytensor-cache/save@v0.3.1
         with:
           toolchain-hash: ${{ steps.pytensor-cache.outputs.hash }}
           artifact-name: pytensor-cache-py3.14-slow-${{ matrix.group }}
@@ -239,7 +239,7 @@ jobs:
     steps:
       - name: Union group snapshots and publish the cache
         id: combine
-        uses: williambdean/pytensor-cache/combine@v0.3.0
+        uses: williambdean/pytensor-cache/combine@v0.3.1
         with:
           artifact-pattern: pytensor-cache-py3.14-*
           python-version: "3.14"
