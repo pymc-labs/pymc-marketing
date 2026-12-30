@@ -97,7 +97,9 @@ docs = [
 lint = ["mypy", "pandas-stubs", "pre-commit>=2.19.0", "ruff>=0.1.4"]
 test = [
     "blackjax<1.6",
-    "fastprogress",
+    # fastprogress 1.1.10 removed the one-argument update_bar() API that
+    # blackjax 1.5's progress bar still calls (blackjax-devs/blackjax#1134).
+    "fastprogress<1.1.10",
     "nutpie>=0.16.10",
     "zarr>=3.0.8",
     "numpyro",

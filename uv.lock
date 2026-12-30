@@ -4970,7 +4970,7 @@ requires-dist = [
     { name = "dowhy", marker = "extra == 'test'" },
     { name = "duckdb", marker = "extra == 'test'", specifier = ">=1.0.0" },
     { name = "fastprogress", marker = "extra == 'docs'" },
-    { name = "fastprogress", marker = "extra == 'test'" },
+    { name = "fastprogress", marker = "extra == 'test'", specifier = "<1.1.10" },
     { name = "filelock", marker = "extra == 'test'" },
     { name = "graphviz", marker = "extra == 'docs'" },
     { name = "graphviz", marker = "extra == 'test'", specifier = ">=0.20.1" },
