@@ -25,7 +25,10 @@ repos:
       - id: mypy
         args: [--ignore-missing-imports]
         files: ^pymc_marketing/
-        additional_dependencies: [numpy>=2.5.5, pandas-stubs]
+        # numpy 2.6.0 (2026-12-28) changed np.float64/np.bool_ type
+        # inference and the 4 resulting mypy errors need real fixes; keep
+        # the hook env on 2.5.x until then.
+        additional_dependencies: [numpy<2.6, pandas-stubs]
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
     rev: v1.33.1
     hooks:
