@@ -23,6 +23,7 @@ from typing import Any
 from unittest.mock import patch
 
 import cloudpickle
+import matplotlib.pyplot as plt
 import narwhals.stable.v2 as nw
 import numpy as np
 import pandas as pd
@@ -116,6 +117,21 @@ def session_artifact(fixture_func):
     wrapper.__name__ = fixture_func.__name__
     wrapper.__doc__ = fixture_func.__doc__
     return wrapper
+
+
+@pytest.fixture(autouse=True)
+def close_figures_after_test():
+    """Close every matplotlib figure after each test.
+
+    The pyproject filterwarnings gate turns matplotlib's
+    "More than 20 figures have been opened" RuntimeWarning into an
+    error, and figures opened but never closed accumulate across the
+    tests of one pytest-xdist worker until some unrelated plot test
+    trips the threshold. Closing after every test removes the
+    accumulation; tests that assert on figures do so before teardown.
+    """
+    yield
+    plt.close("all")
 
 
 def pytest_addoption(parser):
