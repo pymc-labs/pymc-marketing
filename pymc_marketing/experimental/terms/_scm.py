@@ -29,11 +29,11 @@ import pandas as pd
 import pymc as pm
 import pytensor
 import xarray as xr
-import zarr
 
+from pymc_marketing.data.idata.io import require_zarr
 from pymc_marketing.experimental.terms import _inspection, _visualize
 from pymc_marketing.experimental.terms._latent import Marginalization
-from pymc_marketing.experimental.terms._serialize import spec_from_dict, spec_to_dict
+from pymc_marketing.experimental.terms._serialize import checked_spec, spec_from_dict
 from pymc_marketing.names import Group
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms import ModelTerm
@@ -404,6 +404,19 @@ class SCM:
         self.idata, self._fitted_key = idata, key
         return idata
 
+    def check_serializable(self) -> None:
+        """Check that the equation recipe survives a JSON round trip before fitting.
+
+        No model is built and no store is opened. This checks registered terms and transforms,
+        not backend availability, training data, or the numerical equivalence of a future fit.
+
+        Raises
+        ------
+        SerializationError
+            If the equation graph cannot be encoded or reconstructed without losing configuration.
+        """
+        checked_spec(self._roots)
+
     def save(self, path: str | Path) -> None:
         """Save the fitted model as a Zarr store.
 
@@ -434,6 +447,8 @@ class SCM:
         """
         self._check_fitted("saving")
         path, zipped = _store_path(path)
+        require_zarr(writing=True)
+        spec = checked_spec(self._roots)
         idata = cast(xr.DataTree, self.idata)
         tree = xr.DataTree.from_dict(
             {
@@ -448,7 +463,7 @@ class SCM:
             }
         )
         tree.attrs = {
-            "spec": spec_to_dict(self._roots),
+            "spec": spec,
             "versions": _versions(),
             "logp_check": _logp_check(
                 cast(pm.Model, self.model), idata["posterior"].to_dataset()
@@ -491,6 +506,9 @@ class SCM:
             If ``check`` is true and the rebuilt model's log-density differs.
         """
         path, zipped = _store_path(path)
+        require_zarr()
+        import zarr
+
         tree = xr.open_datatree(
             zarr.storage.ZipStore(path, mode="r") if zipped else path,
             engine="zarr",
