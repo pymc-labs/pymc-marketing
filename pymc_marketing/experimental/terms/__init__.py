@@ -72,8 +72,9 @@ families or observation layouts are separate equations sharing terms by identity
 Causal interpretation depends on the assumptions encoded by the equations.
 Prediction is forward simulation, not automatic causal identification, intervention, or counterfactual inference.
 
-``Problem`` binds selected fitted deterministic terms and infers their decision inputs.
-Construct it once with decided dates and explicit bounds, fill its labeled ``decisions``
+``SCM.compile`` binds deterministic terms for scoring without objectives or bounds.
+``Problem`` adds optimization over the inferred decision inputs.
+Construct it once with dates when needed and explicit bounds, fill its labeled ``decisions``
 template, score plans with ``evaluate``, and reuse ``solve`` across initial plans and
 declared-parameter overrides without rebinding or recompiling.
 Callbacks write every reduction, trade-off, and unit conversion.
@@ -85,6 +86,7 @@ while allocations contain only decided rows.
 
 import warnings
 
+from pymc_marketing.experimental.terms._evaluation import Evaluator
 from pymc_marketing.experimental.terms._latent import (
     LatentState,
     LatentStateSpace,
@@ -115,6 +117,7 @@ __all__ = [
     "SCM",
     "Data",
     "Equation",
+    "Evaluator",
     "LatentState",
     "LatentStateSpace",
     "MediaTransform",

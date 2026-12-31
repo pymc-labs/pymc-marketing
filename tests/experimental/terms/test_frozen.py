@@ -23,7 +23,6 @@ from pymc_extras.prior import Prior
 from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.experimental.terms import SCM
-from pymc_marketing.experimental.terms._optimizer_terms import _bind_terms
 from pymc_marketing.terms import (
     Data,
     Equation,
@@ -94,7 +93,7 @@ def test_frozen_center_uses_training_draws_but_mean_uses_new_plan(
     prediction = scm.sample_posterior_predictive(
         plan, var_names="centered_load", **PREDICT_KWARGS
     )
-    score = _bind_terms(scm, {"mean": mean}, scenario).evaluate(plan)
+    score = scm.compile({"mean": mean}, scenario).evaluate(plan)
 
     xr.testing.assert_allclose(prediction["centered_load"], expected)
     xr.testing.assert_allclose(
@@ -124,7 +123,7 @@ def test_missing_frozen_center_matters_only_when_reached(
             scenario, var_names="centered_load", **PREDICT_KWARGS
         )
     with pytest.raises(ValueError, match=missing):
-        _bind_terms(scm, {"mean": mean}, scenario).evaluate(scenario)
+        scm.compile({"mean": mean}, scenario).evaluate(scenario)
 
 
 def test_numeric_clock_updates_the_fitted_gp_without_decision_inputs() -> None:
@@ -161,11 +160,15 @@ def test_numeric_clock_updates_the_fitted_gp_without_decision_inputs() -> None:
     )["trend"]
     xr.testing.assert_allclose(prediction, expected)
     for term in (trend, Ref("trend")):
-        score = _bind_terms(scm, {"mean": term}, data).evaluate(xr.Dataset())["mean"]
+        score = scm.compile({"mean": term}, data).evaluate()["mean"]
         xr.testing.assert_allclose(
             score.unstack("sample").transpose(*prediction.dims), prediction
         )
 
     # Varying just the raw copy would silently desynchronize it from the GP.
     with pytest.raises(ValueError, match=r"clock.*ordinary inputs.*fixed"):
-        _bind_terms(scm, {"mean": trend + Data("clock")}, data)
+        scm.compile({"mean": trend + Data("clock")}, data)
+    fixed = scm.compile(trend + Data("clock"), data, vary=()).evaluate()["term"]
+    xr.testing.assert_allclose(
+        fixed.unstack("sample").transpose(*prediction.dims), prediction + data.clock
+    )

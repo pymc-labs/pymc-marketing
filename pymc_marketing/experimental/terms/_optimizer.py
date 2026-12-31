@@ -45,24 +45,25 @@ from pytensor.tensor.variable import TensorConstant
 from pytensor.xtensor.type import XTensorVariable, as_xtensor
 from scipy.optimize import Bounds, OptimizeResult, minimize
 
-from pymc_marketing.experimental.terms._date_axis import _tensor_date_axis
-from pymc_marketing.experimental.terms._optimizer_terms import (
+from pymc_marketing.experimental.terms._binding import (
     _LOWER,
     _bind_terms,
+    _BoundTerms,
     _coordinates,
     _data_dependencies,
-    _fitted_inputs,
+)
+from pymc_marketing.experimental.terms._date_axis import _tensor_date_axis
+from pymc_marketing.experimental.terms._evaluation import (
+    _construction_data,
+    _normalize_dates,
+    _normalize_terms,
+    _Term,
 )
 from pymc_marketing.experimental.terms._scm import SCM
 from pymc_marketing.names.mmm import Dim
-from pymc_marketing.terms import ModelTerm, Product, Sum
-from pymc_marketing.terms._data import (
-    _align_labels,
-    _dates,
-)
+from pymc_marketing.terms._data import _align_labels
 from pymc_marketing.terms._graph import BuildContext
 
-type _Term = ModelTerm | Product | Sum
 type _Callback = Callable[[Any, Mapping[str, Any]], Any]
 type _Array = float | xr.DataArray
 
@@ -490,52 +491,25 @@ class _SolveState:
         )
 
 
-def _construction_data(
-    model: SCM, required: set[str], dates: pd.DatetimeIndex
-) -> xr.Dataset:
-    """Recover fitted raw input shapes without evaluating selected value graphs."""
-    training = model._training_data
-    context = model._context
-    if context is None:
-        raise ValueError("The model must be fitted before constructing a problem.")
-    fitted = _fitted_inputs(model)
-    arrays = {}
-    for name in sorted(required):
-        if training is not None and name in training:
-            value = training[name]
-        else:
-            candidates = [variable for variable, raw in fitted.items() if raw == name]
-            if not candidates:
-                raise ValueError(f"Cannot recover fitted raw input {name!r}.")
-            variable = candidates[0]
-            dims = tuple(variable.dims)
-            value = xr.DataArray(
-                variable.get_value(),
-                dims=dims,
-                coords={dim: context.model.coords[dim] for dim in dims},
-            )
-        if Dim.DATE in value.dims:
-            value = value.isel(date=np.arange(len(dates)) % value.sizes[Dim.DATE])
-            value = value.assign_coords(date=dates)
-        arrays[name] = BuildContext._canonical_input(value, name, copy=True)
-    return xr.Dataset(arrays, coords={Dim.DATE: dates})
-
-
 class _CallbackEvaluator:
     """Expose bound terms, labeled constants, and explicit symbolic parameters."""
 
     def __init__(
         self,
-        evaluator: Any,
+        evaluator: _BoundTerms,
         parameters: Mapping[str, XTensorVariable],
         decisions: Mapping[str, XTensorVariable],
         parameter_templates: Mapping[str, xr.DataArray],
     ) -> None:
         self._evaluator = evaluator
         self._parameters = parameters
-        self._decided_length = len(evaluator.coords[Dim.DATE])
+        decided_dates = evaluator.coords.get(Dim.DATE)
+        scored_dates = evaluator.output_coords.get(Dim.DATE)
+        self._decided_length = len(decided_dates) if decided_dates is not None else None
         self._has_carryover = (
-            len(evaluator.output_coords[Dim.DATE]) > self._decided_length
+            self._decided_length is not None
+            and scored_dates is not None
+            and len(scored_dates) > self._decided_length
         )
         self._date_windows: dict[Variable, str] = {}
         for value in decisions.values():
@@ -629,6 +603,12 @@ class _CallbackEvaluator:
         return result
 
     def decided(self, value: Any) -> Any:
+        if (
+            self._decided_length is None
+            and isinstance(value, XTensorVariable)
+            and Dim.DATE in value.dims
+        ):
+            raise ValueError("decided requires labeled dates for a date-indexed value.")
         result = self._evaluator.decided(value)
         self._register(result, "decided")
         return result
@@ -650,10 +630,11 @@ class Problem:
         One deterministic expression, available as ``evaluate(u)["term"]``, or
         separately named expressions retaining their fitted parameter identities.
         New deterministic wrappers and reductions are allowed; stochastic equations are not.
-    dates : pandas.DatetimeIndex
-        Nonempty, sorted, unique dates for the rows to decide.
+    dates : pandas.DatetimeIndex, optional
+        Nonempty, sorted, unique scenario dates, required for date-indexed inputs
+        or terms that need a scenario calendar.
         Temporal terms require consecutive dates at the fitted cadence and phase.
-        Static inputs retain their fitted dimensions and nondate coordinate labels.
+        Undated inputs retain their fitted dimensions and coordinate labels.
     objective : callable
         ``objective(evaluate, u)`` returns a scalar symbolic value to maximize.
         ``u`` contains only decided rows in original units.
@@ -675,10 +656,10 @@ class Problem:
         Vector dimensions retain full decided labels; reduce sliced windows explicitly.
         Optional ``scale`` is a positive scalar or labeled DataArray divisor.
     carryover : int or xarray.Dataset, default 0
-        Fixed rows appended after the decided dates at the fitted cadence.
-        An integer appends that many zero rows to every dated input, not to static inputs.
+        Fixed rows appended after the decided dates.
+        An integer appends that many zero rows at the fitted cadence to every dated input, not to static inputs.
         To preserve nonzero controls, supply a Dataset containing exactly all dated
-        inputs and consecutive tail dates, for example zero spend and reference price.
+        inputs and ordered tail dates, consecutive with the scenario when a term requires cadence.
         Tail values are snapshotted, never optimized, and excluded from allocations.
     history : xarray.Dataset, optional
         Explicit measured, fixed history immediately preceding the decided dates.
@@ -715,7 +696,7 @@ class Problem:
         *,
         model: SCM,
         terms: _Term | Mapping[str, _Term],
-        dates: pd.DatetimeIndex,
+        dates: pd.DatetimeIndex | None = None,
         objective: _Callback,
         bounds: Mapping[str, tuple[_Array, _Array]],
         constraints: Sequence[Mapping[str, Any]] = (),
@@ -724,26 +705,8 @@ class Problem:
         parameters: Mapping[str, _Array] | None = None,
         scaling: str | Mapping[str, Any] | None = "auto",
     ) -> None:
-        if isinstance(terms, (ModelTerm, Product, Sum)):
-            terms = {"term": terms}
-        if not isinstance(terms, Mapping) or not terms:
-            raise TypeError(
-                "terms must be one deterministic term or a nonempty named mapping of terms."
-            )
-        if any(
-            not isinstance(name, str)
-            or not name
-            or not isinstance(term, (ModelTerm, Product, Sum))
-            for name, term in terms.items()
-        ):
-            raise TypeError(
-                "terms must map nonempty string names to deterministic term expressions."
-            )
-        if not isinstance(dates, pd.DatetimeIndex):
-            raise TypeError("dates must be a pandas.DatetimeIndex.")
-        dates = _dates(dates).as_unit("us")
-        if not len(dates) or not dates.is_unique or not dates.is_monotonic_increasing:
-            raise ValueError("dates must be nonempty, unique, and in increasing order.")
+        terms = _normalize_terms(terms)
+        dates = _normalize_dates(dates)
         required = _data_dependencies(terms, model)
         if not required:
             raise ValueError(
@@ -757,12 +720,19 @@ class Problem:
             raise ValueError(
                 f"Bounds are required for every decision: missing {sorted(missing)}."
             )
+        data = _construction_data(model, required, dates)
+        if carryover is None:
+            raise ValueError(
+                "Carryover must be a nonnegative integer or an xarray.Dataset."
+            )
         self._evaluator = _bind_terms(
             model,
             terms,
-            _construction_data(model, required, dates),
+            data,
             history=history,
-            carryover=carryover,
+            continuation=carryover,
+            required=required,
+            varying=required,
         )
         self._layout = _Layout(self._evaluator.templates)
         self._lower: dict[str, xr.DataArray] = {}
@@ -824,7 +794,7 @@ class Problem:
             if isinstance(value, xr.DataArray):
                 reference = self._evaluator.coords
                 if Dim.DATE in value.dims and value.sizes[Dim.DATE] != len(
-                    reference[Dim.DATE]
+                    reference.get(Dim.DATE, ())
                 ):
                     reference = self._evaluator.output_coords
                 value = _align_labels(value, xr.Dataset(coords=_coordinates(reference)))
@@ -840,8 +810,8 @@ class Problem:
         try:
             self._compile(objective, constraints)
         except ValueError as error:
-            if len(self._evaluator.output_coords.get(Dim.DATE, ())) != len(
-                dates
+            if len(self._evaluator.output_coords.get(Dim.DATE, ())) > len(
+                self._evaluator.coords.get(Dim.DATE, ())
             ) and any(
                 word in str(error).lower()
                 for word in ("shape", "dimension", "broadcast", "incompatible")
