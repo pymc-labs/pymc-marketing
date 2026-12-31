@@ -14,6 +14,7 @@
 """Consideration Set Mixed Logit with optional random consideration intercepts."""
 
 import json
+import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, ClassVar, TypedDict
@@ -89,7 +90,8 @@ class ConsiderationSetMixedLogit(MixedLogit):
         of ``fit_data`` and restored automatically by :meth:`load`.
     consideration_intercept : bool, optional
         If True, adds alternative-specific intercepts gamma_0j to the
-        consideration stage. Default False. When True, gamma_0j and
+        consideration stage, as the variable and ``model_config`` key
+        ``gamma_consider_0``. Default False. When True, gamma_0j and
         alpha_j (utility intercept) are not jointly identifiable
         without further constraints; use informative priors or fix
         one set of intercepts.
@@ -157,6 +159,19 @@ class ConsiderationSetMixedLogit(MixedLogit):
         self.consideration_intercept = consideration_intercept
         self.random_consideration = random_consideration
 
+        # Backward compatibility: the consideration intercept key was "gamma_0",
+        # which is also the name of MixedLogit's price intercept.
+        if model_config is not None and "gamma_0" in model_config:
+            warnings.warn(
+                "The model_config key 'gamma_0' for the consideration intercept "
+                "is deprecated. Use 'gamma_consider_0' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            model_config = dict(model_config)
+            legacy_prior = model_config.pop("gamma_0")
+            model_config.setdefault("gamma_consider_0", legacy_prior)
+
         # Validate Z_tilde
         if Var.Z_TILDE not in consideration_instruments:
             raise ValueError(
@@ -205,7 +220,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
 
         # Optional consideration intercepts (one per alternative)
         if self.consideration_intercept:
-            config["gamma_0"] = Prior("Normal", mu=0, sigma=2, dims=Dim.ALTS)
+            config["gamma_consider_0"] = Prior("Normal", mu=0, sigma=2, dims=Dim.ALTS)
 
         # Random consideration intercept priors
         if self.random_consideration:
@@ -221,7 +236,7 @@ class ConsiderationSetMixedLogit(MixedLogit):
         result = super()._serializable_model_config
         result["gamma_z"] = self.model_config["gamma_z"].to_dict()
         if self.consideration_intercept:
-            result["gamma_0"] = self.model_config["gamma_0"].to_dict()
+            result["gamma_consider_0"] = self.model_config["gamma_consider_0"].to_dict()
         if self.random_consideration:
             result["sigma_consider_eta"] = self.model_config[
                 "sigma_consider_eta"
@@ -271,8 +286,10 @@ class ConsiderationSetMixedLogit(MixedLogit):
 
         # Optional: alternative-specific consideration intercepts
         if self.consideration_intercept:
-            gamma_0 = self.model_config["gamma_0"].create_variable("gamma_0")
-            log_odds = gamma_0[None, :] + log_odds  # (N, J)
+            gamma_consider_0 = self.model_config["gamma_consider_0"].create_variable(
+                "gamma_consider_0"
+            )
+            log_odds = gamma_consider_0[None, :] + log_odds  # (N, J)
 
         # Optional: random consideration intercept per individual
         if self.random_consideration:
