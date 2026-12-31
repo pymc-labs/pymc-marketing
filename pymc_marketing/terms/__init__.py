@@ -17,6 +17,13 @@
 ``pymc_marketing.terms`` provides a small set of built-in pieces.
 ``Parameter``/``Intercept``, ``Dot``, ``Transform``, ``Named``, ``Ref``, and ``SumOver`` compose arithmetically.
 ``expression.named(name)`` records an expression as a deterministic and ``expression.sum(dim)`` reduces a dimension.
+Beyond those arithmetic helpers, the module also ships the domain
+built-ins: ``Bart`` (Bayesian additive regression trees), the
+Gaussian-process terms (``HSGPTerm``, ``HSGPPeriodicTerm``,
+``SoftPlusHSGPTerm``, ``GPDataTerm``; see :mod:`pymc_marketing.terms.gp`),
+and the observed-equation machinery (``Data``, ``Equation``, ``Observed``)
+for declaring a likelihood statement whose parameters are model
+expressions or dataset variables.
 **This module is not a full
 modeling toolkit** --- it does not ship complete hierarchical,
 domain-specific, or observation-model wrappers.  It is a **thin, expressive
