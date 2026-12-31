@@ -45,13 +45,13 @@ from pytensor.tensor.variable import TensorConstant
 from pytensor.xtensor.type import XTensorVariable, as_xtensor
 from scipy.optimize import Bounds, OptimizeResult, minimize
 
+from pymc_marketing.experimental.terms._date_axis import _tensor_date_axis
 from pymc_marketing.experimental.terms._optimizer_terms import (
     _LOWER,
     _bind_terms,
     _coordinates,
     _data_dependencies,
     _fitted_inputs,
-    _tensor_date_axis,
 )
 from pymc_marketing.experimental.terms._scm import SCM
 from pymc_marketing.names.mmm import Dim
