@@ -13,12 +13,13 @@
 #   limitations under the License.
 """SCM-specific reference binding, without changing ordinary PyMC term composition."""
 
+from itertools import islice
 from typing import Any
 
 import xarray as xr
 
 from pymc_marketing.experimental.terms._dependencies import Dependencies
-from pymc_marketing.terms import Ref
+from pymc_marketing.terms import ModelTerm, Ref
 from pymc_marketing.terms._graph import BuildContext
 
 
@@ -30,12 +31,45 @@ class SCMContext(BuildContext):
     ) -> None:
         super().__init__(ds, **kwargs)
         self.dependencies = dependencies
+        self.producers: dict[str, ModelTerm] = {}
+
+    def bind_posterior(
+        self,
+        fitted: "SCMContext",
+        frozen: dict[int, str],
+        owners: dict[str, ModelTerm],
+    ) -> None:
+        """Expose fitted leaves as trace inputs, never rebuilding a prior-only dependency."""
+        self.producers.update(owners)
+        for key, name in frozen.items():
+            if name not in self.model.named_vars:
+                # An ownerless clone carries the fitted tensor type but none of the
+                # training graph. PyMC substitutes the matching draw via freeze_vars.
+                leaf = fitted.model[name].clone()
+                dims = fitted.model.named_vars_to_dims.get(name)
+                self.model.add_named_variable(leaf, dims=dims)
+                self.model.deterministics.append(leaf)
+            self.variables[key] = self.model[name]
 
     def build(self, expression: Any, name: str = "param") -> Any:
         """Reuse a declared term's effective value, including any measured prefix."""
+        before = len(self.model.named_vars)
         if isinstance(expression, Ref) and id(expression) not in self.variables:
             target = self.dependencies.target(expression)
             if target is not None:
                 # model[ref.name] would return the unspliced random variable instead.
                 self.variables[id(expression)] = self.build(target)
-        return super().build(expression, name)
+            elif (
+                expression.name not in self.model.named_vars
+                and expression.name in self.producers
+            ):
+                self.build(self.producers[expression.name])
+        result = super().build(expression, name)
+        if not self.prediction and isinstance(expression, ModelTerm):
+            # Nested builds finish first. Attribute each new name to its innermost
+            # producer, not to the root or to a guessed prefix.
+            created = len(self.model.named_vars) - before
+            if created:
+                for key in islice(reversed(self.model.named_vars), created):
+                    self.producers.setdefault(key, expression)
+        return result
