@@ -338,17 +338,15 @@ class Equation(GraphTerm):
         if not context.prediction and binding.observed is not None:
             prior.parameters["observed"] = context._observations(binding)
         value = prior.create_variable(binding.name, xdist=True)
-        if context.prediction and context.history_length and Dim.DATE in binding.dims:
+        if count := context._history_for(binding):
             if binding.observed is None:
                 raise ValueError(
                     f"Observation-indexed latent equation {binding.name!r} cannot regenerate an unobserved history."
                 )
-            history = context._observation_array(binding).isel(
-                date=slice(0, context.history_length)
-            )
+            history = context._observation_array(binding).isel(date=slice(0, count))
             context._finite(history, binding.observed)
             prefix = pmd.as_xtensor(history)
-            future = value.isel(date=slice(context.history_length, None))
+            future = value.isel(date=slice(count, None))
             return pmd.concat([prefix, future], dim=Dim.DATE)
         return value
 
@@ -750,6 +748,12 @@ class BuildContext:
             variable = pmd.Data(var_name, array)
         self.data_variables.add(var_name)
         return variable
+
+    def _history_for(self, binding: Binding) -> int:
+        """Return the measured prefix needed by downstream consumers of this equation."""
+        return (
+            self.history_length if self.prediction and Dim.DATE in binding.dims else 0
+        )
 
     def _observation_array(self, binding: Binding) -> xr.DataArray:
         if binding.observed not in self.ds:

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from functools import cache
-from numbers import Integral
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -36,12 +35,14 @@ from pytensor.graph.traversal import ancestors, truncated_graph_inputs
 from pytensor.tensor.shape import Shape, Shape_i
 from pytensor.xtensor.type import XTensorSharedVariable, XTensorVariable, as_xtensor
 
+from pymc_marketing.experimental.terms import _inspection
 from pymc_marketing.experimental.terms._context import SCMContext
 from pymc_marketing.experimental.terms._date_axis import (
     _date_axis_proof,
     _fixed_shape_proof,
 )
 from pymc_marketing.experimental.terms._replay import frozen_names, gp_index, gp_indexes
+from pymc_marketing.experimental.terms._scenario import active_data
 from pymc_marketing.experimental.terms._selection import check_replayable
 from pymc_marketing.experimental.terms._temporal import (
     check_cadence,
@@ -49,6 +50,7 @@ from pymc_marketing.experimental.terms._temporal import (
     requires_cadence,
 )
 from pymc_marketing.experimental.terms._terms import MediaTransform
+from pymc_marketing.experimental.terms._windows import combine_windows
 from pymc_marketing.mmm.components.adstock import (
     BinomialAdstock,
     DelayedAdstock,
@@ -64,7 +66,6 @@ from pymc_marketing.pytensor_utils import (
 )
 from pymc_marketing.terms import (
     Dot,
-    ModelTerm,
     Parameter,
     Ref,
 )
@@ -74,9 +75,10 @@ from pymc_marketing.terms._data import (
     validate_dataset,
 )
 from pymc_marketing.terms._graph import (
+    Binding,
     BuildContext,
-    Data,
     Equation,
+    GraphTerm,
     walk,
 )
 
@@ -102,32 +104,7 @@ def _input_provenance(
 
 def _fitted_inputs(scm: SCM) -> dict[Variable, str]:
     """Recover fitted raw input provenance, including shared-term data aliases."""
-    return _input_provenance(
-        cast(BuildContext, scm._context),
-        _data_dependencies({"equations": scm.equations}),
-    )
-
-
-def _fitted_graphs(terms: Mapping[str, Any], scm: SCM) -> list[Variable]:
-    """Resolve fitted identities and explicit references without rebuilding equations."""
-    context = cast(BuildContext, scm._context)
-    result = []
-    for node in walk(
-        terms, stop=lambda node: id(node) in context.variables or isinstance(node, Ref)
-    ):
-        if id(node) in context.variables:
-            value = context.variables[id(node)]
-        elif isinstance(node, Ref):
-            if node.name not in context.model.named_vars:
-                raise ValueError(
-                    f"Ref({node.name!r}) must reference a variable in the fitted model."
-                )
-            value = context.model[node.name]
-        else:
-            continue
-        if isinstance(value, Variable):
-            result.append(value)
-    return result
+    return _input_provenance(cast(BuildContext, scm._context), scm.inputs)
 
 
 def _posterior_leaves(fitted: BuildContext) -> set[Variable]:
@@ -137,253 +114,134 @@ def _posterior_leaves(fitted: BuildContext) -> set[Variable]:
     )
 
 
-def _data_dependencies(terms: Mapping[str, Any], scm: SCM | None = None) -> set[str]:
-    """Find every declared input and, when fitted, inputs hidden behind named references."""
-    context = None
-    if scm is not None:
-        scm._check_fitted("binding deterministic terms")
-        context = cast(BuildContext, scm._context)
-    required: set[str] = set()
-    for node in walk(
-        terms,
-        stop=lambda node: (
-            context is not None
-            and (id(node) in context.variables or isinstance(node, Ref))
-        ),
-    ):
-        # A fitted boundary reads its actual graph, not the prior or lifecycle recipe.
-        if context is not None and (
-            id(node) in context.variables or isinstance(node, Ref)
-        ):
-            continue
-        if isinstance(node, Data):
-            required.add(node.var_name)
-        elif isinstance(node, ModelTerm):
-            required.update(node.data_vars)
-    if scm is not None and context is not None:
-        inputs = _fitted_inputs(scm)
-        blockers = _posterior_leaves(context) | set(context.model.observed_RVs)
-        required.update(
-            inputs[node]
-            for node in ancestors(_fitted_graphs(terms, scm), blockers=blockers)
-            if node in inputs
+class _SelectedTerms:
+    """Discover actual fitted dependencies, stopping at posterior leaves and supplied values."""
+
+    def __init__(
+        self, scm: SCM, terms: Mapping[str, Any], condition: tuple[str, ...]
+    ) -> None:
+        fitted = cast(SCMContext, scm._context)
+        self.terms = terms
+        self.admitted = tuple(
+            walk(terms, stop=lambda node: id(node) in fitted.variables)
         )
-    return required
+        self.references: dict[int, Variable] = {}
+        roots: list[Variable] = []
+        fresh: list[Any] = []
+        for node in self.admitted:
+            if id(node) in fitted.variables:
+                value = fitted.variables[id(node)]
+            elif isinstance(node, Ref):
+                if node.name in fitted.model.named_vars:
+                    value = fitted.model[node.name]
+                else:
+                    # An equation in a marginalized likelihood has a value but
+                    # no separately registered random variable.
+                    target = fitted.dependencies.target(node)
+                    if (
+                        not isinstance(target, Equation)
+                        or id(target) not in fitted.variables
+                    ):
+                        raise ValueError(
+                            f"Ref({node.name!r}) must reference a variable in the fitted model."
+                        )
+                    value = fitted.variables[id(target)]
+                self.references[id(node)] = value
+            elif isinstance(node, Equation):
+                raise ValueError(
+                    "Selected terms must not contain a foreign stochastic Equation."
+                )
+            else:
+                fresh.append(node)
+                continue
+            if isinstance(value, Variable):
+                roots.append(value)
+
+        self.blockers = _posterior_leaves(fitted) | set(fitted.model.observed_RVs)
+        equations = {
+            fitted.variables[key]: binding
+            for key, binding in scm._bindings.items()
+            if key in fitted.variables
+        }
+        self.blockers.update(equations)
+        self.nodes = set(ancestors(roots, blockers=self.blockers))
+        self.held: dict[Variable, Binding] = {
+            value: binding
+            for value, binding in equations.items()
+            if value in self.nodes and binding.name in condition
+        }
+        # A non-date latent remains a stochastic equation, even if its fitted
+        # draw is a free RV. Do not silently score it at the training realization.
+        if unheld := self.nodes.intersection(equations).difference(self.held):
+            names = sorted(equations[value].name for value in unheld)
+            raise ValueError(
+                f"Selected terms must be deterministic, not stochastic Equation outputs {names}. "
+                "Hold observed equations in a Scenario to use their supplied values."
+            )
+        check_replayable(fresh)
+        check_replayable(
+            node
+            for node in walk(scm.equations)
+            if fitted.variables.get(id(node)) in self.nodes
+            and fitted.variables.get(id(node)) not in self.held
+        )
+        check_replayable(
+            owner
+            for name, owner in fitted.producers.items()
+            if fitted.model[name] in self.nodes and fitted.model[name] not in self.held
+        )
+        self.required = set(_inspection._input_names(fresh))
+        self.required.update(
+            raw
+            for variable, raw in _fitted_inputs(scm).items()
+            if variable in self.nodes
+        )
+        self.observations = {
+            cast(str, binding.observed) for binding in self.held.values()
+        }
+        # A raw-only use is not a dependency on the equation, but its explicit
+        # role as a held measurement still excludes it from the decision plan.
+        self.observations.update(
+            binding.observed
+            for binding in scm._bindings.values()
+            if binding.name in condition
+            and binding.observed is not None
+            and binding.observed in self.required
+        )
+        self.indexes = {
+            index: term
+            for index, term in gp_indexes(fitted).items()
+            if index in self.nodes
+        }
+        self.clocks = {term.var_name for term in self.indexes.values()}
 
 
 def _scenario_data(
-    scm: SCM, required: set[str], data: xr.Dataset, clocks: set[str]
+    scm: SCM, selected: _SelectedTerms, data: xr.Dataset, clocks: set[str]
 ) -> tuple[xr.Dataset, dict[str, xr.DataArray]]:
-    """Align scenario inputs, retaining fitted dimension and nondate label order."""
+    """Align inputs, retaining fitted dimension and nondate label order."""
     if not isinstance(data, xr.Dataset):
         raise TypeError("Scenario data must be an xarray.Dataset.")
-    missing = required.difference(data.data_vars)
-    if missing:
+    required = selected.required
+    if missing := required.difference(data.data_vars):
         raise ValueError(f"Required scenario data are missing: {sorted(missing)}.")
     if missing_clocks := clocks.difference(data.variables):
         raise ValueError(
             f"Selected fitted GPs require fixed time references {sorted(missing_clocks)}. "
             "Supply their values in scenario data; dates alone do not supply a separate clock."
         )
-    # Non-dimension clocks are fixed inputs even when supplied as auxiliary coordinates.
     data = scm._prediction_data(
-        xr.Dataset(
-            {
-                name: data[name].variable
-                for name in sorted(required | clocks.difference(data.dims))
-            },
-            coords={
-                name: coord
-                for name, coord in data.coords.items()
-                if name in data.dims or name not in clocks
-            },
-        ),
+        data,
         required,
         time_references=clocks,
+        observations=tuple(selected.observations),
     )
+    scm._validate_observations(data, selected.held.values())
+    data = active_data(data, required | selected.observations, clocks)
     templates = {name: data[name] for name in sorted(required)}
     if any("sample" in value.dims for value in templates.values()):
         raise ValueError("Input dimension 'sample' is reserved for posterior draws.")
     return data, templates
-
-
-def _window_input(
-    value: xr.DataArray, template: xr.DataArray, name: str, *, fixed_clock: bool
-) -> xr.DataArray:
-    """Align a fixed window input, preserving explicit datetime clocks."""
-    value = _align_labels(
-        value, template, dims=[dim for dim in template.dims if dim != Dim.DATE]
-    ).transpose(*template.dims)
-    if fixed_clock and template.dtype.kind == "M":
-        if value.dtype.kind != "M" or np.isnat(value.values).any():
-            raise ValueError(f"Time reference {name!r} needs finite datetime values.")
-        return value
-    return BuildContext._canonical_input(value, name, copy=not fixed_clock)
-
-
-def _append_carryover(
-    scm: SCM,
-    scenario: xr.Dataset,
-    templates: Mapping[str, xr.DataArray],
-    carryover: int | xr.Dataset,
-    clocks: set[str],
-) -> tuple[xr.Dataset, dict[str, XTensorVariable]]:
-    """Append owned fixed tail rows without inventing GP clock values."""
-    dated_clocks = {
-        name
-        for name in clocks
-        if name in scenario.data_vars and Dim.DATE in scenario[name].dims
-    }
-    dated = {name for name, value in templates.items() if Dim.DATE in value.dims}
-    dated.update(dated_clocks)
-    if isinstance(carryover, xr.Dataset):
-        missing = (dated - dated_clocks).difference(carryover.data_vars)
-        missing.update(dated_clocks.difference(carryover.variables))
-        extra = set(carryover.data_vars).difference(dated)
-        if missing or extra:
-            raise ValueError(
-                f"Carryover requires exactly the date-indexed inputs {sorted(dated)}; "
-                f"missing {sorted(missing)}, extra {sorted(extra)}."
-            )
-        tail = validate_dataset(
-            carryover.reset_coords(sorted(dated_clocks.intersection(carryover.coords)))
-        )
-        if Dim.DATE not in tail.dims:
-            raise ValueError("Carryover data must contain labeled tail dates.")
-    else:
-        if (
-            isinstance(carryover, bool)
-            or not isinstance(carryover, Integral)
-            or carryover < 0
-        ):
-            raise ValueError(
-                "Carryover must be a nonnegative integer or an xarray.Dataset."
-            )
-        if not carryover:
-            return scenario, {}
-        if dated_clocks:
-            raise ValueError(
-                f"Carryover requires explicit values for fixed GP time references {sorted(dated_clocks)}. "
-                "Supply a carryover dataset instead of an integer."
-            )
-        frequency = fitted_cadence(cast(xr.Dataset, scm._training_data))
-        if Dim.DATE not in scenario.dims:
-            raise ValueError("Carryover requires labeled decided dates.")
-        dates = pd.date_range(
-            scenario.get_index(Dim.DATE)[-1], periods=int(carryover) + 1, freq=frequency
-        )[1:].as_unit("us")
-        tail = xr.Dataset(
-            {
-                name: xr.DataArray(
-                    np.zeros(
-                        tuple(
-                            len(dates) if dim == Dim.DATE else value.sizes[dim]
-                            for dim in value.dims
-                        ),
-                        dtype="float64",
-                    ),
-                    dims=value.dims,
-                    coords={
-                        dim: dates if dim == Dim.DATE else value.coords[dim]
-                        for dim in value.dims
-                    },
-                )
-                for name, value in templates.items()
-                if name in dated
-            },
-            coords={Dim.DATE: dates},
-        )
-    if Dim.DATE not in scenario.dims:
-        raise ValueError("Carryover requires labeled decided dates.")
-    if tail.get_index(Dim.DATE)[0] <= scenario.get_index(Dim.DATE)[-1]:
-        raise ValueError("Carryover dates must strictly follow decided dates.")
-    arrays = dict(scenario.data_vars)
-    fixed = {}
-    for name in sorted(dated):
-        template = scenario[name]
-        value = tail[name]
-        if set(value.dims) != set(template.dims):
-            raise ValueError(
-                f"Carryover input {name!r} must have dimensions {template.dims}."
-            )
-        value = _window_input(value, template, name, fixed_clock=name in clocks)
-        if name in templates:
-            fixed[name] = as_xtensor(value)
-        arrays[name] = xr.concat(
-            [template, value],
-            dim=Dim.DATE,
-            coords="minimal",
-            compat="override",
-            join="exact",
-        )
-    coords = dict(scenario.coords)
-    coords[Dim.DATE] = np.concatenate(
-        [scenario.coords[Dim.DATE].values, tail.coords[Dim.DATE].values]
-    )
-    combined = xr.Dataset(arrays, coords=coords)
-    if not isinstance(carryover, xr.Dataset):
-        check_cadence(cast(xr.Dataset, scm._training_data), combined, frequency)
-    return combined, fixed
-
-
-def _prepend_history(
-    scenario: xr.Dataset,
-    templates: Mapping[str, xr.DataArray],
-    history: xr.Dataset | None,
-    clocks: set[str],
-) -> tuple[xr.Dataset, dict[str, XTensorVariable], int]:
-    """Prepend fixed history dates, adding values only to date-indexed inputs."""
-    if history is None:
-        return scenario, {}, 0
-    if not isinstance(history, xr.Dataset):
-        raise TypeError("History must be an xarray.Dataset.")
-    if Dim.DATE not in scenario.dims:
-        raise ValueError("History requires a date-indexed scenario.")
-    dated = {name for name, value in templates.items() if Dim.DATE in value.dims}
-    dated_clocks = {
-        name
-        for name in clocks
-        if name in scenario.data_vars and Dim.DATE in scenario[name].dims
-    }
-    missing = dated.difference(history.data_vars)
-    missing.update(dated_clocks.difference(history.variables))
-    dated.update(dated_clocks)
-    if missing:
-        raise ValueError(f"History is missing date-indexed inputs: {sorted(missing)}.")
-    history_variables = sorted(dated | ({Dim.DATE} & set(history.coords)))
-    history = validate_dataset(
-        history[history_variables].reset_coords(
-            sorted(dated_clocks.intersection(history.coords))
-        )
-    )
-    if Dim.DATE not in history.dims:
-        raise ValueError("History must contain labeled dates.")
-    if history.get_index(Dim.DATE)[-1] >= scenario.get_index(Dim.DATE)[0]:
-        raise ValueError("History dates must strictly precede scenario dates.")
-    arrays = dict(scenario.data_vars)
-    fixed = {}
-    for name in sorted(dated):
-        template = scenario[name]
-        value = history[name]
-        if set(value.dims) != set(template.dims):
-            raise ValueError(
-                f"History input {name!r} must have dimensions {template.dims}."
-            )
-        value = _window_input(value, template, name, fixed_clock=name in clocks)
-        if name in templates:
-            fixed[name] = as_xtensor(value)
-        arrays[name] = xr.concat(
-            [value, template],
-            dim=Dim.DATE,
-            coords="minimal",
-            compat="override",
-            join="exact",
-        )
-    coords = dict(scenario.coords)
-    coords[Dim.DATE] = np.concatenate(
-        [history.coords[Dim.DATE].values, scenario.coords[Dim.DATE].values]
-    )
-    return xr.Dataset(arrays, coords=coords), fixed, history.sizes[Dim.DATE]
 
 
 def _dated_constant_replacements(
@@ -451,7 +309,11 @@ def _check_history_dates(
         if Dim.DATE
         in getattr(value, "dims", fitted.model.named_vars_to_dims.get(value.name, ()))
     )
-    sources.update(dated_constants)
+    sources.update(
+        value
+        for value in set(dated_constants) | blockers
+        if Dim.DATE in getattr(value, "dims", ())
+    )
     fourier_outputs = {
         value
         for _, term in context._fourier_terms.values()
@@ -459,7 +321,26 @@ def _check_history_dates(
     }
     sources.update(fourier_outputs)
     adstock_inputs: dict[Variable, Variable] = {}
+    temporal_parents: list[XTensorVariable] = []
+    selected = set(ancestors(list(built.values()), blockers=blockers))
     for node in walk([terms, scm.equations]):
+        value = context.variables.get(id(node))
+        if not isinstance(value, XTensorVariable) or value not in selected:
+            continue
+        if (
+            isinstance(node, GraphTerm)
+            and not isinstance(node, MediaTransform)
+            and requires_cadence(node, value)
+        ):
+            # A declared temporal primitive owns its internal shifts and padding.
+            # Its own symbolic inputs still need to preserve the date axis.
+            sources.add(value)
+            temporal_parents.extend(
+                parent
+                for dep in node.dependencies()
+                if isinstance(parent := context.variables.get(id(dep)), XTensorVariable)
+            )
+            continue
         if not isinstance(node, MediaTransform) or type(node.transformation) not in (
             BinomialAdstock,
             DelayedAdstock,
@@ -468,16 +349,11 @@ def _check_history_dates(
             WeibullPDFAdstock,
         ):
             continue
-        value = context.variables.get(id(node))
         media = context.variables.get(id(node.media), node.media)
-        if isinstance(value, XTensorVariable) and isinstance(media, XTensorVariable):
+        if isinstance(media, XTensorVariable):
             # Built-in adstock retains the input's date axis after its internal padding/convolution.
             adstock_inputs[value] = media
-        elif (
-            isinstance(value, XTensorVariable)
-            and isinstance(media, xr.DataArray)
-            and Dim.DATE in media.dims
-        ):
+        elif isinstance(media, xr.DataArray) and Dim.DATE in media.dims:
             # Literal dated media have already passed immutable constant-label validation.
             sources.add(value)
 
@@ -490,6 +366,13 @@ def _check_history_dates(
         history=history,
     )
 
+    if any(
+        depends_on_dates(parent) and not preserves_dates(parent)
+        for parent in temporal_parents
+    ):
+        raise ValueError(
+            "A temporal input reduces or reorders the date axis before the window can be scored."
+        )
     for name, output in built.items():
         if Dim.DATE not in output.dims:
             if history and depends_on_dates(output):
@@ -1025,57 +908,55 @@ class _BoundTerms:
 
 def _bind_terms(
     scm: SCM,
-    terms: Mapping[str, Any],
+    selection: _SelectedTerms,
     data: xr.Dataset,
     history: xr.Dataset | None = None,
     continuation: int | xr.Dataset | None = None,
     *,
-    required: set[str],
     varying: set[str],
+    project: bool,
 ) -> _BoundTerms:
     """Reuse fitted term provenance, freeze the joint posterior, and bind only selected inputs."""
-    scm._check_fitted("binding deterministic terms")
     fitted = cast(SCMContext, scm._context)
-    admitted = tuple(walk(terms, stop=lambda node: id(node) in fitted.variables))
-    check_replayable(admitted)
-    blockers = _posterior_leaves(fitted) | set(fitted.model.observed_RVs)
-    fitted_nodes = set(ancestors(_fitted_graphs(terms, scm), blockers=blockers))
-    # Check before rebuilding or rewriting the graph. A non-date
-    # latent is still an equation, even when its fitted draw is a free RV.
-    if any(isinstance(node, Equation) for node in admitted) or any(
-        fitted.variables.get(key) in fitted_nodes for key in fitted.equations
-    ):
-        raise ValueError(
-            "Selected terms must be deterministic, not stochastic Equation outputs."
-        )
-    check_replayable(
-        node
-        for node in walk(scm.equations)
-        if fitted.variables.get(id(node)) in fitted_nodes
-    )
-    check_replayable(
-        owner
-        for name, owner in fitted.producers.items()
-        if fitted.model[name] in fitted_nodes
-    )
-    indexes = {
-        index: term
-        for index, term in gp_indexes(fitted).items()
-        if index in fitted_nodes
-    }
-    clocks = {term.var_name for term in indexes.values()}
+    admitted = selection.admitted
+    blockers = selection.blockers
+    terms = selection.terms
+    indexes, clocks = selection.indexes, selection.clocks
     if shared := varying.intersection(clocks):
         raise ValueError(
             f"GP time references {sorted(shared)} also appear as ordinary inputs. "
             "Keep the GP index fixed by excluding these names from vary."
         )
-    scenario, templates = _scenario_data(scm, required, data, clocks)
-    output_scenario, tail = _append_carryover(
-        scm, scenario, templates, 0 if continuation is None else continuation, clocks
+    scenario, templates = _scenario_data(scm, selection, data, clocks)
+    combined, history_length = combine_windows(
+        fitted.ds,
+        scenario,
+        history=history,
+        continuation=continuation,
+        clocks=clocks,
+        observations=selection.observations,
+        measured=set(),
+        predictors=selection.required,
+        project=project,
     )
-    combined, fixed, history_length = _prepend_history(
-        output_scenario, templates, history, clocks
+    output_scenario = (
+        combined.isel(date=slice(history_length, None)) if history_length else combined
     )
+    fixed = {}
+    tail = {}
+    if history_length or output_scenario.sizes.get(Dim.DATE) != scenario.sizes.get(
+        Dim.DATE
+    ):
+        end = history_length + scenario.sizes[Dim.DATE]
+        for name in varying:
+            if Dim.DATE not in templates[name].dims:
+                continue
+            if history_length:
+                fixed[name] = as_xtensor(
+                    combined[name].isel(date=slice(0, history_length))
+                )
+            if end < combined.sizes[Dim.DATE]:
+                tail[name] = as_xtensor(combined[name].isel(date=slice(end, None)))
     for node in admitted:
         if isinstance(node, (Parameter, Dot)) and id(node) not in fitted.variables:
             raise ValueError(
@@ -1098,9 +979,7 @@ def _bind_terms(
         )
         # Reuse the fitted deterministic graph and its actual random-variable identities.
         context.variables.update(fitted.variables)
-        for node in admitted:
-            if isinstance(node, Ref) and id(node) not in context.variables:
-                context.variables[id(node)] = fitted.model[node.name]
+        context.variables.update(selection.references)
         context._labeled_constants.update(fitted._labeled_constants)
         context._suggested_names.update(fitted._suggested_names)
         context._fourier_terms.update(fitted._fourier_terms)
@@ -1137,8 +1016,11 @@ def _bind_terms(
             "graphs use float64 before optimizing."
         )
     dated_constants = _dated_constant_replacements(context, built, blockers)
+    for value, binding in selection.held.items():
+        observation = combined[cast(str, binding.observed)].transpose(*binding.dims)
+        dated_constants[value] = as_xtensor(observation.copy(deep=True))
     _check_temporal_dates(scm, terms, context, built)
-    if history_length or (history is not None and history.sizes.get(Dim.DATE, 0) > 0):
+    if history_length:
         _check_history_inputs(
             scm, terms, context, built, templates, dated_constants, gp_sources, varying
         )
@@ -1168,7 +1050,8 @@ def _bind_terms(
         # Rebind before posterior graph rewrites can fold or replace a recorded leaf.
         # Keep actual posterior identities so extraction can cut their owned graphs.
         outputs_to_rebind = list(built.values())
-        fixed_replacements.update({value: value for value in blockers})
+        for value in blockers:
+            fixed_replacements.setdefault(value, value)
         memo = clone_get_equiv(
             list(truncated_graph_inputs(outputs_to_rebind, fixed_replacements)),
             outputs_to_rebind,
@@ -1193,7 +1076,7 @@ def _bind_terms(
     bound_inputs = {
         name: container
         if name in varying
-        else as_xtensor(combined[name].copy(deep=True))
+        else as_xtensor(BuildContext._canonical_input(combined[name], name, copy=True))
         for name, container in containers.items()
     }
     replacements: dict[Variable, Variable] = {
@@ -1285,6 +1168,6 @@ def _bind_terms(
         {name: value for name, value in templates.items() if name in varying},
         coords,
         output_coords,
-        {name: value for name, value in fixed.items() if name in varying},
-        {name: value for name, value in tail.items() if name in varying},
+        fixed,
+        tail,
     )

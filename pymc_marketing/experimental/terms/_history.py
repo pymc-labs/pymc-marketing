@@ -25,12 +25,14 @@ from pytensor.xtensor.type import XTensorVariable
 from pymc_marketing.experimental.terms import _inspection
 from pymc_marketing.experimental.terms._context import SCMContext
 from pymc_marketing.experimental.terms._date_axis import _date_axis_proof
+from pymc_marketing.experimental.terms._scenario import Scenario, active_data
 from pymc_marketing.experimental.terms._selection import Selection
 from pymc_marketing.experimental.terms._temporal import (
     check_cadence,
     fitted_cadence,
     requires_cadence,
 )
+from pymc_marketing.experimental.terms._windows import combine_windows
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms import Equation
 from pymc_marketing.terms._media import MediaTransform
@@ -140,6 +142,62 @@ def prediction_window(
         join="exact",
     )
     return combined, count
+
+
+def explicit_window(
+    fitted: SCMContext,
+    selection: Selection,
+    scenario: Scenario,
+    data: xr.Dataset,
+) -> tuple[xr.Dataset, int, set[str]]:
+    """Use only the supplied rows and splice measured equations upstream of a lag."""
+    held = {cast(str, binding.observed) for binding in selection.observations}
+    clocks = set(selection.time_references)
+    base = active_data(data, set(selection.inputs) | held, clocks)
+    measured: set[str] = set()
+    splice: set[str] = set()
+    if scenario._history is not None:
+        lagged = tuple(
+            node
+            for node in selection.nodes
+            if not selection.stopped(node)
+            and bool(getattr(node, "required_history", 0))
+            and requires_cadence(node, fitted.variables.get(id(node)))
+        )
+        for node in selection.dependencies.walk(
+            lagged,
+            stop=lambda node: selection.stopped(node) or isinstance(node, Equation),
+        ):
+            if not isinstance(node, Equation) or selection.stopped(node):
+                continue
+            binding = selection.bindings[id(node)]
+            if Dim.DATE not in binding.dims:
+                if binding.observed is not None:
+                    raise ValueError(
+                        f"Static equation {binding.name!r} cannot be regenerated inside measured history. "
+                        "Hold it with condition_on."
+                    )
+                continue
+            if binding.observed is None:
+                raise ValueError(
+                    f"Observation-indexed latent equation {binding.name!r} cannot regenerate an unobserved history."
+                )
+            measured.add(binding.observed)
+            splice.add(binding.name)
+    combined, count = combine_windows(
+        fitted.ds,
+        base,
+        history=scenario._history,
+        continuation=scenario._continuation,
+        project=True,
+        clocks=clocks,
+        observations=held,
+        measured=measured,
+        predictors=set(selection.inputs),
+    )
+    # Reuse the active-mechanism cadence check without inferring any prefix.
+    prediction_window(fitted, selection, combined, include_history=False)
+    return combined, count, splice
 
 
 def check_report_window(context: SCMContext, selection: Selection) -> None:
