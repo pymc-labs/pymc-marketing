@@ -327,7 +327,7 @@ class TestGammaGammaModel(BaseTestGammaGammaModel):
         }
 
         mocker.patch("pymc_marketing.clv.models.basic.CLVModel._fit_map", mock_fit_map)
-        model.fit(data=self.data, method="map", maxeval=1)
+        model.fit(data=self.data, method="map", maxiter=1)
         assert_save_load_roundtrip(model, tmp_path)
 
 
@@ -482,5 +482,5 @@ class TestGammaGammaModelIndividual(BaseTestGammaGammaModel):
             param: Prior("HalfNormal") for param in model.model_config
         }
         mocker.patch("pymc_marketing.clv.models.basic.CLVModel._fit_map", mock_fit_map)
-        model.fit(data=self.individual_data, method="map", maxeval=1)
+        model.fit(data=self.individual_data, method="map", maxiter=1)
         assert_save_load_roundtrip(model, tmp_path)

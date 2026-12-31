@@ -894,7 +894,7 @@ class ModelFitter:
         ----------
         fit_kwargs : dict
             Keyword arguments collected by :meth:`fit`, in ``pm.sample`` naming.
-            ``random_seed`` is translated to ``find_MAP``'s ``seed``; anything else
+            ``random_seed`` is passed through under the same name; anything else
             ``find_MAP`` cannot accept is dropped with a warning.
         map_kwargs : dict, optional
             Passed straight through to ``pm.find_MAP``, after the filtering above. The
@@ -904,11 +904,16 @@ class ModelFitter:
         """
         kwargs = dict(fit_kwargs)
 
-        # `random_seed` is `pm.sample`'s name for it, so it would otherwise be reported
-        # as incompatible below. Translate first and it never reaches the filter.
+        # `random_seed` is the name both `pm.sample` and `pm.find_MAP` use, so it
+        # would otherwise be reported as incompatible below. Translate first and
+        # it never reaches the filter. `find_MAP` also accepts the deprecated
+        # `seed` alias but rejects receiving both names, so an explicit `seed=`
+        # wins and the sampler-config seed is dropped.
         if (random_seed := kwargs.pop("random_seed", None)) is not None:
-            if (seed := _normalize_map_seed(random_seed)) is not None:
-                kwargs.setdefault("seed", seed)
+            if (
+                seed := _normalize_map_seed(random_seed)
+            ) is not None and "seed" not in kwargs:
+                kwargs["random_seed"] = seed
 
         if removed := sorted(set(kwargs) & _map_incompatible_parameters()):
             warnings.warn(
@@ -921,6 +926,9 @@ class ModelFitter:
                 kwargs.pop(key)
 
         kwargs.update(map_kwargs or {})
+        # A MAP fit is a deterministic optimization; only jitter the initial
+        # point when the caller asked for it (pymc plans to jitter by default).
+        kwargs.setdefault("jitter", False)
 
         model = self._get_sampling_model()
         map_res = pm.find_MAP(model=model, **kwargs)

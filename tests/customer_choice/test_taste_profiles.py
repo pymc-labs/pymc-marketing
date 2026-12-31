@@ -32,6 +32,12 @@ from pymc_marketing.customer_choice import (
 # hit once in this codebase).
 plt.rcParams["figure.constrained_layout.use"] = True
 
+# The shared panel fixture uses near-zero shares, which trips the min_share
+# floor warning in almost every test here. Nothing in this file asserts it.
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:Floored [0-9]+ share value.*:UserWarning"),
+]
+
 
 # --------------------------------------------------------------------------- #
 # Validation

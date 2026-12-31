@@ -331,7 +331,7 @@ def test_coerce_period_end_rejects_bad_values():
         _coerce_period_end("02/07/2015", None, "x")
     with pytest.raises(TypeError, match="must be a str, date, datetime"):
         _coerce_period_end(42, None, "x")
-    for missing in (pd.NaT, np.datetime64("NaT")):
+    for missing in (pd.NaT, np.datetime64("NaT", "s")):
         with pytest.raises(ValueError, match="x is missing"):
             _coerce_period_end(missing, None, "x")
 
@@ -392,7 +392,6 @@ def transaction_data() -> pd.DataFrame:
 @pytest.fixture(scope="module")
 def cdnow_datetime(cdnow_trans) -> pd.DataFrame:
     df = cdnow_trans.copy()
-    df["date"] = pd.to_datetime(df["date"], format="%Y%m%d")
     return df
 
 

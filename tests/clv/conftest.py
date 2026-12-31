@@ -37,7 +37,7 @@ def cdnow_trans() -> pd.DataFrame:
     Data source: https://www.brucehardie.com/datasets/
     """
     df = pd.read_csv("data/cdnow_transactions.csv")
-    df["date"] = pd.to_datetime(df["date"], format="%Y%m%d")
+    df["date"] = pd.to_datetime(df["date"].astype(str), format="%Y%m%d")
     return df
 
 

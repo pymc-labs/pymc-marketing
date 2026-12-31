@@ -1566,3 +1566,19 @@ def test_to_pandas_series_and_pass_through():
     array = np.arange(3)
     assert _to_pandas(array) is array
     assert _to_pandas(None) is None
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:The following keyword arguments are not accepted by .*:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:The loaded model does not include fit_data:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:The following model_config keys are not used by the model:UserWarning"
+    ),
+]

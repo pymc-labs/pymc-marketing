@@ -42,6 +42,20 @@ from pymc_marketing.mmm.scaling import DataDerivedScaling, FixedScaling, Scaling
 from pymc_marketing.serialization import serialization
 from pymc_marketing.special_priors import LogNormalPrior
 
+# Most tests in this module build models with the experimental log link; the
+# deprecation of the link itself is asserted explicitly where it matters.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:The 'log' link is experimental and under active development:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:BudgetOptimizerWrapper is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:No budget bounds provided. Using default bounds:UserWarning"
+    ),
+]
+
 
 def _make_positive_panel(
     n_dates: int = 8,
@@ -719,6 +733,9 @@ class TestBuildModelDeterministics:
         assert "channel_contribution" in mmm.model.named_vars
 
     @pytest.mark.parametrize("link", ["identity", "log"])
+    @pytest.mark.filterwarnings(
+        "ignore:Under link='log', the .*original_scale variables:UserWarning"
+    )
     def test_add_original_scale_contribution_variable(self, link, mock_pymc_sample):
         mmm = _make_mmm(link=link)
         X, y = _make_positive_panel()
@@ -1044,6 +1061,9 @@ class TestSerialization:
         assert loaded.link == LinkFunction.IDENTITY
         assert loaded == mmm
 
+    @pytest.mark.filterwarnings(
+        "ignore:Saturation LogSaturation requires unscaled channel inputs:UserWarning"
+    )
     def test_save_load_log(self, mock_pymc_sample, tmp_path):
         mmm = _make_mmm(link="log")
         X, y = _make_positive_panel()
@@ -1243,7 +1263,8 @@ class TestTruncatedNormalMeanCorrection:
     """Identity link: TruncatedNormal shifts E[y] off mu, so contributions move."""
 
     @pytest.fixture(scope="class")
-    def mmm(self, mock_pymc_sample) -> MMM:
+    @classmethod
+    def mmm(cls, mock_pymc_sample) -> MMM:
         """Fit once for the class: the tests only read from the model."""
         mmm = _make_mmm(
             link="identity",
@@ -1629,7 +1650,8 @@ class TestRegisteredMuAndPosteriorPredictive:
     """``mu`` in the posterior must not freeze out-of-sample predictions."""
 
     @pytest.fixture(scope="class")
-    def fitted(self, mock_pymc_sample):
+    @classmethod
+    def fitted(cls, mock_pymc_sample):
         mmm = _make_mmm(link="identity", dims=None)
         X, y = _make_panel_with_target(np.linspace(50.0, 300.0, 10))
         mmm.fit(X, y, random_seed=42)
@@ -2003,10 +2025,16 @@ class TestTotalResponseDeterministic:
         assert "total_response_original_scale" not in mmm.model.named_vars
 
     @pytest.mark.parametrize("link", ["identity", "log"])
+    @pytest.mark.filterwarnings(
+        "ignore:With link='log', MuEffect components that are additive:UserWarning"
+    )
     def test_registered_with_mu_effects(self, link, mock_pymc_sample):
         mmm = self._built(link, with_effect=True)
         assert "total_response_original_scale" in mmm.model.named_vars
 
+    @pytest.mark.filterwarnings(
+        "ignore:With link='log', MuEffect components that are additive:UserWarning"
+    )
     def test_log_matches_summed_response(self, mock_pymc_sample):
         """Cross-check against the independently built ``mu_original_scale``."""
         mmm = self._built("log", with_effect=True)
@@ -2371,6 +2399,9 @@ class TestOutputVarOriginalScale:
             )
 
     @pytest.mark.parametrize("link", ["identity", "log"])
+    @pytest.mark.filterwarnings(
+        "ignore:The legacy MMMPlotSuite will be removed:FutureWarning"
+    )
     def test_diagnostics_work_without_the_opt_in(self, link, mock_pymc_sample):
         """The single-model gap from #3132: every original-scale consumer runs."""
         import matplotlib

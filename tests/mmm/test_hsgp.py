@@ -450,7 +450,7 @@ def test_hsgp_with_shared_data():
         # Verify that f depends on X_shared in the computational graph
         assert any(
             var.name == "X_shared"
-            for var in pytensor.graph.basic.ancestors([f])
+            for var in pytensor.graph.traversal.ancestors([f])
             if hasattr(var, "name")
         ), "f is not connected to X_shared in the computational graph"
 

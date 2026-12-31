@@ -3538,3 +3538,13 @@ def test_weighted_reflection_rejects_negative_or_non_finite_weights(bad):
     grouped = GroupedZeroSumTransform("brand", "free", [0, 0, 1])
     with pytest.raises(ValueError, match="non-negative"):
         WeightedReflection(grouped, [0.5, bad, 1.0])
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:term .* has one label, so its effect is 0:UserWarning"
+    ),
+]

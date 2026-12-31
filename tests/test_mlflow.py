@@ -1746,11 +1746,19 @@ def bass_data() -> np.ndarray:
         "netcdf",
         pytest.param(
             "zarr",
-            marks=pytest.mark.xfail(
-                CASE_INSENSITIVE_FS,
-                reason="BassModel constant_data holds both T and t (#3177)",
-                strict=True,
-            ),
+            marks=[
+                # Saving succeeds on a case-sensitive disk but warns that the
+                # store will not load on a case-insensitive one; that is the
+                # subject of the warning, not a failure of this test.
+                pytest.mark.filterwarnings(
+                    "ignore:The store will not load on a case-insensitive filesystem*:UserWarning"
+                ),
+                pytest.mark.xfail(
+                    CASE_INSENSITIVE_FS,
+                    reason="BassModel constant_data holds both T and t (#3177)",
+                    strict=True,
+                ),
+            ],
         ),
     ],
     indirect=True,

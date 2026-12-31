@@ -437,7 +437,9 @@ class TimeSliceCrossValidator:
                 # concatenate along new cv coordinate, making sure each dataset
                 # gets the cv coordinate labels
                 try:
-                    combined_ds = xr.concat(ds_list, dim=cv_coord)
+                    combined_ds = xr.concat(
+                        ds_list, dim=cv_coord, join="outer", data_vars="all"
+                    )
                 except Exception:
                     # if concat fails, try to align then concat without coords
                     combined_ds = xr.concat(
@@ -446,6 +448,8 @@ class TimeSliceCrossValidator:
                             for d, n in zip(ds_list, model_names, strict=False)
                         ],
                         dim=Dim.CV,
+                        join="outer",
+                        data_vars="all",
                     )
 
                 combined_kwargs[group] = combined_ds

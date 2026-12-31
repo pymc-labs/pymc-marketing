@@ -4732,3 +4732,19 @@ def test_exact_passes_with_a_lever(mock_pymc_sample):
     assert float(result.budgets.sel(channel="ch1")) == breakpoint_, "fixture drifted"
     promo = result.optimized_vars["promo_data"].values
     assert ((promo >= 0.0) & (promo <= 1.0)).all()
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:CustomModelWrapper is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:No budget bounds provided. Using default bounds:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:_set_predictors_for_optimization is deprecated:DeprecationWarning"
+    ),
+]

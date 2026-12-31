@@ -320,6 +320,7 @@ def _deserialize_cost_per_unit(json_str: str) -> pd.DataFrame:
     """
     df = pd.read_json(io.StringIO(json_str), orient="split")
     if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"])
         dt_accessor = df["date"].dt
         if hasattr(dt_accessor, "tz") and dt_accessor.tz is not None:
             df["date"] = dt_accessor.tz_localize(None)
@@ -342,13 +343,10 @@ def _calibration_frame_to_record(df: pd.DataFrame) -> dict[str, Any]:
 
 def _calibration_frame_from_record(record: dict[str, Any]) -> pd.DataFrame:
     """Rebuild the rows written by :func:`_calibration_frame_to_record`."""
-    df = pd.read_json(
-        io.StringIO(record["data"]),
-        orient="split",
-        dtype=False,
-        convert_dates=False,
-        precise_float=True,
-    )
+    # Construct directly from the split dict: pandas 2 reads the same JSON
+    # with type guessing that turns date-like strings into Timestamps and
+    # reinterprets large integers in columns whose names end in "_time".
+    df = pd.DataFrame(**json.loads(record["data"]))
     for column, dtype in record["dtypes"].items():
         if dtype.startswith("datetime64"):
             if "," in dtype:
@@ -3191,7 +3189,7 @@ class MMM(RegressionModelBuilder):
             if self.yearly_seasonality is not None:
                 dayofyear = pmd.Data(
                     Var.DAYOFYEAR,
-                    pd.to_datetime(self.model_coords[Dim.DATE]).dayofyear.to_numpy(),
+                    pd.to_datetime(self.model_coords[Dim.DATE]).day_of_year.to_numpy(),
                     dims=Dim.DATE,
                 )
 
@@ -3495,7 +3493,7 @@ class MMM(RegressionModelBuilder):
             data[Var.CONTROL_DATA] = control_values
             coords[Dim.CONTROL] = dataset_xarray[Dim.CONTROL].to_numpy()
         if self.yearly_seasonality is not None:
-            data[Var.DAYOFYEAR] = dataset_xarray[Dim.DATE].dt.dayofyear.to_numpy()
+            data[Var.DAYOFYEAR] = dataset_xarray[Dim.DATE].dt.day_of_year.to_numpy()
 
         if self.time_varying_intercept or self.time_varying_media:
             data[Var.TIME_INDEX] = infer_time_index(
@@ -5716,7 +5714,9 @@ class MMM(RegressionModelBuilder):
             # as given, NaN included, while data taken from the built model went
             # through fillna(0); load fills NaN with 0 either way.
             parts.append(ds[[n for n in self._effect_data_vars() if n in ds]])
-            fit_data = xr.merge(parts, combine_attrs="drop")
+            fit_data = xr.merge(
+                parts, combine_attrs="drop", join="outer", compat="no_conflicts"
+            )
             if self.date_column != Dim.DATE:
                 fit_data = fit_data.rename({Dim.DATE: self.date_column})
             return self._add_effect_data(
@@ -6573,7 +6573,9 @@ class BudgetOptimizerWrapper(OptimizerCompatibleModelWrapper):
                 (allocation_strategy * self.num_periods).to_dataset(
                     name=Var.TOTAL_ALLOCATION
                 ),
-            ]
+            ],
+            join="outer",
+            compat="no_conflicts",
         )
         _dataset = data_with_noise[DatasetVar.CHANNEL].to_dataset(dim=Dim.CHANNEL)
 

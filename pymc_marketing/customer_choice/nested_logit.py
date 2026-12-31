@@ -1291,7 +1291,7 @@ class NestedLogit(ChoiceDataMixin, ModelBuilder):
             shares_df["new_policy_share"] - shares_df["policy_share"]
         ) / shares_df["policy_share"]
 
-        shares_df.set_index("product", inplace=True)
+        shares_df = shares_df.set_index("product")
         return shares_df
 
     @staticmethod

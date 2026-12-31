@@ -3734,8 +3734,8 @@ def test_fitted_fourier_history_retains_scenario_values_and_rejects_reductions(
     posterior = model.idata["posterior"].to_dataset().copy(deep=True)
     modes = np.column_stack(
         [
-            np.sin(2 * np.pi * data["date"].dt.dayofyear / 365.25),
-            np.cos(2 * np.pi * data["date"].dt.dayofyear / 365.25),
+            np.sin(2 * np.pi * data["date"].dt.day_of_year / 365.25),
+            np.cos(2 * np.pi * data["date"].dt.day_of_year / 365.25),
         ]
     )
     beta = posterior[str(fitted["fourier"].variable_name)].values.reshape((-1, 2))
@@ -3819,8 +3819,8 @@ def test_fourier_date_count_is_fixed_metadata_not_historical_values(
     )
     modes = np.column_stack(
         [
-            np.sin(2 * np.pi * data["date"].dt.dayofyear / 365.25),
-            np.cos(2 * np.pi * data["date"].dt.dayofyear / 365.25),
+            np.sin(2 * np.pi * data["date"].dt.day_of_year / 365.25),
+            np.cos(2 * np.pi * data["date"].dt.day_of_year / 365.25),
         ]
     )
     beta = posterior[str(fitted["fourier"].variable_name)].values.reshape((-1, 2))

@@ -134,7 +134,8 @@ class TestShiftedBetaGeoModel:
         return model
 
     @pytest.fixture(scope="class")
-    def covariate_test_data(self):
+    @classmethod
+    def covariate_test_data(cls):
         """Test data with covariates for testing covariate functionality."""
         return pd.DataFrame(
             {
@@ -179,7 +180,8 @@ class TestShiftedBetaGeoModel:
         )
 
     @pytest.fixture(scope="class")
-    def covariate_pred_data(self):
+    @classmethod
+    def covariate_pred_data(cls):
         """Prediction data with covariates for testing predictions."""
         return pd.DataFrame(
             {
@@ -192,7 +194,8 @@ class TestShiftedBetaGeoModel:
         )
 
     @pytest.fixture(scope="class")
-    def custom_model_config(self):
+    @classmethod
+    def custom_model_config(cls):
         return {
             "alpha": Prior("HalfNormal", sigma=10, dims="cohort"),
             "beta": Prior("HalfStudentT", nu=4, sigma=10, dims="cohort"),
@@ -238,7 +241,8 @@ class TestShiftedBetaGeoModel:
         }
 
     @pytest.fixture(scope="class")
-    def prediction_targets(self):
+    @classmethod
+    def prediction_targets(cls):
         """Validation data for testing predictive methods."""
         # Data found in Table 1 on pg(3) of paper: https://faculty.wharton.upenn.edu/wp-content/uploads/2012/04/Fader_hardie_jim_07.pdf
         df = pd.DataFrame(
@@ -301,7 +305,8 @@ class TestShiftedBetaGeoModel:
         )
 
     @pytest.fixture(scope="class")
-    def predicted_time_series_data(self):
+    @classmethod
+    def predicted_time_series_data(cls):
         """Format prediction data to compare against observed prediction_targets."""
         # model was trained on 8 time periods, but will be evaluated against full time series
         max_T = 13
@@ -319,7 +324,8 @@ class TestShiftedBetaGeoModel:
         )
 
     @pytest.fixture(scope="class")
-    def erl_test_data(self):
+    @classmethod
+    def erl_test_data(cls):
         """Test data for expected_residual_lifetime with case1/case2 cohorts."""
         # Create test data for (T=1,2,3,4,5) renewals for both case1 and case2 cohorts
         n_periods = 5
@@ -819,7 +825,7 @@ class TestShiftedBetaGeoModel:
         )  # 2 covariates
 
         # Fit with MAP to verify it runs without errors
-        model.fit(data=covariate_test_data, method="map", maxeval=10)
+        model.fit(data=covariate_test_data, method="map", maxiter=10)
         assert model.idata is not None
 
     def test_model_with_covariates_direct(self, covariate_test_data):
@@ -853,7 +859,7 @@ class TestShiftedBetaGeoModel:
         assert model.model["beta"].eval().shape == (20,)  # 20 customers
 
         # Fit with MAP to verify it runs without errors
-        model.fit(data=covariate_test_data, method="map", maxeval=10)
+        model.fit(data=covariate_test_data, method="map", maxiter=10)
         assert model.idata is not None
 
     def test_predictions_with_covariates(
@@ -869,7 +875,7 @@ class TestShiftedBetaGeoModel:
 
         model = ShiftedBetaGeoModel(model_config=model_config)
         model.build_model(data=covariate_test_data)
-        model.fit(data=covariate_test_data, method="map", maxeval=10)
+        model.fit(data=covariate_test_data, method="map", maxiter=10)
 
         # Use only the channel covariate column from pred_data
         pred_data = covariate_pred_data[
@@ -943,7 +949,7 @@ class TestShiftedBetaGeoModel:
         model = ShiftedBetaGeoModel(
             model_config={"dropout_covariate_cols": ["channel"]}
         )
-        model.fit(data=train_data, method="map", maxeval=10)
+        model.fit(data=train_data, method="map", maxiter=10)
 
         # Prediction data with subset of cohorts (NOT starting at index 0)
         pred_data = pd.DataFrame(
@@ -978,7 +984,7 @@ class TestShiftedBetaGeoModel:
         model = ShiftedBetaGeoModel(
             model_config={"dropout_covariate_cols": ["channel"]}
         )
-        model.fit(data=train_data, method="map", maxeval=50)
+        model.fit(data=train_data, method="map", maxiter=50)
 
         # Get active customers for predictions
         active_all = train_data.query("recency == T").copy()
@@ -1013,7 +1019,7 @@ class TestShiftedBetaGeoModel:
         model = ShiftedBetaGeoModel(
             model_config={"dropout_covariate_cols": ["feature"]}
         )
-        model.fit(data=train_data, method="map", maxeval=50)
+        model.fit(data=train_data, method="map", maxiter=50)
 
         active = train_data.query("recency == T").copy()
         active_X = active[active["cohort"] == "X"].copy()
@@ -1047,7 +1053,7 @@ class TestShiftedBetaGeoModel:
         )
 
         model = ShiftedBetaGeoModel(model_config={"dropout_covariate_cols": ["cov"]})
-        model.fit(data=train_data, method="map", maxeval=10)
+        model.fit(data=train_data, method="map", maxiter=10)
 
         pred_data = train_data.query("recency == T").assign(future_t=1)
         dataset = model._extract_predictive_variables(

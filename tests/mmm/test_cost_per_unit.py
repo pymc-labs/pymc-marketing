@@ -2345,3 +2345,16 @@ class TestTieredPriceResponseAllocation:
             again = copy.allocate_budget(total_budget=self.TOTAL)
             assert again.scipy_result.success
             np.testing.assert_allclose(again.budgets, result.budgets, rtol=1e-6)
+
+
+# Deliberate exercise of deprecated or experimental paths trips these
+# warnings in most tests here; the warnings themselves are asserted
+# explicitly where they are the subject of a test.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:No budget bounds provided. Using default bounds:UserWarning"
+    ),
+    pytest.mark.filterwarnings(
+        "ignore:BudgetOptimizerWrapper is deprecated:DeprecationWarning"
+    ),
+]
