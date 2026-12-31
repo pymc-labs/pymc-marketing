@@ -245,6 +245,7 @@ def simulate_endogenous_spend_market(
         tv = np.zeros(n)
         y = np.zeros(n)
         for i in range(n):
+            chosen: float
             if scenario == "forecast":
                 chosen = (
                     5.0
