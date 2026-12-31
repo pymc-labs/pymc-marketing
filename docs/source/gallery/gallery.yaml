@@ -107,6 +107,10 @@ sections:
           - title: Prior Sensitivity in the MMM Workflow
             notebook: mmm/mmm_prior_sensitivity
             thumb: mmm_prior_sensitivity_psense.png
+          - title: Reweighting Priors Instead of Refitting
+            notebook: mmm/mmm_prior_reweighting
+          - title: Reweighting Likelihoods Instead of Refitting
+            notebook: mmm/mmm_likelihood_reweighting
       - title: Causal Inference
         cards:
           - title: Causal Identification
