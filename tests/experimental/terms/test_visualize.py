@@ -206,6 +206,19 @@ def test_term_graph_expands_lag_and_wrappers_on_an_undated_axis() -> None:
     assert collapsed_edges == {("sensor", "total_signal")}
 
 
+def test_resolved_reference_keeps_one_equation_and_its_conditioning_cut() -> None:
+    reading = Equation(name="reading", observed="voltage", mu=Data("probe"))
+    result = Equation(observed="result", mu=Ref("reading"))
+    scm = SCM(result, reading)
+    labels, edges = _contents(scm.graph())
+    assert len([label for label in labels if label.startswith(r"reading\n")]) == 1
+    assert edges == {("probe", "reading"), ("reading", "result")}
+    scm.build_model(xr.Dataset({"voltage": 1.0, "probe": 2.0, "result": 1.1}))
+    labels, edges = _contents(scm.graph(condition_on=["voltage"]))
+    assert edges == {("reading", "result")}
+    assert any(label.startswith(r"reading\nheld") for label in labels)
+
+
 def test_user_names_are_labels_not_dot_ports() -> None:
     scm = SCM(
         Equation(

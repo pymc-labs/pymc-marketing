@@ -32,7 +32,6 @@ from pymc_marketing.terms import (
     SumOver,
     Transform,
 )
-from pymc_marketing.terms._graph import _symbolic_children, walk
 from pymc_marketing.terms._media import MediaTransform
 
 if TYPE_CHECKING:
@@ -116,7 +115,10 @@ def graph(
 
     # Each node contributes either itself or the visible sources feeding its collapsed expression.
     frontier: dict[int, dict[str, None]] = {}
-    for node in walk(scm.equations, stop=lambda term: id(term) in held_ids):
+    dependencies = scm._dependencies()
+    for node in dependencies.walk(
+        scm.equations, stop=lambda term: id(term) in held_ids
+    ):
         key = id(node)
         if isinstance(node, Data):
             frontier[key] = {data_node(node.var_name): None}
@@ -125,7 +127,7 @@ def graph(
         sources: dict[str, None] = {}
         held = key in held_ids
         if not held:
-            for child in _symbolic_children(node):
+            for child in dependencies.children(node):
                 sources.update(frontier[id(child)])
             if isinstance(node, ModelTerm):
                 sources.update((data_node(name), None) for name in node.data_vars)
@@ -153,6 +155,10 @@ def graph(
         elif isinstance(node, Parameter):
             target = add_node(node.name, shape="ellipse")
         elif isinstance(node, Ref):
+            if dependencies.target(node) is not None:
+                # A resolved reference is the same expression, not a second variable.
+                frontier[key] = sources
+                continue
             target = add_node(
                 f"{node.name}\nreference", shape="ellipse", style="dashed"
             )

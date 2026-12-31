@@ -32,6 +32,8 @@ import xarray as xr
 
 from pymc_marketing.data.idata.io import require_zarr
 from pymc_marketing.experimental.terms import _inspection, _visualize
+from pymc_marketing.experimental.terms._context import SCMContext
+from pymc_marketing.experimental.terms._dependencies import Dependencies
 from pymc_marketing.experimental.terms._latent import Marginalization
 from pymc_marketing.experimental.terms._serialize import checked_spec, spec_from_dict
 from pymc_marketing.names import Group
@@ -43,7 +45,6 @@ from pymc_marketing.terms._graph import (
     BuildContext,
     Equation,
     specification_key,
-    total_lookback,
     walk,
 )
 from pymc_marketing.terms.gp import GPDataTerm
@@ -81,6 +82,8 @@ class SCM:
     Compose equations from parameters, data, response curves, seasonality, and other ``ModelTerm`` expressions.
     Equations can depend on other equations and share parameters in one joint model.
     Different likelihoods and expressions for any distribution parameter, not only ``mu``, are supported.
+    ``Ref(name)`` can refer to a declared equation, named expression or parameter in any root order.
+    It has the same upstream dependencies as using that term directly, including held values and measured history.
 
     Parameters
     ----------
@@ -250,9 +253,14 @@ class SCM:
             tuple(id(node) for node in walk(self._roots)),
         )
 
+    def _dependencies(self) -> Dependencies:
+        """Resolve declared names and fitted equation bindings in the same graph."""
+        return Dependencies(self._roots, self._bindings)
+
     def _new_model(
         self,
         data: xr.Dataset,
+        dependencies: Dependencies,
         *,
         prediction: bool = False,
         condition_on: Sequence[str] = (),
@@ -264,8 +272,9 @@ class SCM:
             model=None, coords={dim: data.coords[dim].values for dim in data.dims}
         )
         with model:
-            context = BuildContext(
+            context = SCMContext(
                 data,
+                dependencies,
                 bindings=self._bindings if prediction else None,
                 prediction=prediction,
                 condition_on=condition_on,
@@ -287,7 +296,10 @@ class SCM:
     ) -> tuple[xr.Dataset, pm.Model, BuildContext]:
         self._validate_roots()
         data = validate_dataset(data).copy(deep=True)
-        for node in walk(self._roots):
+        dependencies = Dependencies(self._roots, {})
+        # Detect effective cycles before marginalization replaces observed equations
+        # with data and builds their offsets in a second pass.
+        for node in dependencies.walk(self._roots):
             if (
                 isinstance(node, Equation)
                 and node.observed is not None
@@ -296,7 +308,9 @@ class SCM:
                 raise ValueError(
                     f"Training data are missing observations {node.observed!r}."
                 )
-        model, context = self._new_model(data, simulate_latents=simulate_latents)
+        model, context = self._new_model(
+            data, dependencies, simulate_latents=simulate_latents
+        )
         return data, model, context
 
     def validate(self, data: xr.Dataset) -> None:
@@ -676,7 +690,9 @@ class SCM:
         held = {
             key for key, binding in self._bindings.items() if binding.name in condition
         }
-        nodes = tuple(walk(self._roots, stop=lambda node: id(node) in held))
+        nodes = tuple(
+            self._dependencies().walk(self._roots, stop=lambda node: id(node) in held)
+        )
         data = self._prediction_data(
             data,
             _inspection._input_names(nodes),
@@ -707,7 +723,9 @@ class SCM:
             for identity, binding in self._bindings.items()
             if binding.name in condition_on
         }
-        return total_lookback(self._roots, stop=lambda node: id(node) in stopped)
+        return self._dependencies().lookback(
+            self._roots, stop=lambda node: id(node) in stopped
+        )
 
     def _with_history(
         self, data: xr.Dataset, condition_on: Sequence[str]
@@ -863,7 +881,11 @@ class SCM:
         if include_last_observations:
             data, history_length = self._with_history(data, condition)
         model, context = self._new_model(
-            data, prediction=True, condition_on=condition, history_length=history_length
+            data,
+            self._dependencies(),
+            prediction=True,
+            condition_on=condition,
+            history_length=history_length,
         )
         outputs = (
             [context.equation_names[id(root)] for root in self._roots]
