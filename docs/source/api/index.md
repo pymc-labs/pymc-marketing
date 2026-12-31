@@ -135,6 +135,12 @@ Gaussian process forecasts reuse the fitted time reference, basis and centering.
 For example, `SoftPlusHSGPTerm` keeps each draw's training normalization, so predicting a single row does not force its value to one.
 Custom terms can declare `frozen_deterministics` for quantities that must come from the fitted posterior; other expressions recompute on new inputs.
 
+Save the fit with `scm.save("analysis.zarr.zip", metadata={"units": "mg"})`.
+Use `with SCM.load("analysis.zarr.zip") as restored:` to read `restored.metadata` and work with the lazy posterior before closing the archive.
+A `.zarr` directory is loaded into memory, so replacing it cannot change the results of a previous read.
+Both formats check the posterior against the fitted variables and coordinates, then compare the joint log density and each observed likelihood at selected draws.
+`check=False` skips only the numerical comparison. A shared state-space likelihood is one joint factor.
+
 ```{eval-rst}
 .. currentmodule:: pymc_marketing.experimental.terms
 .. autosummary::

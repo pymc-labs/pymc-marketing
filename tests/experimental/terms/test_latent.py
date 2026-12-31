@@ -11,6 +11,8 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+import json
+
 import numpy as np
 import pandas as pd
 import pymc as pm
@@ -443,6 +445,10 @@ def test_save_and_load_keep_the_marginalized_latent(data, tmp_path):
     scm.fit(data, draws=20, tune=20, chains=1, random_seed=5, progressbar=False)
     path = tmp_path / "model.zarr"
     scm.save(path)
+    manifest = json.loads((path / "zarr.json").read_text())
+    factors = manifest["attributes"]["logp_check"]["factors"]
+    assert set(factors) == {"lat_observations"}
+    assert factors["lat_observations"]["members"] == ["a", "b"]
     loaded = SCM.load(path)  # recomputes the joint log-density at saved draws
     (restored,) = {
         id(node): node
@@ -452,6 +458,10 @@ def test_save_and_load_keep_the_marginalized_latent(data, tmp_path):
     assert restored.model is pmss.BayesianVARMAX
     assert restored.model_kwargs == VARMAX
     assert "lat_observations" in loaded.model.named_vars
+    factors["lat_observations"]["members"] = ["a"]
+    (path / "zarr.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match=r"(?i)factor|member|equation"):
+        SCM.load(path, check=False)
 
 
 @pytest.fixture(scope="module")

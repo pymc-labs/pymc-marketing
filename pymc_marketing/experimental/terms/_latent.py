@@ -465,7 +465,7 @@ class _KalmanLikelihood:
     latent: LatentStateSpace
     observations: list[_Observation] = field(default_factory=list)
 
-    def build(self, context: BuildContext) -> None:
+    def build(self, context: BuildContext) -> tuple[str, list[str]]:
         latent = self.latent
         equation = f"{latent.name}{LATENT_EQUATION_SUFFIX}"
         equation_aux = f"{equation}_aux"
@@ -541,6 +541,7 @@ class _KalmanLikelihood:
             observed=data,
             dims=(Dim.DATE, equation),
         )
+        return name, names
 
     @staticmethod
     def _offset(
@@ -705,7 +706,6 @@ class Marginalization:
             }
         )
 
-    def build(self, context: BuildContext) -> None:
-        """Add each latent's joint likelihood; call after building the equations."""
-        for likelihood in self._likelihoods:
-            likelihood.build(context)
+    def build(self, context: BuildContext) -> dict[str, list[str]]:
+        """Add each joint likelihood after building its equations and record their names."""
+        return dict(likelihood.build(context) for likelihood in self._likelihoods)

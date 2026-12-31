@@ -29,6 +29,18 @@ from typing import Final
 from pymc_marketing import names
 
 
+class SCMKey:
+    """Keys shared by the SCM artifact writer and the fitted-model reader."""
+
+    SPEC: Final = "spec"
+    VERSIONS: Final = "versions"
+    LOGP_CHECK: Final = "logp_check"
+    FACTORS: Final = "factors"
+    MEMBERS: Final = "members"
+    LOGP: Final = "logp"
+    METADATA: Final = "analysis_metadata"
+
+
 class Dim:
     """Dimension names of the MMM, of the results it stores and of the inputs its optimizer reads.
 

@@ -34,6 +34,14 @@ class SCMContext(BuildContext):
         self.dependencies = dependencies
         self.producers: dict[str, ModelTerm] = {}
         self.posterior_inputs: dict[str, Variable] = {}
+        self.joint_factors: dict[str, list[str]] = {}
+
+    def factor_members(self) -> dict[str, list[str]]:
+        """Map each observed factor to its equations without splitting joint likelihoods."""
+        return {
+            rv.name: self.joint_factors.get(rv.name, [rv.name])
+            for rv in self.model.observed_RVs
+        }
 
     def posterior_leaf(self, fitted: "SCMContext", name: str) -> Variable:
         """Expose a shared posterior draw without importing the training graph."""
