@@ -41,6 +41,7 @@ from pymc_marketing.pytensor_utils import (
     VariableLayout,
     _deterministic_renames,
     _frozen_renames_read_elsewhere,
+    _positions_read,
     _prefix_model,
     _reached_frozen_names,
     _refuse_frozen_deterministic_renames,
@@ -3324,3 +3325,43 @@ def test_conditioned_model_names_a_missing_variable_the_same_at_extraction_and_r
 
     assert at_extraction.value.args == (message,)
     assert at_rebind.value.args == (message,)
+
+
+@pytest.mark.parametrize(
+    "read, expected",
+    [
+        (lambda v: v.isel(channel=[0, 2]).sum("channel"), {0, 2}),
+        (lambda v: v.isel(channel=-1), {2}),
+        (lambda v: v.isel(date=1, channel=0), {0}),
+        (lambda v: v.isel(channel=0) + v.isel(channel=[1]).sum("channel"), {0, 1}),
+        (lambda v: v.isel(channel=0) + v.sum("channel"), {0, 1, 2}),
+        (lambda v: v.isel(channel=slice(1, None)).sum("channel"), {0, 1, 2}),
+        (lambda v: (v * 2).isel(channel=0), {0, 1, 2}),
+        (lambda v: v.isel(date=slice(0, 2)).sum("channel"), {0, 1, 2}),
+        (
+            lambda v: v.isel(channel=0, date=v.sum("channel").values.argmax()),
+            {0, 1, 2},
+        ),
+        (lambda v: ptx.as_xtensor(1.0), set()),
+    ],
+    ids=[
+        "list",
+        "negative",
+        "date-and-channel",
+        "two-selections",
+        "selection-and-whole",
+        "slice",
+        "selection-after-transform",
+        "other-dim",
+        "date-picked-from-every-channel",
+        "no-read",
+    ],
+)
+@pytest.mark.parametrize("through_view", [False, True], ids=["source", "view"])
+def test_positions_read_is_exact_for_a_selection_and_every_position_otherwise(
+    read, expected, through_view
+):
+    source = ptx.xtensor("spend", dims=("date", "channel"), shape=(4, 3))
+    view = source / 2.0
+    output = read(view if through_view else source)
+    assert _positions_read([output], source, [view], "channel", 3) == expected

@@ -69,6 +69,8 @@ _PARAMETER = "name of a distribution parameter"
 _SCRATCH = "scratch variable that never reaches the model or idata"
 _COMPONENT = "prefix of the component and name of its sampled curve"
 _OWN_MODEL = "name of a model that keeps its own names"
+_EVENTS = "column of the events DataFrame, not of a lift-test table"
+_DESIGN = "column of the design DataFrame, not of a lift-test table"
 
 # File (relative to ``pymc_marketing/``) -> {value: (why the literal may stay there,
 # how many times it appears in the file)}.
@@ -165,9 +167,13 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
     "mmm/additive_effect.py": {
         "channel": (_DEFAULT, 2),
         "date": (_DEFAULT, 7),
+        "start_date": (_EVENTS, 2),
+        "end_date": (_EVENTS, 2),
     },
     "mmm/budget_model.py": {
         "channel": ("column of the lift test or design DataFrame", 7),
+        "start_date": (_DESIGN, 5),
+        "end_date": (_DESIGN, 5),
     },
     "mmm/budget_optimizer.py": {
         "cost_per_unit": ("label and tensor name of the cost table", 2),
@@ -192,12 +198,16 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
     },
     "mmm/estimand_label.py": {
         "induced_spend": ("name of a label field, in the message that names it", 1),
+        "start_date": ("name of a label field", 1),
+        "end_date": ("name of a label field", 1),
     },
     "mmm/events.py": {
         "saturation": (_COMPONENT, 1),
     },
     "mmm/fourier.py": {
         "fourier_mode": (_DEFAULT, 1),
+        "start_date": ("field of WindowedYearlyFourier", 1),
+        "end_date": ("field of WindowedYearlyFourier", 1),
     },
     "mmm/incrementality.py": {
         "adstock": ("name of the component passed to a check", 2),
@@ -206,6 +216,9 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "link": ("key of the reported assumptions", 1),
         "time_varying_media": ("key of the reported assumptions", 1),
         "induced_spend": ("name of the argument, in the message that refuses it", 2),
+        "paths": ("key of the description of a decomposition", 1),
+        "central_tendency": ("key of the description of a decomposition", 1),
+        "counterfactual_spend_factor": ("key of the reported assumptions", 1),
     },
     "mmm/lift_test.py": {
         "channel": (_COLUMN, 1),
@@ -225,7 +238,7 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "sampler_config": (_KEYWORD, 1),
         "time_varying_intercept": (_KEYWORD, 1),
         "time_varying_media": (_KEYWORD, 1),
-        "channel": (_COLUMN, 13),
+        "channel": (_COLUMN, 16),
         "date": (_COLUMN + ", or " + _DEFAULT, 12),
         "y": (_DEFAULT, 1),
     },
@@ -275,6 +288,8 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "channel": ("column of the synthetic data", 2),
         "date": ("column of the synthetic data", 1),
         "y": ("column of the synthetic data", 1),
+        "start_date": (_DESIGN, 1),
+        "end_date": (_DESIGN, 1),
     },
     "mmm/utils.py": {
         "adstock": ("name of an MMM attribute in a check", 1),

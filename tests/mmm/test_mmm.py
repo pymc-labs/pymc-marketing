@@ -80,6 +80,13 @@ from pymc_marketing.mmm.transformers import ConvMode
 from pymc_marketing.model_builder import DifferentModelError
 from pymc_marketing.serialization import serialization
 from pymc_marketing.special_priors import LogNormalPrior
+from tests.mmm.conftest import (
+    LatentDemandEffect,
+    SpendPathEffect,
+    SubsetDimsEffect,
+    _build_funnel_mmm,
+    _funnel_effect,
+)
 
 
 @pytest.fixture
@@ -5863,6 +5870,7 @@ def test_unserializable_lift_date_fails_before_graph_changes(
 def _mmm_for_calibration(
     model_config: dict | None = None,
     link: str = "log",
+    mu_effects: tuple[MuEffect, ...] = (),
 ) -> tuple[MMM, pd.DataFrame, pd.Series]:
     rng = np.random.default_rng(3128)
     n = 12
@@ -5891,6 +5899,8 @@ def _mmm_for_calibration(
         link=link,
         model_config=model_config,
     )
+    for effect in mu_effects:
+        mmm.add_mu_effect(effect)
     mmm.build_model(X, y)
     return mmm, X, y
 
@@ -6374,6 +6384,27 @@ def test_add_cost_per_target_calibration_taken_name_prefix_fails_before_graph_ch
             data=X,
             calibration_data=_roas_rows(),
             name_prefix=name_prefix,
+            target_column="roas",
+            target_per_cost=True,
+        )
+    assert (set(mmm.model.named_vars), set(mmm.model.coords)) == initial
+
+
+def test_cost_per_target_taken_ratio_name_fails_before_graph_changes() -> None:
+    """A taken ratio name is refused with the other names, before any graph change.
+
+    Otherwise the increment node and the ``_cpt`` coord are added before the
+    ratio's own registration fails.
+    """
+    mmm, X, _ = _mmm_for_calibration(link="identity")
+    with mmm.model:
+        pm.Data("cpt_model_estimated_ratio", np.zeros(1))
+    initial = set(mmm.model.named_vars), set(mmm.model.coords)
+    with pytest.raises(ValueError, match="would register the ratio"):
+        mmm.add_cost_per_target_calibration(
+            data=X,
+            calibration_data=_roas_rows(),
+            name_prefix="cpt",
             target_column="roas",
             target_per_cost=True,
         )
@@ -11046,6 +11077,7 @@ def _cpt_record(**overrides):
         _cpt_record(likelihood={"dist": "Gamma"}),
         _cpt_record(likelihood={"dist": "Normal", "transform": "exp"}),
         _cpt_record(likelihood=Prior("StudentT", nu=Prior("Normal")).to_dict()),
+        _cpt_record(paths="mediated"),
     ],
     ids=[
         "dict",
@@ -11061,6 +11093,7 @@ def _cpt_record(**overrides):
         "unsupported-likelihood",
         "transformed-likelihood",
         "real-line-nu",
+        "unknown-paths",
     ],
 )
 def test_cost_per_target_persistence_rejects_malformed_metadata(
@@ -11116,6 +11149,24 @@ def test_lift_test_persistence_names_a_refused_saved_likelihood(
     with pytest.raises(
         ValueError,
         match=r"Invalid lift-test calibration metadata for 'lift_external'.*"
+        r"lift_test_calibrations",
+    ):
+        MMM.load_from_idata(idata)
+
+
+def test_lift_test_persistence_refuses_an_unknown_record_version(mock_pymc_sample):
+    """A record written by a later release is named, not replayed as this one's."""
+    mmm, X, y, _, _ = _cpt_persistence_inputs()
+    mmm.add_lift_test_measurements(_LIFT_ROW, name="lift_external")
+    mmm.fit(X, y)
+    idata = copy.deepcopy(mmm.idata)
+    records = json.loads(idata.attrs["lift_test_calibrations"])
+    assert records[0]["format_version"] == 1
+    records[0]["format_version"] = 3
+    idata.attrs["lift_test_calibrations"] = json.dumps(records)
+    with pytest.raises(
+        ValueError,
+        match=r"Unsupported lift-test calibration format version: 3.*"
         r"lift_test_calibrations",
     ):
         MMM.load_from_idata(idata)
@@ -11358,3 +11409,993 @@ def test_cost_per_target_persistence_object_selectors(
         np.testing.assert_allclose(
             loaded_grad(p), original_grad(p), rtol=1e-11, atol=1e-8
         )
+
+
+# Total-effect calibration. A lift test on a channel whose spend also feeds a
+# mu_effect measures the direct and the mediated path together. The oracle
+# tests below compare the calibrated quantity with mu evaluated again after the
+# counterfactual spend is set on the channel_data container.
+
+_FUNNEL_CHANNELS = ["channel_1", "channel_2"]
+
+
+@serialization.register
+class _LinearMediatorEffect(SpendPathEffect):
+    """``beta`` times the spend summed over channels, standing in for a mediated path."""
+
+    prefix: str = "mediator"
+
+    def create_effect(self, mmm):
+        """Add ``beta * scaled spend`` to the linear predictor."""
+        beta = pmd.HalfNormal(f"{self.prefix}_beta", sigma=1.0)
+        return self._contribution(beta * self._spend(mmm))
+
+
+class _HaloEffect(MuEffect):
+    """``gamma`` times the summed ``channel_contribution``: spend through a node.
+
+    It never reads ``channel_data``, only a term computed from it, as the halo
+    and spillover effects of the example notebooks do. It does not opt in to
+    incrementality.
+    """
+
+    prefix: str = "halo"
+
+    def create_data(self, mmm) -> None:
+        """No data of its own to register."""
+
+    def set_data(self, mmm, model, X) -> None:
+        """No data of its own to update."""
+
+    def create_effect(self, mmm):
+        """Add ``gamma * sum_c channel_contribution`` to the linear predictor."""
+        gamma = pmd.HalfNormal(f"{self.prefix}_gamma", sigma=1.0)
+        return pmd.Deterministic(
+            f"{self.prefix}_effect_contribution",
+            gamma * mmm.model["channel_contribution"].sum(dim="channel"),
+        )
+
+
+class _FirstChannelEffect(_HaloEffect):
+    """``gamma`` times the scaled spend of the first channel only.
+
+    The channel is selected by position from the model's spend, as the funnel
+    effect of the case-study notebooks selects its upper channels.
+    """
+
+    prefix: str = "first"
+
+    def create_effect(self, mmm):
+        """Add ``gamma * scaled spend of channel_1`` to the linear predictor."""
+        gamma = pmd.HalfNormal(f"{self.prefix}_gamma", sigma=1.0)
+        upper = mmm.channel_data_scaled.isel(channel=[0]).rename({"channel": "upper"})
+        return pmd.Deterministic(
+            f"{self.prefix}_effect_contribution", gamma * upper.sum(dim="upper")
+        )
+
+
+class _FirstContributionEffect(_HaloEffect):
+    """``gamma`` times the contribution of the first channel, selected by position."""
+
+    prefix: str = "first_halo"
+
+    def create_effect(self, mmm):
+        """Add ``gamma`` times the contribution of ``channel_1``."""
+        gamma = pmd.HalfNormal(f"{self.prefix}_gamma", sigma=1.0)
+        return pmd.Deterministic(
+            f"{self.prefix}_effect_contribution",
+            gamma * mmm.model["channel_contribution"].isel(channel=[0]).sum("channel"),
+        )
+
+
+class _ConstantEffect(_ZeroEffect):
+    """A term that is a plain number, with no graph."""
+
+    def create_effect(self, mmm):
+        """Add zero to the linear predictor."""
+        return 0.0
+
+
+def _funnel_calibration_mmm(data, effects, link="identity") -> MMM:
+    """Build, without fitting, an MMM on the ``funnel_mmm_data`` fixture."""
+    mmm = MMM(
+        channel_columns=_FUNNEL_CHANNELS,
+        date_column="date",
+        target_column="y",
+        adstock=GeometricAdstock(l_max=3),
+        saturation=LogisticSaturation(),
+        link=link,
+    )
+    for effect in effects:
+        mmm.add_mu_effect(effect)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        mmm.build_model(X=data["X"], y=data["y"])
+    return mmm
+
+
+def _spend_reading_mmm(model: str, funnel_mmm_data) -> MMM:
+    """Build the model the oracle tests call *model*; a ``mu_effect`` of each reads spend."""
+    if model == "geo-log":
+        # The mediator sums spend over the geos, so a test in one geo also
+        # moves the other and a lift read from the wrong cell shows. The
+        # likelihood scale has the geo dim, and so does the mean-scale ratio.
+        mmm, _, _ = _mmm_for_calibration(
+            model_config={
+                "likelihood": Prior(
+                    "LogNormal",
+                    sigma=Prior("HalfNormal", sigma=0.5, dims=("geo",)),
+                    dims=("date", "geo"),
+                ),
+            },
+            mu_effects=(SubsetDimsEffect(prefix="shared"),),
+        )
+        return mmm
+    return _funnel_calibration_mmm(
+        funnel_mmm_data,
+        [_HaloEffect() if model == "halo" else _funnel_effect()],
+        link="log" if model == "funnel-log" else "identity",
+    )
+
+
+@pytest.fixture
+def funnel_calibration_mmm(funnel_mmm_data) -> MMM:
+    return _funnel_calibration_mmm(funnel_mmm_data, [_funnel_effect()])
+
+
+def _mediated_mmm() -> tuple[MMM, pd.DataFrame, pd.Series]:
+    """Build an MMM with a mediator from a frame, so that it can be fitted and saved."""
+    rng = np.random.default_rng(7)
+    dates = pd.date_range("2024-01-01", periods=12, freq="W-MON")
+    X = pd.DataFrame(
+        {"date": dates, **{c: rng.uniform(1.0, 5.0, 12) for c in _FUNNEL_CHANNELS}}
+    )
+    y = pd.Series(rng.normal(10.0, 1.0, 12), name="y")
+    mmm = MMM(
+        channel_columns=_FUNNEL_CHANNELS,
+        date_column="date",
+        target_column="y",
+        adstock=GeometricAdstock(l_max=3),
+        saturation=LogisticSaturation(),
+    )
+    mmm.add_mu_effect(_LinearMediatorEffect())
+    mmm.build_model(X, y)
+    return mmm, X, y
+
+
+def _shifted_point(mmm) -> dict[str, np.ndarray]:
+    return {k: np.asarray(v) + 0.1 for k, v in mmm.model.initial_point().items()}
+
+
+def _compile(mmm, *names):
+    """Compile model variables as a function of a point of the value variables."""
+    outputs = mmm.model.replace_rvs_by_values([mmm.model[name] for name in names])
+    return mmm.model.compile_fn(
+        outputs, inputs=mmm.model.value_vars, on_unused_input="ignore", point_fn=True
+    )
+
+
+def _labelled(mmm, values, dims) -> xr.DataArray:
+    return xr.DataArray(
+        values, dims=dims, coords={dim: pd.Index(mmm.model.coords[dim]) for dim in dims}
+    )
+
+
+def _channel_spend(mmm) -> xr.DataArray:
+    channel_data = mmm.model["channel_data"]
+    return _labelled(mmm, channel_data.get_value(), channel_data.type.dims)
+
+
+def _response_under(mmm, point):
+    """Return ``spend -> response`` at *point*, recomputing ``mu`` from the channel data."""
+    channel_data = mmm.model["channel_data"]
+    mu_fn = _compile(mmm, "mu")
+
+    def response(spend: xr.DataArray) -> xr.DataArray:
+        observed = channel_data.get_value()
+        channel_data.set_value(spend.values)
+        try:
+            (mu,) = mu_fn(point)
+        finally:
+            channel_data.set_value(observed)
+        return _labelled(
+            mmm,
+            np.exp(mu) if mmm.link == "log" else mu,
+            mmm.model.named_vars_to_dims["mu"],
+        )
+
+    return response
+
+
+def _mean_scale_ratio(mmm, point, central_tendency) -> xr.DataArray | float:
+    """``exp(sigma**2 / 2)`` on the dims of the likelihood scale, or 1 where the scales agree."""
+    if mmm.link != "log" or central_tendency == "median":
+        return 1.0
+    (sigma,) = _compile(mmm, "y_sigma")(point)
+    return np.exp(
+        _labelled(mmm, sigma, mmm.model.named_vars_to_dims.get("y_sigma", ())) ** 2 / 2
+    )
+
+
+def _window_lift_table(mmm, **columns) -> pd.DataFrame:
+    """Two tests: one with a cooldown, one that runs to the last date without one.
+
+    *columns* gives the counterfactual spend, and ``delta_y`` where the spend
+    in the data is not above it.
+    """
+    dates = pd.DatetimeIndex(mmm.model.coords["date"])
+    return pd.DataFrame(
+        {
+            "channel": list(mmm.model.coords["channel"])[:2],
+            **{dim: list(mmm.model.coords[dim])[:2] for dim in mmm.dims},
+            "start_date": [dates[2], dates[-3]],
+            "end_date": [dates[4], dates[-1]],
+            "measurement_end": [dates[7], pd.NaT],
+            "delta_y": [1.0, 0.5],
+            "sigma": [0.3, 0.3],
+            **columns,
+        }
+    )
+
+
+def _window_lift_oracle(mmm, table, point, central_tendency) -> np.ndarray:
+    """Lift of each test from a recompute of ``mu``, with its window selected by label.
+
+    The response under the spend in the data minus the response under the
+    counterfactual spend of the row.
+    """
+    spend = _channel_spend(mmm)
+    response = _response_under(mmm, point)
+    observed = response(spend)
+    ratio = _mean_scale_ratio(mmm, point, central_tendency)
+    lifts = []
+    for _, row in table.iterrows():
+        cell = {dim: row[dim] for dim in mmm.dims}
+        window = {
+            "date": slice(row["start_date"], row["end_date"]),
+            "channel": row["channel"],
+            **cell,
+        }
+        counterfactual = spend.copy()
+        if "counterfactual_spend_factor" in row:
+            counterfactual.loc[window] = (
+                counterfactual.loc[window] * row["counterfactual_spend_factor"]
+            )
+        else:
+            counterfactual.loc[window] = counterfactual.loc[window] - row["delta_x"]
+        change = (observed - response(counterfactual)) * ratio
+        measured_end = (
+            row["end_date"]
+            if pd.isna(row["measurement_end"])
+            else row["measurement_end"]
+        )
+        measured = slice(row["start_date"], measured_end)
+        lifts.append(float(change.sel(date=measured, **cell).sum()))
+    return np.array(lifts)
+
+
+@pytest.mark.parametrize(
+    "model, change, central_tendency",
+    [
+        ("funnel", {"counterfactual_spend_factor": [0.0, 0.5]}, "mean"),
+        ("funnel", {"delta_x": [0.1, -0.05], "delta_y": [1.0, -0.5]}, "mean"),
+        ("halo", {"counterfactual_spend_factor": [0.0, 0.5]}, "mean"),
+        ("funnel-log", {"counterfactual_spend_factor": [0.0, 0.5]}, "mean"),
+        ("funnel-log", {"counterfactual_spend_factor": [0.0, 0.5]}, "median"),
+        ("geo-log", {"counterfactual_spend_factor": [0.0, 0.5]}, "mean"),
+    ],
+    ids=["factor", "delta-x", "halo", "log-mean", "log-median", "geo-log-mean"],
+)
+def test_window_lift_matches_counterfactual_oracle(
+    funnel_mmm_data, model, change, central_tendency
+):
+    mmm = _spend_reading_mmm(model, funnel_mmm_data)
+    table = _window_lift_table(mmm, **change)
+    mmm.add_lift_test_measurements(table, central_tendency=central_tendency)
+
+    point = _shifted_point(mmm)
+    lift, lift_original = _compile(
+        mmm,
+        "lift_measurements_model_estimated_lift",
+        "lift_measurements_model_estimated_lift_original_scale",
+    )(point)
+    expected = _window_lift_oracle(mmm, table, point, central_tendency)
+
+    np.testing.assert_allclose(lift, expected, rtol=1e-10)
+    target_scale = float(mmm.model["target_scale"].get_value())
+    np.testing.assert_allclose(lift_original, expected * target_scale)
+    # delta_y and sigma enter the likelihood in the model's scaled target units.
+    term = mmm.model.compile_logp(vars=[mmm.model["lift_measurements"]])
+    np.testing.assert_allclose(
+        term(point),
+        stats.norm.logpdf(
+            table["delta_y"] / target_scale, expected, table["sigma"] / target_scale
+        ).sum(),
+        rtol=1e-10,
+    )
+    assert mmm._lift_test_calibrations[0]["central_tendency"] == central_tendency
+    # The cooldown of the first test carries part of its lift, so the oracle
+    # tells a lift summed to end_date from one summed to measurement_end.
+    no_cooldown = _window_lift_oracle(
+        mmm, table.assign(measurement_end=table["end_date"]), point, central_tendency
+    )
+    assert not np.isclose(expected[0], no_cooldown[0])
+
+
+def test_window_lift_tests_refuse_a_model_with_unordered_dates(funnel_mmm_data):
+    """A window is a slice of positions, which is empty on such a model."""
+    data = {
+        key: funnel_mmm_data[key].isel(date=slice(None, None, -1)) for key in ("X", "y")
+    }
+    mmm = _funnel_calibration_mmm(data, [])
+    with pytest.raises(ValueError, match="increasing order"):
+        mmm.add_lift_test_measurements(
+            _window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0])
+        )
+
+
+def test_window_lift_of_a_go_dark_test_that_is_in_the_data(funnel_mmm_data):
+    """The data holds the dark weeks, so the row gives the plan they replaced."""
+    X = funnel_mmm_data["X"].copy(deep=True)
+    plan = float(X["media"].isel(channel=0).mean())
+    X["media"].values[8:12, 0] = 0.0
+    mmm = _funnel_calibration_mmm(
+        {"X": X, "y": funnel_mmm_data["y"]}, [_funnel_effect()]
+    )
+    dates = pd.DatetimeIndex(mmm.model.coords["date"])
+    table = pd.DataFrame(
+        {
+            "channel": ["channel_1"],
+            "start_date": [dates[8]],
+            "end_date": [dates[11]],
+            "measurement_end": [dates[14]],
+            "delta_x": [-plan],
+            "delta_y": [-1.0],
+            "sigma": [0.3],
+        }
+    )
+    mmm.add_lift_test_measurements(table)
+
+    lift = _compile(mmm, "lift_measurements_model_estimated_lift")
+    point = _shifted_point(mmm)
+    (at_point,) = lift(point)
+    np.testing.assert_allclose(
+        at_point, _window_lift_oracle(mmm, table, point, "mean"), rtol=1e-10
+    )
+    # Dark minus plan is a loss, and it moves with the parameters: the test
+    # carries information about them, which a lift of zero would not.
+    assert at_point[0] < 0
+    (elsewhere,) = lift({k: np.asarray(v) + 0.4 for k, v in point.items()})
+    assert not np.isclose(at_point[0], elsewhere[0], rtol=1e-3)
+
+    # Compared with no spend, a window without spend has nothing to measure.
+    holdout = table.drop(columns="delta_x").assign(
+        counterfactual_spend_factor=0.0, delta_y=1.0
+    )
+    with pytest.raises(ValueError, match="no spend in the window"):
+        mmm.add_lift_test_measurements(holdout, name="holdout")
+    assert "holdout" not in mmm.model.named_vars
+
+
+def test_window_lift_warns_when_delta_y_opposes_the_difference_in_spend(
+    funnel_calibration_mmm,
+):
+    """A loss measured against no spend is a row written the other way round."""
+    mmm = funnel_calibration_mmm
+    table = _window_lift_table(
+        mmm, counterfactual_spend_factor=[0.0, 0.0], delta_y=[-1.0, 0.5]
+    )
+    with pytest.warns(UserWarning, match=r"Lift tests \[0\] have a 'delta_y'"):
+        mmm.add_lift_test_measurements(table)
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*have a 'delta_y'.*")
+        mmm.add_lift_test_measurements(
+            table.assign(delta_y=[1.0, 0.5]), name="consistent"
+        )
+
+
+def test_steady_state_table_refused_on_mediated_model(funnel_calibration_mmm):
+    table = pd.DataFrame(
+        {
+            "channel": ["channel_1"],
+            "x": [1.0],
+            "delta_x": [0.5],
+            "delta_y": [0.2],
+            "sigma": [0.1],
+        }
+    )
+    with pytest.raises(ValueError, match=r"reads the spend of \['channel_1'\]"):
+        funnel_calibration_mmm.add_lift_test_measurements(table, paths="total")
+    assert "lift_measurements" not in funnel_calibration_mmm.model.named_vars
+
+    funnel_calibration_mmm.add_lift_test_measurements(table, paths="direct")
+    assert funnel_calibration_mmm._lift_test_calibrations[0]["paths"] == "direct"
+
+
+def test_steady_state_table_warns_and_stays_direct_by_default(funnel_mmm_data):
+    """Earlier releases calibrated the saturation curve whatever the model."""
+    mmm = _funnel_calibration_mmm(funnel_mmm_data, [_FirstChannelEffect()])
+    table = pd.DataFrame(
+        {
+            "channel": ["channel_1"],
+            "x": [1.0],
+            "delta_x": [0.5],
+            "delta_y": [0.2],
+            "sigma": [0.1],
+        }
+    )
+    with pytest.warns(FutureWarning, match="a future release will refuse it"):
+        mmm.add_lift_test_measurements(table)
+    assert mmm._lift_test_calibrations[0]["paths"] == "direct"
+
+    # No effect reads channel_2, so its curve is its whole response.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        mmm.add_lift_test_measurements(
+            table.assign(channel="channel_2"), name="unread", paths="total"
+        )
+        mmm.add_lift_test_measurements(
+            table.assign(channel="channel_2"), name="unread_default"
+        )
+    assert [record["paths"] for record in mmm._lift_test_calibrations[1:]] == [
+        "total",
+        "total",
+    ]
+
+
+@pytest.mark.parametrize(
+    "mutate, kwargs, error, match",
+    [
+        (
+            lambda t: t.drop(columns="counterfactual_spend_factor"),
+            {},
+            KeyError,
+            "exactly one of",
+        ),
+        (lambda t: t.assign(delta_x=1.0), {}, KeyError, "exactly one of"),
+        (
+            lambda t: t.assign(end_date=pd.Timestamp("1999-01-04")),
+            {},
+            ValueError,
+            "must be a date of the model",
+        ),
+        (
+            lambda t: t.assign(measurement_end=t["start_date"]),
+            {},
+            ValueError,
+            "start_date <= end_date <= measurement_end",
+        ),
+        (
+            lambda t: t.assign(counterfactual_spend_factor=-1.0),
+            {},
+            ValueError,
+            "non-negative",
+        ),
+        (lambda t: t.drop(columns="sigma"), {}, KeyError, "sigma"),
+        (
+            lambda t: t.drop(columns="counterfactual_spend_factor").assign(
+                delta_x=100.0
+            ),
+            {},
+            ValueError,
+            "counterfactual spend would be negative",
+        ),
+        (
+            lambda t: t.assign(counterfactual_spend_factor=1.0),
+            {},
+            ValueError,
+            "equals the model's spend",
+        ),
+        (
+            lambda t: t.drop(columns="counterfactual_spend_factor").assign(delta_x=0.0),
+            {},
+            ValueError,
+            "equals the model's spend",
+        ),
+        (lambda t: t.iloc[:0], {}, ValueError, "has no rows"),
+        (lambda t: t.assign(x=1.0), {}, ValueError, "both 'x' and 'start_date'"),
+        (
+            lambda t: t,
+            {"likelihood": Prior("Gamma")},
+            ValueError,
+            "not supported for total-effect",
+        ),
+        (lambda t: t, {"paths": "direct"}, ValueError, "describes total-effect tests"),
+        (lambda t: t, {"paths": "mediated"}, ValueError, "paths must be"),
+        (
+            lambda t: t,
+            {"central_tendency": "mode"},
+            ValueError,
+            "central_tendency must be",
+        ),
+    ],
+    ids=[
+        "no-change",
+        "two-changes",
+        "unknown-date",
+        "order",
+        "negative-factor",
+        "no-sigma",
+        "negative-spend",
+        "factor-of-one",
+        "no-difference",
+        "no-rows",
+        "both-formats",
+        "gamma",
+        "direct-paths",
+        "unknown-paths",
+        "unknown-central-tendency",
+    ],
+)
+def test_window_table_validation(funnel_calibration_mmm, mutate, kwargs, error, match):
+    mmm = funnel_calibration_mmm
+    table = mutate(_window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0]))
+    with pytest.raises(error, match=match):
+        mmm.add_lift_test_measurements(table, **kwargs)
+    assert "lift_measurements" not in mmm.model.named_vars
+    assert mmm._lift_test_calibrations == []
+
+
+def _funnel_cpt_table() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "channel": _FUNNEL_CHANNELS,
+            "cost_per_target": [2.0, 3.0],
+            "sigma": [0.5, 0.7],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "model, central_tendency, rows",
+    [
+        ("funnel", "median", slice(None)),
+        ("halo", "median", slice(None)),
+        ("funnel-log", "median", slice(None)),
+        ("funnel-log", "mean", slice(None)),
+        ("funnel", "median", slice(1)),
+    ],
+    ids=["funnel", "halo", "log-median", "log-mean", "one-channel"],
+)
+def test_cost_per_target_total_matches_counterfactual_oracle(
+    funnel_mmm_data, model, central_tendency, rows
+):
+    mmm = _spend_reading_mmm(model, funnel_mmm_data)
+    table = _funnel_cpt_table().iloc[rows]
+    mmm.add_cost_per_target_calibration(
+        data=funnel_mmm_data["X_df"],
+        calibration_data=table,
+        central_tendency=central_tendency,
+        paths="total",
+    )
+    assert mmm._cost_per_target_calibrations[0]["format_version"] == 3
+    # The direct increment node is registered, as under paths="direct".
+    direct_node = (
+        "channel_incremental_contribution"
+        if mmm.link == "log"
+        else "channel_contribution_original_scale"
+    )
+    assert direct_node in mmm.model.named_vars
+
+    point = _shifted_point(mmm)
+    spend = _channel_spend(mmm)
+    response = _response_under(mmm, point)
+    observed = response(spend)
+    scale = float(mmm.model["target_scale"].get_value()) * _mean_scale_ratio(
+        mmm, point, central_tendency
+    )
+    ratios = []
+    for channel in table["channel"]:
+        without = spend.copy()
+        without.loc[{"channel": channel}] = 0.0
+        increment = (observed - response(without)) * scale
+        ratios.append(float(spend.sel(channel=channel).mean() / increment.mean()))
+
+    term = mmm.model.compile_logp(vars=[mmm.model["cpt_calibration"]])
+    np.testing.assert_allclose(
+        term(point),
+        stats.norm.logpdf(table["cost_per_target"], ratios, table["sigma"]).sum(),
+        rtol=1e-10,
+    )
+    # The posterior holds the ratio that the likelihood compares with the table.
+    (registered,) = _compile(mmm, "cpt_calibration_model_estimated_ratio")(point)
+    np.testing.assert_allclose(registered, ratios, rtol=1e-10)
+
+    # The direct path, the response with the channel's term minus the response
+    # without it, gives another ratio, so a calibration that fell back to it
+    # would not match the oracle.
+    mu, contribution = _compile(mmm, "mu", "channel_contribution")(point)
+    inverse = np.exp if mmm.link == "log" else np.asarray
+    direct = (inverse(mu)[:, None] - inverse(mu[:, None] - contribution)) * float(scale)
+    direct_ratios = spend.values.mean(axis=0) / direct.mean(axis=0)
+    assert not np.allclose(ratios, direct_ratios[: len(ratios)], rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "likelihood, target_per_cost",
+    [(None, False), (None, True), (Prior("LogNormal"), False)],
+    ids=["cost-per-target", "target-per-cost", "lognormal"],
+)
+def test_cost_per_target_registers_the_ratio_it_calibrates(
+    funnel_calibration_mmm, funnel_mmm_data, likelihood, target_per_cost
+):
+    """Under ``paths="direct"`` it is the ratio of the registered increment node."""
+    mmm = funnel_calibration_mmm
+    mmm.add_cost_per_target_calibration(
+        data=funnel_mmm_data["X_df"],
+        calibration_data=_funnel_cpt_table(),
+        likelihood=likelihood,
+        target_per_cost=target_per_cost,
+        paths="direct",
+    )
+    ratio, increment = _compile(
+        mmm,
+        "cpt_calibration_model_estimated_ratio",
+        "channel_contribution_original_scale",
+    )(_shifted_point(mmm))
+    cost_per_target = _channel_spend(mmm).values.mean(axis=0) / increment.mean(axis=0)
+    np.testing.assert_allclose(
+        ratio, 1 / cost_per_target if target_per_cost else cost_per_target, rtol=1e-10
+    )
+
+
+@pytest.mark.parametrize(
+    "effects", [[], [_ConstantEffect()]], ids=["no-effect", "constant-term"]
+)
+def test_cost_per_target_total_keeps_direct_graph_when_no_effect_reads_spend(
+    funnel_mmm_data, effects
+):
+    mmm = _funnel_calibration_mmm(funnel_mmm_data, effects)
+    mmm.add_cost_per_target_calibration(
+        data=funnel_mmm_data["X_df"], calibration_data=_funnel_cpt_table()
+    )
+    record = mmm._cost_per_target_calibrations[0]
+    assert (record["paths"], record["format_version"]) == ("total", 2)
+    # The direct increment node is registered and shared between calibrations.
+    assert "channel_contribution_original_scale" in mmm.model.named_vars
+
+
+def test_cost_per_target_default_paths_warns_when_an_effect_reads_spend(
+    funnel_calibration_mmm, funnel_mmm_data
+):
+    """Earlier releases calibrated the direct path on such a model."""
+    spend, table = funnel_mmm_data["X_df"], _funnel_cpt_table()
+    with pytest.warns(FutureWarning, match="total effect by default"):
+        funnel_calibration_mmm.add_cost_per_target_calibration(
+            data=spend, calibration_data=table
+        )
+    assert funnel_calibration_mmm._cost_per_target_calibrations[0]["paths"] == "total"
+
+    # A stated choice does not warn, and neither does a model in which the two
+    # paths are the same.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*total effect by default.*")
+        funnel_calibration_mmm.add_cost_per_target_calibration(
+            data=spend, calibration_data=table, name_prefix="stated", paths="total"
+        )
+        _funnel_calibration_mmm(funnel_mmm_data, []).add_cost_per_target_calibration(
+            data=spend, calibration_data=table
+        )
+
+
+@pytest.mark.parametrize(
+    "effects, expected",
+    [
+        ([], set()),
+        ([_FirstChannelEffect()], {0}),
+        ([_FirstContributionEffect()], {0}),
+        ([_HaloEffect()], {0, 1}),
+        ([_FirstChannelEffect(), _HaloEffect()], {0, 1}),
+    ],
+    ids=[
+        "no-effect",
+        "selected-channel",
+        "selected-contribution",
+        "summed-contribution",
+        "both",
+    ],
+)
+def test_channels_whose_spend_an_effect_reads(funnel_mmm_data, effects, expected):
+    mmm = _funnel_calibration_mmm(funnel_mmm_data, effects)
+    assert mmm._spend_read_channels == expected
+
+
+@pytest.mark.parametrize("likelihood", [None, Prior("LogNormal")])
+def test_cost_per_target_on_a_channel_no_effect_reads_is_the_direct_likelihood(
+    funnel_mmm_data, likelihood
+):
+    """The default does not warn there, whatever the likelihood."""
+    spend, table = funnel_mmm_data["X_df"], _funnel_cpt_table().iloc[[1]]
+    logps, records = {}, {}
+    for paths in (None, "direct"):
+        mmm = _funnel_calibration_mmm(funnel_mmm_data, [_FirstChannelEffect()])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            mmm.add_cost_per_target_calibration(
+                data=spend, calibration_data=table, likelihood=likelihood, paths=paths
+            )
+        logps[paths] = mmm.model.compile_logp()
+        (records[paths],) = mmm._cost_per_target_calibrations
+        point = _shifted_point(mmm)
+    assert (records[None]["paths"], records[None]["format_version"]) == ("total", 2)
+    np.testing.assert_allclose(logps[None](point), logps["direct"](point), rtol=1e-12)
+
+
+def test_cost_per_target_warning_names_the_channels_an_effect_reads(funnel_mmm_data):
+    """One read channel puts the whole call on the counterfactual."""
+    mmm = _funnel_calibration_mmm(funnel_mmm_data, [_FirstChannelEffect()])
+    with pytest.warns(FutureWarning, match=r"reads the spend of \['channel_1'\], so"):
+        mmm.add_cost_per_target_calibration(
+            data=funnel_mmm_data["X_df"], calibration_data=_funnel_cpt_table()
+        )
+    record = mmm._cost_per_target_calibrations[0]
+    assert (record["paths"], record["format_version"]) == ("total", 3)
+
+
+def test_cost_per_target_lognormal_cannot_calibrate_a_total(
+    funnel_calibration_mmm, funnel_mmm_data
+):
+    """The total increment has no fixed sign, so LogNormal has no ratio to log."""
+    mmm = funnel_calibration_mmm
+    arguments = dict(
+        data=funnel_mmm_data["X_df"],
+        calibration_data=_funnel_cpt_table(),
+        likelihood=Prior("LogNormal"),
+    )
+    with pytest.raises(ValueError, match="LogNormal needs a positive model ratio"):
+        mmm.add_cost_per_target_calibration(**arguments, paths="total")
+    assert "cpt_calibration" not in mmm.model.named_vars
+    assert "channel_contribution_original_scale" not in mmm.model.named_vars
+    assert mmm._cost_per_target_calibrations == []
+
+    # Earlier releases fitted the direct path here, so the default keeps it.
+    with pytest.warns(FutureWarning, match="calibrates the direct path"):
+        mmm.add_cost_per_target_calibration(**arguments)
+    record = mmm._cost_per_target_calibrations[0]
+    assert (record["paths"], record["format_version"]) == ("direct", 2)
+
+
+def test_copied_model_still_calibrates_the_total_effect(
+    funnel_calibration_mmm, funnel_mmm_data
+):
+    """A copy has other variables, and still knows that an effect reads spend."""
+    copied = copy.deepcopy(funnel_calibration_mmm)
+    copied.add_cost_per_target_calibration(
+        data=funnel_mmm_data["X_df"],
+        calibration_data=_funnel_cpt_table(),
+        paths="total",
+    )
+    assert copied._cost_per_target_calibrations[0]["format_version"] == 3
+
+
+def test_cost_per_target_calibration_rejects_unknown_paths(
+    funnel_calibration_mmm, funnel_mmm_data
+):
+    with pytest.raises(ValueError, match="paths must be"):
+        funnel_calibration_mmm.add_cost_per_target_calibration(
+            data=funnel_mmm_data["X_df"],
+            calibration_data=_funnel_cpt_table(),
+            paths="mediated",
+        )
+    assert "cpt_calibration" not in funnel_calibration_mmm.model.named_vars
+
+
+def test_total_lift_refuses_random_spend_path(funnel_mmm_data):
+    mmm = _funnel_calibration_mmm(
+        funnel_mmm_data, [LatentDemandEffect(prefix="latent")]
+    )
+    # paths="direct" refuses a window table, so the message names the other one.
+    with pytest.raises(
+        NotImplementedError, match=r"latent_demand.*'x'/'delta_x' table"
+    ):
+        mmm.add_lift_test_measurements(
+            _window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0])
+        )
+    mmm.add_lift_test_measurements(
+        pd.DataFrame(
+            {
+                "channel": ["channel_1"],
+                "x": [1.0],
+                "delta_x": [0.5],
+                "delta_y": [0.2],
+                "sigma": [0.1],
+            }
+        ),
+        paths="direct",
+    )
+
+
+def test_total_cost_per_target_refuses_random_spend_path(funnel_mmm_data):
+    mmm = _funnel_calibration_mmm(
+        funnel_mmm_data, [LatentDemandEffect(prefix="latent")]
+    )
+    arguments = dict(data=funnel_mmm_data["X_df"], calibration_data=_funnel_cpt_table())
+    with pytest.raises(NotImplementedError, match=r"latent_demand.*paths='direct'"):
+        mmm.add_cost_per_target_calibration(**arguments)
+    mmm.add_cost_per_target_calibration(**arguments, paths="direct")
+
+
+def test_total_effect_calibrations_round_trip(mock_pymc_sample, tmp_path):
+    mmm, X, y = _mediated_mmm()
+    mmm.add_lift_test_measurements(
+        _window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0]),
+        central_tendency="median",
+    )
+    mmm.add_cost_per_target_calibration(
+        data=X, calibration_data=_funnel_cpt_table(), paths="total"
+    )
+    mmm.fit(X, y)
+
+    path = str(tmp_path / "total.nc")
+    mmm.save(path)
+    with warnings.catch_warnings():
+        # The replay states the saved `paths`, so it does not warn about the default.
+        warnings.filterwarnings("error", message=".*total effect by default.*")
+        loaded = MMM.load(path)
+
+    assert loaded._lift_test_calibrations == mmm._lift_test_calibrations
+    assert loaded._lift_test_calibrations[0]["paths"] == "total"
+    assert loaded._cost_per_target_calibrations == mmm._cost_per_target_calibrations
+    point = mmm.model.initial_point()
+    np.testing.assert_allclose(
+        loaded.model.compile_logp()(point), mmm.model.compile_logp()(point)
+    )
+    # The calibrated ratio is a posterior variable, and the replay registers it.
+    assert mmm.idata.posterior["cpt_calibration_model_estimated_ratio"].dims == (
+        "chain",
+        "draw",
+        "_cpt_calibration",
+    )
+    assert "cpt_calibration_model_estimated_ratio" in loaded.model.named_vars
+
+    # Fewer dates than the model was fitted on: nothing in either calibration
+    # has the length of the fitted date axis.
+    X_new = X.iloc[:5].assign(date=X["date"].iloc[:5] + pd.Timedelta(weeks=len(X)))
+    predictive = loaded.sample_posterior_predictive(X_new, extend_idata=False)
+    assert predictive.sizes["date"] == 5
+
+
+def test_calibration_records_without_paths_load_as_direct(mock_pymc_sample, tmp_path):
+    """A file saved before ``paths`` existed calibrated the direct path.
+
+    That also holds on a model with a mediator, where the default would refuse
+    the lift table and calibrate another cost-per-target increment.
+    """
+    mmm, X, y = _mediated_mmm()
+    mmm.add_lift_test_measurements(
+        pd.DataFrame(
+            {
+                "channel": ["channel_1"],
+                "x": [1.0],
+                "delta_x": [0.5],
+                "delta_y": [0.2],
+                "sigma": [0.1],
+            }
+        ),
+        paths="direct",
+    )
+    mmm.add_cost_per_target_calibration(
+        data=X, calibration_data=_funnel_cpt_table(), paths="direct"
+    )
+    mmm.fit(X, y)
+    legacy = copy.deepcopy(mmm.idata)
+    for attr in ("lift_test_calibrations", "cost_per_target_calibrations"):
+        (record,) = json.loads(legacy.attrs[attr])
+        del record["paths"]
+        legacy.attrs[attr] = json.dumps([record])
+
+    loaded = MMM.load_from_idata(legacy)
+
+    assert loaded._lift_test_calibrations[0]["paths"] == "direct"
+    assert loaded._cost_per_target_calibrations[0]["paths"] == "direct"
+    np.testing.assert_allclose(
+        loaded.model.compile_logp()(mmm.model.initial_point()),
+        mmm.model.compile_logp()(mmm.model.initial_point()),
+    )
+    # The replayed records carry `paths`; that is not a changed calibration.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*recorded at fit time.*")
+        loaded.save(str(tmp_path / "resaved.nc"))
+
+
+def test_fit_refuses_new_dates_with_window_lift_tests(mock_pymc_sample):
+    mmm, X, y = _mediated_mmm()
+    mmm.add_lift_test_measurements(
+        _window_lift_table(mmm, counterfactual_spend_factor=[0.0, 0.0])
+    )
+    X_new = X.assign(date=X["date"] + pd.Timedelta(weeks=len(X)))
+    # The windows are dates of the built model; a model saved from this fit
+    # could not replay them on load.
+    with pytest.raises(ValueError, match="X has 'date' labels other than"):
+        mmm.fit(X_new, y)
+
+
+@pytest.mark.parametrize(
+    "channel, start, end, measure_end, factor",
+    [("channel_1", 6, 8, 11, 0.0), ("channel_1", 6, 8, 10, 1.5)],
+    ids=["go-dark", "increase"],
+)
+def test_window_lift_matches_incrementality(
+    funnel_mmm_data, channel, start, end, measure_end, factor
+):
+    """The window lift is Incrementality's total, summed to ``measurement_end``."""
+    base = _build_funnel_mmm(funnel_mmm_data, "identity")
+    dates = pd.DatetimeIndex(funnel_mmm_data["X"]["date"].values)
+    table = pd.DataFrame(
+        {
+            "channel": [channel],
+            "start_date": [dates[start]],
+            "end_date": [dates[end]],
+            "measurement_end": [dates[measure_end]],
+            "counterfactual_spend_factor": [factor],
+            "delta_y": [1.0 if factor <= 1 else -1.0],
+            "sigma": [1.0],
+        }
+    )
+    calibrated = _build_funnel_mmm(funnel_mmm_data, "identity")
+    calibrated.add_lift_test_measurements(table)
+    name = "lift_measurements_model_estimated_lift_original_scale"
+    lift = pm.compute_deterministics(
+        base.idata.posterior,
+        var_names=[name],
+        model=calibrated.model,
+        merge_dataset=False,
+        progressbar=False,
+    )[name].isel({"_lift_measurements_dim": 0})
+
+    split = base.incrementality.split_incremental_contribution_over_time(
+        frequency="all_time",
+        start_date=dates[start],
+        end_date=dates[end],
+        counterfactual_spend_factor=factor,
+    ).sel(channel=channel)
+    through = split.sel(realization_date=slice(dates[start], dates[measure_end])).sum(
+        "realization_date"
+    )
+    # Incrementality reports actual minus counterfactual for a factor of one or
+    # below, and counterfactual minus actual above it; the lift is always
+    # actual minus counterfactual.
+    sign = -1.0 if factor > 1 else 1.0
+    np.testing.assert_allclose(lift.values, (sign * through).values, rtol=1e-9)
+
+    # The total differs from the direct path: a regression to direct-only
+    # would show here rather than as a numerical mismatch.
+    direct = base.incrementality.compute_incremental_contribution(
+        frequency="all_time",
+        start_date=dates[start],
+        end_date=dates[end],
+        counterfactual_spend_factor=factor,
+        paths="direct",
+    ).sel(channel=channel)
+    assert not np.allclose(np.abs(lift.values), np.abs(direct.values), rtol=1e-3)
+
+
+def test_cost_per_target_total_matches_incrementality(funnel_mmm_data):
+    """The total ratio equals ``spend_over_contribution(all_time)``, draw for draw."""
+    base = _build_funnel_mmm(funnel_mmm_data, "identity")
+    calibrated = _build_funnel_mmm(funnel_mmm_data, "identity")
+    with calibrated.model:
+        pmd.Deterministic(
+            "total_increment", calibrated._total_channel_increment({0, 1})
+        )
+    increment = pm.compute_deterministics(
+        base.idata.posterior,
+        var_names=["total_increment"],
+        model=calibrated.model,
+        merge_dataset=False,
+        progressbar=False,
+    )["total_increment"]
+
+    spend = funnel_mmm_data["X_df"][_FUNNEL_CHANNELS].mean()
+    ours = xr.DataArray(
+        spend.to_numpy(), dims="channel", coords={"channel": _FUNNEL_CHANNELS}
+    ) / increment.mean("date")
+    reference = base.incrementality.spend_over_contribution(
+        frequency="all_time", central_tendency="median", paths="total"
+    )
+    np.testing.assert_allclose(
+        ours.transpose("chain", "draw", "channel").to_numpy(),
+        reference.transpose("chain", "draw", "channel").to_numpy(),
+        rtol=1e-9,
+    )

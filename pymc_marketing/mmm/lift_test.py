@@ -20,7 +20,7 @@ Use any of these methods directly while working with the `MMM` class.
 
 import warnings
 from collections.abc import Callable, Collection, Sequence
-from typing import Any, Concatenate, ParamSpec
+from typing import Any, Concatenate, Literal, ParamSpec, get_args
 
 import numpy as np
 import pandas as pd
@@ -36,7 +36,15 @@ from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorVariable
 
 from pymc_marketing.mmm.components.saturation import SaturationTransformation
-from pymc_marketing.names.mmm import Dim, Var
+from pymc_marketing.names.mmm import (
+    Dim,
+    Var,
+    cost_per_target_ratio_name,
+    lift_test_dim_name,
+)
+
+CalibrationPaths = Literal["total", "direct"]
+"""Paths from spend to the response that a calibration constrains."""
 
 Index = Sequence[int] | npt.NDArray[np.integer]
 Indices = dict[str, Index]
@@ -284,6 +292,34 @@ def _validate_lift_likelihood_data(
                 f"{likelihood.distribution} lift likelihood is only valid when "
                 "the spend changes and model-implied lifts are positive."
             )
+
+
+def _validate_calibration_paths(paths: str) -> None:
+    """Refuse a ``paths`` that is not one of :data:`CalibrationPaths`."""
+    if paths not in get_args(CalibrationPaths):
+        raise ValueError(
+            f"paths must be one of {get_args(CalibrationPaths)}, got {paths!r}"
+        )
+
+
+def _validate_window_lift_data(
+    df_lift_test: pd.DataFrame, likelihood: Prior, spend_change: str
+) -> None:
+    """Validate the measurements of total-effect lift tests over a test window.
+
+    The total effect is the difference between two runs of the whole model,
+    which no prior on a parameter keeps positive, so the positive-support
+    families are refused rather than checked at the initial point.
+    """
+    _validate_measurement_data(df_lift_test, [spend_change, "delta_y", "sigma"])
+    _validate_likelihood_prior(likelihood, _LIFT_LIKELIHOODS)
+    if likelihood.distribution in _POSITIVE_SUPPORT_DISTRIBUTIONS:
+        raise ValueError(
+            f"{likelihood.distribution} lift likelihood is not supported for "
+            "total-effect lift tests: the model-implied lift is the difference "
+            "of two runs of the whole model, whose sign no prior fixes. Use "
+            "Prior('Normal') or Prior('StudentT', nu=...)."
+        )
 
 
 def _validate_positive_model_lift(
@@ -731,7 +767,7 @@ def add_saturation_observations(
         }
     )
 
-    lift_dim = f"_{name}_dim"
+    lift_dim = lift_test_dim_name(name)
     assert_is_subset(set(required_dims), set(df_lift_test.columns))
     indices = get_indices(df_lift_test[required_dims], current_model)
     indices_xr = {k: as_xtensor(v, dims=(lift_dim,)) for k, v in indices.items()}
@@ -752,20 +788,61 @@ def add_saturation_observations(
 
     model_estimated_lift = saturation_curve(x_after) - saturation_curve(x_before)
 
-    with current_model:
-        current_model.add_coord(lift_dim, length=len(df_lift_test))
-        _validate_positive_model_lift(current_model, model_estimated_lift, likelihood)
+    _add_lift_likelihood(
+        current_model,
+        model_estimated_lift,
+        delta_y=df_lift_test["delta_y"].to_numpy(),
+        sigma=df_lift_test["sigma"].to_numpy(),
+        likelihood=likelihood,
+        name=name,
+    )
+
+
+def _add_lift_likelihood(
+    model: pm.Model,
+    model_estimated_lift: XTensorVariable,
+    *,
+    delta_y: npt.NDArray,
+    sigma: npt.NDArray,
+    likelihood: Prior,
+    name: str,
+) -> None:
+    """Condition a model-implied lift on the observed lift of each test.
+
+    Registers ``model_estimated_lift`` as ``f"{name}_model_estimated_lift"``
+    and adds the observed variable *name*, both on the dim
+    :func:`~pymc_marketing.names.mmm.lift_test_dim_name` gives, one entry per
+    test.  Shared by the direct-path lift of
+    :func:`add_saturation_observations` and the total-effect lift of
+    :meth:`~pymc_marketing.mmm.mmm.MMM.add_lift_test_measurements`, which only
+    differ in how the model-implied lift is computed.
+
+    Parameters
+    ----------
+    model : pm.Model
+        The model to add the likelihood to.
+    model_estimated_lift : XTensorVariable
+        Model-implied lift on that dim, in the units of *delta_y*.
+    delta_y, sigma : np.ndarray
+        Observed lifts and their standard errors, one per test.
+    likelihood : Prior
+        The validated likelihood; *sigma* is supplied as its ``sigma``.
+    name : str
+        Name of the observed variable.
+    """
+    lift_dim = lift_test_dim_name(name)
+    with model:
+        model.add_coord(lift_dim, length=len(delta_y))
+        _validate_positive_model_lift(model, model_estimated_lift, likelihood)
         model_estimated_lift = pmd.Deterministic(
             f"{name}_model_estimated_lift", model_estimated_lift
         )
         likelihood = likelihood.deepcopy()
-        likelihood.parameters["sigma"] = as_xtensor(
-            df_lift_test["sigma"].to_numpy(), dims=(lift_dim,)
-        )
+        likelihood.parameters["sigma"] = as_xtensor(np.asarray(sigma), dims=(lift_dim,))
         likelihood.create_likelihood_variable(
             name=name,
             mu=model_estimated_lift,
-            observed=as_xtensor(df_lift_test["delta_y"].to_numpy(), dims=(lift_dim,)),
+            observed=as_xtensor(np.asarray(delta_y), dims=(lift_dim,)),
             xdist=True,
         )
 
@@ -1185,7 +1262,9 @@ def add_cost_per_target_observations(
     One observed likelihood term is added per calibration row, centred on
     the model ratio ``r`` and matched to the table's ``sigma``, which is the
     standard error of the calibration value ``t`` in the units the table
-    states it in, under every family:
+    states it in, under every family. The ratio is registered as
+    ``{name_prefix}_model_estimated_ratio``, one entry per row of the table
+    in its order:
 
     ==============  ==============  ================  ============  =================================
     ``likelihood``  ``mu``          ``sigma``         ``observed``  penalty as the ratio goes to zero
@@ -1412,6 +1491,10 @@ def _add_cost_per_target_likelihood(
     clipped at :data:`_RATIO_DENOMINATOR_FLOOR`, taken at each row of
     *indices*; under ``LogNormal`` both means are floored there before the
     log. See :func:`add_cost_per_target_observations` for the family mapping.
+
+    The ratio is registered as ``f"{name_prefix}_model_estimated_ratio"`` on
+    the dim of the observed variable, so that a posterior holds the quantity
+    the calibration values are compared with, whatever *target_value* is.
     """
     dim = f"_{name_prefix}"
     indices_xr = {k: as_xtensor(v, dims=(dim,)) for k, v in indices.items()}
@@ -1435,17 +1518,22 @@ def _add_cost_per_target_likelihood(
             ptx.math.log(ptx.math.clip(numerator, _RATIO_DENOMINATOR_FLOOR, np.inf))
             - ptx.math.log(ptx.math.clip(denominator, _RATIO_DENOMINATOR_FLOOR, np.inf))
         ).isel(indices_xr, missing_dims="raise")
+        ratio = ptx.math.exp(mu)
         sigma = sigmas / targets
     else:
         # Divided before the rows are gathered, so the default Normal term is
         # the same computation as before the likelihood became configurable.
-        mu = (
+        ratio = (
             numerator / ptx.math.clip(denominator, _RATIO_DENOMINATOR_FLOOR, np.inf)
         ).isel(indices_xr, missing_dims="raise")
         sigma = sigmas
 
     with model:
         model.add_coord(dim, length=len(target_values))
+        ratio = pmd.Deterministic(cost_per_target_ratio_name(name_prefix), ratio)
+        if likelihood.distribution != "LogNormal":
+            # Normal and StudentT are centred on the ratio itself.
+            mu = ratio
         likelihood = likelihood.deepcopy()
         likelihood.parameters["sigma"] = sigma
         likelihood.create_likelihood_variable(
