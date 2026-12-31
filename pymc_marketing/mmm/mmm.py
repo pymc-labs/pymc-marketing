@@ -237,7 +237,7 @@ from pymc_marketing.mmm.dims import XTensorLike
 from pymc_marketing.mmm.evaluator_cache import EvaluatorCache
 from pymc_marketing.mmm.events import EventEffect
 from pymc_marketing.mmm.fourier import YearlyFourier
-from pymc_marketing.mmm.hsgp import HSGPBase
+from pymc_marketing.mmm.hsgp import HSGP, HSGPBase
 from pymc_marketing.mmm.incrementality import Incrementality
 from pymc_marketing.mmm.lift_test import (
     _LIFT_LIKELIHOODS,
@@ -271,7 +271,11 @@ from pymc_marketing.mmm.scaling import (
 )
 from pymc_marketing.mmm.sensitivity_analysis import SensitivityAnalysis
 from pymc_marketing.mmm.spend_reach import _PKG_PREFIX
-from pymc_marketing.mmm.tvp import create_hsgp_from_config, infer_time_index
+from pymc_marketing.mmm.tvp import (
+    _is_additive_tvp_config,
+    create_hsgp_from_config,
+    infer_time_index,
+)
 from pymc_marketing.mmm.utility import UtilityFunctionType, average_response
 from pymc_marketing.mmm.utils import (
     _shift_by_periods,
@@ -664,7 +668,12 @@ class MMM(RegressionModelBuilder):
         The saturation transformation to apply to the channel data.
     time_varying_intercept : bool or HSGPBase
         Whether to use a time-varying intercept in the model, or an
-        ``HSGPBase`` instance specifying dims and priors.
+        ``HSGPBase`` instance specifying dims and priors. Passing
+        ``SoftPlusHSGP`` (or ``True`` with the default multiplicative config)
+        multiplies ``intercept_baseline * intercept_latent_process``. Passing a
+        linear ``HSGP`` (e.g., ``HSGP(demeaned_basis=True, ...)``) or setting
+        ``mode="additive"`` in ``intercept_tvp_config`` combines them
+        additively as ``intercept_baseline + intercept_latent_process``.
     time_varying_media : bool or HSGPBase
         Whether to use time-varying effects for media channels, or an
         ``HSGPBase`` instance specifying dims and priors.
@@ -735,7 +744,8 @@ class MMM(RegressionModelBuilder):
             Field(
                 description=(
                     "Whether to use a time-varying intercept, or pass an HSGP instance "
-                    "(e.g., SoftPlusHSGP) specifying dims and priors."
+                    "(e.g., SoftPlusHSGP for a multiplicative process, or HSGP for an "
+                    "additive linear process) specifying dims and priors."
                 ),
             ),
         ] = False,
@@ -2206,6 +2216,14 @@ class MMM(RegressionModelBuilder):
             **self.saturation.model_config,
         }
 
+    def _intercept_hsgp_cls(self) -> type[HSGPBase]:
+        """Return the HSGP class used for the time-varying intercept."""
+        if isinstance(self.time_varying_intercept, HSGPBase):
+            return type(self.time_varying_intercept)
+        if _is_additive_tvp_config(self.model_config.get("intercept_tvp_config", {})):
+            return HSGP
+        return SoftPlusHSGP
+
     @property
     def frozen_deterministics(self) -> list[str]:
         """Deterministic variables that must be frozen at posterior values.
@@ -2222,11 +2240,18 @@ class MMM(RegressionModelBuilder):
         names: list[str] = []
         if self.time_varying_intercept:
             names.extend(
-                SoftPlusHSGP.deterministics_to_replace("intercept_latent_process")
+                self._intercept_hsgp_cls().deterministics_to_replace(
+                    "intercept_latent_process"
+                )
             )
         if self.time_varying_media:
+            media_hsgp_cls: type[HSGPBase] = (
+                type(self.time_varying_media)
+                if isinstance(self.time_varying_media, HSGPBase)
+                else SoftPlusHSGP
+            )
             names.extend(
-                SoftPlusHSGP.deterministics_to_replace(
+                media_hsgp_cls.deterministics_to_replace(
                     "media_temporal_latent_multiplier"
                 )
             )
@@ -3110,23 +3135,26 @@ class MMM(RegressionModelBuilder):
                 if isinstance(self.time_varying_intercept, HSGPBase):
                     # Register internal time index and build latent process
                     self.time_varying_intercept.register_data(time_index)
-                    intercept_latent_process = (
-                        self.time_varying_intercept.create_variable(
-                            "intercept_latent_process", xdist=True
-                        )
-                    )
+                    intercept_hsgp: HSGPBase = self.time_varying_intercept
                 else:
-                    intercept_latent_process = create_hsgp_from_config(
+                    intercept_hsgp = create_hsgp_from_config(
                         X=time_index,
                         dims=(Dim.DATE, *self.dims),
                         config=self.model_config["intercept_tvp_config"],
-                    ).create_variable("intercept_latent_process", xdist=True)
+                    )
+
+                intercept_latent_process = intercept_hsgp.create_variable(
+                    "intercept_latent_process", xdist=True
+                )
+
+                if isinstance(intercept_hsgp, SoftPlusHSGP):
+                    intercept_expr = intercept_baseline * intercept_latent_process
+                else:
+                    intercept_expr = intercept_baseline + intercept_latent_process
 
                 intercept = pmd.Deterministic(
                     Var.INTERCEPT_CONTRIBUTION,
-                    (intercept_baseline * intercept_latent_process).transpose(
-                        Dim.DATE, ...
-                    ),
+                    intercept_expr.transpose(Dim.DATE, ...),
                 )
 
             else:
@@ -3152,10 +3180,16 @@ class MMM(RegressionModelBuilder):
                         "media_temporal_latent_multiplier", xdist=True
                     )
                 else:
+                    media_config = self.model_config["media_tvp_config"]
+                    if _is_additive_tvp_config(media_config):
+                        raise ValueError(
+                            "mode='additive' is only supported for "
+                            "time_varying_intercept, not time_varying_media."
+                        )
                     media_latent_process = create_hsgp_from_config(
                         X=time_index,
                         dims=(Dim.DATE, *self.dims),
-                        config=self.model_config["media_tvp_config"],
+                        config=media_config,
                     ).create_variable("media_temporal_latent_multiplier", xdist=True)
 
                 channel_contribution = (

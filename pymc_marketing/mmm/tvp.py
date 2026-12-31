@@ -102,7 +102,7 @@ from pytensor.xtensor.type import XTensorVariable
 from pymc_marketing.constants import DAYS_IN_YEAR
 from pymc_marketing.hsgp_kwargs import HSGPKwargs
 from pymc_marketing.mmm.dims import XTensorLike
-from pymc_marketing.mmm.hsgp import CovFunc, SoftPlusHSGP, _half_range
+from pymc_marketing.mmm.hsgp import HSGP, CovFunc, SoftPlusHSGP, _half_range
 
 __all__ = [
     "HSGP_KWARGS_DISTINCTIVE_KEYS",
@@ -153,12 +153,32 @@ def is_hsgp_kwargs_format(config: dict[str, Any]) -> bool:
     return bool(config.keys() & HSGP_KWARGS_DISTINCTIVE_KEYS)
 
 
+_VALID_TVP_MODES: frozenset[str] = frozenset({"multiplicative", "additive"})
+
+
+def _is_additive_tvp_config(config: HSGPKwargs | dict[str, Any]) -> bool:
+    """Return True if a TVP config selects additive linear HSGP mode."""
+    if isinstance(config, HSGPKwargs):
+        return config.mode == "additive"
+    if isinstance(config, dict):
+        mode = config.get("mode", "multiplicative")
+        if mode not in _VALID_TVP_MODES:
+            raise ValueError(
+                f"Invalid HSGP mode {mode!r}. Expected one of {sorted(_VALID_TVP_MODES)}."
+            )
+        return mode == "additive"
+    return False
+
+
 def _create_hsgp_instance(
     X,
     X_mid,
     dims: Dims,
     hsgp_kwargs: HSGPKwargs,
-) -> SoftPlusHSGP:
+    *,
+    hsgp_cls: type[HSGP] | None = None,
+    demeaned_basis: bool | None = None,
+) -> HSGP:
     X = as_xtensor(X)
     eta = Prior("Exponential", lam=float(hsgp_kwargs.eta_lam))
     ls = Prior(
@@ -178,7 +198,15 @@ def _create_hsgp_instance(
     else:
         L = hsgp_kwargs.L
 
-    return SoftPlusHSGP(
+    resolved_cls: type[HSGP] = (
+        hsgp_cls
+        if hsgp_cls is not None
+        else (HSGP if hsgp_kwargs.mode == "additive" else SoftPlusHSGP)
+    )
+    if demeaned_basis is None:
+        demeaned_basis = not issubclass(resolved_cls, SoftPlusHSGP)
+
+    return resolved_cls(
         eta=eta,
         ls=ls,
         m=hsgp_kwargs.m,
@@ -189,6 +217,7 @@ def _create_hsgp_instance(
         centered=False,
         dims=dims,
         drop_first=False,
+        demeaned_basis=demeaned_basis,
     )
 
 
@@ -197,12 +226,17 @@ def create_hsgp_from_config(
     dims: Dims,
     config: HSGPKwargs | dict[str, Any],
     X_mid: int | float | None = None,
-) -> SoftPlusHSGP:
-    """Create a SoftPlusHSGP instance from either HSGPKwargs or dict config.
+    *,
+    hsgp_cls: type[HSGP] | None = None,
+) -> HSGP:
+    """Create an HSGP instance from either HSGPKwargs or dict config.
 
-    This function provides a unified interface for creating SoftPlusHSGP
+    This function provides a unified interface for creating time-varying HSGP
     instances, supporting both the legacy HSGPKwargs format and the newer
-    parameterize_from_data format.
+    parameterize_from_data format. Defaults to :class:`SoftPlusHSGP`
+    (``mode="multiplicative"``), and creates a linear :class:`HSGP` with
+    ``demeaned_basis=True`` when ``mode="additive"`` or ``hsgp_cls=HSGP`` is
+    requested.
 
     Parameters
     ----------
@@ -214,21 +248,28 @@ def create_hsgp_from_config(
         Configuration for the HSGP. Can be:
 
         - An ``HSGPKwargs`` instance
-        - A dict with HSGPKwargs keys (``m``, ``L``, ``eta_lam``, ``ls_mu``, ``ls_sigma``, ``cov_func``)
-        - A dict with parameterize_from_data keys (``ls_lower``, ``ls_upper``, etc.)
+        - A dict with HSGPKwargs keys (``m``, ``L``, ``eta_lam``, ``ls_mu``, ``ls_sigma``, ``cov_func``, ``mode``)
+        - A dict with parameterize_from_data keys (``ls_lower``, ``ls_upper``, ``mode``, etc.)
 
     X_mid : int | float | None, optional
         Midpoint of the time index. If None, computed from X.
+    hsgp_cls : type[HSGP] | None, optional
+        Explicit HSGP class to instantiate (e.g., :class:`SoftPlusHSGP` or
+        :class:`HSGP`). If None, inferred from ``config`` (``HSGP`` when
+        ``mode="additive"``, otherwise ``SoftPlusHSGP``).
 
     Returns
     -------
-    SoftPlusHSGP
-        Configured SoftPlusHSGP instance ready for use.
+    HSGP
+        Configured :class:`SoftPlusHSGP` or linear :class:`HSGP` instance ready
+        for use.
 
     Raises
     ------
     TypeError
         If config is neither HSGPKwargs, dict, nor a valid format.
+    ValueError
+        If ``config`` specifies an unsupported ``mode``.
 
     See Also
     --------
@@ -251,7 +292,9 @@ def create_hsgp_from_config(
     """
     # Case 1: HSGPKwargs instance -> use existing _create_hsgp_instance
     if isinstance(config, HSGPKwargs):
-        return _create_hsgp_instance(X=X, X_mid=X_mid, dims=dims, hsgp_kwargs=config)
+        return _create_hsgp_instance(
+            X=X, X_mid=X_mid, dims=dims, hsgp_kwargs=config, hsgp_cls=hsgp_cls
+        )
 
     # Case 2: Must be a dict
     if not isinstance(config, dict):
@@ -263,14 +306,21 @@ def create_hsgp_from_config(
     if is_hsgp_kwargs_format(config):
         hsgp_kwargs = HSGPKwargs.model_validate(config)
         return _create_hsgp_instance(
-            X=X, X_mid=X_mid, dims=dims, hsgp_kwargs=hsgp_kwargs
+            X=X, X_mid=X_mid, dims=dims, hsgp_kwargs=hsgp_kwargs, hsgp_cls=hsgp_cls
         )
 
-    # Case 4: Dict with parameterize_from_data keys -> use SoftPlusHSGP.parameterize_from_data
-    # Filter out keys that are explicitly passed to avoid "multiple values" error
-    reserved_keys = {"X", "dims", "X_mid"}
+    # Case 4: Dict with parameterize_from_data keys -> use parameterize_from_data
+    is_additive = _is_additive_tvp_config(config)
+    resolved_cls: type[HSGP] = (
+        hsgp_cls if hsgp_cls is not None else (HSGP if is_additive else SoftPlusHSGP)
+    )
+    # Filter out keys that are explicitly passed or consumed here
+    reserved_keys = {"X", "dims", "X_mid", "mode"}
     filtered_config = {k: v for k, v in config.items() if k not in reserved_keys}
-    return SoftPlusHSGP.parameterize_from_data(
+    if not issubclass(resolved_cls, SoftPlusHSGP):
+        filtered_config.setdefault("demeaned_basis", True)
+        filtered_config.setdefault("drop_first", False)
+    return resolved_cls.parameterize_from_data(
         X=X, dims=dims, X_mid=X_mid, **filtered_config
     )
 
