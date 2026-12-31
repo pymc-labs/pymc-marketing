@@ -11358,3 +11358,86 @@ def test_cost_per_target_persistence_object_selectors(
         np.testing.assert_allclose(
             loaded_grad(p), original_grad(p), rtol=1e-11, atol=1e-8
         )
+
+
+def test_sample_posterior_predictive_rejects_a_panel_column_missing_from_dims(
+    mock_pymc_sample,
+):
+    """#1753: new data with a brand column not in dims is refused at prediction."""
+    rng = np.random.default_rng(0)
+    dates = pd.date_range("2024-01-01", periods=6, freq="W-MON")
+    X = pd.DataFrame(
+        [
+            {"date": d, "geo": g, "x1": rng.uniform(1, 10)}
+            for d in dates
+            for g in ("g1", "g2")
+        ]
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["x1"],
+        target_column="y",
+        dims=("geo",),
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    mmm.fit(X, pd.Series(rng.uniform(10, 50, len(X))))
+    X_new = pd.DataFrame(
+        [
+            {"date": d, "brand": b, "geo": g, "x1": 1.0}
+            for d in pd.date_range("2024-02-12", periods=2, freq="W-MON")
+            for b in ("b1", "b2")
+            for g in ("g1", "g2")
+        ]
+    )
+    with pytest.raises(ValueError, match=r"4 rows repeat .*\('date', 'geo'\)"):
+        mmm.sample_posterior_predictive(X_new)
+
+
+def test_fit_on_a_built_model_rejects_repeated_rows(mock_pymc_sample):
+    """#1753: fit skips build_model on a built model, so fit_data checks too."""
+    rng = np.random.default_rng(0)
+    dates = pd.date_range("2024-01-01", periods=20, freq="W-MON")
+    X = pd.concat(
+        [
+            pd.DataFrame({"date": dates, "market": m, "tv": rng.uniform(1, 10, 20)})
+            for m in ("US", "EU")
+        ],
+        ignore_index=True,
+    )
+    y = pd.Series(rng.uniform(10, 50, len(X)))
+    us = X["market"] == "US"
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["tv"],
+        target_column="y",
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    mmm.build_model(X[us].drop(columns="market"), y[us])
+    with pytest.raises(ValueError, match=r"20 rows repeat .*\('date',\)"):
+        mmm.fit(X, y)
+
+
+def test_load_rejects_fit_data_with_repeated_dates(mock_pymc_sample):
+    """#1753: older versions stored repeated rows in fit_data and fit only one."""
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(
+        {
+            "date": pd.date_range("2024-01-01", periods=10, freq="W-MON"),
+            "tv": rng.uniform(1, 10, 10),
+        }
+    )
+    mmm = MMM(
+        date_column="date",
+        channel_columns=["tv"],
+        target_column="y",
+        adstock=GeometricAdstock(l_max=2),
+        saturation=LogisticSaturation(),
+    )
+    mmm.fit(X, pd.Series(rng.uniform(10, 50, 10)))
+    idata = mmm.idata.copy()
+    fit_data = idata["fit_data"].dataset
+    idata["fit_data"] = xr.DataTree(xr.concat([fit_data, fit_data], dim="date"))
+    with pytest.raises(ValueError, match=r"fit_data repeats dates.*Refit"):
+        MMM.load_from_idata(idata)
