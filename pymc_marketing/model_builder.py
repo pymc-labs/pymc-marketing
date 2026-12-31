@@ -590,7 +590,12 @@ class ModelIO:
         """
         init_kwargs = cls.idata_to_init_kwargs(idata)
 
-        model = cls(**init_kwargs)
+        # Saved attrs carry the merged model_config, so legacy keys always
+        # come back in as user keys; silence deprecation warnings that a
+        # load under -W error::DeprecationWarning would otherwise fail on.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            model = cls(**init_kwargs)
 
         model.idata = idata
         if Group.FIT_DATA in idata:

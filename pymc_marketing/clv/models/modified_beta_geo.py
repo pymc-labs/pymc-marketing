@@ -20,11 +20,15 @@ import pandas as pd
 import pymc as pm
 import xarray
 from pymc.util import RandomState
+from pymc_extras.prior import Prior
 from scipy.special import hyp2f1
 
 from pymc_marketing.clv.distributions import ModifiedBetaGeoNBD
-from pymc_marketing.clv.models import BetaGeoModel
+from pymc_marketing.clv.models.beta_geo import BetaGeoModel, _is_recipe
+from pymc_marketing.model_config import ModelConfig
 from pymc_marketing.names.clv import NEW_CUSTOMER_VARS, Col, Dim, NewCustomerVar, Var
+
+_TERMS_RECIPE_KEYS = ("alpha", "a", "b", "r")
 
 
 class ModifiedBetaGeoModel(BetaGeoModel):
@@ -52,18 +56,14 @@ class ModifiedBetaGeoModel(BetaGeoModel):
         * ``recency``: Time between the first and the last purchase
         * ``T``: Time between the first purchase and the end of the observation period
     model_config : dict, optional
-        Dictionary of model prior parameters:
-
-        * ``alpha``: Scale parameter for time between purchases; defaults to ``Prior("HalfFlat")``
-        * ``r``: Shape parameter for time between purchases; defaults to ``Prior("HalfFlat")``
-        * ``a``: Shape parameter of dropout process; defaults to ``phi_purchase * kappa_purchase``
-        * ``b``: Shape parameter of dropout process; defaults to ``(1 - phi_dropout) * kappa_dropout``
-        * ``phi_dropout``: Nested prior for a and b priors; defaults to ``Prior("Uniform", lower=0, upper=1)``
-        * ``kappa_dropout``: Nested prior for a and b priors; defaults to ``Prior("Pareto", alpha=1, m=1)``
-        * ``purchase_covariates``: Coefficients for purchase rate covariates; defaults to ``Normal(0, 1)``
-        * ``dropout_covariates``: Coefficients for dropout covariates; defaults to ``Normal.dist(0, 1)``
-        * ``purchase_covariate_cols``: List containing column names of covariates for customer purchase rates.
-        * ``dropout_covariate_cols``: List containing column names of covariates for customer dropouts.
+        Dictionary of model prior parameters. Term recipes are not supported
+        by MBG/NBD yet; the covariate columns are configured with the legacy
+        ``purchase_covariate_cols`` / ``dropout_covariate_cols`` keys and the
+        coefficient priors with ``purchase_coefficient`` /
+        ``dropout_coefficient``. These keys are NOT deprecated for
+        MBG/NBD. Defaults: ``alpha`` ``Prior("Weibull", alpha=2, beta=10)``,
+        ``r`` ``Prior("Weibull", alpha=2, beta=1)``, ``a`` and ``b`` pooled
+        from ``phi_dropout`` * ``kappa_dropout``, coefficients ``Normal(0, 1)``.
     sampler_config : dict, optional
         Dictionary of sampler parameters. Defaults to *None*.
 
@@ -143,6 +143,63 @@ class ModifiedBetaGeoModel(BetaGeoModel):
 
     _model_type = "MBG/NBD"
 
+    # The covariate config keys are not deprecated here: MBG/NBD's build path
+    # still reads them, and pointing users at term recipes it cannot consume
+    # would contradict the recipe guard in ``__init__`` (see #2962).
+    _DEPRECATED_CONFIG_KEYS: dict = {}
+
+    def __init__(
+        self,
+        *,
+        model_config: dict | None = None,
+        sampler_config: dict | None = None,
+    ):
+        """Create the model, rejecting term recipes the build path cannot honor.
+
+        Raises
+        ------
+        NotImplementedError
+            If a term recipe is passed for ``alpha``, ``a``, ``b``, or ``r``.
+            MBG/NBD keeps its legacy ``build_model``, which reads the covariate
+            columns and coefficient priors from ``model_config``; it cannot yet
+            consume composed recipes. Without this guard such a config resolves
+            successfully and then fails at build time with a ``TypeError`` from
+            the term's ``create_variable``, naming nothing useful. The terms
+            port for MBG/NBD is tracked in #2962.
+        """
+        supplied = model_config or {}
+        recipe_keys = [
+            key for key in _TERMS_RECIPE_KEYS if _is_recipe(supplied.get(key))
+        ]
+        if recipe_keys:
+            raise NotImplementedError(
+                f"ModifiedBetaGeoModel does not support term recipes for "
+                f"{recipe_keys}. Its build path still reads the covariate "
+                f"configuration keys (purchase_coefficient / "
+                f"dropout_coefficient, purchase_covariate_cols / "
+                f"dropout_covariate_cols); use those instead. Porting MBG/NBD to "
+                f"terms recipes is tracked in #2962."
+            )
+        super().__init__(
+            model_config=model_config,
+            sampler_config=sampler_config,
+        )
+
+    @property
+    def default_model_config(self) -> ModelConfig:
+        """Default model configuration.
+
+        The MBG/NBD build path still reads the covariate coefficient priors
+        from ``model_config``; unlike BG/NBD, these keys are not deprecated
+        here. Term recipes are rejected in ``__init__`` until the terms port
+        (#2962).
+        """
+        return {
+            **super().default_model_config,
+            Var.PURCHASE_COEFFICIENT: Prior("Normal", mu=0, sigma=1),
+            Var.DROPOUT_COEFFICIENT: Prior("Normal", mu=0, sigma=1),
+        }
+
     def build_model(self, data: pd.DataFrame) -> None:  # type: ignore[override]
         """Build the model.
 
@@ -168,9 +225,11 @@ class ModifiedBetaGeoModel(BetaGeoModel):
                     self.data[self.purchase_covariate_cols],
                     dims=[Dim.CUSTOMER_ID, Dim.PURCHASE_COVARIATE],
                 )
-                self.model_config["purchase_coefficient"].dims = Dim.PURCHASE_COVARIATE
+                self.model_config[
+                    Var.PURCHASE_COEFFICIENT
+                ].dims = Dim.PURCHASE_COVARIATE
                 purchase_coefficient_alpha = self.model_config[
-                    "purchase_coefficient"
+                    Var.PURCHASE_COEFFICIENT
                 ].create_variable(Var.PURCHASE_COEFFICIENT_ALPHA)
 
                 alpha_scale = self.model_config["alpha"].create_variable(
@@ -199,13 +258,13 @@ class ModifiedBetaGeoModel(BetaGeoModel):
                     )
 
                     self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].dims = Dim.DROPOUT_COVARIATE
                     dropout_coefficient_a = self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].create_variable(Var.DROPOUT_COEFFICIENT_A)
                     dropout_coefficient_b = self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].create_variable(Var.DROPOUT_COEFFICIENT_B)
 
                     a_scale = self.model_config["a"].create_variable(Var.A_SCALE)
@@ -235,13 +294,13 @@ class ModifiedBetaGeoModel(BetaGeoModel):
                     )
 
                     self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].dims = Dim.DROPOUT_COVARIATE
                     dropout_coefficient_a = self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].create_variable(Var.DROPOUT_COEFFICIENT_A)
                     dropout_coefficient_b = self.model_config[
-                        "dropout_coefficient"
+                        Var.DROPOUT_COEFFICIENT
                     ].create_variable(Var.DROPOUT_COEFFICIENT_B)
 
                     phi_dropout = self.model_config["phi_dropout"].create_variable(

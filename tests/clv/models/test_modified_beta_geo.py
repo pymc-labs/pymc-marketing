@@ -11,6 +11,8 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+import warnings
+
 import arviz as az
 import numpy as np
 import pandas as pd
@@ -20,6 +22,7 @@ import xarray as xr
 from pymc_extras.prior import Prior
 
 from pymc_marketing.clv.models.modified_beta_geo import ModifiedBetaGeoModel
+from pymc_marketing.terms import Parameter
 from tests.clv.conftest import (
     assert_save_load_roundtrip,
     create_mock_fit,
@@ -192,6 +195,31 @@ class TestModifiedBetaGeoModel:
         with pytest.raises(ValueError, match=match):
             model = ModifiedBetaGeoModel()
             model.build_model(data=pd.DataFrame(data))
+
+    def test_legacy_covariate_keys_do_not_warn(self):
+        """MBG/NBD still consumes the legacy keys, so they are not deprecated."""
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            ModifiedBetaGeoModel(
+                model_config={
+                    "purchase_covariate_cols": ["x"],
+                    "dropout_covariate_cols": ["x"],
+                }
+            )
+        deprecations = [w for w in record if issubclass(w.category, DeprecationWarning)]
+        assert deprecations == []
+
+    def test_term_recipe_raises_not_implemented(self):
+        """Recipes for any parameter are rejected with a clear error."""
+        for key in ("alpha", "a", "b", "r"):
+            with pytest.raises(NotImplementedError, match=key):
+                ModifiedBetaGeoModel(
+                    model_config={
+                        key: Parameter(
+                            f"{key}_scale", prior=Prior("Weibull", alpha=2, beta=10)
+                        )
+                    }
+                )
 
     def test_customer_id_duplicate(self):
         with pytest.raises(
