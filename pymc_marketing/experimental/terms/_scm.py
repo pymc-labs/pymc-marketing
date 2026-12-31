@@ -29,6 +29,7 @@ import pandas as pd
 import pymc as pm
 import pytensor
 import xarray as xr
+from pytensor.graph.traversal import ancestors
 
 from pymc_marketing.data.idata.io import require_zarr
 from pymc_marketing.experimental.terms import _inspection, _visualize
@@ -39,6 +40,7 @@ from pymc_marketing.experimental.terms._history import (
     prediction_window,
 )
 from pymc_marketing.experimental.terms._latent import Marginalization
+from pymc_marketing.experimental.terms._replay import replay_gp
 from pymc_marketing.experimental.terms._selection import Selection
 from pymc_marketing.experimental.terms._serialize import checked_spec, spec_from_dict
 from pymc_marketing.experimental.terms._temporal import fitted_cadence, requires_cadence
@@ -53,6 +55,7 @@ from pymc_marketing.terms._graph import (
     specification_key,
     walk,
 )
+from pymc_marketing.terms.gp import GPDataTerm
 from pymc_marketing.version import __version__
 
 if TYPE_CHECKING:
@@ -288,9 +291,11 @@ class SCM:
                 history_length=history_length,
             )
             if selection is not None:
-                context.bind_posterior(
-                    cast(SCMContext, self._context), selection.frozen, selection.owners
-                )
+                fitted = cast(SCMContext, self._context)
+                context.bind_posterior(fitted, selection.frozen, selection.owners)
+                for node in selection.nodes:
+                    if isinstance(node, GPDataTerm) and not selection.stopped(node):
+                        replay_gp(fitted, context, node)
                 for target in selection.roots:
                     context.build(target)
             else:
@@ -896,7 +901,18 @@ class SCM:
             if binding.observed is not None or Dim.DATE in binding.dims
         ]
         keep = [str(rv.name) for rv in model.free_RVs if rv.name not in resample]
-        keep.extend(dict.fromkeys(selection.frozen.values()))
+        keep.extend(context.posterior_inputs)
+        if selection.normalizers:
+            frozen = {
+                model[name]: name
+                for name in selection.normalizers
+                if name in model.named_vars and name not in context.posterior_inputs
+            }
+            if frozen:
+                active = ancestors(
+                    [model[name] for name in selection.outputs], blockers=set(frozen)
+                )
+                keep.extend(frozen[value] for value in active if value in frozen)
         if self.idata is None:
             raise RuntimeError("Call fit before posterior prediction.")
         posterior = self.idata["posterior"].to_dataset()

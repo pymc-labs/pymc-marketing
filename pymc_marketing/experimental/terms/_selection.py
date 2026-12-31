@@ -28,6 +28,7 @@ from pymc_marketing.experimental.terms import _inspection
 from pymc_marketing.experimental.terms._context import SCMContext
 from pymc_marketing.experimental.terms._dependencies import Dependencies
 from pymc_marketing.experimental.terms._latent import LatentStateSpace
+from pymc_marketing.experimental.terms._replay import frozen_names
 from pymc_marketing.names.mmm import Dim
 from pymc_marketing.terms import Equation, ModelTerm, Ref
 from pymc_marketing.terms._data import validate_dataset
@@ -72,7 +73,13 @@ class Selection:
         }
         # An RV is not its producer (e.g. Dot's coefficient is not its linear predictor).
         # Trace leaves stop traversal before any data used only to set a prior.
+        self.normalizers = frozen_names(fitted)
         free = set(fitted.model.free_RVs)
+        free.update(
+            fitted.model[name]
+            for name in self.normalizers
+            if name in fitted.model.named_vars
+        )
         self.frozen = {
             id(owner): name
             for name, owner in fitted.producers.items()
@@ -169,6 +176,9 @@ class Selection:
         values.extend(model[name] for name in self.outputs if name in model.named_vars)
         # A Fourier term, for instance, can consume only a coordinate.
         leaves = set(model.free_RVs) | set(model.observed_RVs)
+        leaves.update(
+            model[name] for name in self.normalizers if name in model.named_vars
+        )
         return any(
             Dim.DATE in getattr(value, "dims", ())
             for value in ancestors(values, blockers=leaves)

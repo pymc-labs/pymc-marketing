@@ -125,6 +125,10 @@ As in `Problem`, a one-period adstock kernel still uses that cadence but needs n
 With automatic history, forecast immediately after training and keep static inputs to lagged terms unchanged.
 To summarize across dates, request a dated result and reduce it after prediction so measured history is never included.
 
+Gaussian process forecasts reuse the fitted time reference, basis and centering.
+For example, `SoftPlusHSGPTerm` keeps each draw's training normalization, so predicting a single row does not force its value to one.
+Custom terms can declare `frozen_deterministics` for quantities that must come from the fitted posterior; other expressions recompute on new inputs.
+
 ```{eval-rst}
 .. currentmodule:: pymc_marketing.experimental.terms
 .. autosummary::

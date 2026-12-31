@@ -17,6 +17,7 @@ from itertools import islice
 from typing import Any
 
 import xarray as xr
+from pytensor.graph.basic import Variable
 
 from pymc_marketing.experimental.terms._dependencies import Dependencies
 from pymc_marketing.terms import ModelTerm, Ref
@@ -32,6 +33,20 @@ class SCMContext(BuildContext):
         super().__init__(ds, **kwargs)
         self.dependencies = dependencies
         self.producers: dict[str, ModelTerm] = {}
+        self.posterior_inputs: dict[str, Variable] = {}
+
+    def posterior_leaf(self, fitted: "SCMContext", name: str) -> Variable:
+        """Expose a shared posterior draw without importing the training graph."""
+        if name not in self.posterior_inputs:
+            # PyMC substitutes the matching draw via freeze_vars. The ownerless
+            # clone keeps the original dtype and dimensions, not the prior.
+            leaf = fitted.model[name].clone()
+            self.model.add_named_variable(
+                leaf, dims=fitted.model.named_vars_to_dims.get(name)
+            )
+            self.model.deterministics.append(leaf)
+            self.posterior_inputs[name] = leaf
+        return self.posterior_inputs[name]
 
     def bind_posterior(
         self,
@@ -42,14 +57,7 @@ class SCMContext(BuildContext):
         """Expose fitted leaves as trace inputs, never rebuilding a prior-only dependency."""
         self.producers.update(owners)
         for key, name in frozen.items():
-            if name not in self.model.named_vars:
-                # An ownerless clone carries the fitted tensor type but none of the
-                # training graph. PyMC substitutes the matching draw via freeze_vars.
-                leaf = fitted.model[name].clone()
-                dims = fitted.model.named_vars_to_dims.get(name)
-                self.model.add_named_variable(leaf, dims=dims)
-                self.model.deterministics.append(leaf)
-            self.variables[key] = self.model[name]
+            self.variables[key] = self.posterior_leaf(fitted, name)
 
     def build(self, expression: Any, name: str = "param") -> Any:
         """Reuse a declared term's effective value, including any measured prefix."""
