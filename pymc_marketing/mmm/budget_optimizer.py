@@ -918,7 +918,9 @@ def merge_inference_data(
             ds = _extract_dataset(idata_i, group)
             if group in merged_groups:
                 merged_groups[group] = xr.merge(
-                    [merged_groups[group], ds], compat="no_conflicts"
+                    [merged_groups[group], ds],
+                    compat="no_conflicts",
+                    join="outer",
                 )
             else:
                 merged_groups[group] = ds
@@ -1282,6 +1284,7 @@ class BuildMergedModel(OptimizerCompatibleModel):
                             merged_idata[group] = xr.merge(
                                 [merged_idata[group], idata_i[group]],
                                 compat="no_conflicts",
+                                join="outer",
                             )
                         else:
                             merged_idata[group] = idata_i[group]

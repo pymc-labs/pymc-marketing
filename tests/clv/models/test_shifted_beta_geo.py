@@ -825,7 +825,7 @@ class TestShiftedBetaGeoModel:
         )  # 2 covariates
 
         # Fit with MAP to verify it runs without errors
-        model.fit(data=covariate_test_data, method="map", maxeval=10)
+        model.fit(data=covariate_test_data, method="map", maxiter=10)
         assert model.idata is not None
 
     def test_model_with_covariates_direct(self, covariate_test_data):
@@ -859,7 +859,7 @@ class TestShiftedBetaGeoModel:
         assert model.model["beta"].eval().shape == (20,)  # 20 customers
 
         # Fit with MAP to verify it runs without errors
-        model.fit(data=covariate_test_data, method="map", maxeval=10)
+        model.fit(data=covariate_test_data, method="map", maxiter=10)
         assert model.idata is not None
 
     def test_predictions_with_covariates(
@@ -875,7 +875,7 @@ class TestShiftedBetaGeoModel:
 
         model = ShiftedBetaGeoModel(model_config=model_config)
         model.build_model(data=covariate_test_data)
-        model.fit(data=covariate_test_data, method="map", maxeval=10)
+        model.fit(data=covariate_test_data, method="map", maxiter=10)
 
         # Use only the channel covariate column from pred_data
         pred_data = covariate_pred_data[
@@ -949,7 +949,7 @@ class TestShiftedBetaGeoModel:
         model = ShiftedBetaGeoModel(
             model_config={"dropout_covariate_cols": ["channel"]}
         )
-        model.fit(data=train_data, method="map", maxeval=10)
+        model.fit(data=train_data, method="map", maxiter=10)
 
         # Prediction data with subset of cohorts (NOT starting at index 0)
         pred_data = pd.DataFrame(
@@ -984,7 +984,7 @@ class TestShiftedBetaGeoModel:
         model = ShiftedBetaGeoModel(
             model_config={"dropout_covariate_cols": ["channel"]}
         )
-        model.fit(data=train_data, method="map", maxeval=50)
+        model.fit(data=train_data, method="map", maxiter=50)
 
         # Get active customers for predictions
         active_all = train_data.query("recency == T").copy()
@@ -1019,7 +1019,7 @@ class TestShiftedBetaGeoModel:
         model = ShiftedBetaGeoModel(
             model_config={"dropout_covariate_cols": ["feature"]}
         )
-        model.fit(data=train_data, method="map", maxeval=50)
+        model.fit(data=train_data, method="map", maxiter=50)
 
         active = train_data.query("recency == T").copy()
         active_X = active[active["cohort"] == "X"].copy()
@@ -1053,7 +1053,7 @@ class TestShiftedBetaGeoModel:
         )
 
         model = ShiftedBetaGeoModel(model_config={"dropout_covariate_cols": ["cov"]})
-        model.fit(data=train_data, method="map", maxeval=10)
+        model.fit(data=train_data, method="map", maxiter=10)
 
         pred_data = train_data.query("recency == T").assign(future_t=1)
         dataset = model._extract_predictive_variables(

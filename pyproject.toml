@@ -244,10 +244,6 @@ filterwarnings = [
     # fastprogress: asyncio deprecation fires inside a blackjax/jax progress
     # bar callback, where an error becomes a JaxRuntimeError
     "ignore:'asyncio.iscoroutinefunction' is deprecated*:DeprecationWarning",
-    # numpy: divide by zero in the model math, like the invalid-value one
-    "ignore:divide by zero encountered:RuntimeWarning",
-    # scipy optimizer option surfaced through the pymc find_MAP call chain
-    "ignore:`maxeval` is deprecated, use `maxiter` instead:FutureWarning",
     # pymc find_MAP: scipy stops at the iteration cap on toy test fits
     "ignore:The optimizer did not converge:UserWarning",
     # scipy approximate gradient in the optimizer line search
@@ -257,8 +253,6 @@ filterwarnings = [
     "ignore:PyTensor could not link to a BLAS installation:UserWarning",
     # pytest: temp-file closer GC noise on the runner, not test behavior
     "ignore:Exception ignored while calling deallocator <function _TemporaryFileCloser:pytest.PytestUnraisableExceptionWarning",
-    # pymc: find_MAP will jitter its initial point by default in the future
-    "ignore:`find_MAP` will jitter its initial point by default*:FutureWarning",
     # numpy: 0/0 inside the model math; NaNs are asserted downstream
     "ignore:invalid value encountered in divide:RuntimeWarning",
     "ignore:invalid value encountered in scalar divide:RuntimeWarning",

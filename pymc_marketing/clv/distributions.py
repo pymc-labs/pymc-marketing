@@ -81,8 +81,12 @@ class ParetoNBDRV(RandomVariable):
                 ],
             )
 
-        for index in np.ndindex(*size):
-            output[index] = sim_data(lam[index], mu[index], T[index])
+        # lam or mu can underflow to 0 for extreme hyperparameters; the
+        # infinite wait then ends the loop without a draw, which is the
+        # intended result, so the divide-by-zero notice is silenced here.
+        with np.errstate(divide="ignore"):
+            for index in np.ndindex(*size):
+                output[index] = sim_data(lam[index], mu[index], T[index])
 
         return output
 
@@ -607,8 +611,12 @@ class ModifiedBetaGeoNBDRV(RandomVariable):
 
             return np.array([t, n])
 
-        for index in np.ndindex(*size):
-            output[index] = sim_data(lam[index], p[index], T[index])
+        # lam can underflow to 0 for extreme hyperparameters; the infinite
+        # wait then ends the loop without a draw, which is the intended
+        # result, so the divide-by-zero notice is silenced here.
+        with np.errstate(divide="ignore"):
+            for index in np.ndindex(*size):
+                output[index] = sim_data(lam[index], p[index], T[index])
 
         return output
 

@@ -1746,10 +1746,19 @@ def bass_data() -> np.ndarray:
         "netcdf",
         pytest.param(
             "zarr",
-            marks=pytest.mark.xfail(
-                reason="BassModel constant_data holds both T and t (#3177)",
-                strict=True,
-            ),
+            marks=[
+                # Saving succeeds on a case-sensitive disk but warns that the
+                # store will not load on a case-insensitive one; that is the
+                # subject of the warning, not a failure of this test.
+                pytest.mark.filterwarnings(
+                    "ignore:The store will not load on a case-insensitive filesystem*:UserWarning"
+                ),
+                pytest.mark.xfail(
+                    CASE_INSENSITIVE_FS,
+                    reason="BassModel constant_data holds both T and t (#3177)",
+                    strict=True,
+                ),
+            ],
         ),
     ],
     indirect=True,
@@ -2658,13 +2667,3 @@ def test_log_mmm_configuration_cost_per_target_artifact(mmm, mocker, records):
         log_text.assert_not_called()
     else:
         log_text.assert_called_once_with(records, "cost_per_target_calibrations.json")
-
-
-# Deliberate exercise of deprecated or experimental paths trips these
-# warnings in most tests here; the warnings themselves are asserted
-# explicitly where they are the subject of a test.
-pytestmark = [
-    pytest.mark.filterwarnings(
-        "ignore:Any type hint is inferred as AnyType:UserWarning"
-    ),
-]

@@ -36,11 +36,6 @@ plt.rcParams["figure.constrained_layout.use"] = True
 # floor warning in almost every test here. Nothing in this file asserts it.
 pytestmark = [
     pytest.mark.filterwarnings("ignore:Floored [0-9]+ share value.*:UserWarning"),
-    # Plotting tests open many figures across the module; matplotlib warns
-    # past 20 open pyplot figures regardless of correct cleanup.
-    pytest.mark.filterwarnings(
-        "ignore:More than 20 figures have been opened:RuntimeWarning"
-    ),
 ]
 
 

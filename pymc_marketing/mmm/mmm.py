@@ -343,12 +343,10 @@ def _calibration_frame_to_record(df: pd.DataFrame) -> dict[str, Any]:
 
 def _calibration_frame_from_record(record: dict[str, Any]) -> pd.DataFrame:
     """Rebuild the rows written by :func:`_calibration_frame_to_record`."""
-    df = pd.read_json(
-        io.StringIO(record["data"]),
-        orient="split",
-        dtype=False,
-        precise_float=True,
-    )
+    # Construct directly from the split dict: pandas 2 reads the same JSON
+    # with type guessing that turns date-like strings into Timestamps and
+    # reinterprets large integers in columns whose names end in "_time".
+    df = pd.DataFrame(**json.loads(record["data"]))
     for column, dtype in record["dtypes"].items():
         if dtype.startswith("datetime64"):
             if "," in dtype:

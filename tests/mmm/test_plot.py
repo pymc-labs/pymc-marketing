@@ -33,12 +33,6 @@ with warnings.catch_warnings():
 from pymc_marketing.data.idata.mmm_wrapper import MMMIDataWrapper
 from pymc_marketing.mmm.plot import MMMPlotSuite, _tight_layout
 
-# Plotting tests open many figures across the module; matplotlib warns past
-# 20 open pyplot figures regardless of correct cleanup.
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:More than 20 figures have been opened:RuntimeWarning"
-)
-
 
 @pytest.fixture
 def mmm():
