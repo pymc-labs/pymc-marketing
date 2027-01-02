@@ -99,7 +99,7 @@ ALLOWED: dict[str, dict[str, tuple[str, int]]] = {
         "dropout_coefficient": (_CONFIG_KEY, 4),
         "dropout": (
             "name of the sBG likelihood, a different variable from Var.DROPOUT",
-            1,
+            5,
         ),
     },
     "clv/plotting.py": {
