@@ -146,7 +146,12 @@ def check_report_window(context: SCMContext, selection: Selection) -> None:
     """Reject date reductions and reordering that would leak a prefix into the report."""
     leaves: set[Variable] = set(context.model.data_vars) | set(context.model.free_RVs)
     leaves.update(context._labeled_constants)
-    leaves.update(context.variables[key] for key in selection.frozen)
+    leaves.update(context.posterior_inputs.values())
+    leaves.update(
+        context.model[name]
+        for name in selection.normalizers
+        if name in context.model.named_vars
+    )
     leaves.update(
         context.variables[id(term)] for _, term in context._fourier_terms.values()
     )
