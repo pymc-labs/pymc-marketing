@@ -456,13 +456,11 @@ mmm.plot.budget_allocation(
 Twin-axis bar chart of allocated spend (left axis) vs. expected channel contribution (right axis).
 
 ```python
-response = optimizable_model.sample_response_distribution(
-    allocation_strategy=allocation,
-    include_last_observations=True,
-    include_carryover=True,
-)
-mmm.plot.budget_allocation(samples=response)
+# Build samples as in the response sampling section of budget_optimization.md
+mmm.plot.budget_allocation(samples=samples)
 ```
+
+See [response sampling](budget_optimization.md#response-sampling) for the labeled dataset.
 
 ### `allocated_contribution_by_channel_over_time`
 

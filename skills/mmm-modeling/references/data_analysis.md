@@ -161,7 +161,7 @@ ax.set_title("Channel Spend Correlation Matrix")
 
 - Posterior contribution shares will be wide and overlapping.
 - The model may attribute effects to the wrong channel.
-- **Lift test calibration** (see [liftest_calibration.md](liftest_calibration.md)) is essential to resolve identification.
+- **Lift test calibration** (see [liftest_calibration.md](liftest_calibration.md)) can help separate correlated channel effects when the experiment matches the modeled outcome.
 
 ### Multidimensional EDA (Geo-Level)
 
@@ -178,9 +178,7 @@ g.figure.suptitle("Target by Geo", fontsize=16, fontweight="bold", y=1.03)
 
 ## Data Splitting Philosophy
 
-**The final model is always fit on the full dataset.** Train/test splits are only for assessing model stability via time-slice cross-validation, never for the production model fit.
-
-The reasoning: MMMs are typically data-scarce (1-3 years of weekly data = 50-150 observations). Holding out data for a final test set wastes precious information. Instead, use `TimeSliceCrossValidator` to systematically evaluate out-of-sample performance and parameter stability across expanding time windows, then fit the production model on all available data.
+Use chronological validation to compare response curves and check stability. Estimate data-dependent priors and scaling within each training window. After evaluation, refit on the relevant history available at the decision date.
 
 See [model_fit.md](model_fit.md) for the full time-slice cross-validation workflow.
 

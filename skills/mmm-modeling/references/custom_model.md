@@ -29,7 +29,7 @@ If none of these reasons apply, prefer the `MMM` class -- you get built-in scali
 
 ## Prerequisites
 
-Custom models require fluency with PyMC's core modeling API: `pm.Model`, coords/dims, `pm.Data`, `pm.Deterministic`, prior specification, and MCMC diagnostics. For foundational PyMC patterns (coords/dims, parameterization, HSGP, diagnostics), see the [pymc-modeling skill](https://github.com/pymc-labs/python-analytics-skills/tree/main/skills/pymc-modeling).
+Custom models require fluency with PyMC's core modeling API: `pm.Model`, coords/dims, `pm.Data`, `pm.Deterministic`, prior specification, and MCMC diagnostics. For foundational PyMC patterns (coords/dims, parameterization, HSGP, diagnostics), see the [pymc-modeling skill](https://github.com/pymc-labs/pymc-modeling/blob/main/plugins/pymc-core/skills/pymc-modeling/SKILL.md).
 
 ## Using Components Standalone
 
@@ -368,7 +368,7 @@ asymmetric = AsymmetricGaussianBasis(
 | Built-in scaling (channel & target) | Yes | Manual |
 | `plot.waterfall_components_decomposition()` | Yes | Manual |
 | `plot.contributions_over_time()` | Yes | Manual |
-| `BudgetOptimizerWrapper` | Yes | Not available |
+| `mmm.budget_optimizer()` | Yes | Not available |
 | `add_lift_test_measurements()` | Yes | Manual implementation required |
 | `save()` / `load()` | Yes | Use `arviz.to_netcdf(idata)` |
 | `TimeSliceCrossValidator` | Yes | Manual loop |
@@ -386,4 +386,4 @@ asymmetric = AsymmetricGaussianBasis(
 
 - [model_specification.md](model_specification.md) -- `MMM` class constructor and `model_config` reference
 - [time_varying_parameters.md](time_varying_parameters.md) -- GP-based TVP within the `MMM` class (alternative to splines)
-- For foundational PyMC patterns (coords/dims, parameterization, HSGP, diagnostics), see the [pymc-modeling skill](https://github.com/pymc-labs/python-analytics-skills/tree/main/skills/pymc-modeling).
+- For foundational PyMC patterns (coords/dims, parameterization, HSGP, diagnostics), see the [pymc-modeling skill](https://github.com/pymc-labs/pymc-modeling/blob/main/plugins/pymc-core/skills/pymc-modeling/SKILL.md).

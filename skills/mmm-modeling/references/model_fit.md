@@ -11,7 +11,7 @@
 
 ## Fitting on Full Data
 
-The final production model is always fit on the **entire dataset**. Never hold out data for the final model. More data means better parameter estimates.
+After validation, refit on the relevant history available at the decision date. Keep any independent test period untouched until evaluation is complete.
 
 ```python
 import numpy as np
@@ -46,11 +46,11 @@ mmm.fit(
 After fitting, register original-scale contribution variables and then sample posterior predictions:
 
 ```python
-mmm.add_original_scale_contribution_variable(
-    var=["channel_contribution", "control_contribution",
-         "intercept_contribution", "yearly_seasonality_contribution", "y"]
+mmm.add_original_scale_contribution_variable(["channel_contribution", "y"])
+mmm.sample_posterior_predictive(
+    X=X, var_names=["y", "y_original_scale", "channel_contribution_original_scale"],
+    random_seed=rng,
 )
-mmm.sample_posterior_predictive(X=X, random_seed=rng)
 ```
 
 `add_original_scale_contribution_variable` creates `pm.Deterministic` nodes that multiply contributions by the target scaler. Without this call, `*_original_scale` variables will not exist in `posterior_predictive`.
@@ -78,15 +78,12 @@ assert n_divergences == 0, "Model has divergences -- fix before proceeding!"
 
 ### R-hat and ESS
 
-Check convergence on the **stochastic** (sampled) parameters. Note: `"intercept"` is the raw parameter; `"intercept_contribution"` is the deterministic transformation used in decomposition -- both exist in the posterior.
+Check convergence on the sampled parameters of the fitted specification.
 
 ```python
 import arviz as az
 
-var_names = [
-    "intercept", "saturation_beta", "adstock_alpha", "saturation_lam",
-    "gamma_control", "gamma_fourier",
-]
+var_names = [rv.name for rv in mmm.model.free_RVs]
 
 summary = az.summary(
     data=mmm.idata,
@@ -102,7 +99,7 @@ Visual check for chain mixing:
 ```python
 az.plot_trace_dist(
     mmm.fit_result,
-    var_names=["intercept", "saturation_beta", "adstock_alpha", "saturation_lam"],
+    var_names=var_names,
     compact=True,
 )
 ```
@@ -117,7 +114,7 @@ Look for: chains overlapping (good), stationary distributions (good), sticky cha
 import matplotlib.pyplot as plt
 import arviz as az
 
-posterior_pred = mmm.idata["posterior_predictive"]["y"]
+posterior_pred = mmm.idata["posterior_predictive"]["y_original_scale"]
 dates = X[date_column]
 
 fig, ax = plt.subplots(figsize=(15, 5))
@@ -149,7 +146,7 @@ Look for: no systematic time trends in residuals, roughly symmetric error distri
 
 ## Time-Slice Cross-Validation
 
-Time-slice CV is the **only** appropriate use of train/test splits in MMM. It assesses model stability and out-of-sample prediction quality, but the final production model is always fit on the full dataset.
+Use chronological splits to compare candidate responses and check stability over time. See the [single-window example](../scripts/compare_budget.py) for a minimal comparison.
 
 ### Setup
 
@@ -210,7 +207,7 @@ After fitting the final model on the full dataset, forecast future periods:
 
 ```python
 X_future = pd.DataFrame({
-    "date": pd.date_range(start=last_date + pd.Timedelta(weeks=1), periods=12, freq="W"),
+    "date": pd.date_range(start=last_date + pd.Timedelta(weeks=1), periods=12, freq="7D"),
     "tv": planned_tv_spend,
     "radio": planned_radio_spend,
     "social": planned_social_spend,
@@ -220,19 +217,20 @@ forecast = mmm.sample_posterior_predictive(
     X_future,
     extend_idata=False,
     include_last_observations=True,
+    var_names=["y_original_scale"],
     random_seed=rng,
 )
 ```
 
-The `include_last_observations=True` ensures adstock carryover from the last observed period is included.
+Register `y_original_scale` as above before forecasting. Use the training cadence and include all required controls. With `include_last_observations=True`, adstock carries over from the last observed period.
 
 ### Evaluating Forecasts (When Actuals Become Available)
 
 ```python
 from pymc_marketing.metrics import crps
 
-posterior_pred = forecast["posterior_predictive"]["y"].values
-score = crps(y_true=y_actual.to_numpy(), y_pred=posterior_pred.T)
+posterior_pred = forecast["y_original_scale"].transpose("sample", "date")
+score = crps(y_true=y_actual.to_numpy(), y_pred=posterior_pred.values)
 ```
 
 ## Common Fit Issues
