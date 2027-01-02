@@ -25,7 +25,7 @@ from pymc_extras.statespace.core.properties import Parameter, Shock, State
 from scipy.stats import multivariate_normal
 
 from pymc_marketing.experimental.terms import SCM, LatentStateSpace, Problem
-from pymc_marketing.terms import Data, Equation, Observed
+from pymc_marketing.terms import Data, Equation, Observed, Ref
 from pymc_marketing.terms._graph import walk
 
 N = 30
@@ -144,6 +144,16 @@ def test_observed_equations_are_marginalized(data):
     b = Observed("Normal", observed="b", mu=lat["b"], sigma=SIGMA[1])
     model = SCM(a, b).build_model(data)
     np.testing.assert_allclose(observation_logp(model), varmax_loglike(data), rtol=1e-6)
+
+
+def test_marginalization_cannot_hide_a_reference_to_its_own_observation(data):
+    lat = latent()
+    _, b = equations(lat)
+    a = Equation(
+        observed="a", mu=lat["a"] + Ref("a"), likelihood=Prior("Normal", sigma=SIGMA[0])
+    )
+    with pytest.raises(ValueError, match="Cycle detected"):
+        SCM(a, b).build_model(data)
 
 
 def test_equation_can_use_another_equation_of_the_same_latent(data):
