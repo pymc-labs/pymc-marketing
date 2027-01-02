@@ -12,7 +12,7 @@ Given the popularity of the Media Mix Modelling (MMM) approach, numerous package
 | **Out-of-Sample Forecasting** | ✅              | ❌              | ✅         | ❌                      |
 | **Budget Optimizer**          | ✅              | ✅              | ❌         | ✅                      |
 | **Time-Varying Intercept**    | ✅              | ❌              | ✅         | ✅                      |
-| **Time-Varying Coefficients** | ✅              | ❌              | ✅         | ❌                      |
+| **Time-Varying Coefficients** | ✅              | ❌              | ✅         | ✅                      |
 | **Custom Priors**             | ✅              | NA              | ❌         | ✅                      |
 | **Custom Model Terms**        | ✅              | ❌              | ❌         | ❌                      |
 | **Lift-Test Calibration**     | ✅              | ✅              | ❌         | ✅                      |
