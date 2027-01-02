@@ -792,6 +792,37 @@ class SCM:
         )
         return combined, count
 
+    def prediction_template(
+        self,
+        *,
+        dates: pd.DatetimeIndex | Sequence[str] | None = None,
+        var_names: str | Sequence[str] | None = None,
+        condition_on: Sequence[str] = (),
+    ) -> xr.Dataset:
+        """Create a labeled, unfilled dataset for the selected prediction.
+
+        Parameters
+        ----------
+        dates : pandas.DatetimeIndex or sequence of date strings, optional
+            Supply the requested dates only when a selected mechanism or output uses ``date``.
+        var_names : str or sequence of str, optional
+            Outputs to predict. Defaults to all root equations.
+        condition_on : sequence of str, default ()
+            Observed equations to hold fixed. Reached holds require the observation instead of its predictors.
+
+        Returns
+        -------
+        xarray.Dataset
+            Required predictors, time references and held observations with their fitted dimensions.
+            Fill missing values before prediction. Generated observations and automatic history are excluded.
+        """
+        selection = self._selection(var_names, condition_on)
+        return selection.template(
+            cast(SCMContext, self._context),
+            cast(xr.Dataset, self._training_data),
+            dates,
+        )
+
     def validate_prediction(
         self,
         data: xr.Dataset,
