@@ -14,13 +14,17 @@
 """Save, load, and specification round-trip contracts of the experimental SCM."""
 
 import json
+import sys
+from dataclasses import dataclass, field
+from functools import partial
 
 import numpy as np
 import pandas as pd
+import pymc as pm
 import pymc.dims as pmd
 import pytest
 import xarray as xr
-from pymc_extras.prior import Prior
+from pymc_extras.prior import Censored, Prior
 
 from pymc_marketing.experimental.terms import SCM
 from pymc_marketing.experimental.terms._serialize import spec_from_dict, spec_to_dict
@@ -32,6 +36,7 @@ from pymc_marketing.terms import (
     Dot,
     Equation,
     Intercept,
+    ModelTerm,
     Parameter,
     Sum,
     Transform,
@@ -116,6 +121,85 @@ def fitted() -> SCM:
     scm = SCM(*_recipe())
     scm.fit(_training(), **SAMPLE_KWARGS)
     return scm
+
+
+def test_preflight_is_data_free_and_preserves_shared_terms_without_zarr(monkeypatch):
+    monkeypatch.setitem(sys.modules, "zarr", None)
+    slope = Parameter("effect", Prior("Normal", dims="group"))
+    mean = (slope * Data("dose")).named("mean_response")
+    scm = SCM(
+        Equation(observed="reading", mu=mean), Equation(observed="other", mu=mean)
+    )
+    scm.check_serializable()
+    assert scm.model is None and scm.idata is None
+    assert scm.terms["mean_response"] is mean
+    assert scm.equations[0].mu is scm.equations[1].mu
+
+
+@pytest.mark.parametrize("upper", [10.0, np.inf])
+def test_preflight_preserves_censored_limits_and_dimension_labels(upper):
+    prior = Censored(Prior("Normal", dims="group"), lower=0, upper=upper)
+    scm = SCM(Equation(observed="y", mu=Parameter("location", prior)))
+    scm.check_serializable()
+    (rebuilt,) = spec_from_dict(json.loads(json.dumps(spec_to_dict(scm.equations))))
+    assert rebuilt.mu.prior.dims == ("group",)
+    assert rebuilt.mu.prior.upper == upper
+    assert rebuilt.mu.prior.lower == 0
+
+
+def test_preflight_identifies_nested_unregistered_function_without_requiring_a_fit():
+    term = Transform(Data("probe"), lambda x: x * 2)
+    scm = SCM(Equation(observed="y", mu=term))
+    with pytest.raises(
+        SerializationError,
+        match=r"Equation.parameters.*'mu'.*Transform.func.*not serializable",
+    ):
+        scm.check_serializable()
+    scm.validate(xr.Dataset({"y": 2.0, "probe": 1.0}))
+
+
+def test_preflight_rejects_configuration_lost_by_registered_constructor():
+    @dataclass
+    class Scaled(ModelTerm):
+        scale: float = field(default=1.0, init=False)
+
+        def create_variable(self):
+            return self.scale
+
+    serialization.register("tests.experimental.PreflightScaled", Scaled)
+    term = Scaled()
+    term.scale = 7.0
+    scm = SCM(Equation(observed="y", mu=term))
+    with pytest.raises(SerializationError, match=r"Scaled.*scale"):
+        scm.check_serializable()
+
+
+def test_preflight_distinguishes_bound_callbacks_from_lost_private_state():
+    @dataclass
+    class Adjusted(ModelTerm):
+        offset: float
+
+        def __post_init__(self):
+            self._scale = self.offset / 2
+            self.callback = self.adjust
+            self._distribution = partial(pm.Normal.dist, mu=self.offset)
+            self._index = {self.offset: pd.Index(["left", "right"])}
+            self._callbacks = [self.adjust, pm.Normal.dist]
+            self._bounds = (self.offset / 2, self.offset * 2)
+
+        def adjust(self):
+            return self._scale * self.offset
+
+        def create_variable(self):
+            return self.callback()
+
+    serialization.register("tests.experimental.PreflightAdjusted", Adjusted)
+    term = Adjusted(np.float64(2.0))
+    scm = SCM(Equation(observed="y", mu=term))
+    scm.check_serializable()
+    term._scale = 3.0
+    with pytest.raises(SerializationError, match=r"Adjusted.*_scale"):
+        scm.check_serializable()
 
 
 def test_spec_round_trip_rebuilds_the_same_joint_model():
