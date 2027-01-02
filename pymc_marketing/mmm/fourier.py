@@ -1333,12 +1333,11 @@ class WeeklyFourier(FourierBase):
     def _get_default_start_date(self) -> datetime.datetime:
         """Get the default start date for weekly seasonality.
 
-        Returns the first day of the current month.
+        Returns the Monday of the current ISO week.
         """
-        now = datetime.datetime.now()
-        return datetime.datetime.fromisocalendar(
-            year=now.year, week=now.isocalendar().week, day=1
-        )
+        # The ISO year differs from the calendar year around January 1st.
+        iso = datetime.datetime.now().isocalendar()
+        return datetime.datetime.fromisocalendar(year=iso.year, week=iso.week, day=1)
 
     def _get_days_in_period(self, dates: pd.DatetimeIndex) -> pd.Index:
         """Return dayofyear associated with dates.
