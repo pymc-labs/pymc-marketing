@@ -67,6 +67,12 @@ class CLVModel(ModelBuilder):
     def _any_row(data: IntoFrame, **checks: nw.Expr) -> dict[str, Any]:
         """Evaluate aggregate expressions over ``data`` in a single pass."""
         frame = _from_native_eager(data)
+        # Polars keeps NaN apart from null; pandas reads both as missing.
+        frame = frame.with_columns(
+            nw.col(name).fill_nan(None)
+            for name, dtype in frame.collect_schema().items()
+            if dtype.is_float()
+        )
         result = frame.select(*(expr.alias(name) for name, expr in checks.items()))
         return result.rows(named=True)[0]
 
@@ -91,8 +97,6 @@ class CLVModel(ModelBuilder):
             for col in required_cols
             if col in must_be_unique or col in must_be_homogenous
         ]
-        if not counted:
-            return
         # Suffixed so no count can shadow a data column.
         counts = CLVModel._any_row(
             data,
@@ -105,6 +109,8 @@ class CLVModel(ModelBuilder):
             },
         )
 
+        if counts["_n_rows"] == 0:
+            raise ValueError("The input data has no rows")
         for col in counted:
             n_unique = counts[f"{col}_n_unique"]
             if col in must_be_unique and n_unique != counts["_n_rows"]:

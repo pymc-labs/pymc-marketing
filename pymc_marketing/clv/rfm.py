@@ -366,6 +366,13 @@ def rfm_summary(
         Dataframe containing summarized RFM data, sorted by ``customer_id`` (ids of
         mixed types, which have no order, are left as they come).
 
+    Warns
+    -----
+    UserWarning
+        If ``time_unit="day"`` and *T* exceeds 200, which can make model fits
+        diverge. More than six months of daily data fits better with
+        ``time_unit="week"`` or ``"month"``. Lazy results are not checked, since that would run the query.
+
     Notes
     -----
     A time-zone-aware *datetime_col* is bucketed by its wall-clock time in the
@@ -430,7 +437,37 @@ def rfm_summary(
         spec,
         include_litt,
     )
-    return _finalize(summary, transactions)
+    result = _finalize(summary, transactions)
+    if not include_first_transaction:
+        _warn_on_large_T(result, time_unit)
+    return result
+
+
+# Above this many days, fits of the CLV models tend to diverge.
+_LARGE_T = 200
+
+
+def _warn_on_large_T(result: Any, time_unit: str) -> None:
+    """Warn when *T* in days is large enough to make model fits diverge.
+
+    Coarser units are the remedy, so they are not checked.
+    """
+    if time_unit != "day":
+        return
+    frame = nw.from_native(result)
+    if not isinstance(frame, nw.DataFrame):
+        # shortcut: a lazy result is not checked, as that would run the query
+        # here; check T after collecting it.
+        return
+    max_T = frame[Col.T].max()
+    if max_T is not None and max_T > _LARGE_T:
+        warnings.warn(
+            f"T reaches {max_T:g} days. Values above {_LARGE_T} can make "
+            "model fits diverge: for more than six months of daily data, pass a "
+            'coarser time_unit such as "week" or "month".',
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def rfm_train_test_split(
@@ -512,6 +549,12 @@ def rfm_train_test_split(
         (Polars ``LazyFrame``, DuckDB, ...) this check runs two one-row queries
         when the function is called; the result itself stays lazy.
 
+    Warns
+    -----
+    UserWarning
+        If ``time_unit="day"`` and the training *T* exceeds 200; see
+        :func:`rfm_summary`.
+
     Examples
     --------
     .. code-block:: python
@@ -582,7 +625,10 @@ def rfm_train_test_split(
     )
 
     columns = [*training.collect_schema().names(), *test_columns, Col.TEST_T]
-    return _finalize(result.select(columns), transactions)
+    result = _finalize(result.select(columns), transactions)
+    if not include_first_transaction:
+        _warn_on_large_T(result, time_unit)
+    return result
 
 
 def _bin_edges(edges: Sequence[float]) -> list[float]:

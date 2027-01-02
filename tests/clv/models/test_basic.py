@@ -420,10 +420,42 @@ class TestValidationOnEveryBackend:
                 all_missing, required_cols=["T"], must_be_homogenous=["T"]
             )
 
+    def test_empty_data_raises(self, to_eager_backend):
+        data = to_eager_backend(RFM_DATA.iloc[:0])
+        with pytest.raises(ValueError, match="The input data has no rows"):
+            CLVModel._validate_cols(
+                data,
+                required_cols=["customer_id", "T"],
+                must_be_unique=["customer_id"],
+                must_be_homogenous=["T"],
+            )
+
+    def test_empty_data_raises_without_counted_columns(self, to_eager_backend):
+        data = to_eager_backend(RFM_DATA.iloc[:0])
+        with pytest.raises(ValueError, match="The input data has no rows"):
+            CLVModel._validate_cols(data, required_cols=["customer_id", "T"])
+
     def test_missing_columns_raise(self, to_eager_backend):
         data = to_eager_backend(RFM_DATA[["customer_id"]])
         with pytest.raises(ValueError, match=r"missing from the input data: \['T'\]"):
             CLVModel._validate_cols(data, required_cols=["customer_id", "T"])
+
+
+def test_polars_nan_validates_like_pandas():
+    """Polars keeps NaN apart from null; pandas reads both as missing."""
+    pl = pytest.importorskip("polars")
+    data = pl.DataFrame(
+        {
+            "customer_id": [1, 2, 3],
+            "frequency": [0.0, 2.0, float("nan")],
+            "recency": [0.0, 3.0, 9.0],
+            "T": [float("nan")] * 3,
+        }
+    )
+    with pytest.raises(ValueError, match="T has non-homogeneous entries"):
+        CLVModel._validate_cols(data, required_cols=["T"], must_be_homogenous=["T"])
+    with pytest.raises(ValueError, match="only integer values"):
+        CLVModelTest()._validate_rfm_data(data)
 
 
 def test_validation_rejects_lazy_frames(to_lazy_backend):

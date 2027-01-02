@@ -71,6 +71,18 @@ def _from_native_eager(data: Any, **kwargs: Any) -> Any:
     return frame
 
 
+def _pandas_column(series: Any) -> pd.Series:
+    """Return a Narwhals series as pandas, keeping a datetime's time zone.
+
+    ``to_numpy`` gives a time-zone-aware datetime as naive UTC values.
+    """
+    values = pd.Series(series.to_numpy(), name=series.name)
+    time_zone = getattr(series.dtype, "time_zone", None)
+    if time_zone is None:
+        return values
+    return values.dt.tz_localize("UTC").dt.tz_convert(time_zone)
+
+
 def _to_pandas(data: Any) -> Any:
     """Return an eager dataframe or series of any Narwhals-supported library as pandas.
 
@@ -82,9 +94,11 @@ def _to_pandas(data: Any) -> Any:
     frame = _from_native_eager(data, pass_through=True, allow_series=True)
     # Built from NumPy arrays: ``to_pandas`` needs pyarrow for some libraries.
     if isinstance(frame, nw.DataFrame):
-        return pd.DataFrame({name: frame[name].to_numpy() for name in frame.columns})
+        return pd.DataFrame(
+            {name: _pandas_column(frame[name]) for name in frame.columns}
+        )
     if isinstance(frame, nw.Series):
-        return pd.Series(frame.to_numpy(), name=frame.name)
+        return _pandas_column(frame)
     return data
 
 

@@ -20,6 +20,7 @@ import tempfile
 from pathlib import Path
 
 import graphviz
+import narwhals.stable.v2 as nw
 import numpy as np
 import pandas as pd
 import pymc as pm
@@ -1547,6 +1548,23 @@ def test_to_pandas(to_eager_backend):
     result = _to_pandas(to_eager_backend(df))
     assert isinstance(result, pd.DataFrame)
     pd.testing.assert_frame_equal(result, df, check_dtype=False)
+
+
+def test_to_pandas_keeps_the_time_zone(to_eager_backend):
+    from pymc_marketing.model_builder import _to_pandas
+
+    dates = pd.to_datetime(["2015-01-01 03:00", "2015-06-01 23:30"]).tz_localize(
+        "Asia/Tokyo"
+    )
+    df = pd.DataFrame({"date": dates, "naive": dates.tz_localize(None)})
+    result = _to_pandas(to_eager_backend(df))
+    assert str(result["date"].dt.tz) == "Asia/Tokyo"
+    assert result["date"].tolist() == dates.tolist()
+    assert result["naive"].dt.tz is None
+    series = _to_pandas(
+        nw.from_native(to_eager_backend(df), eager_only=True)["date"].to_native()
+    )
+    assert series.tolist() == dates.tolist()
 
 
 def test_to_pandas_rejects_lazy_frames(to_lazy_backend):
