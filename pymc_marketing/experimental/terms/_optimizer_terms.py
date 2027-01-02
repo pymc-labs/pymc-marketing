@@ -28,31 +28,29 @@ import pytensor.tensor as pt
 import pytensor.xtensor as ptx
 import xarray as xr
 from pymc.pytensorf import rvs_in_graph
-from pytensor.compile.ops import DeepCopyOp, ViewOp
 from pytensor.compile.sharedvalue import SharedVariable
-from pytensor.graph.basic import Constant, Variable, clone_get_equiv
+from pytensor.graph.basic import Variable, clone_get_equiv
 from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting import rewrite_graph
 from pytensor.graph.traversal import ancestors, truncated_graph_inputs
-from pytensor.tensor.basic import Nonzero
-from pytensor.tensor.elemwise import CAReduce, DimShuffle, Elemwise
-from pytensor.tensor.shape import Shape, Shape_i, SpecifyShape
-from pytensor.tensor.type_other import MakeSlice
-from pytensor.xtensor.basic import Rename, TensorFromXTensor, XTensorFromTensor
-from pytensor.xtensor.indexing import Index
-from pytensor.xtensor.reduction import XReduce
-from pytensor.xtensor.shape import Transpose
+from pytensor.tensor.shape import Shape, Shape_i
 from pytensor.xtensor.type import XTensorSharedVariable, XTensorVariable, as_xtensor
-from pytensor.xtensor.vectorization import XBlockwise, XElemwise
 
+from pymc_marketing.experimental.terms._date_axis import (
+    _date_axis_proof,
+    _fixed_shape_proof,
+)
 from pymc_marketing.experimental.terms._scm import SCM
+from pymc_marketing.experimental.terms._temporal import (
+    check_cadence,
+    fitted_cadence,
+    requires_cadence,
+)
 from pymc_marketing.experimental.terms._terms import MediaTransform
 from pymc_marketing.mmm.components.adstock import (
-    AdstockTransformation,
     BinomialAdstock,
     DelayedAdstock,
     GeometricAdstock,
-    NoAdstock,
     WeibullCDFAdstock,
     WeibullPDFAdstock,
 )
@@ -179,38 +177,6 @@ def _scenario_data(
     return data, templates
 
 
-def _fitted_cadence(scm: SCM) -> str | pd.Timedelta:
-    """Infer a regular cadence from the fitted dates, including a two-date fit."""
-    training = cast(xr.Dataset, scm._training_data)
-    if Dim.DATE not in training.dims or training.sizes[Dim.DATE] < 2:
-        raise ValueError(
-            "Temporal scenarios require at least two training dates to infer the fitted cadence."
-        )
-    dates = _dates(training.get_index(Dim.DATE)).as_unit("us")
-    frequency = pd.infer_freq(dates) if len(dates) >= 3 else dates[1] - dates[0]
-    if frequency is None:
-        raise ValueError("Temporal scenarios require regularly spaced training dates.")
-    return frequency
-
-
-def _check_cadence(scm: SCM, data: xr.Dataset, frequency: str | pd.Timedelta) -> None:
-    """Require consecutive scenario rows in the fitted cadence's original phase."""
-    if Dim.DATE not in data.dims:
-        raise ValueError("Temporal scenarios require labeled date coordinates.")
-    dates = _dates(data.get_index(Dim.DATE)).as_unit("us")
-    expected = pd.date_range(dates[0], periods=len(dates), freq=frequency).as_unit("us")
-    if not dates.equals(expected):
-        raise ValueError(
-            "Temporal history, decided, and carryover dates must be consecutive at the fitted cadence."
-        )
-    training = cast(xr.Dataset, scm._training_data)
-    anchor = _dates(training.get_index(Dim.DATE)).as_unit("us")[0]
-    start, end = sorted((anchor, dates[0]))
-    phase = pd.date_range(start, end, freq=frequency).as_unit("us")
-    if not len(phase) or phase[0] != start or phase[-1] != end:
-        raise ValueError("Scenario dates must match the fitted cadence's phase.")
-
-
 def _append_carryover(
     scm: SCM,
     scenario: xr.Dataset,
@@ -230,7 +196,7 @@ def _append_carryover(
         tail = validate_dataset(carryover)
         if Dim.DATE not in tail.dims:
             raise ValueError("Carryover data must contain labeled tail dates.")
-        frequency = _fitted_cadence(scm)
+        frequency = fitted_cadence(cast(xr.Dataset, scm._training_data))
     else:
         if (
             isinstance(carryover, bool)
@@ -242,7 +208,7 @@ def _append_carryover(
             )
         if not carryover:
             return scenario, {}
-        frequency = _fitted_cadence(scm)
+        frequency = fitted_cadence(cast(xr.Dataset, scm._training_data))
         if Dim.DATE not in scenario.dims:
             raise ValueError("Carryover requires labeled decided dates.")
         dates = pd.date_range(
@@ -299,7 +265,7 @@ def _append_carryover(
         [scenario.coords[Dim.DATE].values, tail.coords[Dim.DATE].values]
     )
     combined = xr.Dataset(arrays, coords=coords)
-    _check_cadence(scm, combined, frequency)
+    check_cadence(cast(xr.Dataset, scm._training_data), combined, frequency)
     return combined, fixed
 
 
@@ -388,231 +354,6 @@ def _dated_constant_replacements(
         if Dim.DATE in value.dims:
             replacements[variable] = as_xtensor(context._select_constant_dates(value))
     return replacements
-
-
-def _constant_index_value(index: Variable) -> Any:
-    """Read index constants through only the known conversion and Boolean nonzero ops."""
-    if isinstance(index, Constant):
-        return index.data
-    owner = index.owner
-    if owner is None:
-        return None
-    if isinstance(owner.op, MakeSlice) and all(
-        isinstance(item, Constant) for item in owner.inputs
-    ):
-        return slice(*(cast(Constant, item).data for item in owner.inputs))
-    if isinstance(owner.op, (XTensorFromTensor, TensorFromXTensor)):
-        return _constant_index_value(owner.inputs[0])
-    if isinstance(owner.op, Nonzero):
-        value = _constant_index_value(owner.inputs[0])
-        if value is not None:
-            value = np.asarray(value)
-            if value.ndim == 1 and value.dtype.kind == "b":
-                return np.flatnonzero(value)
-    return None
-
-
-def _full_date_index(index: Variable, length: int) -> bool:
-    """Prove identity using the index's Boolean, integer, or slice semantics."""
-    value = _constant_index_value(index)
-    if isinstance(value, slice):
-        return value.indices(length) == (0, length, 1)
-    if value is None:
-        return False
-    value = np.asarray(value)
-    if value.shape != (length,):
-        return False
-    if value.dtype.kind == "b":
-        return bool(value.all())
-    positions = np.arange(length)
-    if value.dtype.kind == "i":
-        return bool(np.all((value == positions) | (value == positions - length)))
-    if value.dtype.kind == "u":
-        return np.array_equal(value, positions)
-    return False
-
-
-def _fixed_shape_proof(boundaries: Collection[Variable]) -> Callable[[Variable], bool]:
-    """Share the conservative shape-only exemption across both history proofs."""
-
-    @cache
-    def has_fixed_shape(value: Variable) -> bool:
-        if value in boundaries:
-            return True
-        owner = value.owner
-        if owner is not None and isinstance(owner.op, Index):
-            original, *indexers = owner.inputs
-            return has_fixed_shape(original) and all(
-                _constant_index_value(index) is not None for index in indexers
-            )
-        shape = getattr(value.type, "shape", None)
-        if shape is not None and all(size is not None for size in shape):
-            return True
-        if value.owner is None or not isinstance(
-            value.owner.op,
-            (
-                DeepCopyOp,
-                ViewOp,
-                Elemwise,
-                DimShuffle,
-                XElemwise,
-                XReduce,
-                Rename,
-                Transpose,
-                TensorFromXTensor,
-                XTensorFromTensor,
-            ),
-        ):
-            return False
-        return all(has_fixed_shape(item) for item in value.owner.inputs)
-
-    return has_fixed_shape
-
-
-def _tensor_date_axis(
-    value: Variable, axis_of: Callable[[Variable], int | None]
-) -> int | None:
-    """Infer one operation's date axis without caching or proving source provenance."""
-    if isinstance(value, XTensorVariable):
-        return value.dims.index(Dim.DATE) if Dim.DATE in value.dims else None
-    owner = value.owner
-    if owner is None:
-        return None
-    op = owner.op
-    if isinstance(op, (TensorFromXTensor, SpecifyShape, ViewOp, DeepCopyOp)):
-        return axis_of(owner.inputs[0])
-    if isinstance(op, Elemwise):
-        axes = {
-            axis + value.ndim - item.ndim
-            for item in owner.inputs
-            if (axis := axis_of(item)) is not None
-        }
-        return axes.pop() if len(axes) == 1 else None
-    if isinstance(op, DimShuffle):
-        axis = axis_of(owner.inputs[0])
-        if axis is not None and axis in op.new_order:
-            return op.new_order.index(axis)
-        return None
-    if isinstance(op, CAReduce):
-        original = owner.inputs[0]
-        axis = axis_of(original)
-        if axis is None or op.axis is None:
-            return None
-        reduced = {item % original.ndim for item in op.axis}
-        return None if axis in reduced else axis - sum(item < axis for item in reduced)
-    return None
-
-
-def _date_axis_proof(
-    sources: Collection[Variable],
-    blockers: Collection[Variable],
-    boundaries: Collection[Variable],
-    length: int,
-    *,
-    adstock_inputs: Mapping[Variable, Variable] | None = None,
-    history: bool = False,
-) -> tuple[Callable[[Variable], bool], Callable[[Variable], bool]]:
-    """Track full ordered date axes, optionally forbidding date-reduced history factors."""
-    has_fixed_shape = _fixed_shape_proof(boundaries)
-
-    @cache
-    def depends_on_dates(value: Variable) -> bool:
-        if value in sources:
-            return True
-        owner = value.owner
-        if value in blockers or owner is None:
-            return False
-        # Only value-independent shapes cut dated ancestry.
-        if isinstance(owner.op, (Shape, Shape_i)) and has_fixed_shape(owner.inputs[0]):
-            return False
-        return any(depends_on_dates(item) for item in owner.inputs)
-
-    @cache
-    def tensor_date_axis(value: Variable) -> int | None:
-        return _tensor_date_axis(value, tensor_date_axis)
-
-    @cache
-    def tensor_preserves_dates(value: Variable, axis: int) -> bool:
-        if tensor_date_axis(value) != axis or value.owner is None:
-            return False
-        owner = value.owner
-        op = owner.op
-        if isinstance(op, TensorFromXTensor):
-            return preserves_dates(owner.inputs[0])
-        if isinstance(op, (DimShuffle, CAReduce, SpecifyShape, ViewOp, DeepCopyOp)):
-            original = owner.inputs[0]
-            original_axis = tensor_date_axis(original)
-            return original_axis is not None and tensor_preserves_dates(
-                original, original_axis
-            )
-        if isinstance(op, Elemwise):
-            ordered = False
-            for item in owner.inputs:
-                original_axis = axis - value.ndim + item.ndim
-                if original_axis < 0:
-                    continue
-                if tensor_preserves_dates(item, original_axis):
-                    ordered = True
-                elif getattr(item.type, "shape", ())[original_axis] != 1:
-                    return False
-            return ordered
-        return False
-
-    @cache
-    def preserves_dates(value: Variable) -> bool:
-        if value in sources:
-            return True
-        if not isinstance(value, XTensorVariable) or Dim.DATE not in value.dims:
-            return False
-        if adstock_inputs is not None and value in adstock_inputs:
-            return preserves_dates(adstock_inputs[value])
-        owner = value.owner
-        if owner is None:
-            return False
-        if not history and isinstance(owner.op, XTensorFromTensor):
-            return tensor_preserves_dates(owner.inputs[0], value.dims.index(Dim.DATE))
-        dated = [
-            item
-            for item in owner.inputs
-            if isinstance(item, XTensorVariable) and Dim.DATE in item.dims
-        ]
-        if not dated:
-            return False
-        op = owner.op
-        if isinstance(op, Index):
-            original, *indexers = owner.inputs
-            original = cast(XTensorVariable, original)
-            for dim, index in zip(original.dims, indexers, strict=False):
-                if dim == Dim.DATE:
-                    if not _full_date_index(index, length):
-                        return False
-                elif Dim.DATE in getattr(index, "dims", ()) or depends_on_dates(index):
-                    return False
-            return preserves_dates(original)
-        if isinstance(op, XReduce):
-            safe = Dim.DATE not in op.dims
-        elif isinstance(op, Rename):
-            original = cast(XTensorVariable, owner.inputs[0])
-            safe = original.dims.index(Dim.DATE) == value.dims.index(Dim.DATE)
-        elif isinstance(op, XBlockwise):
-            safe = all(Dim.DATE not in dims for group in op.core_dims for dims in group)
-        else:
-            safe = isinstance(op, (XElemwise, Transpose, ViewOp, DeepCopyOp))
-        return (
-            safe
-            and all(preserves_dates(item) for item in dated)
-            and (
-                not history
-                or all(
-                    not depends_on_dates(item)
-                    for item in owner.inputs
-                    if not isinstance(item, XTensorVariable)
-                    or Dim.DATE not in item.dims
-                )
-            )
-        )
-
-    return depends_on_dates, preserves_dates
 
 
 def _check_history_dates(
@@ -714,22 +455,10 @@ def _check_temporal_dates(
         value = context.variables.get(id(node))
         if not isinstance(value, Variable) or value not in selected:
             continue
-        if isinstance(node, MediaTransform) and isinstance(
-            node.transformation, AdstockTransformation
-        ):
-            # Cadence is independent of causal history support, even for a one-row lag.
-            temporal |= not isinstance(node.transformation, NoAdstock)
-            continue
-        lookback = getattr(node, "required_history", 0)
-        if (
-            isinstance(lookback, bool)
-            or not isinstance(lookback, Integral)
-            or lookback < 0
-        ):
-            raise ValueError("Term required_history must be a nonnegative integer.")
-        temporal |= bool(lookback)
+        temporal |= requires_cadence(node, value)
     if temporal:
-        _check_cadence(scm, context.ds, _fitted_cadence(scm))
+        training = cast(xr.Dataset, scm._training_data)
+        check_cadence(training, context.ds, fitted_cadence(training))
 
 
 def _check_history_inputs(

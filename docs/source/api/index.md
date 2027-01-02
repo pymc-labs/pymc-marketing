@@ -119,6 +119,12 @@ If a forecast would both generate an observation and read it through `Data`, hol
 Fill its missing values before predicting. Pass `dates=` only for selections that use `date`.
 Using the same `var_names` and `condition_on` for both calls keeps the required inputs consistent.
 
+A `date` coordinate alone does not require regular intervals.
+A lagged mechanism needs regular training dates and forecasts at the fitted spacing and calendar phase, even when `include_last_observations=False` starts an independent window.
+As in `Problem`, a one-period adstock kernel still uses that cadence but needs no historical rows; `NoAdstock` imposes neither requirement.
+With automatic history, forecast immediately after training and keep static inputs to lagged terms unchanged.
+To summarize across dates, request a dated result and reduce it after prediction so measured history is never included.
+
 ```{eval-rst}
 .. currentmodule:: pymc_marketing.experimental.terms
 .. autosummary::
