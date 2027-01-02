@@ -35,6 +35,7 @@ from pymc_marketing.experimental.terms import _inspection, _visualize
 from pymc_marketing.experimental.terms._context import SCMContext
 from pymc_marketing.experimental.terms._dependencies import Dependencies
 from pymc_marketing.experimental.terms._latent import Marginalization
+from pymc_marketing.experimental.terms._selection import Selection
 from pymc_marketing.experimental.terms._serialize import checked_spec, spec_from_dict
 from pymc_marketing.names import Group
 from pymc_marketing.names.mmm import Dim
@@ -47,7 +48,6 @@ from pymc_marketing.terms._graph import (
     specification_key,
     walk,
 )
-from pymc_marketing.terms.gp import GPDataTerm
 from pymc_marketing.version import __version__
 
 if TYPE_CHECKING:
@@ -65,6 +65,7 @@ class _Prediction:
     posterior: xr.Dataset
     outputs: list[str]
     resample: list[str]
+    frozen: list[str]
     history_length: int
 
 
@@ -167,7 +168,7 @@ class SCM:
                 )
         self.model: pm.Model | None = None
         self.idata: xr.DataTree | None = None
-        self._context: BuildContext | None = None
+        self._context: SCMContext | None = None
         self._training_data: xr.Dataset | None = None
         self._bindings: dict[int, Binding] = {}
         self._fitted_key: Any = None
@@ -208,7 +209,7 @@ class SCM:
     @property
     def required_history(self) -> int:
         """Maximum lookback over all paths, zero for models without historical dependencies."""
-        return self._required_history(())
+        return self._dependencies().lookback(self._roots)
 
     def describe(self) -> str:
         """Summarize equations, inputs, parameters, history and known dimensions without building the model."""
@@ -262,11 +263,10 @@ class SCM:
         data: xr.Dataset,
         dependencies: Dependencies,
         *,
-        prediction: bool = False,
-        condition_on: Sequence[str] = (),
+        selection: Selection | None = None,
         history_length: int = 0,
         simulate_latents: bool = False,
-    ) -> tuple[pm.Model, BuildContext]:
+    ) -> tuple[pm.Model, SCMContext]:
         # A caller may already be inside a PyMC model, including this SCM's fitted one.
         model = pm.Model(
             model=None, coords={dim: data.coords[dim].values for dim in data.dims}
@@ -275,25 +275,32 @@ class SCM:
             context = SCMContext(
                 data,
                 dependencies,
-                bindings=self._bindings if prediction else None,
-                prediction=prediction,
-                condition_on=condition_on,
+                bindings=self._bindings if selection is not None else None,
+                prediction=selection is not None,
+                condition_on=()
+                if selection is None
+                else tuple(b.name for b in selection.observations),
                 history_length=history_length,
             )
-            latents = Marginalization(self._roots)
-            # Only fitting integrates the latents out; other builds are generative
-            fitting = not (simulate_latents or prediction)
-            if fitting:
-                latents.attach(context)
-            for root in self._roots:
-                context.build(root)
-            if fitting:
-                latents.build(context)
+            if selection is not None:
+                context.bind_posterior(
+                    cast(SCMContext, self._context), selection.frozen, selection.owners
+                )
+                for target in selection.roots:
+                    context.build(target)
+            else:
+                latents = Marginalization(self._roots)
+                if not simulate_latents:
+                    latents.attach(context)
+                for root in self._roots:
+                    context.build(root)
+                if not simulate_latents:
+                    latents.build(context)
         return model, context
 
     def _training_model(
         self, data: xr.Dataset, *, simulate_latents: bool = False
-    ) -> tuple[xr.Dataset, pm.Model, BuildContext]:
+    ) -> tuple[xr.Dataset, pm.Model, SCMContext]:
         self._validate_roots()
         data = validate_dataset(data).copy(deep=True)
         dependencies = Dependencies(self._roots, {})
@@ -683,28 +690,43 @@ class SCM:
                 updates[name] = value
         return data.assign(updates) if updates else data
 
-    def _prediction_inputs(
-        self, data: xr.Dataset, condition: Sequence[str]
-    ) -> xr.Dataset:
-        """Distinguish predictors, clock references and observations at held boundaries."""
-        held = {
-            key for key, binding in self._bindings.items() if binding.name in condition
-        }
-        nodes = tuple(
-            self._dependencies().walk(self._roots, stop=lambda node: id(node) in held)
+    def _selection(
+        self, var_names: str | Sequence[str] | None, condition_on: Sequence[str]
+    ) -> Selection:
+        """Resolve outputs and conditions before preparing any data or posterior arrays."""
+        self._check_fitted("posterior prediction")
+        fitted = cast(SCMContext, self._context)
+        outputs = (
+            list(self.outputs)
+            if var_names is None
+            else [var_names]
+            if isinstance(var_names, str)
+            else list(var_names)
         )
+        if not outputs:
+            raise ValueError("Request at least one prediction variable.")
+        available = set(fitted.model.named_vars).union(fitted.equation_names.values())
+        for name in outputs:
+            if not isinstance(name, str):
+                raise TypeError("Prediction variable names must be strings.")
+            if name not in available:
+                raise _unknown_name("prediction variable", name, sorted(available))
+        return Selection(
+            fitted,
+            self._dependencies(),
+            list(dict.fromkeys(outputs)),
+            self._condition_names(condition_on),
+        )
+
+    def _prediction_inputs(self, data: xr.Dataset, selection: Selection) -> xr.Dataset:
+        """Distinguish predictors, clock references and observations at held boundaries."""
         data = self._prediction_data(
             data,
-            _inspection._input_names(nodes),
-            time_references=(
-                node.var_name for node in nodes if isinstance(node, GPDataTerm)
-            ),
-            observations=tuple(cast(str, self._bindings[key].observed) for key in held),
+            selection.inputs,
+            time_references=selection.time_references,
+            observations=tuple(cast(str, b.observed) for b in selection.observations),
         )
-        for node in nodes:
-            if id(node) not in held:
-                continue
-            binding = self._bindings[id(node)]
+        for binding in selection.observations:
             name = cast(str, binding.observed)
             if name not in data:
                 raise ValueError(
@@ -715,22 +737,10 @@ class SCM:
                     f"Observation dimensions for {binding.name!r} must be {binding.dims}."
                 )
             BuildContext._finite(data[name], name)
+        selection.validate_latents(data, cast(xr.Dataset, self._training_data))
         return data
 
-    def _required_history(self, condition_on: Sequence[str]) -> int:
-        stopped = {
-            identity
-            for identity, binding in self._bindings.items()
-            if binding.name in condition_on
-        }
-        return self._dependencies().lookback(
-            self._roots, stop=lambda node: id(node) in stopped
-        )
-
-    def _with_history(
-        self, data: xr.Dataset, condition_on: Sequence[str]
-    ) -> tuple[xr.Dataset, int]:
-        required = self._required_history(condition_on)
+    def _with_history(self, data: xr.Dataset, required: int) -> tuple[xr.Dataset, int]:
         if not required:
             return data, 0
         training = self._training_data
@@ -823,7 +833,9 @@ class SCM:
         data : xarray.Dataset
             Prediction inputs. Observation variables of generated equations may be omitted.
         var_names : str or sequence of str, optional
-            Model variables to return, including deterministics. Defaults to the equation names.
+            Model variables to return, including deterministics. Defaults to the root equations.
+            Only the inputs and upstream mechanisms required by these variables are evaluated.
+            A fixed, undated latent equation can reuse posterior draws only for unchanged inputs.
         condition_on : sequence of str, default ()
             Equation or observation names whose supplied observations are held fixed;
             every other observed equation is generated.
@@ -859,7 +871,7 @@ class SCM:
             model=plan.model,
             var_names=plan.outputs,
             sample_vars=plan.resample,
-            freeze_vars=list(plan.posterior.data_vars),
+            freeze_vars=plan.frozen,
             predictions=True,
             **kwargs,
         )["predictions"].to_dataset()
@@ -874,43 +886,24 @@ class SCM:
         condition_on: Sequence[str],
         include_last_observations: bool,
     ) -> _Prediction:
-        self._check_fitted("posterior prediction")
-        condition = self._condition_names(condition_on)
-        data = self._prediction_inputs(data, condition)
+        selection = self._selection(var_names, condition_on)
+        data = self._prediction_inputs(data, selection)
         history_length = 0
         if include_last_observations:
-            data, history_length = self._with_history(data, condition)
-        model, context = self._new_model(
+            data, history_length = self._with_history(data, selection.required_history)
+        model, _ = self._new_model(
             data,
-            self._dependencies(),
-            prediction=True,
-            condition_on=condition,
+            selection.dependencies,
+            selection=selection,
             history_length=history_length,
         )
-        outputs = (
-            [context.equation_names[id(root)] for root in self._roots]
-            if var_names is None
-            else [var_names]
-            if isinstance(var_names, str)
-            else list(var_names)
-        )
-        if not outputs:
-            raise ValueError("Request at least one prediction variable.")
-        for name in outputs:
-            if not isinstance(name, str):
-                raise TypeError("Prediction variable names must be strings.")
-            if name not in model.named_vars:
-                raise _unknown_name("prediction variable", name, list(model.named_vars))
         resample = [
-            context.equation_names[identity]
-            for identity, equation in context.equations.items()
-            if context.binding(equation).name not in condition
-            and (
-                context.binding(equation).observed is not None
-                or Dim.DATE in context.binding(equation).dims
-            )
+            binding.name
+            for binding in selection.generated
+            if binding.observed is not None or Dim.DATE in binding.dims
         ]
         keep = [str(rv.name) for rv in model.free_RVs if rv.name not in resample]
+        keep.extend(dict.fromkeys(selection.frozen.values()))
         if self.idata is None:
             raise RuntimeError("Call fit before posterior prediction.")
         posterior = self.idata["posterior"].to_dataset()
@@ -929,7 +922,16 @@ class SCM:
                 if not dates.equals(fitted_dates):
                     posterior = posterior.sel(date=dates)
                 break
-        return _Prediction(model, posterior[keep], outputs, resample, history_length)
+        if keep:
+            trace = posterior[keep]
+        else:
+            # PyMC takes sample indexes from the first trace variable. Broadcast the
+            # draw index over chains instead of materializing an unrelated posterior.
+            index = posterior["draw"].expand_dims(chain=posterior["chain"])
+            trace = index.to_dataset(name="")
+        return _Prediction(
+            model, trace, selection.outputs, resample, keep, history_length
+        )
 
 
 def _store_path(path: str | Path) -> tuple[Path, bool]:
