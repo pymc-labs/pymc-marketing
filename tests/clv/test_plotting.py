@@ -22,14 +22,16 @@ from pytensor.tensor import TensorVariable
 from scipy.stats import nbinom
 
 from pymc_marketing.clv import (
+    plot_cohorts,
     plot_customer_exposure,
     plot_expected_purchases_over_time,
     plot_expected_purchases_ppc,
     plot_frequency_recency_matrix,
     plot_probability_alive_matrix,
+    plot_transaction_cohorts,
     simultaneous_band,
 )
-from pymc_marketing.clv.plotting import _plot_expected_purchases_ecdf
+from pymc_marketing.clv.plotting import _compact_count, _plot_expected_purchases_ecdf
 
 
 class MockModel:
@@ -372,4 +374,698 @@ def test_plot_expected_purchases_ppc_ecdf_ignores_max_purchases(fitted_model):
             max_purchases=20,
         )
 
+    plt.close("all")
+
+
+@pytest.fixture(scope="module")
+def sbg_cohort_data() -> pd.DataFrame:
+    """Contractual sBG data whose cohort labels are segments, not dates."""
+    return pd.read_csv("data/sbg_cohorts.csv")
+
+
+@pytest.fixture
+def dated_cohort_data() -> pd.DataFrame:
+    """Summary data with staggered monthly cohorts, as produced by an sBG study."""
+    rng = np.random.default_rng(42)
+    frames = []
+    for offset, cohort in enumerate(["2025-01", "2025-02", "2025-03"]):
+        T = 6 - offset
+        frames.append(
+            pd.DataFrame(
+                {
+                    "customer_id": range(offset * 100, (offset + 1) * 100),
+                    "cohort": cohort,
+                    "recency": rng.integers(1, T + 1, 100),
+                    "T": T,
+                }
+            )
+        )
+    return pd.concat(frames, ignore_index=True)
+
+
+def test_plot_cohorts_retention_values_are_exact():
+    # last activity at ages 0, 1, 1 and 3 within a single four-period cohort
+    data = pd.DataFrame(
+        {
+            "customer_id": [1, 2, 3, 4],
+            "cohort": ["A"] * 4,
+            "recency": [0, 1, 1, 3],
+            "T": [4] * 4,
+        }
+    )
+
+    ax = plot_cohorts(data)
+
+    # retained at age a == customers whose last activity falls strictly after a
+    assert [text.get_text() for text in ax.texts] == ["3", "1", "1", "0"]
+
+    plt.close("all")
+
+
+@pytest.mark.parametrize("show_pct", [False, True])
+def test_plot_cohorts_summary_data(sbg_cohort_data, show_pct) -> None:
+    ax = plot_cohorts(sbg_cohort_data, show_pct=show_pct)
+
+    assert isinstance(ax, plt.Axes)
+    assert ax.get_xlabel() == "Cohort Age"
+    assert ax.get_ylabel() == "Cohort"
+    expected_title = (
+        "Cohort Retention Rate (%)" if show_pct else "Cohort Customer Counts"
+    )
+    assert ax.get_title() == expected_title
+
+    plt.close("all")
+
+
+def test_plot_cohorts_sbg_retention_starts_at_full_cohort(sbg_cohort_data) -> None:
+    """sBG *recency* is one-indexed, so no customer has churned by age 0."""
+    ax = plot_cohorts(sbg_cohort_data, show_pct=True)
+
+    first_column = [text.get_text() for text in ax.texts][::8]
+
+    assert first_column == ["100", "100"]
+
+    plt.close("all")
+
+
+def test_plot_cohorts_derives_cohorts_from_T() -> None:
+    data = pd.DataFrame(
+        {
+            "customer_id": [1, 2, 3, 4],
+            "recency": [3, 1, 2, 0],
+            "T": [4, 4, 3, 2],
+        }
+    )
+
+    ax = plot_cohorts(data)
+
+    # empty cells carry no label; a larger T means an earlier acquisition: T=4 is cohort 0, T=3 cohort 1, T=2 cohort 2
+    assert [text.get_text() for text in ax.get_yticklabels()] == ["0", "1", "2"]
+    assert [text.get_text() for text in ax.texts] == [
+        *["2", "1", "1", "0"],
+        *["1", "1", "0"],
+        *["0", "0"],
+    ]
+
+    plt.close("all")
+
+
+def test_plot_cohorts_stops_at_shortest_T() -> None:
+    # customer 2 joined late and was last seen at age 3, the end of their own T
+    data = pd.DataFrame({"cohort": ["A", "A"], "recency": [5, 3], "T": [6, 3]})
+
+    ax = plot_cohorts(data, show_pct=True)
+
+    # ages 3-5 are unobserved for customer 2, so they are left out, not shown as churn
+    assert [text.get_text() for text in ax.texts] == ["100", "100", "100"]
+
+    plt.close("all")
+
+
+def test_plot_cohorts_calendar_groups_dates_by_period() -> None:
+    data = pd.DataFrame(
+        {
+            "cohort": pd.to_datetime(["2025-01-03", "2025-01-20", "2025-02-07"]),
+            "recency": [2, 1, 1],
+            "T": [3, 3, 2],
+        }
+    )
+
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="month")
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == [
+        "2025-01",
+        "2025-02",
+    ]
+    assert [text.get_text() for text in ax.texts] == [
+        *["2", "1", "0"],
+        *["1", "0"],
+    ]
+
+    plt.close("all")
+
+
+def test_plot_cohorts_fmt_and_label_size() -> None:
+    data = pd.DataFrame({"cohort": ["A"] * 3, "recency": [0, 1, 2], "T": [3] * 3})
+
+    ax = plot_cohorts(data, show_pct=True, fmt=".1f", annot_kws={"fontsize": 6})
+
+    assert [text.get_text() for text in ax.texts] == ["66.7", "33.3", "0.0"]
+    assert {text.get_fontsize() for text in ax.texts} == {6}
+
+    plt.close("all")
+
+
+def test_plot_cohorts_rejects_time_unit_on_age_axis(sbg_cohort_data) -> None:
+    with pytest.raises(ValueError, match=r"Unsupported time_unit"):
+        plot_cohorts(sbg_cohort_data, time_unit="M")
+
+
+def test_plot_cohorts_warns_on_homogeneous_T() -> None:
+    data = pd.DataFrame(
+        {"customer_id": [1, 2, 3], "recency": [0, 1, 2], "T": [3, 3, 3]}
+    )
+
+    with pytest.warns(UserWarning, match=r"same 'T'"):
+        ax = plot_cohorts(data)
+
+    assert len(ax.get_yticklabels()) == 1
+
+    plt.close("all")
+
+
+def test_plot_cohorts_dated_cohorts(dated_cohort_data) -> None:
+    ax = plot_cohorts(dated_cohort_data, show_pct=True)
+
+    # summary data is always drawn on cohort age, with rows in label order
+    assert ax.get_xlabel() == "Cohort Age"
+    assert [text.get_text() for text in ax.get_xticklabels()] == [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+    ]
+    assert [text.get_text() for text in ax.get_yticklabels()] == [
+        "2025-01",
+        "2025-02",
+        "2025-03",
+    ]
+
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_counts_active_customers(cdnow_trans) -> None:
+    """Cells are the share of each cohort with a purchase in that period."""
+    ax = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", x_axis="cohort_age", show_pct=True
+    )
+
+    month = cdnow_trans["date"].dt.to_period("M")
+    cohort = month.groupby(cdnow_trans["id"]).transform("min")
+    active = pd.DataFrame(
+        {
+            "id": cdnow_trans["id"],
+            "cohort": cohort,
+            "age": (month - cohort).apply(lambda x: x.n),
+        }
+    )
+    active = active.drop_duplicates()
+    expected = (
+        active.groupby(["cohort", "age"]).size().unstack()
+        / active.groupby("cohort")["id"].nunique().to_numpy()[:, None]
+        * 100
+    )
+
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(expected.shape)
+    np.testing.assert_allclose(values, expected.to_numpy())
+    assert np.all(values[:, 0] == 100)
+    # Customers lapse and return, so a cohort's activity can rise again.
+    assert np.any(np.diff(values[:, 1:], axis=1) > 0)
+
+    plt.close("all")
+
+
+@pytest.mark.parametrize("time_unit", ["week", "month"])
+def test_plot_transaction_cohorts_time_units(cdnow_trans, time_unit) -> None:
+    ax = plot_transaction_cohorts(
+        cdnow_trans,
+        "id",
+        "date",
+        time_unit=time_unit,
+    )
+
+    cohorts = [text.get_text() for text in ax.get_yticklabels()]
+
+    assert isinstance(ax, plt.Axes)
+    assert ax.get_xlabel() == "Time Period"
+    # CDNOW customers were all acquired in the first quarter of 1997
+    assert all(label.startswith(("1996-12", "1997-0")) for label in cohorts)
+    if time_unit == "month":
+        assert cohorts == ["1997-01", "1997-02", "1997-03"]
+    else:
+        assert len(cohorts) > 3
+
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_backends_agree(cdnow_trans, to_backend) -> None:
+    expected = plot_transaction_cohorts(cdnow_trans, "id", "date", time_unit="month")
+    result = plot_transaction_cohorts(
+        to_backend(cdnow_trans), "id", "date", time_unit="month"
+    )
+
+    def labels(ax, axis):
+        return [text.get_text() for text in getattr(ax, f"get_{axis}ticklabels")()]
+
+    assert (
+        labels(result, "y")
+        == labels(expected, "y")
+        == ["1997-01", "1997-02", "1997-03"]
+    )
+    assert labels(result, "x") == labels(expected, "x")
+    np.testing.assert_array_equal(
+        result.collections[0].get_array(), expected.collections[0].get_array()
+    )
+
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_colour_scale_skips_age_zero(cdnow_trans) -> None:
+    ax = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", x_axis="cohort_age", show_pct=True
+    )
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(3, -1)
+    assert ax.collections[0].norm.vmax == np.nanmax(values[:, 1:]) < 100
+
+    custom = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", vmax=50
+    )
+    assert custom.collections[0].norm.vmax == 50
+
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_matches_manual_count() -> None:
+    # Weeks start on Monday: 2024-01-01 is a Monday, 2024-01-07 a Sunday.
+    transactions = pd.DataFrame(
+        {
+            "customer_id": [1, 1, 2, 2, 3],
+            "date": pd.to_datetime(
+                ["2024-01-01", "2024-01-15", "2024-01-07", "2024-01-08", "2024-01-08"]
+            ),
+        }
+    )
+    ax = plot_transaction_cohorts(
+        transactions, "customer_id", "date", time_unit="week", x_axis="cohort_age"
+    )
+
+    # The log ends in week 3. Cohort week 1 holds customers 1 (weeks 1 and 3) and 2
+    # (weeks 1 and 2); cohort week 2 holds customer 3 (week 2 only).
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(2, 3)
+    np.testing.assert_array_equal(values, [[2, 1, 1], [1, 0, np.nan]])
+
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_week_start() -> None:
+    transactions = pd.DataFrame(
+        {
+            "customer_id": [1, 1, 2, 2, 3],
+            "date": pd.to_datetime(
+                ["2024-01-01", "2024-01-15", "2024-01-07", "2024-01-08", "2024-01-08"]
+            ),
+        }
+    )
+    ax = plot_transaction_cohorts(
+        transactions,
+        "customer_id",
+        "date",
+        time_unit="week",
+        week_start="sunday",
+        x_axis="cohort_age",
+    )
+
+    # Sunday weeks: customer 1 buys in the weeks of 2023-12-31 and 2024-01-14;
+    # customers 2 and 3 buy only in the week of 2024-01-07.
+    cohorts = [text.get_text() for text in ax.get_yticklabels()]
+    assert cohorts == ["2023-12-31/2024-01-06", "2024-01-07/2024-01-13"]
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(2, 3)
+    np.testing.assert_array_equal(values, [[1, 0, 1], [2, 0, np.nan]])
+
+    plt.close("all")
+
+
+def test_plot_cohorts_summary_data_backends_agree(sbg_cohort_data, to_backend) -> None:
+    expected = plot_cohorts(sbg_cohort_data, show_pct=True)
+    result = plot_cohorts(to_backend(sbg_cohort_data), show_pct=True)
+
+    np.testing.assert_array_equal(
+        result.collections[0].get_array(), expected.collections[0].get_array()
+    )
+
+    plt.close("all")
+
+
+def test_plot_cohorts_annotates_small_matrices_only(cdnow_trans, sbg_cohort_data):
+    small = plot_cohorts(sbg_cohort_data)
+    assert len(small.texts) == 16
+    plt.close("all")
+
+    large = plot_transaction_cohorts(
+        cdnow_trans,
+        "id",
+        "date",
+        time_unit="week",
+    )
+    assert len(large.texts) == 0
+    plt.close("all")
+
+    forced = plot_transaction_cohorts(
+        cdnow_trans,
+        "id",
+        "date",
+        time_unit="week",
+        annot=True,
+    )
+    assert len(forced.texts) > 0
+    plt.close("all")
+
+
+def test_plot_cohorts_with_ax(sbg_cohort_data) -> None:
+    ax = plt.subplot()
+
+    assert plot_cohorts(sbg_cohort_data, ax=ax, title="Custom", ylabel="Segment") is ax
+    assert ax.get_title() == "Custom"
+    assert ax.get_ylabel() == "Segment"
+
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_numbers_fit_cells(cdnow_trans) -> None:
+    ax = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", show_pct=True
+    )
+    renderer = ax.figure.canvas.get_renderer()
+    ax.figure.canvas.draw()
+    n_rows, n_cols = 3, len(ax.get_xticklabels())
+    box = ax.get_window_extent(renderer)
+    assert (
+        max(text.get_window_extent(renderer).width for text in ax.texts)
+        < box.width / n_cols
+    )
+    assert (
+        max(text.get_window_extent(renderer).height for text in ax.texts)
+        < box.height / n_rows
+    )
+    plt.close("all")
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (0, "0"),
+        (999, "999"),
+        (1_211, "1,211"),
+        (9_999, "9,999"),
+        (10_000, "10k"),
+        (118_500, "118k"),
+        (999_499, "999k"),
+        (999_500, "1.0M"),
+        (2_000_000, "2.0M"),
+        (9_949_999, "9.9M"),
+        (12_400_000, "12M"),
+        (np.nan, ""),
+    ],
+)
+def test_compact_count(value, expected) -> None:
+    assert _compact_count(value) == expected
+
+
+def test_plot_cohorts_counts_use_compact_labels() -> None:
+    # Every customer is retained through both ages: 12,000 in cohort a, 1,500 in b.
+    data = pd.DataFrame(
+        {"cohort": ["a"] * 12_000 + ["b"] * 1_500, "recency": 2, "T": 2}
+    )
+    ax = plot_cohorts(data)
+    assert [text.get_text() for text in ax.texts] == ["12k", "12k", "1,500", "1,500"]
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_grows_own_figure(cdnow_trans) -> None:
+    default_width = plt.rcParams["figure.figsize"][0]
+    ax = plot_transaction_cohorts(cdnow_trans, "id", "date", time_unit="month")
+    # 18 monthly columns of three-digit counts need more than the default width.
+    assert ax.figure.get_size_inches()[0] > default_width
+    sizes = {text.get_fontsize() for text in ax.texts}
+    assert len(sizes) == 1
+    assert sizes.pop() >= 0.999 * plt.rcParams["font.size"]
+    # Only the width grows.
+    assert ax.figure.get_size_inches()[1] == plt.rcParams["figure.figsize"][1]
+    plt.close("all")
+
+    fig, own = plt.subplots(figsize=(4, 3))
+    plot_transaction_cohorts(cdnow_trans, "id", "date", time_unit="month", ax=own)
+    assert tuple(fig.get_size_inches()) == (4, 3)
+    plt.close("all")
+
+
+def test_plot_cohorts_labels_grow_in_large_cells(sbg_cohort_data) -> None:
+    ax = plot_cohorts(sbg_cohort_data, show_pct=True)
+    sizes = {text.get_fontsize() for text in ax.texts}
+    assert len(sizes) == 1
+    assert plt.rcParams["font.size"] < sizes.pop() <= 1.4 * plt.rcParams["font.size"]
+    plt.close("all")
+
+
+def test_plot_cohorts_calendar_axis(dated_cohort_data) -> None:
+    data = dated_cohort_data.assign(cohort=pd.to_datetime(dated_cohort_data["cohort"]))
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="month")
+
+    assert ax.get_xlabel() == "Time Period"
+    assert {text.get_rotation() for text in ax.get_xticklabels()} == {30}
+    assert plot_cohorts(data).get_xticklabels()[0].get_rotation() == 0
+    assert [text.get_text() for text in ax.get_yticklabels()] == [
+        "2025-01",
+        "2025-02",
+        "2025-03",
+    ]
+    assert [text.get_text() for text in ax.get_xticklabels()] == [
+        f"2025-{month:02d}" for month in range(1, 7)
+    ]
+    # Each later cohort starts one month to the right of the one before.
+    values = np.ma.filled(ax.collections[0].get_array(), np.nan).reshape(3, 6)
+    assert [int(np.argmax(~np.isnan(row))) for row in values] == [0, 1, 2]
+
+    by_age = plot_cohorts(data)
+    np.testing.assert_array_equal(
+        np.sort(values[~np.isnan(values)]),
+        np.sort(np.ma.compressed(by_age.collections[0].get_array())),
+    )
+    plt.close("all")
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        (
+            {"x_axis": "calendar", "time_unit": "month"},
+            r"needs a cohort column of date or datetime dtype",
+        ),
+        ({"x_axis": "calendar"}, r"needs time_unit"),
+        ({"x_axis": "quarterly"}, r"'x_axis' must be one of"),
+        ({"x_axis": "calendar", "time_unit": "M"}, r"Unsupported time_unit"),
+    ],
+)
+def test_plot_cohorts_calendar_invalid(dated_cohort_data, kwargs, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        plot_cohorts(dated_cohort_data, **kwargs)
+
+
+def test_plot_transaction_cohorts_calendar_labels_do_not_overlap(cdnow_trans) -> None:
+    ax = plot_transaction_cohorts(
+        cdnow_trans, "id", "date", time_unit="month", show_pct=True
+    )
+    ax.apply_aspect()
+    n_cols = len(ax.get_xticklabels())
+    cell_width = ax.get_position().width * ax.figure.get_size_inches()[0] * 72 / n_cols
+    # Neighbouring labels slanted 30 degrees sit cell_width * sin(30) apart, which must
+    # cover a line of text.
+    line_height = 1.2 * ax.get_xticklabels()[0].get_fontsize()
+    assert cell_width * np.sin(np.radians(30)) >= 0.99 * line_height
+    plt.close("all")
+
+
+def test_plot_cohorts_draws_each_chart_on_its_own_figure(sbg_cohort_data) -> None:
+    first = plot_cohorts(sbg_cohort_data)
+    second = plot_cohorts(sbg_cohort_data, square=False)
+    assert first.figure is not second.figure
+    assert first.get_aspect() == 1.0
+    assert second.get_aspect() == "auto"
+    plt.close("all")
+
+
+def test_plot_cohorts_missing_cohort_col(sbg_cohort_data) -> None:
+    with pytest.raises(ValueError, match=r"not a column of the provided data"):
+        plot_cohorts(sbg_cohort_data, cohort_col="segment")
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"x_axis": "quarterly"}, r"'x_axis' must be one of"),
+        ({"time_unit": "M"}, r"Unsupported time_unit"),
+    ],
+)
+def test_plot_transaction_cohorts_invalid_arguments(cdnow_trans, kwargs, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        plot_transaction_cohorts(cdnow_trans, "id", "date", **kwargs)
+
+
+def test_plot_cohorts_requires_summary_columns() -> None:
+    with pytest.raises(ValueError, match=r"missing \['recency', 'T'\]"):
+        plot_cohorts(pd.DataFrame({"customer_id": [1, 2]}))
+
+
+def _calendar_cohorts(cohort) -> pd.DataFrame:
+    return pd.DataFrame(
+        {"cohort": cohort, "recency": [2] * len(cohort), "T": [2] * len(cohort)}
+    )
+
+
+def test_plot_cohorts_calendar_keeps_local_dates(to_backend) -> None:
+    if to_backend.backend_name == "duckdb":
+        pytest.skip(
+            "DuckDB keeps the time zone in the connection, not the column: "
+            "wall-clock periods follow the session zone rather than Europe/Berlin"
+        )
+    # Midnight in Berlin is still January in UTC; the cohort is February.
+    zoned = pd.to_datetime(["2025-02-01 00:00"]).tz_localize("Europe/Berlin")
+    dated = pd.Series(zoned.date, dtype="date32[pyarrow]")
+    for cohort in (zoned, dated):
+        ax = plot_cohorts(
+            to_backend(_calendar_cohorts(cohort)), x_axis="calendar", time_unit="month"
+        )
+        assert [text.get_text() for text in ax.get_yticklabels()] == ["2025-02"]
+        plt.close("all")
+
+
+def test_plot_cohorts_calendar_fills_skipped_periods() -> None:
+    data = _calendar_cohorts(pd.to_datetime(["2025-01-01", "2025-04-01"]))
+
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="month")
+
+    assert [text.get_text() for text in ax.get_xticklabels()] == [
+        "2025-01",
+        "2025-02",
+        "2025-03",
+        "2025-04",
+        "2025-05",
+    ]
+    plt.close("all")
+
+
+def test_plot_cohorts_calendar_week_start() -> None:
+    data = _calendar_cohorts(pd.to_datetime(["2025-01-05"]))
+
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="week", week_start="sunday")
+
+    assert ax.get_yticklabels()[0].get_text() == "2025-01-05/2025-01-11"
+    plt.close("all")
+
+
+def test_plot_transaction_cohorts_large_tables_fill_the_axes(cdnow_trans) -> None:
+    ax = plot_transaction_cohorts(cdnow_trans, "id", "date")
+
+    # hundreds of daily columns: no square strip, no grid lines over the cells
+    assert ax.get_aspect() == "auto"
+    assert ax.collections[0].get_linewidths()[0] == 0
+    ticks = ax.collections[0].colorbar.get_ticks()
+    np.testing.assert_array_equal(ticks, np.round(ticks))
+    plt.close("all")
+
+
+def test_plot_cohorts_tall_table_is_not_widened() -> None:
+    data = pd.DataFrame(
+        {
+            "cohort": np.repeat([f"segment {i:02d}" for i in range(20)], 2),
+            "recency": [1, 5] * 20,
+            "T": [5] * 40,
+        }
+    )
+
+    ax = plot_cohorts(data)
+
+    # square cells are already as tall as the axes allow, so a wider figure adds nothing
+    assert ax.figure.get_size_inches()[0] == plt.rcParams["figure.figsize"][0]
+    plt.close("all")
+
+
+def test_plot_cohorts_ignores_missing_T() -> None:
+    data = pd.DataFrame({"recency": [1, 0, 1], "T": [3, 2, np.nan]})
+
+    ax = plot_cohorts(data)
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == ["0", "1"]
+    plt.close("all")
+
+
+def test_plot_cohorts_time_unit_groups_dates_on_age_axis() -> None:
+    data = pd.DataFrame(
+        {
+            "cohort": pd.to_datetime(["2025-01-03", "2025-01-20", "2025-02-07"]),
+            "recency": [2, 1, 1],
+            "T": [3, 3, 2],
+        }
+    )
+
+    ax = plot_cohorts(data, time_unit="month")
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == [
+        "2025-01",
+        "2025-02",
+    ]
+    plt.close("all")
+
+
+def test_plot_cohorts_calendar_accepts_period_cohorts() -> None:
+    data = _calendar_cohorts(pd.PeriodIndex(["2025-01", "2025-03"], freq="M"))
+
+    ax = plot_cohorts(data, x_axis="calendar", time_unit="month")
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == [
+        "2025-01",
+        "2025-03",
+    ]
+    plt.close("all")
+
+
+def test_plot_cohorts_integer_fmt_with_empty_cells() -> None:
+    data = pd.DataFrame(
+        {"cohort": ["A", "A", "B"], "recency": [1, 2, 1], "T": [3, 3, 2]}
+    )
+
+    ax = plot_cohorts(data, fmt="d")
+
+    assert [text.get_text() for text in ax.texts] == ["2", "1", "0", "1", "0"]
+    plt.close("all")
+
+
+def test_plot_cohorts_on_subfigure_keeps_caller_text(sbg_cohort_data) -> None:
+    fig = plt.figure()
+    ax = fig.subfigures(1, 2)[0].subplots()
+    note = ax.text(0, 0, "note", fontsize=20)
+
+    plot_cohorts(sbg_cohort_data, ax=ax)
+
+    assert note.get_fontsize() == 20
+    # arviz-darkgrid and similar styles would draw a grid through the empty cells
+    assert not any(line.get_visible() for line in ax.get_xgridlines())
+    plt.close("all")
+
+
+def test_plot_cohorts_skips_nan_T_in_polars() -> None:
+    pl = pytest.importorskip("polars")
+    data = pl.DataFrame({"recency": [1.0, 0.0, 1.0], "T": [3.0, 2.0, float("nan")]})
+
+    ax = plot_cohorts(data)
+
+    assert [text.get_text() for text in ax.get_yticklabels()] == ["0", "1"]
+    plt.close("all")
+
+
+def test_plot_cohorts_tall_table_not_widened_without_square_cells() -> None:
+    data = pd.DataFrame(
+        {
+            "cohort": np.repeat([f"segment {i:02d}" for i in range(40)], 2),
+            "recency": [1, 5] * 40,
+            "T": [5] * 80,
+        }
+    )
+
+    ax = plot_cohorts(data, square=False, annot=True)
+
+    # the cells are short, not narrow; a wider figure would not enlarge the labels
+    assert ax.figure.get_size_inches()[0] == plt.rcParams["figure.figsize"][0]
     plt.close("all")
