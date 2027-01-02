@@ -170,27 +170,13 @@ def _scenario_data(
     if missing:
         raise ValueError(f"Required optimizer data are missing: {sorted(missing)}.")
     data = scm._prediction_data(
-        xr.Dataset({name: data[name] for name in sorted(required)}, coords=data.coords)
+        xr.Dataset({name: data[name] for name in sorted(required)}, coords=data.coords),
+        required,
     )
-    training = cast(xr.Dataset, scm._training_data)
-    templates = {}
-    for name in sorted(required):
-        value = data[name]
-        dims = (
-            tuple(training[name].dims)
-            if name in training
-            else tuple(sorted(value.dims))
-        )
-        if set(value.dims) != set(dims):
-            raise ValueError(
-                f"Input {name!r} must have fitted dimensions {dims}, got {value.dims}."
-            )
-        if "sample" in dims:
-            raise ValueError(
-                "Input dimension 'sample' is reserved for posterior draws."
-            )
-        templates[name] = BuildContext._canonical_input(value.transpose(*dims), name)
-    return xr.Dataset(templates, coords=data.coords), templates
+    templates = {name: data[name] for name in sorted(required)}
+    if any("sample" in value.dims for value in templates.values()):
+        raise ValueError("Input dimension 'sample' is reserved for posterior draws.")
+    return data, templates
 
 
 def _fitted_cadence(scm: SCM) -> str | pd.Timedelta:
