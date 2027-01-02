@@ -226,4 +226,4 @@ For scenario planning or forecasting beyond a few months, do not rely on the GP 
 
 - [model_specification.md](model_specification.md) -- `time_varying_intercept` and `time_varying_media` constructor parameters
 - [model_fit.md](model_fit.md) -- General diagnostics checklist
-- For foundational GP and HSGP patterns, see the [pymc-modeling skill](https://github.com/pymc-labs/python-analytics-skills/tree/main/skills/pymc-modeling).
+- For foundational GP and HSGP patterns, see the [pymc-modeling skill](https://github.com/pymc-labs/pymc-modeling/blob/main/plugins/pymc-core/skills/pymc-modeling/SKILL.md).

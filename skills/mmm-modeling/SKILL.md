@@ -1,22 +1,34 @@
 ---
 name: mmm-modeling
 description: >
-  Media Mix Modeling with PyMC-Marketing. Use when building MMMs, specifying adstock/saturation
-  transformations, setting priors, fitting multidimensional (geo-level) models, computing channel
-  contributions, ROAS, running budget optimization, calibrating with lift tests, or performing
-  sensitivity analysis. Covers the MMM class, GeometricAdstock, LogisticSaturation,
-  BudgetOptimizerWrapper, and ArviZ diagnostics for marketing models.
+  Marketing Mix Modeling (MMM) with PyMC-Marketing. Use to compare media spend plans, estimate
+  incremental sales, build media mix models, specify adstock/saturation
+  transformations, set priors, fit geo-level models, compute channel contributions and ROAS,
+  optimize budgets, calibrate with lift tests, or run sensitivity analysis.
 ---
 
 # Media Mix Modeling with PyMC-Marketing
 
 Bayesian Media Mix Modeling workflow using the PyMC-Marketing `MMM` class.
 
-> **PyMC prerequisite:** This skill assumes familiarity with PyMC's core modeling API (coords/dims, priors, MCMC diagnostics, HSGP). For foundational patterns, see the [pymc-modeling skill](https://github.com/pymc-labs/python-analytics-skills/tree/main/skills/pymc-modeling).
+> **PyMC prerequisite:** This skill assumes familiarity with PyMC's core modeling API (coords/dims, priors, MCMC diagnostics, HSGP). For foundational patterns, see the [pymc-modeling skill](https://github.com/pymc-labs/pymc-modeling/blob/main/plugins/pymc-core/skills/pymc-modeling/SKILL.md).
 
-LLMs understand Bayesian inference, MCMC, and hierarchical models in general. But getting from those concepts to a correctly specified, well-diagnosed, and actionable PyMC-Marketing MMM requires domain-specific knowledge: which `Prior` to use for saturation beta informed by spend shares, how `dims=("geo",)` activates multidimensional partial pooling, why the final model must be fit on the **full dataset** (time-slice CV is only for stability assessment), how `add_lift_test_measurements()` resolves causal identification, and how `BudgetOptimizerWrapper` translates posterior uncertainty into optimal allocations.
+Check `pymc_marketing.__version__` and the installed method signatures first. This repository tracks development. For version-specific guidance see the [PyMC Modeling MMM skill](https://github.com/pymc-labs/pymc-modeling/blob/main/plugins/pymc-marketing/skills/pymc-marketing-mmm/SKILL.md) and check its compatibility range.
 
-This skill encodes those patterns. Without it, an LLM might hold out test data for the final fit (wrong -- use all data, validate with time-slice CV), use flat priors on saturation parameters (causes divergences), skip `add_original_scale_contribution_variable` (then contributions are on scaled space), or call `BudgetOptimizer` directly instead of `BudgetOptimizerWrapper` (misses geo-level allocation).
+## Before recommending a budget
+
+1. Confirm the KPI, time unit, horizon, current spend, constraints and decision objective. Distinguish spend from exposures. Record causal assumptions, confounders and available experiments.
+2. Compare plausible alternatives for carryover or saturation on the same later dates. Derive scales and priors from training data only. Preserve carryover at the split and score predictions in the original KPI units.
+3. Check sampling diagnostics, predictive fit, residual drift and agreement with lift evidence. A lower forecast error alone cannot establish causal effects. Refit credible candidates on the history available at the decision date.
+4. Compare the proposed and current mixes at equal spend under each credible model. Report gain intervals, downside risk and extrapolation. If the choice reverses across plausible models, explain the disagreement and propose a discriminating experiment before moving spend.
+
+Run the [synthetic example](scripts/compare_budget.py) from a checkout with PyMC-Marketing 1.6.1 and nutpie available:
+
+```bash
+python skills/mmm-modeling/scripts/compare_budget.py
+```
+
+The last line is JSON. It reports validation RMSE on the last 13 weeks, weekly spend by channel and the 5th, 50th and 95th percentiles of the change in total modeled media contribution, including carryover. The example uses a single validation window and known synthetic inputs. For real decisions, check multiple time windows when possible and justify the priors and bounds.
 
 ## Quick Start
 
@@ -44,7 +56,7 @@ mmm = MMM(
     yearly_seasonality=5,
 )
 
-# Build and fit on FULL dataset
+# Fit one illustrative specification
 mmm.build_model(X, y)
 mmm.fit(X=X, y=y, nuts_sampler="nutpie", target_accept=0.9, random_seed=42)
 mmm.sample_posterior_predictive(X=X, random_seed=42)
@@ -90,13 +102,13 @@ See [references/model_specification.md](references/model_specification.md) for f
 
 Data must have a date column, one or more channel (spend) columns, and a target column. For multidimensional models, include a geo/region column and provide data in long format.
 
-**Critical**: The final model is always fit on the **full dataset**. Train/test splits are only used for model stability assessment via time-slice cross-validation.
+Sort by date and keep all geographies for a date in the same fold. Reserve later dates for validation before the final refit.
 
 See [references/data_analysis.md](references/data_analysis.md) for EDA patterns, data format requirements, and spend share computation.
 
 ## Inference and Diagnostics
 
-Always fit on the full dataset, then run diagnostics:
+Run diagnostics for every candidate fit and the final refit:
 
 ```python
 mmm.fit(X=X, y=y, target_accept=0.9, chains=6, draws=800,
@@ -107,10 +119,11 @@ mmm.sample_posterior_predictive(X=X, random_seed=rng)
 mmm.idata["sample_stats"]["diverging"].sum().item()
 
 # R-hat (must be < 1.01)
-az.summary(data=mmm.idata, var_names=[...])["r_hat"].describe()
+var_names = [rv.name for rv in mmm.model.free_RVs]
+az.summary(data=mmm.idata, var_names=var_names)["r_hat"].describe()
 
 # Trace plots
-az.plot_trace_dist(mmm.fit_result, var_names=[...], compact=True)
+az.plot_trace_dist(mmm.fit_result, var_names=var_names, compact=True)
 ```
 
 Use `TimeSliceCrossValidator` to assess model stability **before** the final fit:
@@ -204,30 +217,28 @@ See [references/custom_model.md](references/custom_model.md) for standalone comp
 
 ## Budget Optimization
 
+Use a fitted spend-based MMM, a labeled xarray DataArray named `current` with the existing allocation and feasible per-period bounds. For a flat weekly schedule, divide the campaign budget by the number of weeks. The start and end dates are inclusive.
+
 ```python
-from pymc_marketing.mmm.mmm import BudgetOptimizerWrapper
-
-optimizable_model = BudgetOptimizerWrapper(
-    model=mmm, start_date=str(start_date), end_date=str(end_date),
+mmm.add_original_scale_contribution_variable(["channel_contribution"])
+optimizer = mmm.budget_optimizer(start_date=start_date, end_date=end_date)
+result = optimizer.allocate_budget(
+    total_budget=float(current.sum()), budget_bounds=budget_bounds,
 )
-
-allocation, result = optimizable_model.optimize_budget(
-    budget=budget_per_period, budget_bounds=budget_bounds_xr,
-    minimize_kwargs={"method": "SLSQP", "options": {"ftol": 1e-4, "maxiter": 10_000}},
+plan = result.budgets
+np.testing.assert_allclose(plan.sum(), current.sum())
+gain = (
+    optimizer.evaluate_response_distribution(plan)
+    - optimizer.evaluate_response_distribution(current)
 )
-
-response = optimizable_model.sample_response_distribution(
-    allocation_strategy=allocation,
-    include_last_observations=True, include_carryover=True,
-)
-optimizable_model.plot.budget_allocation(samples=response)
+print(gain.quantile([0.05, 0.5, 0.95], dim="sample"))
 ```
 
-See [references/budget_optimization.md](references/budget_optimization.md) for budget bounds setup, custom constraints, budget sweeps, and channel fixing.
+See [budget optimization](references/budget_optimization.md) for labeled bounds, response variables, custom constraints and channel masks.
 
 ## Lift Test Calibration
 
-Lift tests resolve causal identification when channels are correlated:
+Use relevant lift tests to constrain channel effects. Check that the population, time window and KPI match, and document remaining identification assumptions.
 
 ```python
 # After build_model, before fit
@@ -271,7 +282,7 @@ cac = mmm.incrementality.spend_over_contribution(frequency="quarterly")
 marginal_roas = mmm.incrementality.marginal_contribution_over_spend(frequency="all_time")
 ```
 
-See [references/media_deep_dive.md](references/media_deep_dive.md#incremental-analysis-mmmincementality) for details.
+See [references/media_deep_dive.md](references/media_deep_dive.md#incremental-analysis-mmmincrementality) for details.
 
 ### `mmm.summary`
 
@@ -361,7 +372,9 @@ Prior Predictive Checks
     ↓
 [Optional] Add Lift Test / Cost-Per-Target Calibration
     ↓
-Fit on FULL Dataset (mmm.fit)
+Fit and compare candidates on chronological splits
+    ↓
+Refit credible models through the decision date
     ↓
 Diagnostics (divergences, R-hat, ESS, trace plots)
     ↓
@@ -369,7 +382,5 @@ Posterior Predictive Checks
     ↓
 Media Deep Dive (contributions, ROAS, saturation, sensitivity)
     ↓
-[Optional] Time-Slice Cross-Validation (stability assessment)
-    ↓
-Budget Optimization
+Compare proposed and current budgets across credible models
 ```

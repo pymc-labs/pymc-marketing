@@ -95,6 +95,8 @@ Leverage our Bayesian MMM API to tailor your marketing strategies effectively. L
 
 ### MMM Quickstart
 
+Working with a coding agent? The [MMM skill](skills/mmm-modeling/SKILL.md) includes a [runnable budget example](skills/mmm-modeling/scripts/compare_budget.py) that compares response curves on later weeks and checks the same spending plan under both models.
+
 The following snippet of code shows how to initiate and fit a `MMM` model.
 
 ```python
