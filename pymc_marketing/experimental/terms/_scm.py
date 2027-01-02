@@ -16,10 +16,13 @@
 from __future__ import annotations
 
 import tempfile
+import warnings
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from difflib import get_close_matches
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -28,10 +31,12 @@ import pytensor
 import xarray as xr
 import zarr
 
+from pymc_marketing.experimental.terms import _inspection, _visualize
 from pymc_marketing.experimental.terms._latent import Marginalization
 from pymc_marketing.experimental.terms._serialize import spec_from_dict, spec_to_dict
 from pymc_marketing.names import Group
 from pymc_marketing.names.mmm import Dim
+from pymc_marketing.terms import ModelTerm
 from pymc_marketing.terms._data import validate_dataset
 from pymc_marketing.terms._graph import (
     Binding,
@@ -43,8 +48,30 @@ from pymc_marketing.terms._graph import (
 )
 from pymc_marketing.version import __version__
 
+if TYPE_CHECKING:
+    from graphviz import Digraph
+
 _LOGP_DRAWS = 3
 _LOGP_RTOL = 1e-6
+
+
+@dataclass(frozen=True)
+class _Prediction:
+    """Everything needed for one forward simulation, without sampling it."""
+
+    model: pm.Model
+    posterior: xr.Dataset
+    outputs: list[str]
+    resample: list[str]
+    history_length: int
+
+
+def _unknown_name(kind: str, name: str, choices: Sequence[str]) -> ValueError:
+    matches = get_close_matches(name, choices, n=1)
+    hint = f" Did you mean {matches[0]!r}?" if matches else ""
+    return ValueError(
+        f"Unknown {kind} {name!r}.{hint} Available names: {', '.join(sorted(choices))}."
+    )
 
 
 class SCM:
@@ -93,9 +120,9 @@ class SCM:
     .. code-block:: python
 
         from pymc_extras.prior import Prior
-        from pymc_marketing.experimental.terms import SCM, Data, Equation
+        from pymc_marketing.experimental.terms import SCM
         from pymc_marketing.mmm import GeometricAdstock, LogisticSaturation
-        from pymc_marketing.terms import Intercept
+        from pymc_marketing.terms import Data, Equation, Intercept
 
         response = (
             Data("spend")
@@ -119,6 +146,20 @@ class SCM:
     def __init__(self, *equations: Equation) -> None:
         self._roots = tuple({id(root): root for root in equations}.values())
         self._validate_roots()
+        observations: dict[str, list[str]] = {}
+        for node in walk(self._roots):
+            if isinstance(node, Equation) and node.observed is not None:
+                observations.setdefault(node.observed, []).append(
+                    node.name or node.observed
+                )
+        for column, names in observations.items():
+            if len(names) > 1:
+                warnings.warn(
+                    f"Equations {names} share observations {column!r}. "
+                    "Each contributes a likelihood; check that repeated use of this evidence is intentional.",
+                    UserWarning,
+                    skip_file_prefixes=(__file__,),
+                )
         self.model: pm.Model | None = None
         self.idata: xr.DataTree | None = None
         self._context: BuildContext | None = None
@@ -130,6 +171,65 @@ class SCM:
     def equations(self) -> tuple[Equation, ...]:
         """Return the distinct observed equations in declaration order."""
         return self._roots
+
+    @property
+    def inputs(self) -> tuple[str, ...]:
+        """Raw predictor names, in dependency order, excluding observations used only as outcomes."""
+        return _inspection.inputs(self._roots)
+
+    @property
+    def outputs(self) -> tuple[str, ...]:
+        """Default prediction targets, in root declaration order."""
+        return tuple(cast(str, root.name or root.observed) for root in self._roots)
+
+    @property
+    def parameters(self) -> tuple[str, ...]:
+        """Declared parameter names, or all free variables once the model has been built."""
+        return _inspection.parameters(self._roots, self.model)
+
+    @property
+    def deterministics(self) -> tuple[str, ...]:
+        """Named expressions, including generated deterministics once the model has been built."""
+        return _inspection.deterministics(self._roots, self.model)
+
+    @property
+    def terms(self) -> Mapping[str, ModelTerm]:
+        """Read-only lookup of named terms and bound equations, preserving each object's identity.
+
+        Use the terms of a loaded model rather than reusing parameters from a different fit.
+        """
+        return _inspection.terms(self._roots, self._bindings)
+
+    @property
+    def required_history(self) -> int:
+        """Maximum lookback over all paths, zero for models without historical dependencies."""
+        return self._required_history(())
+
+    def describe(self) -> str:
+        """Summarize equations, inputs, parameters, history and known dimensions without building the model."""
+        return _inspection.describe(self)
+
+    def graph(
+        self,
+        level: Literal["equation", "term"] = "equation",
+        *,
+        condition_on: Sequence[str] = (),
+    ) -> Digraph:
+        """Draw the structural dependencies, not the underlying tensor operations.
+
+        Parameters
+        ----------
+        level : {"equation", "term"}
+            Collapse expressions into their equations or expand individual terms.
+        condition_on : sequence of str, default ()
+            After building, show the selected observations as fixed inputs, cutting their incoming edges.
+
+        Returns
+        -------
+        graphviz.Digraph
+            A graph for display or rendering with the optional ``graphviz`` package.
+        """
+        return _visualize.graph(self, level, condition_on)
 
     def _validate_roots(self) -> None:
         if not self._roots or any(
@@ -157,7 +257,10 @@ class SCM:
         history_length: int = 0,
         simulate_latents: bool = False,
     ) -> tuple[pm.Model, BuildContext]:
-        model = pm.Model(coords={dim: data.coords[dim].values for dim in data.dims})
+        # A caller may already be inside a PyMC model, including this SCM's fitted one.
+        model = pm.Model(
+            model=None, coords={dim: data.coords[dim].values for dim in data.dims}
+        )
         with model:
             context = BuildContext(
                 data,
@@ -193,6 +296,16 @@ class SCM:
                 )
         model, context = self._new_model(data, simulate_latents=simulate_latents)
         return data, model, context
+
+    def validate(self, data: xr.Dataset) -> None:
+        """Check training data and equation construction without sampling or replacing an existing fit.
+
+        Parameters
+        ----------
+        data : xarray.Dataset
+            Labeled observations and inputs as for ``fit``. Invalid data raise the same errors as ``build_model``.
+        """
+        self._training_model(data)
 
     def build_model(self, data: xr.Dataset) -> pm.Model:
         """Build a fresh joint model, invalidating any earlier fit even if building fails.
@@ -280,11 +393,11 @@ class SCM:
         xarray.DataTree
             Posterior and sampler diagnostics, also stored as ``idata``.
         """
-        model = self.build_model(data)
         if "model" in kwargs or kwargs.get("return_inferencedata") is False:
             raise ValueError(
                 "fit manages the model and requires return_inferencedata=True."
             )
+        model = self.build_model(data)
         kwargs["return_inferencedata"] = True
         key = self._key()
         idata = pm.sample(model=model, **kwargs)
@@ -319,7 +432,7 @@ class SCM:
         ``sample_stats``, and ``observed_data``. The PyMC model itself is not
         stored: ``load`` rebuilds it from the equations and training data.
         """
-        self._check_fitted()
+        self._check_fitted("saving")
         path, zipped = _store_path(path)
         idata = cast(xr.DataTree, self.idata)
         tree = xr.DataTree.from_dict(
@@ -412,12 +525,12 @@ class SCM:
                 )
         return scm
 
-    def _check_fitted(self) -> None:
+    def _check_fitted(self, operation: str) -> None:
         if self.idata is None or self._context is None or self._training_data is None:
-            raise RuntimeError("Call fit before posterior prediction.")
+            raise RuntimeError(f"Call fit before {operation}.")
         if self.model is not self._context.model or self._fitted_key != self._key():
             raise RuntimeError(
-                "The fitted model specification changed; call fit again before prediction."
+                f"The fitted model specification changed; call fit again before {operation}."
             )
 
     def _condition_names(self, condition_on: Sequence[str]) -> tuple[str, ...]:
@@ -439,9 +552,16 @@ class SCM:
                 for binding in observed
                 if selector in (binding.name, binding.observed)
             ]
-            if len(matches) != 1:
+            if not matches:
+                raise _unknown_name(
+                    "observed equation",
+                    selector,
+                    [binding.name for binding in observed],
+                )
+            if len(matches) > 1:
                 raise ValueError(
-                    f"Unknown or ambiguous observed equation: {selector!r}."
+                    f"Ambiguous observation {selector!r} matches equations {matches}. "
+                    "Use a unique equation name."
                 )
             resolved.append(matches[0])
         return tuple(dict.fromkeys(resolved))
@@ -471,7 +591,12 @@ class SCM:
         for dim, old in fitted.items():
             new = data.get_index(dim)
             if len(old) != len(new) or not old.isin(new).all():
-                raise ValueError(f"Prediction labels for {dim!r} must match training.")
+                missing = old[~old.isin(new)][:5].tolist()
+                extra = new[~new.isin(old)][:5].tolist()
+                raise ValueError(
+                    f"Prediction labels for {dim!r} must match training. "
+                    f"Missing labels (up to 5): {missing}; unexpected labels (up to 5): {extra}."
+                )
             if not old.equals(new):
                 data = data.reindex({dim: old})
         return data
@@ -539,6 +664,31 @@ class SCM:
         )
         return combined, count
 
+    def validate_prediction(
+        self,
+        data: xr.Dataset,
+        *,
+        var_names: str | Sequence[str] | None = None,
+        condition_on: Sequence[str] = (),
+        include_last_observations: bool = True,
+    ) -> None:
+        """Check forecast inputs and posterior availability without sampling or replacing the fit.
+
+        Parameters
+        ----------
+        data : xarray.Dataset
+            Labeled prediction inputs as for ``sample_posterior_predictive``.
+        var_names : str or sequence of str, optional
+            Requested variables. Defaults to the root equations.
+        condition_on : sequence of str, default ()
+            Observed equations to hold at supplied values.
+        include_last_observations : bool, default True
+            Use measured history where required by a temporal dependency.
+        """
+        self._prepare_prediction(
+            data, var_names, condition_on, include_last_observations
+        )
+
     def sample_posterior_predictive(
         self,
         data: xr.Dataset,
@@ -571,7 +721,6 @@ class SCM:
             Predictive draws in declared units for the supplied dates only.
             The fitted model, training data, and posterior are not mutated.
         """
-        self._check_fitted()
         managed = {
             "model",
             "sample_vars",
@@ -584,6 +733,30 @@ class SCM:
             raise ValueError(
                 f"Prediction manages these arguments: {sorted(conflicts)}."
             )
+        plan = self._prepare_prediction(
+            data, var_names, condition_on, include_last_observations
+        )
+        result = pm.sample_posterior_predictive(
+            plan.posterior,
+            model=plan.model,
+            var_names=plan.outputs,
+            sample_vars=plan.resample,
+            freeze_vars=list(plan.posterior.data_vars),
+            predictions=True,
+            **kwargs,
+        )["predictions"].to_dataset()
+        if plan.history_length and Dim.DATE in result.dims:
+            result = result.isel(date=slice(plan.history_length, None))
+        return result
+
+    def _prepare_prediction(
+        self,
+        data: xr.Dataset,
+        var_names: str | Sequence[str] | None,
+        condition_on: Sequence[str],
+        include_last_observations: bool,
+    ) -> _Prediction:
+        self._check_fitted("posterior prediction")
         condition = self._condition_names(condition_on)
         data = self._prediction_data(data)
         history_length = 0
@@ -599,10 +772,13 @@ class SCM:
             if isinstance(var_names, str)
             else list(var_names)
         )
-        if any(name not in model.named_vars for name in outputs):
-            raise ValueError(
-                "Every requested prediction variable must exist in the prediction model."
-            )
+        if not outputs:
+            raise ValueError("Request at least one prediction variable.")
+        for name in outputs:
+            if not isinstance(name, str):
+                raise TypeError("Prediction variable names must be strings.")
+            if name not in model.named_vars:
+                raise _unknown_name("prediction variable", name, list(model.named_vars))
         resample = [
             context.equation_names[identity]
             for identity, equation in context.equations.items()
@@ -631,18 +807,7 @@ class SCM:
                 if not dates.equals(fitted_dates):
                     posterior = posterior.sel(date=dates)
                 break
-        result = pm.sample_posterior_predictive(
-            posterior[keep],
-            model=model,
-            var_names=outputs,
-            sample_vars=resample,
-            freeze_vars=keep,
-            predictions=True,
-            **kwargs,
-        )["predictions"].to_dataset()
-        if history_length and Dim.DATE in result.dims:
-            result = result.isel(date=slice(history_length, None))
-        return result
+        return _Prediction(model, posterior[keep], outputs, resample, history_length)
 
 
 def _store_path(path: str | Path) -> tuple[Path, bool]:
