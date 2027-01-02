@@ -1,4 +1,4 @@
-#   Copyright 2022 - 2026 The PyMC Labs Developers
+#   Copyright 2022 - 2027 The PyMC Labs Developers
 #
 #   Licensed under the Apache License, Version 2.0 (the "License");
 #   you may not use this file except in compliance with the License.
@@ -498,13 +498,27 @@ def test_get_default_start_date_none_monthly(monthly_fourier: MonthlyFourier):
     assert actual_start_date == expected_start_date
 
 
-def test_get_default_start_date_none_weekly(weekly_fourier: WeeklyFourier):
-    now = datetime.datetime.now()
-    expected_start_date = datetime.datetime.fromisocalendar(
-        year=now.year, week=now.isocalendar().week, day=1
-    )
-    actual_start_date = weekly_fourier.get_default_start_date()
-    assert actual_start_date == expected_start_date
+@pytest.mark.parametrize(
+    "now, expected_start_date",
+    [
+        pytest.param((2026, 7, 15), (2026, 7, 13), id="mid_year"),
+        pytest.param((2027, 1, 2), (2026, 12, 28), id="week_53_of_previous_year"),
+        pytest.param((2023, 1, 1), (2022, 12, 26), id="week_52_of_previous_year"),
+        pytest.param((2024, 12, 31), (2024, 12, 30), id="week_1_of_next_year"),
+    ],
+)
+def test_get_default_start_date_none_weekly(
+    weekly_fourier: WeeklyFourier, mocker, now, expected_start_date
+):
+    class FrozenDatetime(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(*now)
+
+    expected = datetime.datetime(*expected_start_date)
+    mocker.patch("pymc_marketing.mmm.fourier.datetime.datetime", FrozenDatetime)
+
+    assert weekly_fourier.get_default_start_date() == expected
 
 
 def test_get_default_start_date_str_yearly(yearly_fourier: YearlyFourier):
